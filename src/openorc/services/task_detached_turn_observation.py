@@ -1236,9 +1236,13 @@ class DetachedTurnObservationHost:
                         connection_failures=connection_failures,
                     )
                     outcomes.append(outcome)
+                    external_session_id = binding.external_session_id
                     if outcome.availability is PresentationInterestAvailability.REGISTERED:
                         assert outcome.interest is not None  # registered outcome
-                        acquired.append((outcome.interest, binding.external_session_id))
+                        # A registered outcome implies the established-binding
+                        # candidate filter proved the exact external identity.
+                        assert external_session_id is not None
+                        acquired.append((outcome.interest, external_session_id))
                 # --- Phase 4: revalidation after external I/O (one short
                 # transaction): the exact binding/current authorization of
                 # every registered session must still hold before any
@@ -1323,6 +1327,7 @@ class DetachedTurnObservationHost:
         )
         if (
             outcome.availability is PresentationInterestAvailability.UNAVAILABLE
+            and outcome.unavailable_reason is not None
             and outcome.unavailable_reason
             in (
                 PresentationInterestRefusalReason.OBSERVER_UNAVAILABLE,

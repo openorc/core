@@ -2662,7 +2662,9 @@ def test_presentation_interest_never_touches_attestation_or_cost_state(
     # no workflow consequence and no evaluation ran.
     assert _attest(observer) is TurnActivityAttestation.ACTIVE
     assert entry.attestation_epoch is epoch
-    assert entry.attestation_epoch.start_claimed and entry.attestation_epoch.activity_observed
+    retained_epoch = entry.attestation_epoch
+    assert retained_epoch is not None
+    assert retained_epoch.start_claimed and retained_epoch.activity_observed
     assert entry.cost_evaluation is not None
     assert dispatches == []
     # An idle session's presentation interest creates no operational
