@@ -256,19 +256,31 @@ def _frame_seam(monkeypatch: pytest.MonkeyPatch, *, expected: int) -> threading.
     expected frames are already past their per-frame suppression checks and
     will be emitted; a loss dispatched after the gate cannot suppress them.
     """
-    framed = threading.Event()
+    return _frame_count_seam(monkeypatch, expected)[0]
+
+
+def _frame_count_seam(monkeypatch: pytest.MonkeyPatch, *thresholds: int) -> list[threading.Event]:
+    """Fire one gate per threshold once that many frames have been framed.
+
+    The multi-gate variant of :func:`_frame_seam` for deterministic two-phase
+    drivers: e.g. wait until the telemetry loss is framed, THEN dispatch the
+    G4 notification, THEN wait until the resulting frame is framed — no
+    timing assumptions anywhere in between.
+    """
+    gates = [threading.Event() for _ in thresholds]
     count = {"n": 0}
     real_frame_for = stream_router._frame_for
 
     def _frame(message: Any) -> str:
         payload = real_frame_for(message)
         count["n"] += 1
-        if count["n"] >= expected:
-            framed.set()
+        for gate, threshold in zip(gates, thresholds, strict=True):
+            if count["n"] >= threshold:
+                gate.set()
         return payload
 
     monkeypatch.setattr(stream_router, "_frame_for", _frame)
-    return framed
+    return gates
 
 
 def _drive_loss_after(
@@ -291,32 +303,6 @@ def _drive_loss_after(
                 time.sleep(pre_loss_delay)
             for event in script or []:
                 listener.dispatch(event)
-        finally:
-            listener.dispatch(NotificationDeliveryLost(generation=listener.generation_value))
-
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    return thread
-
-
-def _drive_hint_then_loss(
-    listener: FakeNotificationListener,
-    *,
-    delay: float,
-    events: list[Any],
-    framed: threading.Event,
-) -> threading.Thread:
-    """Dispatch scripted events after a delay, then end the stream after the
-    expected frames were framed (the reverse gate/script order of
-    :func:`_drive_loss_after`, needed when the frames themselves depend on
-    the scripted events)."""
-
-    def run() -> None:
-        try:
-            time.sleep(delay)
-            for event in events:
-                listener.dispatch(event)
-            assert framed.wait(5), "the expected frames were never framed"
         finally:
             listener.dispatch(NotificationDeliveryLost(generation=listener.generation_value))
 
@@ -903,6 +889,7 @@ class _FakeTelemetryInterest:
         self._in_drain = 0
         self._counter_lock = threading.Lock()
         self.drain_finished_at: float | None = None
+        self.drain_started = threading.Event()
 
     def script(self, deliveries: Any, status: Any = PresentationInterestStatus.ACTIVE) -> None:
         self._scripted.append((list(deliveries), status))
@@ -918,6 +905,7 @@ class _FakeTelemetryInterest:
             self.drain_calls += 1
             self._in_drain += 1
             self.max_concurrent_drains = max(self.max_concurrent_drains, self._in_drain)
+        self.drain_started.set()
         try:
             if self._gate is not None:
                 assert self._gate.wait(5), "the drain gate was never released"
@@ -1053,18 +1041,25 @@ def test_a_missing_observation_host_reports_unavailable_registration_while_g4_fl
     )
     listener = FakeNotificationListener()
     _revalidation_seam(monkeypatch)
-    framed = _frame_seam(monkeypatch, expected=2)
+    # Deterministic two-phase synchronization: the registration outcome is
+    # framed first, only then the G4 notification is dispatched, and the
+    # stream ends after the resulting data_changed frame was framed.
+    gate_registration_framed, gate_all_framed = _frame_count_seam(monkeypatch, 1, 2)
     session = _session(owner_profile, expires_at=datetime(2099, 1, 1, tzinfo=UTC))
     client_cm, _authorize_calls = _telemetry_stream(
         monkeypatch, settings_factory, session, listener, None
     )
 
-    driver = _drive_hint_then_loss(
-        listener,
-        delay=0.2,
-        events=[NotificationDelivery(generation=1, message=dc_hint)],
-        framed=framed,
-    )
+    def run() -> None:
+        try:
+            assert gate_registration_framed.wait(5), "the registration outcome was never framed"
+            listener.dispatch(NotificationDelivery(generation=1, message=dc_hint))
+            assert gate_all_framed.wait(5), "the data_changed frame was never framed"
+        finally:
+            listener.dispatch(NotificationDeliveryLost(generation=listener.generation_value))
+
+    driver = threading.Thread(target=run, daemon=True)
+    driver.start()
     with client_cm as client:
         # No observation host is hosted by this serving process.
         _bind_telemetry_host(client, None)
@@ -1149,7 +1144,11 @@ def test_a_slow_drain_cannot_starve_g4_delivery_or_enforcement(
 
     monkeypatch.setattr(workspace_stream, "read_workflow_event_for_owner", _read)
     monkeypatch.setattr(stream_router.workspace_stream, "project_stream_batch", _project)
-    framed = _frame_seam(monkeypatch, expected=3)
+    # Deterministic three-phase synchronization on exact frame counts: the
+    # G4 hint is dispatched only once the telemetry drain provably started
+    # (and is stalled on its gate), the drain is released only after the G4
+    # frame was framed, and the stream ends after the observation frame.
+    gate_wf_framed, gate_observation_framed = _frame_count_seam(monkeypatch, 2, 3)
     session = _session(owner_profile, expires_at=datetime(2099, 1, 1, tzinfo=UTC))
     client_cm, _authorize_calls = _telemetry_stream(
         monkeypatch, settings_factory, session, listener, fake_host
@@ -1157,13 +1156,19 @@ def test_a_slow_drain_cannot_starve_g4_delivery_or_enforcement(
 
     def run() -> None:
         try:
-            time.sleep(0.25)
-            # The G4 hint arrives while the telemetry drain is still stalled.
+            # Phase 1: the stalled telemetry drain has started — the pull is
+            # outstanding and blocked on its gate.
+            assert handle.drain_started.wait(5), "the telemetry drain never started"
+            # Phase 2: the G4 hint arrives while the drain is still stalled;
+            # its projection and frame must not wait behind the drain.
             listener.dispatch(NotificationDelivery(generation=1, message=wf_hint))
-            time.sleep(0.25)
+            assert gate_wf_framed.wait(5), "the workflow_event frame was never framed"
+            # Phase 3: only then the stalled drain is released, so its
+            # observation is provably delivered after the G4 frame.
             gate.set()
-            assert framed.wait(5), "the expected frames were never framed"
+            assert gate_observation_framed.wait(5), "the observation frame was never framed"
         finally:
+            listener.dispatch(NotificationDeliveryLost(generation=listener.generation_value))
             listener.dispatch(NotificationDeliveryLost(generation=listener.generation_value))
 
     driver = threading.Thread(target=run, daemon=True)
@@ -1211,18 +1216,31 @@ def test_known_loss_reports_scoped_loss_without_disrupting_g4(
     fake_host.script(_acquisition_of(_registered_outcome(handle)))
     listener = FakeNotificationListener()
     _revalidation_seam(monkeypatch)
-    framed = _frame_seam(monkeypatch, expected=3)
+    # Deterministic two-phase synchronization: phase gates on the exact frame
+    # counts — the telemetry loss must be on the wire BEFORE the G4
+    # notification is dispatched, and the stream ends only after the
+    # resulting data_changed frame was framed.
+    gate_loss_framed, gate_all_framed = _frame_count_seam(monkeypatch, 2, 3)
     session = _session(owner_profile, expires_at=datetime(2099, 1, 1, tzinfo=UTC))
     client_cm, _authorize_calls = _telemetry_stream(
         monkeypatch, settings_factory, session, listener, fake_host
     )
 
-    driver = _drive_hint_then_loss(
-        listener,
-        delay=0.2,
-        events=[NotificationDelivery(generation=1, message=dc_hint)],
-        framed=framed,
-    )
+    def run() -> None:
+        try:
+            # Phase 1: the telemetry registration and the scoped known-loss
+            # outcome are framed (and, by the framing-before-yield ordering,
+            # emitted) — the telemetry loss is now established on the wire.
+            assert gate_loss_framed.wait(5), "the telemetry loss was never framed"
+            # Phase 2: only then the G4 notification is dispatched, proving
+            # the healthy G4 stream kept flowing after the telemetry loss.
+            listener.dispatch(NotificationDelivery(generation=1, message=dc_hint))
+            assert gate_all_framed.wait(5), "the data_changed frame was never framed"
+        finally:
+            listener.dispatch(NotificationDeliveryLost(generation=listener.generation_value))
+
+    driver = threading.Thread(target=run, daemon=True)
+    driver.start()
     with client_cm as client:
         _bind_telemetry_host(client, fake_host)
         response = client.get(

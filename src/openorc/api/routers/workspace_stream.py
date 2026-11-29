@@ -54,9 +54,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any
+from typing import Annotated, Any, Final
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -317,46 +317,20 @@ def _telemetry_payload(
     )
 
 
-def _bounded_telemetry_frames(
-    engine: workspace_stream.WorkspaceStreamTelemetryEngine,
-    messages: Sequence[WorkspaceStreamTelemetryMessage],
-) -> Iterator[str]:
-    """Frame staged telemetry messages under the transport's bounds (issue #422).
+_TELEMETRY_FRAME_OVERHEAD_BYTES: Final[int] = len("event: runtime_telemetry\ndata: \n\n")
 
-    Two boundaries are enforced here, per message:
 
-    - Invalidation: an already-polled observation whose interest became
-      invalid after the poll is suppressed — the scoped loss notification
-      carries the invalidation, never the stale evidence behind it.
-    - Encoded-frame size: an observation whose encoded ``runtime_telemetry``
-      frame would exceed the fixed maximum is discarded — never truncated
-      into fabricated evidence — together with every other pending
-      observation of the same scope; the interest is retired and exactly
-      one scoped overflow loss is emitted for it. Registration and loss
-      payloads are small by construction and always emitted.
+def _encoded_telemetry_frame_size(
+    message: workspace_stream.WorkspaceStreamTelemetryObservation,
+) -> int:
+    """The encoded wire size of one telemetry observation frame.
+
+    Measured on the payload projection plus the fixed SSE framing overhead —
+    deliberately without building the frame through :func:`_frame_for`, so a
+    discarded oversized observation never trips the transport's frame
+    accounting.
     """
-    overflow_reported_scopes: set[UUID] = set()
-    for message in messages:
-        if isinstance(message, workspace_stream.WorkspaceStreamTelemetryObservation):
-            if not engine.is_scope_live(message.task_agent_session_id):
-                continue
-            frame = _frame_for(message)
-            if len(frame.encode()) > workspace_stream.TELEMETRY_MAX_ENCODED_FRAME_BYTES:
-                if message.task_agent_session_id not in overflow_reported_scopes:
-                    overflow_reported_scopes.add(message.task_agent_session_id)
-                    engine.retire_scope(message.task_agent_session_id)
-                    yield _frame_for(
-                        workspace_stream.WorkspaceStreamTelemetryLoss(
-                            workspace_id=message.workspace_id,
-                            task_id=message.task_id,
-                            task_agent_session_id=message.task_agent_session_id,
-                            reason=workspace_stream.TelemetryDeliveryLossReason.OVERFLOW.value,
-                        )
-                    )
-                continue
-            yield frame
-        else:
-            yield _frame_for(message)
+    return len(_telemetry_payload(message).model_dump_json()) + _TELEMETRY_FRAME_OVERHEAD_BYTES
 
 
 @router.get(
@@ -588,17 +562,60 @@ async def _stream_events(
                     if _utcnow() >= deadline or subscription.terminal is not None:
                         return
                     yield _frame_for(telemetry_registration)
-                for telemetry_message in _bounded_telemetry_frames(engine, telemetry_messages):
+                # The transport bounds for staged telemetry (issue #422),
+                # enforced per message with framing kept adjacent to the
+                # yield — an emitted frame is never separated from its
+                # emission by another enforcement check:
+                # - Invalidation: an already-polled observation whose
+                #   interest became invalid after the poll is suppressed —
+                #   the scoped loss notification carries the invalidation,
+                #   never the stale evidence behind it.
+                # - Encoded-frame size: an observation whose encoded
+                #   ``runtime_telemetry`` frame would exceed the fixed
+                #   maximum is discarded — never truncated into fabricated
+                #   evidence — together with every other pending observation
+                #   of the same scope; the interest is retired and exactly
+                #   one scoped overflow loss is emitted for it.
+                overflow_reported_scopes: set[UUID] = set()
+                for telemetry_message in telemetry_messages:
                     if _utcnow() >= deadline or subscription.terminal is not None:
                         return
-                    yield telemetry_message
+                    if isinstance(
+                        telemetry_message, workspace_stream.WorkspaceStreamTelemetryObservation
+                    ):
+                        if not engine.is_scope_live(telemetry_message.task_agent_session_id):
+                            continue
+                        if (
+                            _encoded_telemetry_frame_size(telemetry_message)
+                            > workspace_stream.TELEMETRY_MAX_ENCODED_FRAME_BYTES
+                        ):
+                            if telemetry_message.task_agent_session_id not in (
+                                overflow_reported_scopes
+                            ):
+                                overflow_reported_scopes.add(
+                                    telemetry_message.task_agent_session_id
+                                )
+                                engine.retire_scope(telemetry_message.task_agent_session_id)
+                                yield _frame_for(
+                                    workspace_stream.WorkspaceStreamTelemetryLoss(
+                                        workspace_id=telemetry_message.workspace_id,
+                                        task_id=telemetry_message.task_id,
+                                        task_agent_session_id=(
+                                            telemetry_message.task_agent_session_id
+                                        ),
+                                        reason=(
+                                            workspace_stream.TelemetryDeliveryLossReason.OVERFLOW.value
+                                        ),
+                                    )
+                                )
+                            continue
+                    yield _frame_for(telemetry_message)
             # Bounded wait: the next wake, heartbeat, revalidation, telemetry
             # cadence, or the deadline — whichever comes first.
             wait_until = min(next_heartbeat, next_revalidation, deadline)
             if next_telemetry is not None:
                 wait_until = min(wait_until, next_telemetry)
             remaining = (wait_until - _utcnow()).total_seconds()
-            print("DEBUG WAIT: remaining=", remaining, "nh=", next_heartbeat, "nt=", next_telemetry)  # noqa: T201
             if remaining > 0:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(wake.wait(), timeout=remaining)
