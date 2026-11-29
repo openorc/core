@@ -29,7 +29,7 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import BaseModel, Field, StrictInt, StrictStr
+from pydantic import BaseModel, Field, StrictFloat, StrictInt, StrictStr
 
 from openorc.domain.detached_turns import TaskDetachedTurnReceiptStatus
 
@@ -91,6 +91,12 @@ __all__ = [
     "TaskCancelCommand",
     "TaskCloseIntentRead",
     "TaskClosedReviewLoopRead",
+    "TaskSessionTelemetryRead",
+    "TaskTelemetryCountFactRead",
+    "TaskTelemetrySnapshotRead",
+    "TaskTelemetryTextFactRead",
+    "TaskTelemetryUsageFactRead",
+    "TaskTelemetryUsageRead",
 ]
 
 
@@ -166,6 +172,91 @@ class ReviewerConversationRead(BaseModel):
     task_id: UUID
     reviewer_session_id: UUID
     messages: list[ReviewerConversationMessageRead]
+
+
+# --- The authorized Task telemetry snapshot read (issue #424) ----------------
+
+
+class TaskTelemetryUsageRead(BaseModel):
+    """One runtime-reported usage reading's supported token/cost amounts.
+
+    The G5a neutral usage values verbatim: each field is present exactly
+    when the runtime observed it — ``null`` is unknown, never zero, and a
+    genuinely observed zero serializes as ``0``. These are runtime-reported
+    observations, deliberately separate from the G2-owned retained costs.
+    """
+
+    input_tokens: StrictInt | StrictFloat | None
+    output_tokens: StrictInt | StrictFloat | None
+    cache_read_tokens: StrictInt | StrictFloat | None
+    cache_write_tokens: StrictInt | StrictFloat | None
+    cost_usd: StrictInt | StrictFloat | None
+
+
+class TaskTelemetryTextFactRead(BaseModel):
+    """One text-valued telemetry fact's explicit availability envelope."""
+
+    availability: StrictStr
+    freshness: StrictStr
+    value: StrictStr | None
+
+
+class TaskTelemetryCountFactRead(BaseModel):
+    """One token-count telemetry fact's explicit availability envelope."""
+
+    availability: StrictStr
+    freshness: StrictStr
+    value: StrictInt | None
+
+
+class TaskTelemetryUsageFactRead(BaseModel):
+    """One usage telemetry fact's explicit availability envelope."""
+
+    availability: StrictStr
+    freshness: StrictStr
+    value: TaskTelemetryUsageRead | None
+
+
+class TaskSessionTelemetryRead(BaseModel):
+    """One existing Task role session's read-and-discard telemetry snapshot.
+
+    Keyed by the internal TaskAgentSession identity with its explicit
+    ``WorkflowRole`` and the binding's durable lifecycle status. Each fact
+    carries its own G5a availability/freshness envelope verbatim — absence
+    is unknown, unsupported, or unavailable, never a zero, an idle state,
+    or health; heartbeat freshness stays honestly unknown per the merged
+    G5a adapter limitation. No credentials, raw native data, prompts, or
+    content appear here, and no session is ever fabricated.
+    """
+
+    task_agent_session_id: UUID
+    role: StrictStr
+    lifecycle_status: StrictStr
+    connectivity: TaskTelemetryTextFactRead
+    health: TaskTelemetryTextFactRead
+    work: TaskTelemetryTextFactRead
+    root_usage: TaskTelemetryUsageFactRead
+    aggregate_usage: TaskTelemetryUsageFactRead
+    reported_provider: TaskTelemetryTextFactRead
+    reported_model: TaskTelemetryTextFactRead
+    context_window_tokens: TaskTelemetryCountFactRead
+    context_used_tokens: TaskTelemetryCountFactRead
+
+
+class TaskTelemetrySnapshotRead(BaseModel):
+    """The Task-scoped collection of read-and-discard telemetry snapshots.
+
+    One authorized, bounded, on-demand read over the Task's own existing
+    role sessions through the optional runtime-neutral telemetry reader:
+    no presentation interest is registered, no second observer exists,
+    nothing is recorded durably, and a session that cannot be read reports
+    honestly unknown facts. Retained costs and configured provider/model
+    remain on the G2b Task read; the runtime-reported usage and provenance
+    facts here are separate observations.
+    """
+
+    task_id: UUID
+    sessions: list[TaskSessionTelemetryRead]
 
 
 class ArchivedTaskPurge(BaseModel):

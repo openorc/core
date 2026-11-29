@@ -44,6 +44,7 @@ _DISCUSSION_STATUS_PATH = (
     "/owner-gates/{owner_gate_id}/discussion-status"
 )
 _CONVERSATION_PATH = "/api/v1/workspaces/{workspace_id}/tasks/{task_id}/reviewer-conversation"
+_TELEMETRY_PATH = "/api/v1/workspaces/{workspace_id}/tasks/{task_id}/telemetry"
 _USER_AUTH_STATUS_PATH = "/api/v1/profile/github-user-authorization"
 _USER_AUTH_FLOWS_PATH = "/api/v1/profile/github-user-authorization/flows"
 _USER_AUTH_REAUTH_PATH = "/api/v1/profile/github-user-authorization/reauthorization"
@@ -103,6 +104,7 @@ _PUBLIC_V1_OPERATIONS: dict[tuple[str, str], str] = {
     (_DISCUSSION_POST_PATH, "post"): "send_owner_gate_discussion_message",
     (_DISCUSSION_STATUS_PATH, "get"): "get_owner_gate_discussion_status",
     (_CONVERSATION_PATH, "get"): "get_task_reviewer_conversation",
+    (_TELEMETRY_PATH, "get"): "get_task_telemetry_snapshot",
     (_USER_AUTH_STATUS_PATH, "get"): "read_profile_github_user_authorization",
     (_USER_AUTH_FLOWS_PATH, "post"): "start_github_user_authorization_flow",
     (_USER_AUTH_REAUTH_PATH, "post"): "start_github_user_reauthorization_flow",
@@ -167,6 +169,7 @@ _OPERATION_TAGS: dict[tuple[str, str], str] = {
     (_DISCUSSION_POST_PATH, "post"): "tasks",
     (_DISCUSSION_STATUS_PATH, "get"): "tasks",
     (_CONVERSATION_PATH, "get"): "tasks",
+    (_TELEMETRY_PATH, "get"): "tasks",
     (_USER_AUTH_STATUS_PATH, "get"): "github-user-authorization",
     (_USER_AUTH_FLOWS_PATH, "post"): "github-user-authorization",
     (_USER_AUTH_REAUTH_PATH, "post"): "github-user-authorization",
