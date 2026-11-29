@@ -604,9 +604,10 @@ class WorkspaceStreamTelemetryEngine:
     deadline enforcement run every cycle regardless of telemetry state.
     Completed pull results land in a bounded staging list; the loop consumes
     at most a fixed number of frames per cycle, and overflow of the staging
-    bound discards the affected pending evidence and reports a scoped
-    overflow loss instead of buffering without bound. No unbounded tasks or
-    callbacks ever accumulate ahead of the buffer.
+    bound applies the scoped invalidation boundary: the affected pending
+    evidence is discarded, a scoped overflow loss is reported and the
+    affected interest is retired instead of buffering without bound. No
+    unbounded tasks or callbacks ever accumulate ahead of the buffer.
 
     Lifecycle and ownership: the optional acquisition is started once; its
     registered handles are tracked in this engine and released — off the
@@ -646,7 +647,6 @@ class WorkspaceStreamTelemetryEngine:
         self._pull_outstanding = False
         self._staged: list[WorkspaceStreamTelemetryMessage] = []
         self._retired_scopes: set[UUID] = set()
-        self._overflow_reported_scopes: set[UUID] = set()
         # A single dedicated worker is the whole per-stream telemetry bound;
         # CPython spawns the thread lazily on the first submission.
         self._executor = ThreadPoolExecutor(
@@ -808,9 +808,9 @@ class WorkspaceStreamTelemetryEngine:
                 return
             lost_handles = self._stage_pull_results(results)
         for handle in lost_handles:
-            # Lost interest is released right away: the consumer is already
-            # retired, so this is an idempotent bookkeeping call — and it
-            # stays on this worker, off the event loop.
+            # Retired interest is released right away: the consumer is
+            # already retired, so this is an idempotent bookkeeping call —
+            # and it stays on this worker, off the event loop.
             _release_telemetry_handle(handle)
 
     def _stage_pull_results(
@@ -819,40 +819,32 @@ class WorkspaceStreamTelemetryEngine:
     ) -> list[TelemetryInterestHandle]:
         """Stage one completed pull's outcomes (called under the lock).
 
-        A lost or retired handle is removed from the pull set and its whole
-        batch of buffered evidence is discarded — previously buffered
-        content is never exposed after a known loss — with exactly one
-        scoped loss outcome per session scope. Healthy observations are
-        staged only within the bounded staging depth; an overflow discards
-        the excess and reports one scoped overflow loss per affected scope
-        (coalesced until a pull stages that scope cleanly again). Returns
-        the handles the caller must release (outside the lock).
+        The invalidation boundary (issue #422): a known loss, an unexpected
+        retirement, or a transport-side staging overflow discards ALL
+        pending presentation evidence of the affected session — including
+        observations staged by earlier pulls that were never polled yet —
+        and the scoped loss outcome takes the discarded evidence's place in
+        the staging order, so the loss is never trapped behind or delivered
+        after the content it invalidates. The affected handle is retired:
+        it leaves the pull set and is returned to the caller for idempotent
+        release. Healthy observations of unaffected sessions are staged as
+        usual within the bounded staging depth.
+
+        Returns the handles the caller must release (outside the lock).
         """
-        lost_handles: list[TelemetryInterestHandle] = []
+        to_release: list[TelemetryInterestHandle] = []
         for handle, deliveries, lost in results:
-            scope = handle.task_agent_session_id
             if lost:
-                if scope not in self._retired_scopes:
-                    self._retired_scopes.add(scope)
-                    if deliveries is not None and any(
-                        d.kind is TelemetryEventKind.INVALIDATED for d in deliveries
-                    ):
-                        reason = TelemetryDeliveryLossReason.INVALIDATED.value
-                    elif handle.status() is PresentationInterestStatus.KNOWN_LOSS:
-                        reason = TelemetryDeliveryLossReason.KNOWN_LOSS.value
-                    else:
-                        reason = TelemetryDeliveryLossReason.RETIRED.value
-                    self._staged.append(
-                        WorkspaceStreamTelemetryLoss(
-                            workspace_id=self._workspace_id,
-                            task_id=self._task_id,
-                            task_agent_session_id=scope,
-                            reason=reason,
-                        )
-                    )
-                self._handles = [h for h in self._handles if h is not handle]
-                self._overflow_reported_scopes.discard(scope)
-                lost_handles.append(handle)
+                if deliveries is not None and any(
+                    d.kind is TelemetryEventKind.INVALIDATED for d in deliveries
+                ):
+                    reason = TelemetryDeliveryLossReason.INVALIDATED.value
+                elif handle.status() is PresentationInterestStatus.KNOWN_LOSS:
+                    reason = TelemetryDeliveryLossReason.KNOWN_LOSS.value
+                else:
+                    reason = TelemetryDeliveryLossReason.RETIRED.value
+                to_release.append(handle)
+                self._retire_scope_locked(handle, reason)
                 continue
             assert deliveries is not None
             overflowed = False
@@ -864,25 +856,100 @@ class WorkspaceStreamTelemetryEngine:
                     WorkspaceStreamTelemetryObservation(
                         workspace_id=self._workspace_id,
                         task_id=self._task_id,
-                        task_agent_session_id=scope,
+                        task_agent_session_id=handle.task_agent_session_id,
                         role=handle.role,
                         delivery=delivery,
                     )
                 )
             if overflowed:
-                if scope not in self._overflow_reported_scopes:
-                    self._overflow_reported_scopes.add(scope)
-                    self._staged.append(
-                        WorkspaceStreamTelemetryLoss(
-                            workspace_id=self._workspace_id,
-                            task_id=self._task_id,
-                            task_agent_session_id=scope,
-                            reason=TelemetryDeliveryLossReason.OVERFLOW.value,
-                        )
-                    )
-            else:
-                self._overflow_reported_scopes.discard(scope)
-        return lost_handles
+                # Transport-side staging overflow: the same scoped
+                # invalidation boundary applies — the affected pending
+                # evidence is discarded and the interest is retired.
+                to_release.append(handle)
+                self._retire_scope_locked(handle, TelemetryDeliveryLossReason.OVERFLOW.value)
+        return to_release
+
+    def _discard_scope_observations_locked(self, scope: UUID) -> int | None:
+        """Drop every pending observation of one scope (called under the lock).
+
+        Returns the staging index of the first dropped observation (so the
+        caller can put the scoped loss exactly where the discarded evidence
+        stood), or ``None`` when nothing was pending.
+        """
+        removed_indices = {
+            index
+            for index, message in enumerate(self._staged)
+            if isinstance(message, WorkspaceStreamTelemetryObservation)
+            and message.task_agent_session_id == scope
+        }
+        if not removed_indices:
+            return None
+        first = min(removed_indices)
+        self._staged = [
+            message for index, message in enumerate(self._staged) if index not in removed_indices
+        ]
+        return first
+
+    def _retire_scope_locked(self, handle: TelemetryInterestHandle, reason: str) -> None:
+        """Apply the scoped invalidation boundary (called under the lock).
+
+        The scope is marked retired, the handle leaves the pull set, every
+        pending observation of the scope is discarded, and the scoped loss
+        notification takes the discarded evidence's place — the loss is
+        never staged behind the content it invalidates.
+        """
+        scope = handle.task_agent_session_id
+        self._retired_scopes.add(scope)
+        self._handles = [h for h in self._handles if h is not handle]
+        first = self._discard_scope_observations_locked(scope)
+        loss = WorkspaceStreamTelemetryLoss(
+            workspace_id=self._workspace_id,
+            task_id=self._task_id,
+            task_agent_session_id=scope,
+            reason=reason,
+        )
+        if first is None:
+            self._staged.append(loss)
+        else:
+            self._staged.insert(first, loss)
+
+    def retire_scope(self, scope: UUID) -> None:
+        """Retire one session's interest from the transport side (event loop).
+
+        The encoded-frame overflow boundary (issue #422): the scope is
+        marked retired, its pending observations are discarded silently (the
+        transport emits the scoped loss frame itself), and the handle is
+        queued for idempotent release on the engine's own worker. Idempotent.
+        """
+        _require_uuid(scope, "scope")
+        handle: TelemetryInterestHandle | None = None
+        with self._lock:
+            if self._closed or scope in self._retired_scopes:
+                return
+            self._retired_scopes.add(scope)
+            for candidate in self._handles:
+                if candidate.task_agent_session_id == scope:
+                    handle = candidate
+                    break
+            if handle is not None:
+                self._handles = [h for h in self._handles if h is not handle]
+            self._discard_scope_observations_locked(scope)
+        if handle is not None:
+            try:
+                self._executor.submit(_release_telemetry_handle, handle)
+            except RuntimeError:  # pragma: no cover - only post-shutdown misuse
+                _release_telemetry_handle(handle)
+
+    def is_scope_live(self, scope: UUID) -> bool:
+        """Whether one session's interest is still validly delivering.
+
+        The pre-emission check for already-polled observations (issue #422):
+        an observation whose scope became retired after it was polled is
+        suppressed by the transport — the scoped loss message carries the
+        invalidation, never the stale evidence behind it.
+        """
+        with self._lock:
+            return not self._closed and scope not in self._retired_scopes
 
     def poll(
         self, *, max_frames: int
@@ -907,6 +974,27 @@ class WorkspaceStreamTelemetryEngine:
                 self._registration_pending = False
             messages = self._staged[:max_frames]
             del self._staged[: len(messages)]
+            # Defense in depth for the invalidation boundary (issue #422):
+            # an observation is never handed out for a scope whose interest
+            # is already retired, nor one that shares its poll batch with
+            # that scope's loss notification.
+            loss_scopes = {
+                message.task_agent_session_id
+                for message in messages
+                if isinstance(message, WorkspaceStreamTelemetryLoss)
+                and message.task_agent_session_id is not None
+            }
+            messages = [
+                message
+                for message in messages
+                if not (
+                    isinstance(message, WorkspaceStreamTelemetryObservation)
+                    and (
+                        message.task_agent_session_id in loss_scopes
+                        or message.task_agent_session_id in self._retired_scopes
+                    )
+                )
+            ]
         return registration, messages
 
     def close(self) -> None:
@@ -931,7 +1019,6 @@ class WorkspaceStreamTelemetryEngine:
             self._staged = []
             self._registration_pending = False
             self._retired_scopes.clear()
-            self._overflow_reported_scopes.clear()
         for handle in handles:
             try:
                 self._executor.submit(_release_telemetry_handle, handle)

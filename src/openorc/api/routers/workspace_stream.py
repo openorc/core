@@ -54,7 +54,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 from uuid import UUID
@@ -318,28 +318,34 @@ def _telemetry_payload(
 
 
 def _bounded_telemetry_frames(
+    engine: workspace_stream.WorkspaceStreamTelemetryEngine,
     messages: Sequence[WorkspaceStreamTelemetryMessage],
-) -> list[str]:
-    """Frame staged telemetry messages under the encoded frame-size bound.
+) -> Iterator[str]:
+    """Frame staged telemetry messages under the transport's bounds (issue #422).
 
-    The documented encoded-frame bound (issue #422): an observation whose
-    encoded ``runtime_telemetry`` frame would exceed the fixed maximum is
-    discarded — never truncated into fabricated evidence — and reported as
-    one scoped overflow loss per affected session for the batch; registration
-    and loss payloads are small by construction and always emitted.
+    Two boundaries are enforced here, per message:
+
+    - Invalidation: an already-polled observation whose interest became
+      invalid after the poll is suppressed — the scoped loss notification
+      carries the invalidation, never the stale evidence behind it.
+    - Encoded-frame size: an observation whose encoded ``runtime_telemetry``
+      frame would exceed the fixed maximum is discarded — never truncated
+      into fabricated evidence — together with every other pending
+      observation of the same scope; the interest is retired and exactly
+      one scoped overflow loss is emitted for it. Registration and loss
+      payloads are small by construction and always emitted.
     """
-    frames: list[str] = []
-    reported_scopes: set[UUID] = set()
+    overflow_reported_scopes: set[UUID] = set()
     for message in messages:
-        frame = _frame_for(message)
-        if (
-            isinstance(message, workspace_stream.WorkspaceStreamTelemetryObservation)
-            and len(frame.encode()) > workspace_stream.TELEMETRY_MAX_ENCODED_FRAME_BYTES
-        ):
-            if message.task_agent_session_id not in reported_scopes:
-                reported_scopes.add(message.task_agent_session_id)
-                frames.append(
-                    _frame_for(
+        if isinstance(message, workspace_stream.WorkspaceStreamTelemetryObservation):
+            if not engine.is_scope_live(message.task_agent_session_id):
+                continue
+            frame = _frame_for(message)
+            if len(frame.encode()) > workspace_stream.TELEMETRY_MAX_ENCODED_FRAME_BYTES:
+                if message.task_agent_session_id not in overflow_reported_scopes:
+                    overflow_reported_scopes.add(message.task_agent_session_id)
+                    engine.retire_scope(message.task_agent_session_id)
+                    yield _frame_for(
                         workspace_stream.WorkspaceStreamTelemetryLoss(
                             workspace_id=message.workspace_id,
                             task_id=message.task_id,
@@ -347,10 +353,10 @@ def _bounded_telemetry_frames(
                             reason=workspace_stream.TelemetryDeliveryLossReason.OVERFLOW.value,
                         )
                     )
-                )
-            continue
-        frames.append(frame)
-    return frames
+                continue
+            yield frame
+        else:
+            yield _frame_for(message)
 
 
 @router.get(
@@ -582,7 +588,7 @@ async def _stream_events(
                     if _utcnow() >= deadline or subscription.terminal is not None:
                         return
                     yield _frame_for(telemetry_registration)
-                for telemetry_message in _bounded_telemetry_frames(telemetry_messages):
+                for telemetry_message in _bounded_telemetry_frames(engine, telemetry_messages):
                     if _utcnow() >= deadline or subscription.terminal is not None:
                         return
                     yield telemetry_message

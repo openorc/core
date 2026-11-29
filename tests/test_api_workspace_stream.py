@@ -1256,7 +1256,9 @@ def test_an_oversized_observation_is_reported_as_a_scoped_overflow_loss(
 ) -> None:
     workspace_id = uuid.uuid4()
     handle = _FakeTelemetryInterest(_SESSION_ID)
-    handle.script([_telemetry_delivery("x" * 20000)])
+    # One oversized observation followed by a healthy one for the same
+    # scope: both are discarded at the transport boundary.
+    handle.script([_telemetry_delivery("x" * 20000), _telemetry_delivery("small one")])
     fake_host = _FakeTelemetryHost()
     fake_host.script(_acquisition_of(_registered_outcome(handle)))
     listener = FakeNotificationListener()
@@ -1282,13 +1284,20 @@ def test_an_oversized_observation_is_reported_as_a_scoped_overflow_loss(
     registration = json.loads(frames[0][1])
     loss = json.loads(frames[1][1])
     assert registration["variant"] == "registration"
-    # The oversized observation was never emitted; the scoped overflow loss
-    # replaces it.
+    # Neither the oversized observation nor the healthy one that followed it
+    # was emitted: the scoped overflow loss replaces the whole scope's
+    # pending evidence and the interest is retired.
     assert loss["variant"] == "loss"
     assert loss["task_agent_session_id"] == str(_SESSION_ID)
     assert loss["reason"] == "overflow"
     for _, data in frames:
         assert "x" * 100 not in data
+        assert "small one" not in data
+    # The retired interest delivers nothing further and is released.
+    drain_calls_after_loss = handle.drain_calls
+    time.sleep(0.1)
+    assert handle.drain_calls == drain_calls_after_loss
+    assert _wait_until_handle_released(handle)
 
 
 def test_a_foreign_or_absent_task_is_the_uniform_404_before_any_stream(

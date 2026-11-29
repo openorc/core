@@ -695,65 +695,47 @@ def test_the_no_session_case_is_reported_without_fabricated_ids() -> None:
     engine.close()
 
 
-def test_known_loss_status_discards_evidence_and_reports_scoped_loss() -> None:
+def test_known_loss_discards_previously_staged_pending_observations() -> None:
     handle = _FakeTelemetryInterest(_SESSION_ID_T)
-    # First pull: healthy observation. Second pull: the handle reports loss.
     handle.script([_telemetry_delivery("before loss")])
     engine, _fake_host = _make_engine(sessions=(_registered_outcome(handle),))
 
-    collected: list[Any] = []
-
-    def _collect() -> None:
-        registration, messages = engine.poll(max_frames=8)
-        if registration is not None:
-            collected.append(registration)
-        collected.extend(messages)
-
     engine.start_acquisition()
-    assert _wait_until(
-        lambda: (
-            _collect(),
-            any(
-                isinstance(m, workspace_stream.WorkspaceStreamTelemetryRegistration)
-                for m in collected
-            ),
-        )[1]
-    )
+    assert _wait_until(lambda: engine.poll(max_frames=8)[0] is not None)
+
+    # Pull 1 stages the observation; the stream does NOT poll it yet, so it
+    # stays pending in the staging list.
     engine.schedule_pull()
-    assert _wait_until(
-        lambda: (
-            _collect(),
-            any(
-                isinstance(m, workspace_stream.WorkspaceStreamTelemetryObservation)
-                for m in collected
-            ),
-        )[1]
-    )
-    # The handle transitions to known loss before the next pull.
-    handle._scripted = []
+    assert _wait_until(lambda: len(engine._staged) >= 1)
+
+    # The subsequent pull establishes the loss while the observation is
+    # still pending: the pending evidence is discarded and the scoped loss
+    # takes its place — never delivered behind it.
     handle.set_status(PresentationInterestStatus.KNOWN_LOSS)
     engine.schedule_pull()
     assert _wait_until(
-        lambda: (
-            _collect(),
-            any(isinstance(m, workspace_stream.WorkspaceStreamTelemetryLoss) for m in collected),
-        )[1]
+        lambda: any(
+            isinstance(m, workspace_stream.WorkspaceStreamTelemetryLoss) for m in engine._staged
+        )
     )
 
-    losses = [m for m in collected if isinstance(m, workspace_stream.WorkspaceStreamTelemetryLoss)]
-    observations = [
-        m for m in collected if isinstance(m, workspace_stream.WorkspaceStreamTelemetryObservation)
-    ]
-    assert len(losses) == 1
-    assert losses[0].task_agent_session_id == _SESSION_ID_T
-    assert losses[0].reason == "known_loss"
-    assert len(observations) == 1
-    assert observations[0].delivery.text == "before loss"
-    # The lost handle is retired: no further drains are ever issued.
+    registration, messages = engine.poll(max_frames=8)
+    assert registration is None
+    assert len(messages) == 1
+    loss = messages[0]
+    assert isinstance(loss, workspace_stream.WorkspaceStreamTelemetryLoss)
+    assert loss.task_agent_session_id == _SESSION_ID_T
+    assert loss.reason == "known_loss"
+    # None of the stale evidence ever reaches the wire.
+    assert all(
+        not isinstance(m, workspace_stream.WorkspaceStreamTelemetryObservation) for m in messages
+    )
+    # The retired interest delivers nothing further and is released.
     drain_calls_after_loss = handle.drain_calls
     engine.schedule_pull()
     time.sleep(0.05)
     assert handle.drain_calls == drain_calls_after_loss
+    assert not engine.is_scope_live(_SESSION_ID_T)
     engine.close()
     assert _wait_until(lambda: handle.released == 1)
 
@@ -807,7 +789,7 @@ def test_an_invalidated_delivery_discards_the_whole_batch() -> None:
     assert _wait_until(lambda: handle.released == 1)
 
 
-def test_staging_overflow_discards_excess_and_reports_scoped_loss(
+def test_staging_overflow_discards_evidence_and_retires_the_interest(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(workspace_stream, "TELEMETRY_STAGING_DEPTH", 2)
@@ -815,42 +797,79 @@ def test_staging_overflow_discards_excess_and_reports_scoped_loss(
     handle.script([_telemetry_delivery(f"obs {i}") for i in range(5)])
     engine, _fake_host = _make_engine(sessions=(_registered_outcome(handle),))
 
-    collected: list[Any] = []
-
-    def _collect() -> None:
-        registration, messages = engine.poll(max_frames=8)
-        if registration is not None:
-            collected.append(registration)
-        collected.extend(messages)
-
     engine.start_acquisition()
-    assert _wait_until(
-        lambda: (
-            _collect(),
-            any(
-                isinstance(m, workspace_stream.WorkspaceStreamTelemetryRegistration)
-                for m in collected
-            ),
-        )[1]
-    )
+    assert _wait_until(lambda: engine.poll(max_frames=8)[0] is not None)
     engine.schedule_pull()
     assert _wait_until(
-        lambda: (
-            _collect(),
-            any(isinstance(m, workspace_stream.WorkspaceStreamTelemetryLoss) for m in collected),
-        )[1]
+        lambda: any(
+            isinstance(m, workspace_stream.WorkspaceStreamTelemetryLoss) for m in engine._staged
+        )
     )
 
-    observations = [
-        m for m in collected if isinstance(m, workspace_stream.WorkspaceStreamTelemetryObservation)
-    ]
-    losses = [m for m in collected if isinstance(m, workspace_stream.WorkspaceStreamTelemetryLoss)]
-    # Only the staging depth fits; the excess is discarded with one scoped loss.
-    assert len(observations) == 2
-    assert len(losses) == 1
-    assert losses[0].reason == "overflow"
-    assert losses[0].task_agent_session_id == _SESSION_ID_T
+    # The transport-side staging overflow applies the scoped invalidation
+    # boundary: every pending observation of the scope — the staged ones and
+    # the excess alike — is discarded, and one scoped overflow loss takes
+    # their place.
+    _registration, messages = engine.poll(max_frames=8)
+    assert len(messages) == 1
+    loss = messages[0]
+    assert isinstance(loss, workspace_stream.WorkspaceStreamTelemetryLoss)
+    assert loss.task_agent_session_id == _SESSION_ID_T
+    assert loss.reason == "overflow"
+    assert all(
+        not isinstance(m, workspace_stream.WorkspaceStreamTelemetryObservation) for m in messages
+    )
+    # The affected interest is retired: no further drains, no reattachment.
+    drain_calls_after_overflow = handle.drain_calls
+    engine.schedule_pull()
+    time.sleep(0.05)
+    assert handle.drain_calls == drain_calls_after_overflow
+    assert not engine.is_scope_live(_SESSION_ID_T)
     engine.close()
+    assert _wait_until(lambda: handle.released == 1)
+
+
+def test_transport_side_retirement_suppresses_pending_observations_of_the_scope() -> None:
+    handle = _FakeTelemetryInterest(_SESSION_ID_T)
+    handle.script([_telemetry_delivery("pending evidence")])
+    other = _FakeTelemetryInterest(_SESSION_ID_T2, role=WorkflowRole.REVIEWER)
+    other.script([_telemetry_delivery("other session", task_agent_session_id=_SESSION_ID_T2)])
+    engine, _fake_host = _make_engine(
+        sessions=(
+            _registered_outcome(handle),
+            _registered_outcome(other, role=WorkflowRole.REVIEWER),
+        )
+    )
+
+    engine.start_acquisition()
+    assert _wait_until(lambda: engine.poll(max_frames=8)[0] is not None)
+    engine.schedule_pull()
+    assert _wait_until(lambda: len(engine._staged) >= 2)
+
+    # The encoded-frame overflow boundary retires one scope from the
+    # transport side: its pending observation is discarded silently (the
+    # transport emits the scoped loss frame itself), the unaffected scope
+    # keeps delivering.
+    engine.retire_scope(_SESSION_ID_T)
+    assert not engine.is_scope_live(_SESSION_ID_T)
+    assert engine.is_scope_live(_SESSION_ID_T2)
+
+    _registration, messages = engine.poll(max_frames=8)
+    observations = [
+        m for m in messages if isinstance(m, workspace_stream.WorkspaceStreamTelemetryObservation)
+    ]
+    assert len(observations) == 1
+    assert observations[0].task_agent_session_id == _SESSION_ID_T2
+    assert all(
+        not (
+            isinstance(m, workspace_stream.WorkspaceStreamTelemetryObservation)
+            and m.task_agent_session_id == _SESSION_ID_T
+        )
+        for m in messages
+    )
+    engine.close()
+    assert _wait_until(lambda: handle.released == 1)
+    assert _wait_until(lambda: other.released == 1)
 
 
 def test_only_one_pull_is_outstanding_at_any_time() -> None:
