@@ -138,6 +138,7 @@ from openorc.adapters.agent_runtime.results import (
     AgentSessionCreationRequest,
     AgentTextResponse,
 )
+from openorc.adapters.agent_runtime.telemetry import RuntimeTelemetrySnapshot
 from openorc.adapters.cline.activity import (
     ClineActivityObservation,
     ClineActivitySnapshot,
@@ -166,6 +167,7 @@ from openorc.adapters.cline.reconciliation import (
     ClineSettlementRefusal,
     classify_session_evidence,
 )
+from openorc.adapters.cline.telemetry import project_snapshot
 from openorc.adapters.cline.values import (
     ClineConstructionMode,
     ClineResumeRequest,
@@ -1748,6 +1750,46 @@ class ClineAdapter(AgentRuntimeAdapter):
                 lambda: self._backend.subscribe(session_id, _deliver),
                 session_id=session_id,
             )
+
+    def read_telemetry_snapshot(self, session_id: str) -> RuntimeTelemetrySnapshot:
+        """Read independent current facts without mutating the runtime."""
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError("session_id must be a non-empty string")
+        identity = self._resolve_bound_context(session_id).identity
+        record: JsonObject | None = None
+        summary: JsonObject | None = None
+        record_available = False
+        usage_available = False
+        try:
+            record = self._backend_operation(
+                "get", lambda: self._backend.get(session_id), session_id=session_id
+            )
+            record_available = True
+        except AgentRuntimeError:
+            pass
+        # A missing or contradictory record cannot establish the identity of
+        # the SDK's otherwise identity-less usage response.
+        if record is not None and record.get("sessionId") == session_id:
+            try:
+                summary = self._backend_operation(
+                    "get_accumulated_usage",
+                    lambda: self._backend.get_accumulated_usage(session_id),
+                    session_id=session_id,
+                )
+                usage_available = True
+            except AgentRuntimeError:
+                pass
+        # A binding that moved during external I/O must not receive the old
+        # session's facts. No database transaction is held across the reads.
+        if self._resolve_bound_context(session_id).identity != identity:
+            raise AgentRuntimeConfigurationRejectedError("the addressed session binding changed")
+        return project_snapshot(
+            session_id,
+            record,
+            summary,
+            record_available=record_available,
+            usage_available=usage_available,
+        )
 
     def read_activity_snapshot(self, session_id: str) -> ClineActivitySnapshot:
         """Read the usage the runtime currently reports for the exact bound session (D6c).

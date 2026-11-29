@@ -44,7 +44,11 @@ from openorc.adapters.cline import (
     ClineStartRequest,
     ClineStartResult,
 )
-from openorc.adapters.cline.bridge_process import _default_entrypoint_path
+from openorc.adapters.cline.bridge_process import (
+    _BridgeAttachment,
+    _default_entrypoint_path,
+    _SubscriptionEntry,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _BRIDGE_PACKAGE = _REPO_ROOT / "packages" / "cline-sdk-bridge"
@@ -54,6 +58,23 @@ _BUILT_BRIDGE_CORE = _BRIDGE_PACKAGE / "dist" / "bridge.js"
 _SEAM_REQUIRED_ENV = "OPENORC_BRIDGE_SEAM_REQUIRED"
 _FAKE_SCRIPT_ENV = "OPENORC_BRIDGE_FAKE_SCRIPT"
 _FAKE_RECORD_ENV = "OPENORC_BRIDGE_FAKE_RECORD"
+
+
+def test_bridge_queue_overflow_marks_loss_without_blocking_or_changing_delivery() -> None:
+    import queue
+
+    attachment = object.__new__(_BridgeAttachment)
+    attachment._dispatch_queue = queue.Queue(maxsize=1)
+    delivered: list[ClineSessionEvent] = []
+    entry = _SubscriptionEntry("sub", "session", delivered.append)
+    event = ClineSessionEvent("session", "status", {"status": "running"})
+    attachment.offer_event(entry, event)
+    attachment.offer_event(entry, event)
+    assert entry.lost.is_set()
+    queued_entry, queued_event = attachment._dispatch_queue.get_nowait()
+    queued_entry.listener(queued_event)
+    assert delivered == [event]
+
 
 # Scripted JSON-RPC child standing in for the D3 bridge process. It mirrors
 # the fixed wire contract (method surface, error envelope, `cline.event`
@@ -933,9 +954,12 @@ def test_timeout_invalidates_attachment_until_explicit_reconnect(tmp_path: Path)
     backend = _make_backend(command, child_env, request_timeout=0.3)
     backend.connect(_remote_config())
     backend.start(_start_request())
+    subscription = backend.subscribe("cline-session-1", lambda _: None)
+    assert not subscription.lost
     started_at = time.monotonic()
     with pytest.raises(ClineBackendUncertainOutcomeError):
         backend.send("cline-session-1", "probe prompt")  # bounded wait, not the scripted delay
+    assert subscription.lost
     assert time.monotonic() - started_at < 3.0
     with pytest.raises(ClineBridgeProtocolError) as raised:
         backend.get("cline-session-1")

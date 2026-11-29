@@ -66,6 +66,12 @@ from openorc.adapters.agent_runtime.results import (
     AgentSessionCreationRequest,
     AgentTextResponse,
 )
+from openorc.adapters.agent_runtime.telemetry import (
+    BufferedPresentationObservation,
+    RuntimeTelemetrySnapshot,
+    TelemetryEvent,
+    unknown_snapshot,
+)
 from openorc.domain.connections import WorkflowRole
 from openorc.protocol.interaction import Interaction
 from openorc.protocol.models import (
@@ -257,8 +263,44 @@ class FakeAgentRuntimeAdapter(AgentRuntimeAdapter):
         self._detached_allocations: list[AgentSessionCreationRequest] = []
         self._detached_admissions: list[tuple[str, str]] = []
         self._admission_number = 0
+        self._telemetry_snapshots: dict[str, RuntimeTelemetrySnapshot] = {}
+        self._telemetry_interests: dict[tuple[UUID, str], set[BufferedPresentationObservation]] = {}
 
     # --- scripting ---
+
+    def set_telemetry_snapshot(self, snapshot: RuntimeTelemetrySnapshot) -> None:
+        """Script one current neutral snapshot for an existing fake session."""
+        self._require_live_session(snapshot.session_id)
+        self._telemetry_snapshots[snapshot.session_id] = snapshot
+
+    def read_telemetry_snapshot(self, session_id: str) -> RuntimeTelemetrySnapshot:
+        self._require_live_session(session_id)
+        return self._telemetry_snapshots.get(session_id, unknown_snapshot(session_id))
+
+    def observe_presentation(
+        self, *, connection_id: UUID, external_session_id: str
+    ) -> BufferedPresentationObservation:
+        """Scripted neutral presentation; no native runtime concepts."""
+        self._require_live_session(external_session_id)
+        key = (connection_id, external_session_id)
+        interests = self._telemetry_interests.setdefault(key, set())
+        if len(interests) >= 16:
+            raise ValueError("fake presentation interest limit reached")
+        buffer: BufferedPresentationObservation
+
+        def release() -> None:
+            interests.discard(buffer)
+            if not interests and self._telemetry_interests.get(key) is interests:
+                self._telemetry_interests.pop(key, None)
+
+        buffer = BufferedPresentationObservation(external_session_id, release)
+        interests.add(buffer)
+        return buffer
+
+    def emit_telemetry(self, connection_id: UUID, event: TelemetryEvent) -> None:
+        self._require_live_session(event.session_id)
+        for interest in tuple(self._telemetry_interests.get((connection_id, event.session_id), ())):
+            interest.offer(event)
 
     def queue_creation(self, outcome: ScriptedOutcome) -> None:
         """Queue the next creation/readiness outcome: a raw ``session_ready``
@@ -298,6 +340,10 @@ class FakeAgentRuntimeAdapter(AgentRuntimeAdapter):
         ``AgentSessionNotFoundError`` and no replacement is ever created.
         Idempotent."""
         self._tracked_session(external_session_id).lost = True
+        for key in tuple(self._telemetry_interests):
+            if key[1] == external_session_id:
+                for interest in self._telemetry_interests.pop(key):
+                    interest.invalidate()
 
     # --- bounded inspection ---
 

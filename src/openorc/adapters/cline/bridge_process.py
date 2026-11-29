@@ -365,7 +365,7 @@ def _default_entrypoint_path() -> Path:
 class _SubscriptionEntry[EventT: (ClineSessionEvent, ClineHubEvent)]:
     """One local registration of a wire subscription ID to its listener."""
 
-    __slots__ = ("active", "filter_session_id", "listener", "subscription_id")
+    __slots__ = ("active", "filter_session_id", "listener", "lost", "subscription_id")
 
     def __init__(
         self,
@@ -377,6 +377,7 @@ class _SubscriptionEntry[EventT: (ClineSessionEvent, ClineHubEvent)]:
         self.filter_session_id = filter_session_id
         self.listener = listener
         self.active = True
+        self.lost = threading.Event()
 
 
 class _PendingCall:
@@ -515,7 +516,11 @@ class _BridgeAttachment:
 
     def register_subscription(self, entry: _SubscriptionEntry) -> None:
         with self._lock:
-            self._subscriptions[entry.subscription_id] = entry
+            if self._closing.is_set():
+                entry.active = False
+                entry.lost.set()
+            else:
+                self._subscriptions[entry.subscription_id] = entry
 
     def remove_subscription(self, subscription_id: str) -> None:
         with self._lock:
@@ -525,18 +530,25 @@ class _BridgeAttachment:
 
     def deactivate_subscriptions(self) -> None:
         with self._lock:
+            # Prevent a registration racing teardown from escaping invalidation.
+            self._closing.set()
             entries = list(self._subscriptions.values())
             self._subscriptions.clear()
         for entry in entries:
             entry.active = False
+            entry.lost.set()
 
     def offer_event(
         self, entry: _SubscriptionEntry[Any], event: ClineSessionEvent | ClineHubEvent
     ) -> None:
         """Hand one event to the bounded dispatcher; never block the reader."""
         # Bounded dispatch: a dropped event is lost telemetry, never authority.
-        with suppress(queue.Full):
+        try:
             self._dispatch_queue.put_nowait((entry, event))
+        except queue.Full:
+            # Affects presentation confidence only; operational dispatch
+            # retains its existing bounded, best-effort behavior.
+            entry.lost.set()
 
     def invalidate(self) -> None:
         """Conservative invalidation after the transport lost trust.
@@ -1081,7 +1093,10 @@ class ClineBridgeProcessBackend:
                 subscription_id, session_id, listener
             )
             attachment.register_subscription(entry)
-            return Subscription(cancel=lambda: attachment.unsubscribe(subscription_id))
+            return Subscription(
+                cancel=lambda: attachment.unsubscribe(subscription_id),
+                loss_state=entry.lost.is_set,
+            )
 
     def subscribe_hub(
         self,
@@ -1103,7 +1118,10 @@ class ClineBridgeProcessBackend:
                 subscription_id, session_id, listener
             )
             attachment.register_subscription(entry)
-            return Subscription(cancel=lambda: attachment.unsubscribe(subscription_id))
+            return Subscription(
+                cancel=lambda: attachment.unsubscribe(subscription_id),
+                loss_state=entry.lost.is_set,
+            )
 
     def dispose(self) -> None:
         """Release only local attachment/process resources; idempotent.
