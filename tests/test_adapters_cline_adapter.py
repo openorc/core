@@ -3099,6 +3099,47 @@ def test_formal_response_envelopes_are_not_relabelled_as_commentary() -> None:
     assert observations == []
 
 
+def test_telemetry_snapshot_reads_bound_session_and_preserves_partial_results() -> None:
+    from openorc.adapters.agent_runtime.telemetry import TelemetryAvailability
+
+    adapter, backend, _resolver, session_id = _bound_adapter()
+    backend.queue_get(session_id, {"sessionId": session_id, "provider": "cline", "model": "m"})
+    backend.queue_get_accumulated_usage(
+        session_id, ClineBackendUncertainOutcomeError("unavailable")
+    )
+    snapshot = adapter.read_telemetry_snapshot(session_id)
+    assert snapshot.reported_provider.value == "cline"
+    assert snapshot.aggregate_usage.availability is TelemetryAvailability.UNAVAILABLE
+    assert [call.operation for call in backend.calls()] == ["get", "get_accumulated_usage"]
+
+
+def test_telemetry_snapshot_rejects_binding_change_after_external_reads() -> None:
+    adapter, backend, resolver, session_id = _bound_adapter()
+    backend.queue_get(session_id, {"sessionId": session_id})
+    backend.queue_get_accumulated_usage(session_id, {"usage": {"totalCost": 0}})
+    original_get = backend.get_accumulated_usage
+
+    def move_binding(address: str) -> dict[str, object] | None:
+        result = original_get(address)
+        resolver.set_bound(address, None)
+        return result
+
+    backend.get_accumulated_usage = move_binding  # type: ignore[method-assign]
+    with pytest.raises(AgentRuntimeConfigurationRejectedError):
+        adapter.read_telemetry_snapshot(session_id)
+
+
+def test_telemetry_snapshot_never_reads_usage_for_mismatched_native_session() -> None:
+    from openorc.adapters.agent_runtime.telemetry import TelemetryAvailability
+
+    adapter, backend, _resolver, session_id = _bound_adapter()
+    backend.queue_get(session_id, {"sessionId": "other", "provider": "foreign"})
+    snapshot = adapter.read_telemetry_snapshot(session_id)
+    assert snapshot.reported_provider.availability is TelemetryAvailability.UNKNOWN
+    assert snapshot.aggregate_usage.availability is TelemetryAvailability.UNKNOWN
+    assert [call.operation for call in backend.calls()] == ["get"]
+
+
 def test_fenced_formal_responses_are_not_relabelled_as_commentary() -> None:
     adapter, backend, _resolver, session_id = _bound_adapter()
     observations, listener = _collector()

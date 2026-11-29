@@ -35,10 +35,12 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, suppress
 from typing import Final, Protocol
 from uuid import UUID
 
+from openorc.adapters.agent_runtime.telemetry import BufferedPresentationObservation
 from openorc.adapters.cline.activity import (
     ClineActivityKind,
     aggregate_usage_cost_usd,
@@ -56,6 +58,7 @@ from openorc.adapters.cline.hub_projection import (
     classify_terminal_hub_run,
     hub_evidence_family,
 )
+from openorc.adapters.cline.telemetry_live import HeartbeatTracker, project_live
 from openorc.adapters.cline.values import (
     ClineHubEvent,
     ClineRemoteConfig,
@@ -84,6 +87,8 @@ __all__ = [
 OPENORC_CLIENT_IDENTITY: Final[str] = "openorc-core"
 
 logger = logging.getLogger(__name__)
+_MAX_OBSERVED_SESSIONS: Final = 256
+_MAX_PENDING_PRESENTATION_REGISTRATIONS: Final = 32
 
 _CONNECT_OPERATION: Final[str] = "connect"
 _SUBSCRIBE_OPERATION: Final[str] = "subscribe_hub"
@@ -155,14 +160,45 @@ class _ClineActivityPulseEvidence(NativeTurnEvidence):
         return "_ClineActivityPulseEvidence(<content-free>)"
 
 
-class _ClineObservationLease(ObservationLease):
-    """The source's own handle of one established session observation."""
+class _OperationalFanout:
+    """Replaceable operational consumer, independent of presentation interest."""
+
+    def __init__(self, deliver: Callable[[ObservedTurnEvidence], None] | None) -> None:
+        self._lock = threading.Lock()
+        self._deliver = deliver
+
+    def set(self, deliver: Callable[[ObservedTurnEvidence], None] | None) -> None:
+        with self._lock:
+            self._deliver = deliver
+
+    def deliver(self, evidence: ObservedTurnEvidence) -> None:
+        with self._lock:
+            deliver = self._deliver
+        if deliver is not None:
+            deliver(evidence)
+
+
+class _OperationalLease(ObservationLease):
+    """One registration token over a shared observation."""
+
+    def __init__(self, shared: _ClineObservationLease, owner: object) -> None:
+        self.shared: _ClineObservationLease | None = shared
+        self.owner = owner
+
+
+class _ClineObservationLease:
+    """One shared session observation and its independent interests."""
 
     __slots__ = (
         "activity_subscription",
         "connection_id",
         "external_session_id",
+        "fanout",
+        "heartbeat",
+        "operational_count",
+        "presentations",
         "subscription",
+        "token",
     )
 
     def __init__(
@@ -172,11 +208,83 @@ class _ClineObservationLease(ObservationLease):
         external_session_id: str,
         subscription: Subscription,
         activity_subscription: Subscription,
+        token: object,
+        fanout: _OperationalFanout,
     ) -> None:
         self.connection_id = connection_id
         self.external_session_id = external_session_id
         self.subscription: Subscription | None = subscription
         self.activity_subscription: Subscription | None = activity_subscription
+        self.heartbeat = HeartbeatTracker(external_session_id)
+        self.fanout = fanout
+        self.operational_count = 0
+        self.presentations: set[BufferedPresentationObservation] = set()
+        self.token = token
+
+
+class _SessionRegistrationLock:
+    """One exact-session registration lock with mandatory-registration priority.
+
+    A mandatory (operational) acquisition never waits behind queued optional
+    (presentation) acquisitions: it waits only for the current holder, whose
+    in-flight external setup cannot be safely interrupted. Optional
+    acquisitions additionally wait while a mandatory waiter is pending, so a
+    released lock is always handed to pending mandatory interest first.
+    """
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._held = False
+        self._mandatory_waiting = 0
+
+    def acquire(self, *, mandatory: bool) -> None:
+        with self._condition:
+            if mandatory:
+                self._mandatory_waiting += 1
+                try:
+                    while self._held:
+                        self._condition.wait()
+                finally:
+                    self._mandatory_waiting -= 1
+            else:
+                while self._held or self._mandatory_waiting:
+                    self._condition.wait()
+            self._held = True
+
+    def release(self) -> None:
+        with self._condition:
+            self._held = False
+            self._condition.notify_all()
+
+
+class _RegistrationLocks:
+    """Reference-counted exact-session priority locks, never retained after last use."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[UUID, str], tuple[_SessionRegistrationLock, int]] = {}
+
+    @contextmanager
+    def hold(self, key: tuple[UUID, str], *, mandatory: bool = False) -> Iterator[None]:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                entry = (_SessionRegistrationLock(), 0)
+            lock, count = entry
+            self._entries[key] = (lock, count + 1)
+        try:
+            lock.acquire(mandatory=mandatory)
+            try:
+                yield
+            finally:
+                lock.release()
+        finally:
+            with self._lock:
+                _, count = self._entries[key]
+                if count == 1:
+                    del self._entries[key]
+                else:
+                    self._entries[key] = (lock, count - 1)
 
 
 class ClineHubTurnObservationSource:
@@ -197,6 +305,12 @@ class ClineHubTurnObservationSource:
     ) -> None:
         self._backend_factory = backend_factory
         self._lock = threading.Lock()
+        self._registration_lock = threading.RLock()
+        self._session_registration_locks = _RegistrationLocks()
+        self._presentation_registrations = threading.BoundedSemaphore(
+            _MAX_PENDING_PRESENTATION_REGISTRATIONS
+        )
+        self._pending_presentation_sessions = 0
         self._disposed = False
         self._connections: dict[UUID, ClineSdkBackend] = {}
         self._observations: dict[tuple[UUID, str], _ClineObservationLease] = {}
@@ -215,6 +329,19 @@ class ClineHubTurnObservationSource:
         only its endpoint and token cross here, and the token never enters
         any representation.
         """
+        with self._registration_lock:
+            self._attach_connection(connection_id=connection_id, inputs=inputs)
+
+    def _attach_connection(self, *, connection_id: UUID, inputs: _AttachmentInputs) -> None:
+        with self._lock:
+            if self._disposed:
+                raise DetachedTurnObservationSourceError(
+                    DetachedTurnObservationSourceError.ATTACHMENT_UNAVAILABLE
+                )
+            if connection_id in self._connections:
+                raise DetachedTurnObservationSourceError(
+                    DetachedTurnObservationSourceError.ATTACHMENT_UNAVAILABLE
+                )
         backend = self._backend_factory()
         try:
             backend.connect(
@@ -225,6 +352,13 @@ class ClineHubTurnObservationSource:
                 )
             )
         except Exception as error:
+            try:
+                backend.dispose()
+            except Exception as dispose_error:  # noqa: BLE001 - best-effort teardown
+                logger.warning(
+                    "detached-turn observation attachment disposal failed (%s)",
+                    type(dispose_error).__name__,
+                )
             if not isinstance(error, ClineSdkBackendError):
                 raise
             failure = classify_backend_failure(error, operation=_CONNECT_OPERATION)
@@ -233,13 +367,6 @@ class ClineHubTurnObservationSource:
                 type(failure).__name__,
                 connection_id,
             )
-            try:
-                backend.dispose()
-            except Exception as dispose_error:  # noqa: BLE001 - best-effort teardown
-                logger.warning(
-                    "detached-turn observation attachment disposal failed (%s)",
-                    type(dispose_error).__name__,
-                )
             raise DetachedTurnObservationSourceError(
                 DetachedTurnObservationSourceError.ATTACHMENT_FAILED
             ) from None
@@ -267,6 +394,11 @@ class ClineHubTurnObservationSource:
             return connection_id in self._connections
 
     def drop_connection(self, connection_id: UUID) -> None:
+        """Release a connection attachment and invalidate its observations."""
+        with self._registration_lock:
+            self._drop_connection(connection_id)
+
+    def _drop_connection(self, connection_id: UUID) -> None:
         """Discard an unusable Hub attachment and its dead observations.
 
         The next registration for this connection re-attaches through a
@@ -277,8 +409,13 @@ class ClineHubTurnObservationSource:
             backend = self._connections.pop(connection_id, None)
             for key in [key for key in self._observations if key[0] == connection_id]:
                 lease = self._observations.pop(key)
+                lease.fanout.set(None)
                 lease.subscription = None
                 lease.activity_subscription = None
+                lease.heartbeat.invalidate()
+                for presentation in lease.presentations:
+                    presentation.invalidate()
+                lease.presentations.clear()
         if backend is not None:
             try:
                 backend.dispose()
@@ -289,6 +426,11 @@ class ClineHubTurnObservationSource:
                 )
 
     def dispose(self) -> None:
+        """Release all local source resources without touching runtime sessions."""
+        with self._registration_lock:
+            self._dispose()
+
+    def _dispose(self) -> None:
         """Release every attachment and observation; idempotent and terminal."""
         with self._lock:
             if self._disposed:
@@ -299,6 +441,11 @@ class ClineHubTurnObservationSource:
             leases = list(self._observations.values())
             self._observations.clear()
         for lease in leases:
+            lease.fanout.set(None)
+            lease.heartbeat.invalidate()
+            for presentation in lease.presentations:
+                presentation.invalidate()
+            lease.presentations.clear()
             subscription = lease.subscription
             lease.subscription = None
             activity_subscription = lease.activity_subscription
@@ -337,6 +484,82 @@ class ClineHubTurnObservationSource:
         external_session_id: str,
         deliver: Callable[[ObservedTurnEvidence], None],
     ) -> ObservationLease:
+        """Register operational interest, reusing a presentation-only observation."""
+        with self._session_registration_locks.hold(
+            (connection_id, external_session_id), mandatory=True
+        ):
+            lease = self._replace_dead_presentation_lease(connection_id, external_session_id)
+            with self._lock:
+                if lease is not None:
+                    if lease.subscription is None or lease.activity_subscription is None:
+                        # Defensive: a closed observation is removed from the
+                        # registry, so a live operational lease never loses its
+                        # handles here. Fail closed rather than reuse unknown
+                        # handles; this is a genuine attachment failure.
+                        raise DetachedTurnObservationSourceError(
+                            DetachedTurnObservationSourceError.ATTACHMENT_UNAVAILABLE
+                        )
+                    if lease.operational_count >= 64:
+                        raise DetachedTurnObservationSourceError(
+                            DetachedTurnObservationSourceError.SUBSCRIPTION_FAILED
+                        )
+                    handle = _OperationalLease(lease, self)
+                    lease.fanout.set(deliver)
+                    lease.operational_count += 1
+                    return handle
+            lease = self._create_observation(
+                connection_id=connection_id,
+                external_session_id=external_session_id,
+                deliver=deliver,
+            )
+            handle = _OperationalLease(lease, self)
+            with self._lock:
+                if self._observations.get((connection_id, external_session_id)) is not lease:
+                    raise DetachedTurnObservationSourceError(
+                        DetachedTurnObservationSourceError.ATTACHMENT_UNAVAILABLE
+                    )
+                lease.operational_count = 1
+            return handle
+
+    def _replace_dead_presentation_lease(
+        self, connection_id: UUID, external_session_id: str
+    ) -> _ClineObservationLease | None:
+        """Close a dead presentation-only lease so mandatory registration succeeds.
+
+        A stale or failed optional presentation observation — a known hub or
+        activity subscription loss, or missing handles — must never refuse the
+        mandatory registration and must never implicate the whole Connection
+        attachment (whose drop would invalidate unrelated sessions' settlement
+        and cost attestation). The dead lease is closed here, invalidating only
+        its own presentations, and the mandatory registration establishes a
+        fresh observation for the exact session. A genuine fresh-subscription
+        failure still surfaces through the normal ``SUBSCRIPTION_FAILED`` path.
+        """
+        key = (connection_id, external_session_id)
+        with self._lock:
+            lease = self._observations.get(key)
+            dead = (
+                lease is not None
+                and lease.operational_count == 0
+                and (
+                    lease.subscription is None
+                    or lease.activity_subscription is None
+                    or lease.subscription.lost
+                    or lease.activity_subscription.lost
+                )
+            )
+        if dead and lease is not None:
+            self._close_observation(lease)
+            return None
+        return lease
+
+    def _create_observation(
+        self,
+        *,
+        connection_id: UUID,
+        external_session_id: str,
+        deliver: Callable[[ObservedTurnEvidence], None],
+    ) -> _ClineObservationLease:
         """Subscribe the exact session's Hub events and live activity, and return its lease.
 
         The delivered envelopes are this integration's own neutral evidence
@@ -347,10 +570,14 @@ class ClineHubTurnObservationSource:
         opaque native carrier.
         """
         backend = self._connection_backend(connection_id)
+        token = object()
+        fanout = _OperationalFanout(deliver)
         try:
             subscription = backend.subscribe_hub(
                 external_session_id,
-                self._make_delivery_listener(external_session_id, deliver),
+                self._make_delivery_listener(
+                    connection_id, external_session_id, fanout.deliver, token
+                ),
             )
         except Exception as error:
             if not isinstance(error, ClineSdkBackendError):
@@ -367,7 +594,9 @@ class ClineHubTurnObservationSource:
         try:
             activity_subscription = backend.subscribe(
                 external_session_id,
-                self._make_activity_listener(external_session_id, deliver),
+                self._make_activity_listener(
+                    connection_id, external_session_id, fanout.deliver, token
+                ),
             )
         except Exception as error:
             # The hub subscription is released before the refusal: a partially
@@ -397,43 +626,63 @@ class ClineHubTurnObservationSource:
             external_session_id=external_session_id,
             subscription=subscription,
             activity_subscription=activity_subscription,
+            token=token,
+            fanout=fanout,
         )
         with self._lock:
-            if self._disposed:
-                lease.subscription = None
-                lease.activity_subscription = None
-                try:
-                    subscription.unsubscribe()
-                except Exception as error:  # noqa: BLE001 - best-effort teardown
-                    logger.warning(
-                        "detached-turn observation unsubscribe failed during disposal (%s)",
-                        type(error).__name__,
-                    )
-                try:
-                    activity_subscription.unsubscribe()
-                except Exception as error:  # noqa: BLE001 - best-effort teardown
-                    logger.warning(
-                        "detached-turn observation unsubscribe failed during disposal (%s)",
-                        type(error).__name__,
-                    )
-                raise DetachedTurnObservationSourceError(
-                    DetachedTurnObservationSourceError.ATTACHMENT_UNAVAILABLE
-                )
-            self._observations[(connection_id, external_session_id)] = lease
+            valid = not self._disposed and self._connections.get(connection_id) is backend
+            if valid:
+                self._observations[(connection_id, external_session_id)] = lease
+        if not valid:
+            for handle in (subscription, activity_subscription):
+                with suppress(Exception):
+                    handle.unsubscribe()
+            raise DetachedTurnObservationSourceError(
+                DetachedTurnObservationSourceError.ATTACHMENT_UNAVAILABLE
+            )
         return lease
 
     def release_observation(self, lease: ObservationLease) -> None:
         """Release exactly the observation the lease was returned for."""
-        if not isinstance(lease, _ClineObservationLease):
+        if not isinstance(lease, _OperationalLease) or lease.owner is not self:
             return  # a foreign or already-released lease; nothing to release
+        shared = lease.shared
+        if shared is None:
+            return
+        with self._session_registration_locks.hold(
+            (shared.connection_id, shared.external_session_id), mandatory=True
+        ):
+            with self._lock:
+                shared = lease.shared
+                if shared is None:
+                    return
+                lease.shared = None
+                shared.operational_count -= 1
+                if shared.operational_count:
+                    return
+                shared.fanout.set(None)
+                if shared.presentations:
+                    return
+            self._close_observation(shared)
+
+    def _close_observation(self, lease: _ClineObservationLease) -> None:
+        """Close the shared streams only after their final interest releases."""
         with self._lock:
-            stored = self._observations.pop((lease.connection_id, lease.external_session_id), None)
-            if stored is not lease:
-                stored = None
-        subscription = lease.subscription
-        lease.subscription = None
-        activity_subscription = lease.activity_subscription
-        lease.activity_subscription = None
+            # Capture and clear while holding the lifecycle lock so concurrent
+            # releases cannot unsubscribe the same native handle twice.
+            subscription = lease.subscription
+            lease.subscription = None
+            activity_subscription = lease.activity_subscription
+            lease.activity_subscription = None
+            key = (lease.connection_id, lease.external_session_id)
+            stored = self._observations.get(key)
+            if stored is lease:
+                self._observations.pop(key, None)
+                lease.fanout.set(None)
+                lease.heartbeat.invalidate()
+                for presentation in lease.presentations:
+                    presentation.invalidate()
+                lease.presentations.clear()
         if subscription is not None:
             try:
                 subscription.unsubscribe()
@@ -452,6 +701,97 @@ class ClineHubTurnObservationSource:
                     type(error).__name__,
                     lease.external_session_id,
                 )
+
+    def observe_presentation(
+        self, *, connection_id: UUID, external_session_id: str
+    ) -> BufferedPresentationObservation:
+        """Add bounded independent interest on an already-attached Connection."""
+        if not self._presentation_registrations.acquire(blocking=False):
+            raise DetachedTurnObservationSourceError(
+                DetachedTurnObservationSourceError.ATTACHMENT_UNAVAILABLE
+            )
+        try:
+            return self._observe_presentation(
+                connection_id=connection_id, external_session_id=external_session_id
+            )
+        finally:
+            self._presentation_registrations.release()
+
+    def _observe_presentation(
+        self, *, connection_id: UUID, external_session_id: str
+    ) -> BufferedPresentationObservation:
+        key = (connection_id, external_session_id)
+        with self._session_registration_locks.hold(key):
+            with self._lock:
+                lease = self._observations.get(key)
+            if lease is None:
+                # Capacity policy and eviction priority belong to #421's
+                # authorized host. Refuse new optional-only resources at the
+                # source bound; never evict an operational observation here.
+                with self._lock:
+                    if (
+                        len(self._observations) + self._pending_presentation_sessions
+                        >= _MAX_OBSERVED_SESSIONS
+                    ):
+                        raise DetachedTurnObservationSourceError(
+                            DetachedTurnObservationSourceError.ATTACHMENT_UNAVAILABLE
+                        )
+                    self._pending_presentation_sessions += 1
+                try:
+                    lease = self._create_observation(
+                        connection_id=connection_id,
+                        external_session_id=external_session_id,
+                        deliver=lambda _: None,
+                    )
+                finally:
+                    with self._lock:
+                        self._pending_presentation_sessions -= 1
+                lease.fanout.set(None)
+            with self._lock:
+                invalid = (
+                    self._observations.get(key) is not lease
+                    or self._disposed
+                    or lease.subscription is None
+                    or lease.activity_subscription is None
+                    or lease.subscription.lost
+                    or lease.activity_subscription.lost
+                    or len(lease.presentations) >= 16
+                )
+                if invalid and lease.operational_count == 0 and not lease.presentations:
+                    close_invalid = True
+                else:
+                    close_invalid = False
+            if invalid:
+                if close_invalid:
+                    self._close_observation(lease)
+                raise DetachedTurnObservationSourceError(
+                    DetachedTurnObservationSourceError.ATTACHMENT_UNAVAILABLE
+                )
+            buffer: BufferedPresentationObservation
+
+            def release() -> None:
+                with self._session_registration_locks.hold(key):
+                    with self._lock:
+                        lease.presentations.discard(buffer)
+                        close = not lease.presentations and lease.operational_count == 0
+                    if close:
+                        self._close_observation(lease)
+
+            def is_lost() -> bool:
+                with self._lock:
+                    if self._observations.get(key) is not lease:
+                        return True
+                    hub = lease.subscription
+                    activity = lease.activity_subscription
+                    return hub is None or activity is None or hub.lost or activity.lost
+
+            buffer = BufferedPresentationObservation(external_session_id, release, is_lost=is_lost)
+            with self._lock:
+                if self._observations.get(key) is not lease or self._disposed:
+                    buffer.invalidate()
+                else:
+                    lease.presentations.add(buffer)
+            return buffer
 
     def consult_status_evidence(
         self, *, connection_id: UUID, external_session_id: str
@@ -526,7 +866,11 @@ class ClineHubTurnObservationSource:
         return backend
 
     def _make_delivery_listener(
-        self, external_session_id: str, deliver: Callable[[ObservedTurnEvidence], None]
+        self,
+        connection_id: UUID,
+        external_session_id: str,
+        deliver: Callable[[ObservedTurnEvidence], None],
+        token: object,
     ) -> Callable[[ClineHubEvent], None]:
         """Wrap one session's Hub deliveries into neutral evidence envelopes."""
 
@@ -534,6 +878,18 @@ class ClineHubTurnObservationSource:
             evidence = self._wrap_event(event)
             if evidence is not None:
                 deliver(evidence)
+            try:
+                with self._lock:
+                    lease = self._observations.get((connection_id, external_session_id))
+                    if lease is not None and lease.token is token:
+                        projected = lease.heartbeat.accept(event)
+                        if projected is not None:
+                            for presentation in lease.presentations:
+                                presentation.offer(projected)
+            except Exception:  # noqa: BLE001 - presentation must never disrupt evidence
+                with suppress(Exception):
+                    self._invalidate_presentations(connection_id, external_session_id, token)
+                return
 
         return listener
 
@@ -550,7 +906,11 @@ class ClineHubTurnObservationSource:
         )
 
     def _make_activity_listener(
-        self, external_session_id: str, deliver: Callable[[ObservedTurnEvidence], None]
+        self,
+        connection_id: UUID,
+        external_session_id: str,
+        deliver: Callable[[ObservedTurnEvidence], None],
+        token: object,
     ) -> Callable[[ClineSessionEvent], None]:
         """Wrap one session's live activity deliveries into neutral pulses."""
 
@@ -559,8 +919,33 @@ class ClineHubTurnObservationSource:
                 event, expected_session_id=external_session_id
             ):
                 deliver(evidence)
+            try:
+                projected = project_live(event, external_session_id)
+                if projected:
+                    with self._lock:
+                        lease = self._observations.get((connection_id, external_session_id))
+                        if lease is not None and lease.token is token:
+                            for presentation in lease.presentations:
+                                for item in projected:
+                                    presentation.offer(item)
+            except Exception:  # noqa: BLE001 - presentation must never disrupt evidence
+                with suppress(Exception):
+                    self._invalidate_presentations(connection_id, external_session_id, token)
+                return
 
         return listener
+
+    def _invalidate_presentations(
+        self, connection_id: UUID, external_session_id: str, token: object
+    ) -> None:
+        """Contain a presentation failure without changing operational evidence."""
+        with self._lock:
+            lease = self._observations.get((connection_id, external_session_id))
+            if lease is not None and lease.token is token:
+                lease.heartbeat.invalidate()
+                for presentation in lease.presentations:
+                    presentation.invalidate()
+                lease.presentations.clear()
 
     def _wrap_session_activity(
         self, event: ClineSessionEvent, *, expected_session_id: str

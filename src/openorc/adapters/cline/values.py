@@ -412,11 +412,14 @@ class Subscription:
     here promises otherwise.
     """
 
-    __slots__ = ("_active", "_cancel")
+    __slots__ = ("_active", "_cancel", "_loss_state")
 
-    def __init__(self, cancel: Callable[[], None]) -> None:
+    def __init__(
+        self, cancel: Callable[[], None], *, loss_state: Callable[[], bool] | None = None
+    ) -> None:
         self._cancel = cancel
         self._active = True
+        self._loss_state = loss_state
 
     def unsubscribe(self) -> None:
         """Stop event delivery for this subscription; safe to call again."""
@@ -428,3 +431,8 @@ class Subscription:
     def active(self) -> bool:
         """Whether delivery is still active for this subscription."""
         return self._active
+
+    @property
+    def lost(self) -> bool:
+        """Known local delivery loss; false does not establish healthy delivery."""
+        return self._loss_state is not None and self._loss_state()

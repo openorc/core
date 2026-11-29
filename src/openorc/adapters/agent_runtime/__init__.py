@@ -31,6 +31,18 @@ from openorc.adapters.agent_runtime.results import (
     AgentSessionCreationRequest,
     AgentTextResponse,
 )
+from openorc.adapters.agent_runtime.telemetry import (
+    PresentationObservation,
+    RuntimePresentationSource,
+    RuntimeTelemetryReader,
+    RuntimeTelemetrySnapshot,
+    TelemetryAvailability,
+    TelemetryEvent,
+    TelemetryEventKind,
+    TelemetryFact,
+    TelemetryFreshness,
+    TelemetryUsage,
+)
 
 __all__ = [
     "AgentRuntimeAdapter",
@@ -52,4 +64,14 @@ __all__ = [
     "AgentTextResponse",
     "AgentTurnAdmission",
     "DetachedTurnRuntime",
+    "PresentationObservation",
+    "RuntimePresentationSource",
+    "RuntimeTelemetryReader",
+    "RuntimeTelemetrySnapshot",
+    "TelemetryAvailability",
+    "TelemetryEvent",
+    "TelemetryEventKind",
+    "TelemetryFact",
+    "TelemetryFreshness",
+    "TelemetryUsage",
 ]

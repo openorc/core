@@ -12,12 +12,19 @@ and reconnection policy by the observation-host tests.
 
 from __future__ import annotations
 
+import threading
+import time
 from decimal import Decimal
 from typing import Any, cast
 from uuid import uuid4
 
 import pytest
 
+from openorc.adapters.agent_runtime.telemetry import (
+    TelemetryAvailability,
+    TelemetryEventKind,
+    TelemetryFreshness,
+)
 from openorc.adapters.cline import (
     ClineHubEvent,
     ClineSessionEvent,
@@ -89,9 +96,7 @@ def test_the_attachment_dials_the_exact_neutral_inputs_and_shares_the_connection
 
     _attach(source, backend)
 
-    # The attachment is shared: a second attach for the same connection is
-    # the host's discipline to avoid, and the source simply owns one live
-    # attachment per connection identity.
+    # The source owns one attachment per connection identity.
     assert source.connection_attached(_CONNECTION_ID) is True
 
 
@@ -108,6 +113,24 @@ def test_a_failed_attachment_is_a_typed_neutral_source_error_and_disposes() -> N
     assert any(call.operation == "dispose" for call in backend.calls())
 
 
+def test_duplicate_connection_attach_keeps_existing_observation() -> None:
+    backend = FakeClineSdkBackend()
+    source = ClineHubTurnObservationSource(backend_factory=lambda: backend)
+    _attach(source, backend)
+    delivered: list[Any] = []
+    source.observe_session(
+        connection_id=_CONNECTION_ID,
+        external_session_id=_EXTERNAL_SESSION,
+        deliver=delivered.append,
+    )
+    with pytest.raises(DetachedTurnObservationSourceError):
+        source.attach_connection(connection_id=_CONNECTION_ID, inputs=cast(Any, _Inputs()))
+    backend.emit(_activity_event())
+    assert delivered[-1].family is TurnEvidenceFamily.TURN_ACTIVITY
+    assert [c.operation for c in backend.calls()].count("connect") == 1
+    assert not any(c.operation == "dispose" for c in backend.calls())
+
+
 def test_a_disposed_source_refuses_a_late_attachment_as_unavailable() -> None:
     backend = FakeClineSdkBackend()
     source = ClineHubTurnObservationSource(backend_factory=lambda: backend)
@@ -117,7 +140,7 @@ def test_a_disposed_source_refuses_a_late_attachment_as_unavailable() -> None:
         source.attach_connection(connection_id=_CONNECTION_ID, inputs=cast(Any, _Inputs()))
 
     assert unavailable.value.reason == DetachedTurnObservationSourceError.ATTACHMENT_UNAVAILABLE
-    assert any(call.operation == "dispose" for call in backend.calls())
+    assert backend.calls() == ()
 
 
 def test_the_observation_delivers_only_qualified_turn_evidence_envelopes() -> None:
@@ -266,6 +289,15 @@ def test_dropping_the_connection_clears_the_attachment_and_its_observations() ->
         )
 
 
+def test_late_callback_from_dropped_attachment_does_not_reach_operational_consumer() -> None:
+    delivered: list[Any] = []
+    backend, source, _lease = _observe_session(delivered)
+    callback = backend._hub_subscriptions[0].listener
+    source.drop_connection(_CONNECTION_ID)
+    callback(_terminal_event())
+    assert delivered == []
+
+
 def test_disposal_releases_every_observation_and_attachment() -> None:
     delivered: list[Any] = []
     backend = FakeClineSdkBackend()
@@ -408,4 +440,783 @@ def test_the_observation_lease_releases_both_stream_subscriptions() -> None:
     # released together with the lease.
     backend.emit(_activity_event())
     backend.emit_hub(_terminal_event())
+    assert delivered == []
+
+
+def test_presentation_shares_existing_subscriptions_and_cannot_affect_pulses() -> None:
+    delivered: list[Any] = []
+    backend, source, lease = _observe_session(delivered)
+    presentation = source.observe_presentation(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+    )
+    backend.emit(_activity_event())
+    backend.emit(_usage_signal_event())
+    assert [event.kind for event in presentation.drain()] == [
+        TelemetryEventKind.THINKING_STARTED,
+        TelemetryEventKind.USAGE,
+    ]
+    assert [e.family for e in delivered] == [
+        TurnEvidenceFamily.TURN_ACTIVITY,
+        TurnEvidenceFamily.TURN_USAGE,
+    ]
+    assert [c.operation for c in backend.calls()].count("subscribe_hub") == 1
+    assert [c.operation for c in backend.calls()].count("subscribe") == 1
+    presentation.release()
+    backend.emit(_activity_event())
+    assert presentation.drain() == ()
+    assert delivered[-1].family is TurnEvidenceFamily.TURN_ACTIVITY
+    source.release_observation(lease)
+
+
+def test_presentation_projection_failure_does_not_change_operational_delivery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    delivered: list[Any] = []
+    backend, source, _lease = _observe_session(delivered)
+    presentation = source.observe_presentation(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+    )
+
+    def fail(*args: object) -> Any:
+        raise ValueError("sensitive presentation failure")
+
+    monkeypatch.setattr(source_module, "project_live", fail)
+    backend.emit(_activity_event())
+    backend.emit(_usage_signal_event())
+    assert [e.family for e in delivered] == [
+        TurnEvidenceFamily.TURN_ACTIVITY,
+        TurnEvidenceFamily.TURN_USAGE,
+    ]
+    assert [e.kind for e in presentation.drain()] == [TelemetryEventKind.INVALIDATED]
+
+
+def test_presentation_overflow_or_source_loss_invalidates_only_presentation() -> None:
+    delivered: list[Any] = []
+    backend, source, _lease = _observe_session(delivered)
+    presentation = source.observe_presentation(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+    )
+    for _ in range(70):
+        backend.emit(_activity_event())
+    assert len(delivered) == 70
+    assert [event.kind for event in presentation.drain()] == [TelemetryEventKind.INVALIDATED]
+    another = source.observe_presentation(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+    )
+    source.drop_connection(_CONNECTION_ID)
+    assert [event.kind for event in another.drain()] == [TelemetryEventKind.INVALIDATED]
+    assert another.liveness().availability is TelemetryAvailability.UNKNOWN
+
+
+def test_known_backend_loss_invalidates_only_presentation() -> None:
+    backend = FakeClineSdkBackend()
+    loss = threading.Event()
+    subscribe = backend.subscribe_hub
+
+    def marked_subscribe(session_id: str | None, listener: Any) -> Subscription:
+        original = subscribe(session_id, listener)
+        return Subscription(original.unsubscribe, loss_state=loss.is_set)
+
+    backend.subscribe_hub = marked_subscribe  # type: ignore[method-assign]
+    source = ClineHubTurnObservationSource(backend_factory=lambda: backend)
+    _attach(source, backend)
+    delivered: list[Any] = []
+    source.observe_session(
+        connection_id=_CONNECTION_ID,
+        external_session_id=_EXTERNAL_SESSION,
+        deliver=delivered.append,
+    )
+    presentation = source.observe_presentation(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+    )
+    backend.emit(_activity_event())
+    loss.set()
+    assert [event.kind for event in presentation.drain()] == [TelemetryEventKind.INVALIDATED]
+    backend.emit(_usage_signal_event())
+    assert [e.family for e in delivered] == [
+        TurnEvidenceFamily.TURN_ACTIVITY,
+        TurnEvidenceFamily.TURN_USAGE,
+    ]
+
+
+def test_mandatory_registration_replaces_a_dead_presentation_only_observation() -> None:
+    # Presentation-loss remediation: a stale optional presentation observation
+    # with a known subscription loss must never refuse the mandatory
+    # registration nor implicate the whole Connection attachment. The dead
+    # presentation-only lease is closed and replaced by a fresh observation
+    # for the exact session; only its own presentations are invalidated.
+    backend = FakeClineSdkBackend()
+    loss = threading.Event()
+    subscribe = backend.subscribe_hub
+
+    def marked_subscribe(session_id: str | None, listener: Any) -> Subscription:
+        original = subscribe(session_id, listener)
+        return Subscription(original.unsubscribe, loss_state=loss.is_set)
+
+    backend.subscribe_hub = marked_subscribe  # type: ignore[method-assign]
+    source = ClineHubTurnObservationSource(backend_factory=lambda: backend)
+    _attach(source, backend)
+    stale = source.observe_presentation(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+    )
+    loss.set()
+    delivered: list[Any] = []
+    lease = source.observe_session(
+        connection_id=_CONNECTION_ID,
+        external_session_id=_EXTERNAL_SESSION,
+        deliver=delivered.append,
+    )
+    # The registration succeeded on a fresh subscription, without dropping
+    # the connection attachment.
+    assert len([call for call in backend.calls() if call.operation == "subscribe_hub"]) == 2
+    assert source.connection_attached(_CONNECTION_ID)
+    backend.emit(_activity_event())
+    assert [evidence.family for evidence in delivered] == [TurnEvidenceFamily.TURN_ACTIVITY]
+    # The stale presentation consumer is invalidated; it is never delivered on.
+    assert [event.kind for event in stale.drain()] == [TelemetryEventKind.INVALIDATED]
+    source.release_observation(lease)
+
+
+def test_operational_release_preserves_presentation_and_reuses_subscription() -> None:
+    delivered: list[Any] = []
+    backend, source, old_lease = _observe_session(delivered)
+    presentation = source.observe_presentation(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+    )
+    source.release_observation(old_lease)
+    backend.emit(_activity_event())
+    assert [event.kind for event in presentation.drain()] == [TelemetryEventKind.THINKING_STARTED]
+    assert delivered == []
+    new_lease = source.observe_session(
+        connection_id=_CONNECTION_ID,
+        external_session_id=_EXTERNAL_SESSION,
+        deliver=delivered.append,
+    )
+    backend.emit(_activity_event())
+    assert delivered[-1].family is TurnEvidenceFamily.TURN_ACTIVITY
+    source.release_observation(new_lease)
+    presentation.release()
+    assert [c.operation for c in backend.calls()].count("subscribe_hub") == 1
+    assert [c.operation for c in backend.calls()].count("subscribe") == 1
+
+
+def test_presentation_only_subscription_can_be_promoted_and_released() -> None:
+    backend = FakeClineSdkBackend()
+    source = ClineHubTurnObservationSource(backend_factory=lambda: backend)
+    _attach(source, backend)
+    presentation = source.observe_presentation(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+    )
+    backend.emit(_activity_event())
+    assert [event.kind for event in presentation.drain()] == [TelemetryEventKind.THINKING_STARTED]
+    delivered: list[Any] = []
+    lease = source.observe_session(
+        connection_id=_CONNECTION_ID,
+        external_session_id=_EXTERNAL_SESSION,
+        deliver=delivered.append,
+    )
+    presentation.release()
+    backend.emit(_activity_event())
+    assert delivered[-1].family is TurnEvidenceFamily.TURN_ACTIVITY
+    source.release_observation(lease)
+    assert [c.operation for c in backend.calls()].count("subscribe_hub") == 1
+    assert [c.operation for c in backend.calls()].count("subscribe") == 1
+
+
+def test_presentation_only_capacity_does_not_refuse_operational_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(source_module, "_MAX_OBSERVED_SESSIONS", 1)
+    backend = FakeClineSdkBackend()
+    source = ClineHubTurnObservationSource(backend_factory=lambda: backend)
+    _attach(source, backend)
+    presentation = source.observe_presentation(
+        connection_id=_CONNECTION_ID, external_session_id="presentation-session"
+    )
+    with pytest.raises(DetachedTurnObservationSourceError):
+        source.observe_presentation(connection_id=_CONNECTION_ID, external_session_id="another")
+    delivered: list[Any] = []
+    lease = source.observe_session(
+        connection_id=_CONNECTION_ID,
+        external_session_id=_EXTERNAL_SESSION,
+        deliver=delivered.append,
+    )
+    backend.emit(_activity_event())
+    assert delivered[-1].family is TurnEvidenceFamily.TURN_ACTIVITY
+    source.release_observation(lease)
+    presentation.release()
+
+
+def test_slow_presentation_setup_does_not_block_unrelated_operational_registration() -> None:
+    backend = FakeClineSdkBackend()
+    source = ClineHubTurnObservationSource(backend_factory=lambda: backend)
+    _attach(source, backend)
+    entered = threading.Event()
+    release = threading.Event()
+    original_subscribe = backend.subscribe_hub
+
+    def gated_subscribe(session_id: str | None, listener: Any) -> Subscription:
+        if session_id == "presentation-only":
+            entered.set()
+            assert release.wait(5)
+        return original_subscribe(session_id, listener)
+
+    backend.subscribe_hub = gated_subscribe  # type: ignore[method-assign]
+    interests: list[Any] = []
+    worker = threading.Thread(
+        target=lambda: interests.append(
+            source.observe_presentation(
+                connection_id=_CONNECTION_ID, external_session_id="presentation-only"
+            )
+        )
+    )
+    worker.start()
+    assert entered.wait(5)
+    try:
+        delivered: list[Any] = []
+        lease = source.observe_session(
+            connection_id=_CONNECTION_ID,
+            external_session_id=_EXTERNAL_SESSION,
+            deliver=delivered.append,
+        )
+        backend.emit(_activity_event())
+        assert delivered[-1].family is TurnEvidenceFamily.TURN_ACTIVITY
+        source.release_observation(lease)
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    assert len(interests) == 1
+    interests[0].release()
+    assert source._session_registration_locks._entries == {}
+
+
+def test_concurrent_same_session_setup_reuses_one_subscription() -> None:
+    backend = FakeClineSdkBackend()
+    source = ClineHubTurnObservationSource(backend_factory=lambda: backend)
+    _attach(source, backend)
+    entered = threading.Event()
+    proceed = threading.Event()
+    original_subscribe = backend.subscribe_hub
+
+    def gated_subscribe(session_id: str | None, listener: Any) -> Subscription:
+        entered.set()
+        assert proceed.wait(5)
+        return original_subscribe(session_id, listener)
+
+    backend.subscribe_hub = gated_subscribe  # type: ignore[method-assign]
+    interests: list[Any] = []
+    leases: list[ObservationLease] = []
+    presentation = threading.Thread(
+        target=lambda: interests.append(
+            source.observe_presentation(
+                connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+            )
+        )
+    )
+    operational = threading.Thread(
+        target=lambda: leases.append(
+            source.observe_session(
+                connection_id=_CONNECTION_ID,
+                external_session_id=_EXTERNAL_SESSION,
+                deliver=lambda _: None,
+            )
+        )
+    )
+    presentation.start()
+    assert entered.wait(5)
+    operational.start()
+    proceed.set()
+    presentation.join(5)
+    operational.join(5)
+    assert not presentation.is_alive() and not operational.is_alive()
+    assert len(interests) == len(leases) == 1
+    assert [call.operation for call in backend.calls()].count("subscribe_hub") == 1
+    assert [call.operation for call in backend.calls()].count("subscribe") == 1
+    interests[0].release()
+    source.release_observation(leases[0])
+    assert source._session_registration_locks._entries == {}
+
+
+def test_mandatory_registration_has_priority_over_queued_presentation_setup() -> None:
+    backend = FakeClineSdkBackend()
+    source = ClineHubTurnObservationSource(backend_factory=lambda: backend)
+    _attach(source, backend)
+    entered = threading.Event()
+    release_holder = threading.Event()
+    second_entered = threading.Event()
+    proceed_second = threading.Event()
+    subscribers: list[str] = []
+    original_subscribe = backend.subscribe_hub
+
+    def priority_gated_subscribe(session_id: str | None, listener: Any) -> Subscription:
+        subscribers.append(threading.current_thread().name)
+        if len(subscribers) == 1:
+            entered.set()
+            assert release_holder.wait(5)
+            raise ClineBackendUncertainOutcomeError("the optional setup failed")
+        if len(subscribers) == 2:
+            second_entered.set()
+            assert proceed_second.wait(5)
+        return original_subscribe(session_id, listener)
+
+    backend.subscribe_hub = priority_gated_subscribe  # type: ignore[method-assign]
+    key = (_CONNECTION_ID, _EXTERNAL_SESSION)
+    interests: list[Any] = []
+    leases: list[ObservationLease] = []
+    failures: list[Exception] = []
+
+    def hold_presentation() -> None:
+        try:
+            interests.append(
+                source.observe_presentation(
+                    connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+                )
+            )
+        except Exception as error:  # noqa: BLE001 - recorded by the assertion below
+            failures.append(error)
+
+    holder = threading.Thread(name="holder", target=hold_presentation)
+    queued = threading.Thread(
+        name="queued",
+        target=lambda: interests.append(
+            source.observe_presentation(
+                connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+            )
+        ),
+    )
+    mandatory = threading.Thread(
+        name="mandatory",
+        target=lambda: leases.append(
+            source.observe_session(
+                connection_id=_CONNECTION_ID,
+                external_session_id=_EXTERNAL_SESSION,
+                deliver=lambda _: None,
+            )
+        ),
+    )
+
+    def wait_until(predicate: Any) -> None:
+        deadline = time.monotonic() + 5
+        while not predicate():
+            assert time.monotonic() < deadline, "registration never queued"
+            time.sleep(0.01)
+
+    holder.start()
+    assert entered.wait(5)
+    queued.start()
+    wait_until(lambda: source._session_registration_locks._entries.get(key, (None, 0))[1] == 2)
+    mandatory.start()
+    wait_until(
+        lambda: (
+            source._session_registration_locks._entries.get(key, (None, 0))[1] == 3
+            and source._session_registration_locks._entries[key][0]._mandatory_waiting == 1
+        )
+    )
+    try:
+        release_holder.set()
+        holder.join(5)
+        assert not holder.is_alive()
+        # The holder's optional setup was refused without installing anything.
+        assert len(failures) == 1
+        assert isinstance(failures[0], DetachedTurnObservationSourceError)
+        # The released lock is handed to the pending mandatory registration
+        # first, never to the queued optional presentation setup.
+        assert second_entered.wait(5)
+        assert subscribers == ["holder", "mandatory"]
+        assert queued.is_alive()
+        proceed_second.set()
+        mandatory.join(5)
+        queued.join(5)
+        assert not mandatory.is_alive() and not queued.is_alive()
+        # The queued optional setup reused the operational observation and so
+        # never established its own subscriptions; the refused holder's gated
+        # call never reached the backend at all.
+        assert subscribers == ["holder", "mandatory"]
+        assert [call.operation for call in backend.calls()].count("subscribe_hub") == 1
+        assert [call.operation for call in backend.calls()].count("subscribe") == 1
+        assert len(interests) == len(leases) == 1
+    finally:
+        release_holder.set()
+        proceed_second.set()
+        for interest in interests:
+            interest.release()
+        for lease in leases:
+            source.release_observation(lease)
+        holder.join(5)
+        queued.join(5)
+        mandatory.join(5)
+    assert source._session_registration_locks._entries == {}
+
+
+def test_drop_during_presentation_setup_never_installs_stale_observation() -> None:
+    backend = FakeClineSdkBackend()
+    source = ClineHubTurnObservationSource(backend_factory=lambda: backend)
+    _attach(source, backend)
+    entered = threading.Event()
+    proceed = threading.Event()
+    original_subscribe = backend.subscribe_hub
+
+    def gated_subscribe(session_id: str | None, listener: Any) -> Subscription:
+        entered.set()
+        assert proceed.wait(5)
+        return original_subscribe(session_id, listener)
+
+    backend.subscribe_hub = gated_subscribe  # type: ignore[method-assign]
+    failures: list[Exception] = []
+
+    def observe() -> None:
+        try:
+            source.observe_presentation(
+                connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+            )
+        except DetachedTurnObservationSourceError as error:
+            failures.append(error)
+
+    worker = threading.Thread(target=observe)
+    worker.start()
+    assert entered.wait(5)
+    source.drop_connection(_CONNECTION_ID)
+    proceed.set()
+    worker.join(5)
+    assert not worker.is_alive()
+    assert len(failures) == 1
+    assert not source.connection_attached(_CONNECTION_ID)
+    assert source._observations == {}
+
+
+def test_pending_presentation_limit_does_not_restrict_operational_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(source_module, "_MAX_PENDING_PRESENTATION_REGISTRATIONS", 1)
+    backend = FakeClineSdkBackend()
+    source = ClineHubTurnObservationSource(backend_factory=lambda: backend)
+    _attach(source, backend)
+    entered = threading.Event()
+    proceed = threading.Event()
+    original_subscribe = backend.subscribe_hub
+
+    def gated_subscribe(session_id: str | None, listener: Any) -> Subscription:
+        if session_id == "pending":
+            entered.set()
+            assert proceed.wait(5)
+        return original_subscribe(session_id, listener)
+
+    backend.subscribe_hub = gated_subscribe  # type: ignore[method-assign]
+    interests: list[Any] = []
+    worker = threading.Thread(
+        target=lambda: interests.append(
+            source.observe_presentation(connection_id=_CONNECTION_ID, external_session_id="pending")
+        )
+    )
+    worker.start()
+    assert entered.wait(5)
+    try:
+        with pytest.raises(DetachedTurnObservationSourceError):
+            source.observe_presentation(connection_id=_CONNECTION_ID, external_session_id="other")
+        lease = source.observe_session(
+            connection_id=_CONNECTION_ID,
+            external_session_id=_EXTERNAL_SESSION,
+            deliver=lambda _: None,
+        )
+        source.release_observation(lease)
+    finally:
+        proceed.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    assert len(interests) == 1
+    interests[0].release()
+
+
+def test_pending_presentation_counts_toward_optional_session_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(source_module, "_MAX_OBSERVED_SESSIONS", 1)
+    backend = FakeClineSdkBackend()
+    source = ClineHubTurnObservationSource(backend_factory=lambda: backend)
+    _attach(source, backend)
+    entered = threading.Event()
+    proceed = threading.Event()
+    original_subscribe = backend.subscribe_hub
+
+    def gated_subscribe(session_id: str | None, listener: Any) -> Subscription:
+        entered.set()
+        assert proceed.wait(5)
+        return original_subscribe(session_id, listener)
+
+    backend.subscribe_hub = gated_subscribe  # type: ignore[method-assign]
+    interests: list[Any] = []
+    worker = threading.Thread(
+        target=lambda: interests.append(
+            source.observe_presentation(connection_id=_CONNECTION_ID, external_session_id="pending")
+        )
+    )
+    worker.start()
+    assert entered.wait(5)
+    try:
+        with pytest.raises(DetachedTurnObservationSourceError):
+            source.observe_presentation(connection_id=_CONNECTION_ID, external_session_id="other")
+    finally:
+        proceed.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    assert len(interests) == 1
+    interests[0].release()
+
+
+def test_stale_operational_release_cannot_remove_successor_interest() -> None:
+    backend = FakeClineSdkBackend()
+    source = ClineHubTurnObservationSource(backend_factory=lambda: backend)
+    _attach(source, backend)
+    first: list[Any] = []
+    second: list[Any] = []
+    old = source.observe_session(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION, deliver=first.append
+    )
+    new = source.observe_session(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION, deliver=second.append
+    )
+    source.release_observation(old)
+    backend.emit(_activity_event())
+    assert first == []
+    assert second[-1].family is TurnEvidenceFamily.TURN_ACTIVITY
+    source.release_observation(new)
+    source.release_observation(new)
+    backend.emit(_activity_event())
+    assert len(second) == 1
+
+
+def test_heartbeat_without_proven_delivery_freshness_is_unknown() -> None:
+    delivered: list[Any] = []
+    backend, source, _lease = _observe_session(delivered)
+    presentation = source.observe_presentation(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+    )
+    backend.emit_hub(ClineHubEvent(_EXTERNAL_SESSION, "run.started", 4, {"requestId": _RUN_ID}))
+    backend.emit_hub(
+        ClineHubEvent(
+            _EXTERNAL_SESSION, "run.heartbeat", 5, {"requestId": _RUN_ID, "elapsedMs": 30000}
+        )
+    )
+    events = presentation.drain()
+    assert len(events) == 1
+    assert events[0].kind is TelemetryEventKind.LIVENESS
+    assert events[0].turn_reference == _RUN_ID
+    assert events[0].freshness is TelemetryFreshness.UNKNOWN
+    assert presentation.liveness().availability is TelemetryAvailability.UNKNOWN
+    assert [e.family for e in delivered] == [TurnEvidenceFamily.TURN_START]
+    backend.emit_hub(
+        ClineHubEvent(
+            _EXTERNAL_SESSION, "run.heartbeat", 5, {"requestId": _RUN_ID, "elapsedMs": 30000}
+        )
+    )
+    backend.emit_hub(
+        ClineHubEvent(
+            _EXTERNAL_SESSION, "run.heartbeat", 6, {"requestId": "other", "elapsedMs": 60000}
+        )
+    )
+    backend.emit_hub(ClineHubEvent(_EXTERNAL_SESSION, "run.completed", 7, {}))
+    backend.emit_hub(
+        ClineHubEvent(
+            _EXTERNAL_SESSION, "run.heartbeat", 8, {"requestId": _RUN_ID, "elapsedMs": 90000}
+        )
+    )
+    events = presentation.drain()
+    assert len(events) == 1
+    assert events[0].kind is TelemetryEventKind.LIVENESS_INVALIDATED
+    assert events[0].turn_reference == _RUN_ID
+    assert events[0].freshness is TelemetryFreshness.UNKNOWN
+    assert presentation.liveness().availability is TelemetryAvailability.UNKNOWN
+
+
+def test_unordered_terminal_and_nonmonotonic_heartbeats_do_not_refresh() -> None:
+    backend, source, _lease = _observe_session([])
+    presentation = source.observe_presentation(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+    )
+    backend.emit_hub(ClineHubEvent(_EXTERNAL_SESSION, "run.started", 1, {"requestId": _RUN_ID}))
+    backend.emit_hub(
+        ClineHubEvent(
+            _EXTERNAL_SESSION, "run.heartbeat", 2, {"requestId": _RUN_ID, "elapsedMs": 30000}
+        )
+    )
+    assert len(presentation.drain()) == 1
+    backend.emit_hub(
+        ClineHubEvent(
+            _EXTERNAL_SESSION, "run.heartbeat", 3, {"requestId": _RUN_ID, "elapsedMs": 30000}
+        )
+    )
+    backend.emit_hub(ClineHubEvent(_EXTERNAL_SESSION, "run.completed", None, {}))
+    backend.emit_hub(
+        ClineHubEvent(
+            _EXTERNAL_SESSION, "run.heartbeat", 4, {"requestId": _RUN_ID, "elapsedMs": 60000}
+        )
+    )
+    events = presentation.drain()
+    assert len(events) == 1
+    assert events[0].kind is TelemetryEventKind.LIVENESS_INVALIDATED
+    assert events[0].turn_reference == _RUN_ID
+    assert presentation.liveness().availability is TelemetryAvailability.UNKNOWN
+
+
+def test_superseding_start_invalidates_previous_turn_liveness() -> None:
+    backend, source, _lease = _observe_session([])
+    presentation = source.observe_presentation(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+    )
+    backend.emit_hub(ClineHubEvent(_EXTERNAL_SESSION, "run.started", 1, {"requestId": "one"}))
+    backend.emit_hub(
+        ClineHubEvent(
+            _EXTERNAL_SESSION, "run.heartbeat", 2, {"requestId": "one", "elapsedMs": 30000}
+        )
+    )
+    backend.emit_hub(ClineHubEvent(_EXTERNAL_SESSION, "run.started", 3, {"requestId": "two"}))
+    backend.emit_hub(
+        ClineHubEvent(
+            _EXTERNAL_SESSION, "run.heartbeat", 4, {"requestId": "one", "elapsedMs": 60000}
+        )
+    )
+    backend.emit_hub(
+        ClineHubEvent(
+            _EXTERNAL_SESSION, "run.heartbeat", 5, {"requestId": "two", "elapsedMs": 30000}
+        )
+    )
+    events = presentation.drain()
+    assert [event.kind for event in events] == [
+        TelemetryEventKind.LIVENESS,
+        TelemetryEventKind.LIVENESS_INVALIDATED,
+        TelemetryEventKind.LIVENESS,
+    ]
+    assert events[1].turn_reference == "one"
+    assert events[2].turn_reference == "two"
+
+
+def test_malformed_successor_start_invalidates_predecessor_attribution() -> None:
+    backend, source, _lease = _observe_session([])
+    presentation = source.observe_presentation(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+    )
+    backend.emit_hub(ClineHubEvent(_EXTERNAL_SESSION, "run.started", 1, {"requestId": _RUN_ID}))
+    backend.emit_hub(ClineHubEvent(_EXTERNAL_SESSION, "run.started", 2, {}))
+    backend.emit_hub(
+        ClineHubEvent(
+            _EXTERNAL_SESSION, "run.heartbeat", 3, {"requestId": _RUN_ID, "elapsedMs": 30000}
+        )
+    )
+    events = presentation.drain()
+    assert len(events) == 1
+    assert events[0].kind is TelemetryEventKind.LIVENESS_INVALIDATED
+    assert events[0].turn_reference == _RUN_ID
+
+
+def test_presentation_notice_and_commentary_are_safe_and_do_not_broaden_pulses() -> None:
+    delivered: list[Any] = []
+    backend, source, _lease = _observe_session(delivered)
+    presentation = source.observe_presentation(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+    )
+    backend.emit(
+        ClineSessionEvent(
+            _EXTERNAL_SESSION,
+            "agent_event",
+            {
+                "event": {
+                    "type": "notice",
+                    "noticeType": "recovery",
+                    "reason": "api_error",
+                    "message": "secret error",
+                    "metadata": {"secret": "never forward"},
+                }
+            },
+        )
+    )
+    backend.emit(
+        ClineSessionEvent(
+            _EXTERNAL_SESSION,
+            "agent_event",
+            {
+                "event": {
+                    "type": "content_end",
+                    "contentType": "text",
+                    "text": "progress",
+                }
+            },
+        )
+    )
+    events = presentation.drain()
+    assert [e.kind for e in events] == [TelemetryEventKind.NOTICE, TelemetryEventKind.COMMENTARY]
+    assert events[0].notice_reason == "api_error"
+    assert events[1].text == "progress"
+    assert "secret" not in repr(events)
+    assert [e.family for e in delivered] == [TurnEvidenceFamily.TURN_ACTIVITY]
+
+
+def test_formal_payload_and_unproven_compaction_phase_are_not_exposed() -> None:
+    delivered: list[Any] = []
+    backend, source, _lease = _observe_session(delivered)
+    presentation = source.observe_presentation(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+    )
+    backend.emit(
+        ClineSessionEvent(
+            _EXTERNAL_SESSION,
+            "agent_event",
+            {
+                "event": {
+                    "type": "content_end",
+                    "contentType": "text",
+                    "text": '{"type":"plan_result","schema_version":1,"plan":"secret"}',
+                }
+            },
+        )
+    )
+    backend.emit(
+        ClineSessionEvent(
+            _EXTERNAL_SESSION,
+            "agent_event",
+            {
+                "event": {
+                    "type": "notice",
+                    "noticeType": "status",
+                    "reason": "auto_compaction",
+                    "message": "completed secret compaction contents",
+                }
+            },
+        )
+    )
+    events = presentation.drain()
+    assert len(events) == 1
+    assert events[0].kind is TelemetryEventKind.NOTICE
+    assert events[0].notice_reason == "auto_compaction"
+    assert "secret" not in repr(events)
+    assert delivered == []
+
+
+def test_recoverable_runtime_error_projects_only_safe_diagnostic_fields() -> None:
+    delivered: list[Any] = []
+    backend, source, _lease = _observe_session(delivered)
+    presentation = source.observe_presentation(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+    )
+    backend.emit(
+        ClineSessionEvent(
+            _EXTERNAL_SESSION,
+            "agent_event",
+            {
+                "event": {
+                    "type": "error",
+                    "errorClass": "rate_limit",
+                    "recoverable": True,
+                    "iteration": 2,
+                    "error": "secret provider response",
+                }
+            },
+        )
+    )
+    events = presentation.drain()
+    assert len(events) == 1
+    assert events[0].kind is TelemetryEventKind.RUNTIME_ERROR
+    assert events[0].error_class == "rate_limit"
+    assert events[0].recoverable is True
+    assert "secret" not in repr(events)
     assert delivered == []

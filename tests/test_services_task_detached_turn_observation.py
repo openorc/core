@@ -12,6 +12,7 @@ and protocol matrices are not re-proven here.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -23,6 +24,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from openorc.adapters.agent_runtime.telemetry import TelemetryEventKind
 from openorc.adapters.cline import (
     ClineHubEvent,
     ClineSessionEvent,
@@ -359,6 +361,29 @@ def _fake_credential_resolver(
 
 def _subscribe_calls(backend: FakeClineSdkBackend) -> list[Any]:
     return [call for call in backend.calls() if call.operation == "subscribe_hub"]
+
+
+class _LossyHubBackend(FakeClineSdkBackend):
+    """A backend whose hub subscriptions can be marked lost per session."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._hub_losses: dict[str, threading.Event] = {}
+
+    def lose_hub(self, session_id: str) -> None:
+        loss = self._hub_losses.get(session_id)
+        assert loss is not None
+        loss.set()
+
+    def subscribe_hub(
+        self, session_id: str | None, listener: Callable[[ClineHubEvent], None]
+    ) -> Subscription:
+        original = super().subscribe_hub(session_id, listener)
+        if session_id is None:
+            return original
+        loss = threading.Event()
+        self._hub_losses[session_id] = loss
+        return Subscription(original.unsubscribe, loss_state=loss.is_set)
 
 
 def _make_observer(
@@ -1867,6 +1892,89 @@ def test_observation_loss_invalidates_attestation_until_fresh_evidence(
     fresh_backend.emit(_activity_pulse())
     assert _attest(observer) is TurnActivityAttestation.ACTIVE
     assert dispatches == []  # no evaluation ran: no usage signal arrived
+
+
+def _admitted_receipt_row_for(task_agent_session_id: UUID) -> tuple[Any, ...]:
+    row = list(_admitted_receipt_row())
+    row[3] = task_agent_session_id
+    return tuple(row)
+
+
+def test_registration_over_a_dead_presentation_observation_does_not_drop_the_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Presentation-loss remediation seam: a stale optional presentation
+    # observation with a known subscription loss is replaced by the mandatory
+    # registration without dropping the Connection attachment — an unrelated
+    # session's settlement/cost attestation on the same connection survives.
+    # (A genuine fresh-subscription failure still drops and refuses: that
+    # established path is proven by the existing registration-failure tests.)
+    other_session = uuid4()
+    other_external = "ext-session-2"
+    conn = ScriptedConnection()
+    _script_bindings(
+        conn,
+        _BindingRow(
+            rows={
+                _EXTERNAL_SESSION: _binding_row(),
+                other_external: _binding_row_for(other_session, other_external),
+            }
+        ),
+    )
+    _script_outstanding_receipts(
+        conn,
+        _ReceiptRow(
+            rows={
+                _SESSION_ID: _admitted_receipt_row(),
+                other_session: _admitted_receipt_row_for(other_session),
+            }
+        ),
+    )
+    backend = _LossyHubBackend()
+    observer = _make_observer(conn, backends=[backend])
+    source = cast(ClineHubTurnObservationSource, observer._source)
+    _register(observer, task_agent_session_id=other_session, external_session_id=other_external)
+    # The unrelated session's attestation is established on the shared
+    # connection before the presentation-loss case.
+    backend.emit_hub(
+        ClineHubEvent(
+            session_id=other_external,
+            kind="run.started",
+            sequence=3,
+            payload={"requestId": _RUN_ID},
+        )
+    )
+    backend.emit(
+        ClineSessionEvent(
+            session_id=other_external,
+            kind="agent_event",
+            payload={"event": {"type": "content_start", "contentType": "reasoning"}},
+        )
+    )
+    assert (
+        _attest(observer, task_agent_session_id=other_session, external_session_id=other_external)
+        is TurnActivityAttestation.ACTIVE
+    )
+
+    # The optional presentation-only observation for the primary session goes
+    # stale with a known subscription loss.
+    stale = source.observe_presentation(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+    )
+    backend.lose_hub(_EXTERNAL_SESSION)
+
+    # The mandatory registration must succeed over the dead presentation-only
+    # observation: a fresh subscription is established and the connection
+    # attachment is never dropped.
+    _register(observer)
+    assert source.connection_attached(_CONNECTION_ID)
+    assert len(_subscribe_calls(backend)) == 3  # other session + stale + fresh
+    assert [event.kind for event in stale.drain()] == [TelemetryEventKind.INVALIDATED]
+    # The unrelated session's attestation evidence was never invalidated.
+    assert (
+        _attest(observer, task_agent_session_id=other_session, external_session_id=other_external)
+        is TurnActivityAttestation.ACTIVE
+    )
 
 
 def test_status_only_settlement_clears_only_the_matching_epoch(
