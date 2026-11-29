@@ -71,11 +71,19 @@ no gate-scoped cancellation or diagnostics routes exist.
 
 from __future__ import annotations
 
+from math import isfinite
 from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 
+from openorc.adapters.agent_runtime.telemetry import (
+    RuntimeTelemetrySnapshot,
+    TelemetryAvailability,
+    TelemetryFact,
+    TelemetryFreshness,
+    TelemetryUsage,
+)
 from openorc.api.dependencies.application_errors import (
     DOCUMENTED_AUTH_401,
     DOCUMENTED_CONFLICT_409,
@@ -117,6 +125,12 @@ from openorc.api.schemas.tasks import (
     TaskCancellationOutcomeRead,
     TaskClosedReviewLoopRead,
     TaskCloseIntentRead,
+    TaskSessionTelemetryRead,
+    TaskTelemetryCountFactRead,
+    TaskTelemetrySnapshotRead,
+    TaskTelemetryTextFactRead,
+    TaskTelemetryUsageFactRead,
+    TaskTelemetryUsageRead,
 )
 from openorc.config import Settings
 from openorc.domain.blocks import TaskBlock
@@ -155,6 +169,11 @@ from openorc.services.task_reviewer_conversation_projection import (
     project_task_reviewer_conversation,
 )
 from openorc.services.task_source_change_ignore import IgnoredSourceChange
+from openorc.services.task_telemetry_projection import (
+    TaskSessionTelemetry,
+    build_cline_telemetry_factory,
+    project_task_telemetry_snapshot,
+)
 from openorc.workers.invocation import (
     OperationDependencies,
     OperationInvocation,
@@ -356,6 +375,169 @@ def read_reviewer_conversation(
             )
             for message in projection.messages
         ],
+    )
+
+
+def _unknown_text_fact() -> TaskTelemetryTextFactRead:
+    return TaskTelemetryTextFactRead(
+        availability=TelemetryAvailability.UNKNOWN.value,
+        freshness=TelemetryFreshness.UNKNOWN.value,
+        value=None,
+    )
+
+
+def _unknown_count_fact() -> TaskTelemetryCountFactRead:
+    return TaskTelemetryCountFactRead(
+        availability=TelemetryAvailability.UNKNOWN.value,
+        freshness=TelemetryFreshness.UNKNOWN.value,
+        value=None,
+    )
+
+
+def _unknown_usage_fact() -> TaskTelemetryUsageFactRead:
+    return TaskTelemetryUsageFactRead(
+        availability=TelemetryAvailability.UNKNOWN.value,
+        freshness=TelemetryFreshness.UNKNOWN.value,
+        value=None,
+    )
+
+
+def _projected_text_fact(fact: TelemetryFact[str]) -> TaskTelemetryTextFactRead:
+    value = fact.value
+    if fact.availability is TelemetryAvailability.OBSERVED and not isinstance(value, str):
+        # Defensive projection: an observed fact without its declared value
+        # shape is honestly unknown, never guessed.
+        return _unknown_text_fact()
+    return TaskTelemetryTextFactRead(
+        availability=fact.availability.value,
+        freshness=fact.freshness.value,
+        value=value,
+    )
+
+
+def _projected_count_fact(fact: TelemetryFact[int]) -> TaskTelemetryCountFactRead:
+    value = fact.value
+    if fact.availability is TelemetryAvailability.OBSERVED and (
+        not isinstance(value, int) or isinstance(value, bool)
+    ):
+        return _unknown_count_fact()
+    return TaskTelemetryCountFactRead(
+        availability=fact.availability.value,
+        freshness=fact.freshness.value,
+        value=value,
+    )
+
+
+def _finite_number(value: object) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not isfinite(value):
+        return None
+    return value
+
+
+def _projected_usage_read(usage: object) -> TaskTelemetryUsageRead:
+    if not isinstance(usage, TelemetryUsage):
+        return TaskTelemetryUsageRead(
+            input_tokens=None,
+            output_tokens=None,
+            cache_read_tokens=None,
+            cache_write_tokens=None,
+            cost_usd=None,
+        )
+    return TaskTelemetryUsageRead(
+        input_tokens=_finite_number(usage.input_tokens),
+        output_tokens=_finite_number(usage.output_tokens),
+        cache_read_tokens=_finite_number(usage.cache_read_tokens),
+        cache_write_tokens=_finite_number(usage.cache_write_tokens),
+        cost_usd=_finite_number(usage.cost_usd),
+    )
+
+
+def _projected_usage_fact(
+    fact: TelemetryFact[TelemetryUsage],
+) -> TaskTelemetryUsageFactRead:
+    if fact.availability is TelemetryAvailability.OBSERVED and fact.value is None:
+        return _unknown_usage_fact()
+    return TaskTelemetryUsageFactRead(
+        availability=fact.availability.value,
+        freshness=fact.freshness.value,
+        value=_projected_usage_read(fact.value),
+    )
+
+
+def _session_telemetry_read(entry: TaskSessionTelemetry) -> TaskSessionTelemetryRead:
+    snapshot = entry.snapshot
+    if snapshot is None or not isinstance(snapshot, RuntimeTelemetrySnapshot):
+        return TaskSessionTelemetryRead(
+            task_agent_session_id=entry.task_agent_session_id,
+            role=entry.role.value,
+            lifecycle_status=entry.lifecycle_status.value,
+            connectivity=_unknown_text_fact(),
+            health=_unknown_text_fact(),
+            work=_unknown_text_fact(),
+            root_usage=_unknown_usage_fact(),
+            aggregate_usage=_unknown_usage_fact(),
+            reported_provider=_unknown_text_fact(),
+            reported_model=_unknown_text_fact(),
+            context_window_tokens=_unknown_count_fact(),
+            context_used_tokens=_unknown_count_fact(),
+        )
+    return TaskSessionTelemetryRead(
+        task_agent_session_id=entry.task_agent_session_id,
+        role=entry.role.value,
+        lifecycle_status=entry.lifecycle_status.value,
+        connectivity=_projected_text_fact(snapshot.connectivity),
+        health=_projected_text_fact(snapshot.health),
+        work=_projected_text_fact(snapshot.work),
+        root_usage=_projected_usage_fact(snapshot.root_usage),
+        aggregate_usage=_projected_usage_fact(snapshot.aggregate_usage),
+        reported_provider=_projected_text_fact(snapshot.reported_provider),
+        reported_model=_projected_text_fact(snapshot.reported_model),
+        context_window_tokens=_projected_count_fact(snapshot.context_window_tokens),
+        context_used_tokens=_projected_count_fact(snapshot.context_used_tokens),
+    )
+
+
+@router.get(
+    "/workspaces/{workspace_id}/tasks/{task_id}/telemetry",
+    response_model=TaskTelemetrySnapshotRead,
+    operation_id="get_task_telemetry_snapshot",
+    responses={
+        401: DOCUMENTED_AUTH_401,
+        404: DOCUMENTED_NOT_FOUND_404,
+        409: DOCUMENTED_CONFLICT_409,
+    },
+)
+def read_task_telemetry_snapshot(
+    workspace_id: UUID,
+    task_id: UUID,
+    request: Request,
+    profile: AuthenticatedProfile,
+) -> TaskTelemetrySnapshotRead:
+    """Read the Task's existing role sessions' current runtime telemetry.
+
+    One authorized, bounded, read-and-discard snapshot consultation per
+    existing session through the optional runtime-neutral telemetry reader:
+    no presentation interest is registered, no second observer exists,
+    nothing is recorded durably, and a session that cannot be read reports
+    honestly unknown facts. Retained costs and configured provider/model
+    stay on the G2b Task read; the runtime-reported usage and provenance
+    facts here are separate observations.
+    """
+    settings: Settings = request.app.state.settings
+    pool = get_database_pool(settings)
+    factory = build_cline_telemetry_factory(pool, workspace_id=workspace_id, task_id=task_id)
+    projection = project_task_telemetry_snapshot(
+        pool,
+        profile_id=profile.id,
+        workspace_id=workspace_id,
+        task_id=task_id,
+        telemetry_runtime_factory=factory,
+    )
+    return TaskTelemetrySnapshotRead(
+        task_id=projection.task_id,
+        sessions=[_session_telemetry_read(entry) for entry in projection.sessions],
     )
 
 
