@@ -872,6 +872,98 @@ def test_transport_side_retirement_suppresses_pending_observations_of_the_scope(
     assert _wait_until(lambda: other.released == 1)
 
 
+def test_a_stalled_second_drain_cannot_delay_invalidation_of_the_first_session() -> None:
+    producer = _FakeTelemetryInterest(_SESSION_ID_T)
+    producer.script([_telemetry_delivery("producer work")])
+    reviewer = _FakeTelemetryInterest(_SESSION_ID_T2, role=WorkflowRole.REVIEWER)
+    gate = threading.Event()
+    engine, _fake_host = _make_engine(
+        sessions=(
+            _registered_outcome(producer),
+            _registered_outcome(reviewer, role=WorkflowRole.REVIEWER),
+        )
+    )
+
+    engine.start_acquisition()
+    assert _wait_until(lambda: engine.poll(max_frames=8)[0] is not None)
+
+    # Pull 1 stages the Producer's observation and completes cleanly; the
+    # observation stays pending (never polled by the stream).
+    engine.schedule_pull()
+    assert _wait_until(lambda: len(engine._staged) >= 1)
+    assert _wait_until(lambda: not engine._pull_outstanding)
+
+    # Pull 2: the Producer's drain establishes KNOWN_LOSS while the
+    # Reviewer's drain stalls on its gate. The Producer's scoped
+    # invalidation must be applied immediately — its pending observation is
+    # discarded and the loss takes its place — while the pull is still
+    # outstanding behind the stalled Reviewer drain.
+    producer.set_status(PresentationInterestStatus.KNOWN_LOSS)
+    reviewer.script_gate(gate)
+    engine.schedule_pull()
+    assert _wait_until(lambda: not engine.is_scope_live(_SESSION_ID_T))
+
+    assert any(
+        isinstance(m, workspace_stream.WorkspaceStreamTelemetryLoss)
+        and m.task_agent_session_id == _SESSION_ID_T
+        for m in engine._staged
+    )
+    assert all(
+        not (
+            isinstance(m, workspace_stream.WorkspaceStreamTelemetryObservation)
+            and m.task_agent_session_id == _SESSION_ID_T
+        )
+        for m in engine._staged
+    )
+    # The stalled Reviewer drain never blocked the Producer's invalidation:
+    # the pull is still outstanding at this point.
+    with engine._lock:
+        assert engine._pull_outstanding
+
+    # The unaffected Reviewer session keeps delivering once its drain returns.
+    gate.set()
+    reviewer.script([_telemetry_delivery("reviewer work", task_agent_session_id=_SESSION_ID_T2)])
+    engine.schedule_pull()
+    assert _wait_until(
+        lambda: any(
+            isinstance(m, workspace_stream.WorkspaceStreamTelemetryObservation)
+            and m.task_agent_session_id == _SESSION_ID_T2
+            for m in engine._staged
+        )
+    )
+    engine.close()
+    assert _wait_until(lambda: producer.released == 1)
+    assert _wait_until(lambda: reviewer.released == 1)
+
+
+def test_late_results_of_a_transport_retired_scope_are_discarded() -> None:
+    gate = threading.Event()
+    handle = _FakeTelemetryInterest(_SESSION_ID_T)
+    handle.script_gate(gate)
+    handle.script([_telemetry_delivery("late evidence")])
+    engine, _fake_host = _make_engine(sessions=(_registered_outcome(handle),))
+
+    engine.start_acquisition()
+    assert _wait_until(lambda: engine.poll(max_frames=8)[0] is not None)
+
+    # The drain is in flight when the transport retires the scope (the
+    # encoded-frame overflow boundary): the release is queued behind the
+    # outstanding drain on the single worker.
+    engine.schedule_pull()
+    assert _wait_until(lambda: handle.drain_calls == 1)
+    engine.retire_scope(_SESSION_ID_T)
+    assert not engine.is_scope_live(_SESSION_ID_T)
+
+    # The drain completes and returns its late evidence: it is discarded
+    # entirely — retired interest can never publish, and the stale evidence
+    # never consumes staging capacity.
+    gate.set()
+    assert _wait_until(lambda: handle.released == 1)
+    assert engine.poll(max_frames=8)[1] == []
+    assert handle.drain_calls == 1
+    engine.close()
+
+
 def test_only_one_pull_is_outstanding_at_any_time() -> None:
     gate = threading.Event()
     handle = _FakeTelemetryInterest(_SESSION_ID_T)

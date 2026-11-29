@@ -772,102 +772,107 @@ class WorkspaceStreamTelemetryEngine:
                 self._pull_outstanding = False
 
     def _pull_once(self) -> None:
-        """Run one bounded drain cycle on the engine's worker (issue #422)."""
-        with self._lock:
-            snapshot = tuple(self._handles)
-        results: list[
-            tuple[TelemetryInterestHandle, Sequence[PresentationDelivery] | None, bool]
-        ] = []
-        for handle in snapshot:
-            try:
-                deliveries = handle.drain()
-                # The status is consumed every pull — not only the
-                # INVALIDATED delivery — so a KNOWN_LOSS or an unexpected
-                # retirement is never trapped behind discarded content.
-                status = handle.status()
-                if (
-                    any(d.kind is TelemetryEventKind.INVALIDATED for d in deliveries)
-                    or status is PresentationInterestStatus.KNOWN_LOSS
-                    or status is PresentationInterestStatus.RELEASED
-                ):
-                    # The deliveries are passed through for loss-reason
-                    # classification only: _stage_pull_results discards them.
-                    results.append((handle, deliveries, True))
-                else:
-                    results.append((handle, deliveries, False))
-            except Exception as error:  # noqa: BLE001 - fail closed, contained
-                logger.warning(
-                    "telemetry drain failed (%s) for task session %s",
-                    type(error).__name__,
-                    handle.task_agent_session_id,
-                )
-                results.append((handle, None, True))
-        with self._lock:
-            self._pull_outstanding = False
-            if self._closed:
-                return
-            lost_handles = self._stage_pull_results(results)
-        for handle in lost_handles:
-            # Retired interest is released right away: the consumer is
-            # already retired, so this is an idempotent bookkeeping call —
-            # and it stays on this worker, off the event loop.
-            _release_telemetry_handle(handle)
+        """Run one bounded drain cycle on the engine's worker (issue #422).
 
-    def _stage_pull_results(
-        self,
-        results: list[tuple[TelemetryInterestHandle, Sequence[PresentationDelivery] | None, bool]],
-    ) -> list[TelemetryInterestHandle]:
-        """Stage one completed pull's outcomes (called under the lock).
-
-        The invalidation boundary (issue #422): a known loss, an unexpected
-        retirement, or a transport-side staging overflow discards ALL
-        pending presentation evidence of the affected session — including
-        observations staged by earlier pulls that were never polled yet —
-        and the scoped loss outcome takes the discarded evidence's place in
-        the staging order, so the loss is never trapped behind or delivered
-        after the content it invalidates. The affected handle is retired:
-        it leaves the pull set and is returned to the caller for idempotent
-        release. Healthy observations of unaffected sessions are staged as
-        usual within the bounded staging depth.
-
-        Returns the handles the caller must release (outside the lock).
+        Each session handle is processed independently: its drain outcome is
+        classified and applied under the lock immediately after its own
+        drain returns — a known loss on one session is applied at once,
+        never deferred behind a subsequent session's slow or stalled drain.
+        Late results of a drain whose scope the transport retired while the
+        drain was in flight are discarded entirely: retired interest can
+        never publish, and stale evidence must not consume staging capacity.
         """
-        to_release: list[TelemetryInterestHandle] = []
-        for handle, deliveries, lost in results:
-            if lost:
-                if deliveries is not None and any(
-                    d.kind is TelemetryEventKind.INVALIDATED for d in deliveries
-                ):
-                    reason = TelemetryDeliveryLossReason.INVALIDATED.value
-                elif handle.status() is PresentationInterestStatus.KNOWN_LOSS:
-                    reason = TelemetryDeliveryLossReason.KNOWN_LOSS.value
-                else:
-                    reason = TelemetryDeliveryLossReason.RETIRED.value
-                to_release.append(handle)
-                self._retire_scope_locked(handle, reason)
-                continue
-            assert deliveries is not None
-            overflowed = False
-            for delivery in deliveries:
-                if len(self._staged) >= TELEMETRY_STAGING_DEPTH:
-                    overflowed = True
-                    break
-                self._staged.append(
-                    WorkspaceStreamTelemetryObservation(
-                        workspace_id=self._workspace_id,
-                        task_id=self._task_id,
-                        task_agent_session_id=handle.task_agent_session_id,
-                        role=handle.role,
-                        delivery=delivery,
-                    )
-                )
-            if overflowed:
-                # Transport-side staging overflow: the same scoped
-                # invalidation boundary applies — the affected pending
-                # evidence is discarded and the interest is retired.
-                to_release.append(handle)
+        try:
+            with self._lock:
+                snapshot = tuple(self._handles)
+            for handle in snapshot:
+                deliveries, lost = self._drain_one(handle)
+                to_release: TelemetryInterestHandle | None = None
+                with self._lock:
+                    if self._closed:
+                        # The stream ended mid-pull: close() already queued
+                        # the idempotent release of this handle; the late
+                        # results are dropped.
+                        return
+                    if handle.task_agent_session_id in self._retired_scopes:
+                        # The transport retired this scope while the drain
+                        # was in flight: discard the late results entirely.
+                        continue
+                    if lost:
+                        to_release = handle
+                        if deliveries is not None and any(
+                            d.kind is TelemetryEventKind.INVALIDATED for d in deliveries
+                        ):
+                            reason = TelemetryDeliveryLossReason.INVALIDATED.value
+                        elif handle.status() is PresentationInterestStatus.KNOWN_LOSS:
+                            reason = TelemetryDeliveryLossReason.KNOWN_LOSS.value
+                        else:
+                            reason = TelemetryDeliveryLossReason.RETIRED.value
+                        self._retire_scope_locked(handle, reason)
+                    else:
+                        assert deliveries is not None
+                        to_release = self._stage_healthy_locked(handle, deliveries)
+                if to_release is not None:
+                    # Retired interest is released right away: the consumer
+                    # is already retired, so this is an idempotent
+                    # bookkeeping call — and it stays on this worker, off
+                    # the event loop.
+                    _release_telemetry_handle(to_release)
+        finally:
+            with self._lock:
+                self._pull_outstanding = False
+
+    def _drain_one(
+        self, handle: TelemetryInterestHandle
+    ) -> tuple[Sequence[PresentationDelivery] | None, bool]:
+        """Drain one handle and classify its outcome (no engine lock held).
+
+        The status is consumed every pull — not only the INVALIDATED
+        delivery — so a KNOWN_LOSS or an unexpected retirement is never
+        trapped behind discarded content. An unexpected drain failure fails
+        closed as a loss; only the safe exception class is ever logged.
+        """
+        try:
+            deliveries = handle.drain()
+            status = handle.status()
+            lost = (
+                any(d.kind is TelemetryEventKind.INVALIDATED for d in deliveries)
+                or status is PresentationInterestStatus.KNOWN_LOSS
+                or status is PresentationInterestStatus.RELEASED
+            )
+            return deliveries, lost
+        except Exception as error:  # noqa: BLE001 - fail closed, contained
+            logger.warning(
+                "telemetry drain failed (%s) for task session %s",
+                type(error).__name__,
+                handle.task_agent_session_id,
+            )
+            return None, True
+
+    def _stage_healthy_locked(
+        self, handle: TelemetryInterestHandle, deliveries: Sequence[PresentationDelivery]
+    ) -> TelemetryInterestHandle | None:
+        """Stage one handle's healthy deliveries (called under the lock).
+
+        Staged within the bounded staging depth; a transport-side staging
+        overflow applies the scoped invalidation boundary — the affected
+        pending evidence is discarded and the interest is retired. Returns
+        the handle the caller must release when it was retired, else ``None``.
+        """
+        for delivery in deliveries:
+            if len(self._staged) >= TELEMETRY_STAGING_DEPTH:
                 self._retire_scope_locked(handle, TelemetryDeliveryLossReason.OVERFLOW.value)
-        return to_release
+                return handle
+            self._staged.append(
+                WorkspaceStreamTelemetryObservation(
+                    workspace_id=self._workspace_id,
+                    task_id=self._task_id,
+                    task_agent_session_id=handle.task_agent_session_id,
+                    role=handle.role,
+                    delivery=delivery,
+                )
+            )
+        return None
 
     def _discard_scope_observations_locked(self, scope: UUID) -> int | None:
         """Drop every pending observation of one scope (called under the lock).
