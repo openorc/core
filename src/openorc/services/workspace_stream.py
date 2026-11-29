@@ -52,16 +52,20 @@ Level 2/3 operational-failure path.
 from __future__ import annotations
 
 import contextlib
+import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Final
+from typing import Final, Protocol
 from uuid import UUID
 
 from psycopg import errors as psycopg_errors
 
+from openorc.adapters.agent_runtime.telemetry import TelemetryEventKind
+from openorc.domain.connections import WorkflowRole
 from openorc.notifications.contract import (
     DataChangedNotification,
     NotificationMessage,
@@ -79,17 +83,41 @@ from openorc.services.event_reads import (
     PublicWorkflowEvent,
     read_workflow_event_for_owner,
 )
-from openorc.services.workspace_authorization import require_profile_workspace
+from openorc.services.profile_lifecycle_guard import require_account_operational
+from openorc.services.task_detached_turn_observation import (
+    PresentationDelivery,
+    PresentationInterestStatus,
+    TaskPresentationInterestAcquisition,
+)
+from openorc.services.transaction_composition import composed_transaction
+from openorc.services.workspace_authorization import (
+    require_profile_workspace,
+    require_workspace_task,
+)
 
 __all__ = [
     "STREAM_MAX_LIFETIME_SECONDS",
     "STREAM_REVALIDATION_INTERVAL_SECONDS",
     "STREAM_STAGING_BUFFER_DEPTH",
+    "TELEMETRY_MAX_ENCODED_FRAME_BYTES",
+    "TELEMETRY_MAX_FRAMES_PER_CYCLE",
+    "TELEMETRY_PULL_INTERVAL_SECONDS",
+    "TELEMETRY_STAGING_DEPTH",
+    "TelemetryDeliveryLossReason",
+    "TelemetryInterestHandle",
+    "TelemetryInterestHost",
+    "TelemetryRegistrationSessionOutcome",
     "WorkspaceStreamDataChanged",
     "WorkspaceStreamMessage",
     "WorkspaceStreamSubscription",
+    "WorkspaceStreamTelemetryEngine",
+    "WorkspaceStreamTelemetryLoss",
+    "WorkspaceStreamTelemetryMessage",
+    "WorkspaceStreamTelemetryObservation",
+    "WorkspaceStreamTelemetryRegistration",
     "WorkspaceStreamTermination",
     "WorkspaceStreamWorkflowEvent",
+    "authorize_workspace_stream_task",
     "project_stream_batch",
     "revalidate_workspace_stream_access",
     "stream_deadline",
@@ -104,8 +132,24 @@ STREAM_MAX_LIFETIME_SECONDS: Final[float] = 900.0
 STREAM_REVALIDATION_INTERVAL_SECONDS: Final[float] = 60.0
 STREAM_STAGING_BUFFER_DEPTH: Final[int] = 64
 
+# Fixed, non-configurable optional-telemetry bounds (issue #422). There are
+# deliberately no environment knobs: the pull cadence arranges bounded,
+# reasonably prompt drain opportunities even on quiet G4 streams (draining
+# in-memory presentation consumers, never polling the native runtime), the
+# staging depth is the complete transient telemetry buffering bound per
+# stream, the per-cycle frame cap keeps sustained telemetry from dominating a
+# single enforcement cycle, and the encoded-frame bound caps every emitted
+# telemetry frame (an oversized observation is discarded and reported as a
+# scoped overflow loss, never truncated into fabricated evidence).
+TELEMETRY_PULL_INTERVAL_SECONDS: Final[float] = 1.0
+TELEMETRY_STAGING_DEPTH: Final[int] = 32
+TELEMETRY_MAX_FRAMES_PER_CYCLE: Final[int] = 8
+TELEMETRY_MAX_ENCODED_FRAME_BYTES: Final[int] = 16384
+
 _CurrentGeneration = Callable[[], int]
 _ScheduleWake = Callable[[], None]
+
+logger = logging.getLogger(__name__)
 
 
 class WorkspaceStreamTermination(StrEnum):
@@ -387,3 +431,527 @@ def _require_aware_instant(value: object, name: str) -> datetime:
     ):
         raise InvalidCommandError(f"{name} must be a timezone-aware timestamp")
     return value.astimezone(UTC)
+
+
+# --- optional Task telemetry interest (issue #422, G5c) -------------------------
+
+
+class TelemetryDeliveryLossReason(StrEnum):
+    """The closed safe-token vocabulary of scoped telemetry delivery loss.
+
+    Safe machine tokens only. ``task_unavailable`` is the Task-scoped
+    outcome of a failed optional acquisition; the other tokens are
+    per-session: the G5b2 consumer's own known-loss status, a source
+    ``INVALIDATED`` observation (or any other failure that makes the
+    interest untrustable), an unexpected retirement, and the transport's
+    own bounded staging/encoded-frame overflow.
+    """
+
+    KNOWN_LOSS = "known_loss"
+    INVALIDATED = "invalidated"
+    RETIRED = "retired"
+    OVERFLOW = "overflow"
+    TASK_UNAVAILABLE = "task_unavailable"
+
+
+_HOST_UNAVAILABLE_REASON: Final[str] = "host_unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class TelemetryRegistrationSessionOutcome:
+    """One existing Task role session's presentation registration outcome.
+
+    The deliberate projection of the G5b2 ``TaskPresentationSessionOutcome``:
+    the internal TaskAgentSession identity, the explicit workflow role, the
+    registered/unavailable availability, and — for an unavailable outcome —
+    exactly one safe machine reason from the G5b2 refusal vocabulary. A
+    registered outcome never carries a reason; an unavailable outcome never
+    carries a handle.
+    """
+
+    task_agent_session_id: UUID
+    role: WorkflowRole
+    availability: str
+    unavailable_reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceStreamTelemetryRegistration:
+    """The Task-scoped presentation registration outcome (issue #422).
+
+    Emitted exactly once per stream after the optional acquisition completes
+    and strictly before that interest's observations. ``available=False``
+    with a safe Task-level reason covers a missing observation host and a
+    failed acquisition (the uniform Task not-found was already excluded by
+    the open-time preflight); an available outcome with an empty session
+    list is the honest no-session case — no session ID is ever fabricated.
+    """
+
+    workspace_id: UUID
+    task_id: UUID
+    available: bool
+    task_unavailable_reason: str | None
+    sessions: tuple[TelemetryRegistrationSessionOutcome, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceStreamTelemetryObservation:
+    """One drained neutral presentation observation for the live stream.
+
+    The G5b2 ``PresentationDelivery`` verbatim — the neutral internal
+    identity plus the safe observational content — bound to its Task scope.
+    Nothing opaque, native, or external is carried.
+    """
+
+    workspace_id: UUID
+    task_id: UUID
+    task_agent_session_id: UUID
+    role: WorkflowRole
+    delivery: PresentationDelivery
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceStreamTelemetryLoss:
+    """One scoped presentation loss/unavailable outcome (issue #422).
+
+    ``task_agent_session_id=None`` is the Task-scoped case (a failed
+    optional acquisition). A per-session loss never carries the discarded
+    evidence and never discloses unauthorized session details.
+    """
+
+    workspace_id: UUID
+    task_id: UUID
+    task_agent_session_id: UUID | None
+    reason: str
+
+
+WorkspaceStreamTelemetryMessage = (
+    WorkspaceStreamTelemetryRegistration
+    | WorkspaceStreamTelemetryObservation
+    | WorkspaceStreamTelemetryLoss
+)
+
+
+class TelemetryInterestHandle(Protocol):
+    """The duck-typed G5b2 per-consumer handle the engine pulls from."""
+
+    task_agent_session_id: UUID
+    role: WorkflowRole
+
+    def drain(self) -> Sequence[PresentationDelivery]:
+        """Drain this consumer's bounded buffered observations."""
+        ...
+
+    def status(self) -> PresentationInterestStatus:
+        """Return the handle's lifecycle status for consumer bookkeeping."""
+        ...
+
+    def release(self) -> None:
+        """Release exactly this consumer's interest; idempotent."""
+        ...
+
+
+class TelemetryInterestHost(Protocol):
+    """The duck-typed G5b2 host entry the engine acquires interest through."""
+
+    def acquire_task_presentation_interest(
+        self, *, profile_id: UUID, workspace_id: UUID, task_id: UUID
+    ) -> TaskPresentationInterestAcquisition:
+        """Acquire bounded Task-scoped presentation interest for its Owner."""
+        ...
+
+
+def authorize_workspace_stream_task(
+    pool: DatabasePool, *, profile_id: UUID, workspace_id: UUID, task_id: UUID
+) -> None:
+    """Authorize the optional telemetry Task interest before a stream starts.
+
+    The open-time Task-interest preflight (issue #422): one short transaction
+    composing the same established account-operational barrier and the exact
+    authenticated Owner Workspace/Task scope the G5b2 acquisition re-proves.
+    Absent and foreign Tasks keep the uniform not-found semantics; the
+    stream's own Workspace revalidation is unchanged and separate.
+    """
+    _require_uuid(profile_id, "profile_id")
+    _require_uuid(workspace_id, "workspace_id")
+    _require_uuid(task_id, "task_id")
+    with composed_transaction(pool) as transaction_pool:
+        require_account_operational(transaction_pool, profile_id=profile_id)
+        require_workspace_task(
+            transaction_pool,
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            task_id=task_id,
+        )
+
+
+class WorkspaceStreamTelemetryEngine:
+    """One stream's optional telemetry pull state (issue #422, G5c).
+
+    The transport-side consumer of the merged G5b2 pull-based presentation
+    interface. It owns exactly one bounded pull worker of its own — a
+    single-worker executor created per stream — so optional telemetry work
+    (the acquisition, the drains, and the blocking idempotent releases, all
+    of which may perform database or connection I/O) can never queue behind,
+    exhaust, or wait on the shared execution resources G4's own off-loop
+    work uses across concurrent subscriptions.
+
+    The event loop never awaits telemetry: every operation the loop calls is
+    non-blocking and in-memory. At most ONE pull is outstanding per stream
+    at any time — a bounded count of calls is not a bound on their duration,
+    so a slow or stalled drain occupies the single slot and the loop simply
+    continues: G4 delivery, heartbeats, the revalidation cadence, and
+    deadline enforcement run every cycle regardless of telemetry state.
+    Completed pull results land in a bounded staging list; the loop consumes
+    at most a fixed number of frames per cycle, and overflow of the staging
+    bound discards the affected pending evidence and reports a scoped
+    overflow loss instead of buffering without bound. No unbounded tasks or
+    callbacks ever accumulate ahead of the buffer.
+
+    Lifecycle and ownership: the optional acquisition is started once; its
+    registered handles are tracked in this engine and released — off the
+    event loop, on the engine's own worker — on every exit path, including a
+    stream that ends while the acquisition is still outstanding (a
+    late-completing acquisition releases its own handles when it observes
+    the closed engine). Release is the G5b2 idempotent per-consumer release:
+    only this stream's handles are ever touched; operational consumers and
+    other consumers of the same session are never disturbed.
+
+    Telemetry never touches workflow state: no durable record, no Level 2/3
+    operational path, no cost evaluation, no second observer, and no
+    PostgreSQL telemetry notification exists.
+    """
+
+    def __init__(
+        self,
+        *,
+        host: TelemetryInterestHost | None,
+        profile_id: UUID,
+        workspace_id: UUID,
+        task_id: UUID,
+    ) -> None:
+        _require_uuid(profile_id, "profile_id")
+        _require_uuid(workspace_id, "workspace_id")
+        _require_uuid(task_id, "task_id")
+        self._host = host
+        self._profile_id = profile_id
+        self._workspace_id = workspace_id
+        self._task_id = task_id
+        self._lock = threading.Lock()
+        self._closed = False
+        self._acquisition_started = False
+        self._registration: WorkspaceStreamTelemetryRegistration | None = None
+        self._registration_pending = False
+        self._handles: list[TelemetryInterestHandle] = []
+        self._pull_outstanding = False
+        self._staged: list[WorkspaceStreamTelemetryMessage] = []
+        self._retired_scopes: set[UUID] = set()
+        self._overflow_reported_scopes: set[UUID] = set()
+        # A single dedicated worker is the whole per-stream telemetry bound;
+        # CPython spawns the thread lazily on the first submission.
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="openorc-stream-telemetry"
+        )
+
+    @property
+    def task_id(self) -> UUID:
+        """The one Task this stream's optional telemetry interest is bound to."""
+        return self._task_id
+
+    def start_acquisition(self) -> None:
+        """Start the one optional Task-scoped acquisition (non-blocking).
+
+        A missing observation host is reported immediately as the honest
+        all-unavailable registration outcome — G4 is unaffected and no
+        runtime is ever accessed.
+        """
+        with self._lock:
+            if self._closed or self._acquisition_started:
+                return
+            self._acquisition_started = True
+            host = self._host
+        if host is None:
+            with self._lock:
+                if self._closed:
+                    return
+                self._registration = WorkspaceStreamTelemetryRegistration(
+                    workspace_id=self._workspace_id,
+                    task_id=self._task_id,
+                    available=False,
+                    task_unavailable_reason=_HOST_UNAVAILABLE_REASON,
+                    sessions=(),
+                )
+                self._registration_pending = True
+            return
+        try:
+            self._executor.submit(self._acquire, host)
+        except RuntimeError:  # pragma: no cover - only post-close misuse
+            with self._lock:
+                self._acquisition_started = False
+
+    def _acquire(self, host: TelemetryInterestHost) -> None:
+        """Run the optional acquisition on the engine's worker (issue #422).
+
+        The G5b2 acquisition proves the full authorization itself strictly
+        before any runtime access and releases its own handles on an
+        internal failure. A typed (or unexpected) failure here is never a
+        stream failure: it is reported as the Task-scoped unavailable
+        registration outcome, and the stream's own revalidation cadence
+        remains the authority for access loss.
+        """
+        try:
+            acquisition = host.acquire_task_presentation_interest(
+                profile_id=self._profile_id,
+                workspace_id=self._workspace_id,
+                task_id=self._task_id,
+            )
+        except Exception as error:  # noqa: BLE001 - contained optional outcome
+            logger.warning(
+                "optional telemetry acquisition failed (%s) for task %s",
+                type(error).__name__,
+                self._task_id,
+            )
+            with self._lock:
+                if self._closed:
+                    return
+                self._registration = WorkspaceStreamTelemetryRegistration(
+                    workspace_id=self._workspace_id,
+                    task_id=self._task_id,
+                    available=False,
+                    task_unavailable_reason=TelemetryDeliveryLossReason.TASK_UNAVAILABLE.value,
+                    sessions=(),
+                )
+                self._registration_pending = True
+            return
+        outcomes = tuple(
+            TelemetryRegistrationSessionOutcome(
+                task_agent_session_id=outcome.task_agent_session_id,
+                role=outcome.role,
+                availability=outcome.availability.value,
+                unavailable_reason=(
+                    outcome.unavailable_reason.value
+                    if outcome.unavailable_reason is not None
+                    else None
+                ),
+            )
+            for outcome in acquisition.sessions
+        )
+        registered = acquisition.registered()
+        with self._lock:
+            if self._closed:
+                # The stream ended while the acquisition was outstanding:
+                # every handle it created is released here on this worker.
+                for handle in registered:
+                    _release_telemetry_handle(handle)
+                return
+            self._registration = WorkspaceStreamTelemetryRegistration(
+                workspace_id=self._workspace_id,
+                task_id=self._task_id,
+                available=True,
+                task_unavailable_reason=None,
+                sessions=outcomes,
+            )
+            self._registration_pending = True
+            self._handles = list(registered)
+
+    def schedule_pull(self) -> None:
+        """Submit one bounded drain when the single pull slot is free.
+
+        Non-blocking and in-memory; called from the stream loop every cycle.
+        A slow or stalled drain simply keeps the slot occupied — nothing is
+        queued behind it and the loop never waits for it.
+        """
+        with self._lock:
+            if self._closed or self._pull_outstanding or not self._handles:
+                return
+            self._pull_outstanding = True
+        try:
+            self._executor.submit(self._pull_once)
+        except RuntimeError:  # pragma: no cover - only post-close misuse
+            with self._lock:
+                self._pull_outstanding = False
+
+    def _pull_once(self) -> None:
+        """Run one bounded drain cycle on the engine's worker (issue #422)."""
+        with self._lock:
+            snapshot = tuple(self._handles)
+        results: list[
+            tuple[TelemetryInterestHandle, Sequence[PresentationDelivery] | None, bool]
+        ] = []
+        for handle in snapshot:
+            try:
+                deliveries = handle.drain()
+                # The status is consumed every pull — not only the
+                # INVALIDATED delivery — so a KNOWN_LOSS or an unexpected
+                # retirement is never trapped behind discarded content.
+                status = handle.status()
+                if (
+                    any(d.kind is TelemetryEventKind.INVALIDATED for d in deliveries)
+                    or status is PresentationInterestStatus.KNOWN_LOSS
+                    or status is PresentationInterestStatus.RELEASED
+                ):
+                    # The deliveries are passed through for loss-reason
+                    # classification only: _stage_pull_results discards them.
+                    results.append((handle, deliveries, True))
+                else:
+                    results.append((handle, deliveries, False))
+            except Exception as error:  # noqa: BLE001 - fail closed, contained
+                logger.warning(
+                    "telemetry drain failed (%s) for task session %s",
+                    type(error).__name__,
+                    handle.task_agent_session_id,
+                )
+                results.append((handle, None, True))
+        with self._lock:
+            self._pull_outstanding = False
+            if self._closed:
+                return
+            lost_handles = self._stage_pull_results(results)
+        for handle in lost_handles:
+            # Lost interest is released right away: the consumer is already
+            # retired, so this is an idempotent bookkeeping call — and it
+            # stays on this worker, off the event loop.
+            _release_telemetry_handle(handle)
+
+    def _stage_pull_results(
+        self,
+        results: list[tuple[TelemetryInterestHandle, Sequence[PresentationDelivery] | None, bool]],
+    ) -> list[TelemetryInterestHandle]:
+        """Stage one completed pull's outcomes (called under the lock).
+
+        A lost or retired handle is removed from the pull set and its whole
+        batch of buffered evidence is discarded — previously buffered
+        content is never exposed after a known loss — with exactly one
+        scoped loss outcome per session scope. Healthy observations are
+        staged only within the bounded staging depth; an overflow discards
+        the excess and reports one scoped overflow loss per affected scope
+        (coalesced until a pull stages that scope cleanly again). Returns
+        the handles the caller must release (outside the lock).
+        """
+        lost_handles: list[TelemetryInterestHandle] = []
+        for handle, deliveries, lost in results:
+            scope = handle.task_agent_session_id
+            if lost:
+                if scope not in self._retired_scopes:
+                    self._retired_scopes.add(scope)
+                    if deliveries is not None and any(
+                        d.kind is TelemetryEventKind.INVALIDATED for d in deliveries
+                    ):
+                        reason = TelemetryDeliveryLossReason.INVALIDATED.value
+                    elif handle.status() is PresentationInterestStatus.KNOWN_LOSS:
+                        reason = TelemetryDeliveryLossReason.KNOWN_LOSS.value
+                    else:
+                        reason = TelemetryDeliveryLossReason.RETIRED.value
+                    self._staged.append(
+                        WorkspaceStreamTelemetryLoss(
+                            workspace_id=self._workspace_id,
+                            task_id=self._task_id,
+                            task_agent_session_id=scope,
+                            reason=reason,
+                        )
+                    )
+                self._handles = [h for h in self._handles if h is not handle]
+                self._overflow_reported_scopes.discard(scope)
+                lost_handles.append(handle)
+                continue
+            assert deliveries is not None
+            overflowed = False
+            for delivery in deliveries:
+                if len(self._staged) >= TELEMETRY_STAGING_DEPTH:
+                    overflowed = True
+                    break
+                self._staged.append(
+                    WorkspaceStreamTelemetryObservation(
+                        workspace_id=self._workspace_id,
+                        task_id=self._task_id,
+                        task_agent_session_id=scope,
+                        role=handle.role,
+                        delivery=delivery,
+                    )
+                )
+            if overflowed:
+                if scope not in self._overflow_reported_scopes:
+                    self._overflow_reported_scopes.add(scope)
+                    self._staged.append(
+                        WorkspaceStreamTelemetryLoss(
+                            workspace_id=self._workspace_id,
+                            task_id=self._task_id,
+                            task_agent_session_id=scope,
+                            reason=TelemetryDeliveryLossReason.OVERFLOW.value,
+                        )
+                    )
+            else:
+                self._overflow_reported_scopes.discard(scope)
+        return lost_handles
+
+    def poll(
+        self, *, max_frames: int
+    ) -> tuple[
+        WorkspaceStreamTelemetryRegistration | None,
+        list[WorkspaceStreamTelemetryMessage],
+    ]:
+        """Non-blockingly consume the staged telemetry outcomes (event loop).
+
+        The registration outcome is returned exactly once, strictly before
+        any of this interest's observations; the staged messages are
+        returned bounded by ``max_frames`` with the remainder kept for the
+        next cycle, so sustained telemetry can never dominate a single
+        enforcement cycle.
+        """
+        if max_frames < 1:
+            raise InvalidCommandError("max_frames must be a positive integer")
+        with self._lock:
+            registration: WorkspaceStreamTelemetryRegistration | None = None
+            if self._registration_pending and self._registration is not None:
+                registration = self._registration
+                self._registration_pending = False
+            messages = self._staged[:max_frames]
+            del self._staged[: len(messages)]
+        return registration, messages
+
+    def close(self) -> None:
+        """Close the engine and release every handle (non-blocking).
+
+        Called on every stream exit path from the event loop: the closed
+        fact is recorded immediately (no further pulls are scheduled and no
+        further results are staged), the currently tracked handles are
+        queued for idempotent release on the engine's own worker — behind
+        any outstanding drain, which the single-worker bound serializes —
+        and the executor is shut down without waiting, so a slow or stalled
+        optional drain can never delay the stream's teardown. A
+        late-completing acquisition observes the closed fact on the worker
+        and releases its own handles there.
+        """
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            handles = self._handles
+            self._handles = []
+            self._staged = []
+            self._registration_pending = False
+            self._retired_scopes.clear()
+            self._overflow_reported_scopes.clear()
+        for handle in handles:
+            try:
+                self._executor.submit(_release_telemetry_handle, handle)
+            except RuntimeError:  # pragma: no cover - only post-shutdown misuse
+                _release_telemetry_handle(handle)
+        self._executor.shutdown(wait=False)
+
+
+def _release_telemetry_handle(handle: TelemetryInterestHandle) -> None:
+    """Release one G5b2 consumer handle; idempotent and best-effort.
+
+    Runs only on the engine's own worker: the release is lock-coordinated
+    and may drop a presentation-created Connection attachment (external
+    I/O), so it never runs on the serving event loop.
+    """
+    try:
+        handle.release()
+    except Exception as error:  # noqa: BLE001 - best-effort teardown
+        logger.warning(
+            "telemetry interest release failed (%s) for task session %s",
+            type(error).__name__,
+            handle.task_agent_session_id,
+        )

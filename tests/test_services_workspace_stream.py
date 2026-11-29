@@ -20,6 +20,8 @@ callback; no event loop is needed to prove the handoff bounds.
 
 from __future__ import annotations
 
+import threading
+import time
 import uuid
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
@@ -27,6 +29,8 @@ from typing import Any
 import pytest
 from psycopg.errors import ForeignKeyViolation
 
+from openorc.adapters.agent_runtime.telemetry import TelemetryEventKind, TelemetryFreshness
+from openorc.domain.connections import WorkflowRole
 from openorc.notifications.contract import (
     DataChangedNotification,
     NotificationResourceType,
@@ -40,15 +44,25 @@ from openorc.persistence.pool import DatabasePool
 from openorc.services import workspace_stream
 from openorc.services.errors import AuthenticationError, InvalidCommandError, NotFoundError
 from openorc.services.event_reads import PublicWorkflowEvent
+from openorc.services.task_detached_turn_observation import (
+    PresentationDelivery,
+    PresentationInterestAvailability,
+    PresentationInterestRefusalReason,
+    PresentationInterestStatus,
+    TaskPresentationInterestAcquisition,
+    TaskPresentationSessionOutcome,
+)
 from openorc.services.workspace_stream import (
     STREAM_STAGING_BUFFER_DEPTH,
     WorkspaceStreamSubscription,
+    WorkspaceStreamTelemetryEngine,
     WorkspaceStreamTermination,
 )
 
 _NOW = datetime(2026, 11, 26, 12, 0, 0, tzinfo=UTC)
 _PROFILE_ID = uuid.uuid4()
 _WORKSPACE_ID = uuid.uuid4()
+_TASK_ID = uuid.uuid4()
 _FOREIGN_WORKSPACE_ID = uuid.uuid4()
 _OBSERVED = datetime(2026, 11, 26, 11, 30, 0, tzinfo=UTC)
 
@@ -398,3 +412,511 @@ def test_two_subscriptions_are_isolated_from_each_others_overflow() -> None:
     assert terminal is None
     assert len(batch) == 1
     assert healthy.wakes == 1
+
+
+# --- the optional telemetry pull engine (issue #422, G5c) ------------------------
+
+_SESSION_ID_T = uuid.uuid4()
+_SESSION_ID_T2 = uuid.uuid4()
+
+
+class _FakeTelemetryInterest:
+    """Deterministic duck-typed stand-in for the G5b2 consumer handle."""
+
+    def __init__(self, session_id: Any, role: Any = WorkflowRole.PRODUCER) -> None:
+        self.task_agent_session_id = session_id
+        self.role = role
+        self._scripted: list[tuple[list[Any], Any]] = []
+        self._drain_error: Exception | None = None
+        self._forced_status: Any = None
+        self._gate: threading.Event | None = None
+        self.released = 0
+        self.drain_calls = 0
+        self.max_concurrent_drains = 0
+        self._in_drain = 0
+        self._counter_lock = threading.Lock()
+
+    def script(self, deliveries: Any, status: Any = PresentationInterestStatus.ACTIVE) -> None:
+        self._scripted.append((list(deliveries), status))
+
+    def script_error(self, error: Exception) -> None:
+        self._drain_error = error
+
+    def set_status(self, status: Any) -> None:
+        """Force the lifecycle status reported by ``status()``."""
+        self._forced_status = status
+
+    def script_gate(self, gate: threading.Event) -> None:
+        self._gate = gate
+
+    def drain(self) -> Any:
+        with self._counter_lock:
+            self.drain_calls += 1
+            self._in_drain += 1
+            self.max_concurrent_drains = max(self.max_concurrent_drains, self._in_drain)
+        try:
+            if self._drain_error is not None:
+                raise self._drain_error
+            if self._gate is not None:
+                assert self._gate.wait(5), "the drain gate was never released"
+            if self._scripted:
+                deliveries, _status = self._scripted.pop(0)
+                return deliveries
+            return []
+        finally:
+            with self._counter_lock:
+                self._in_drain -= 1
+
+    def status(self) -> Any:
+        if self._forced_status is not None:
+            return self._forced_status
+        if self._scripted:
+            return self._scripted[0][1]
+        return PresentationInterestStatus.ACTIVE
+
+    def release(self) -> None:
+        self.released += 1
+
+
+def _telemetry_delivery(
+    text: str | None = "working on it", **overrides: Any
+) -> PresentationDelivery:
+    fields: dict[str, Any] = {
+        "task_agent_session_id": _SESSION_ID_T,
+        "kind": TelemetryEventKind.COMMENTARY,
+        "freshness": TelemetryFreshness.FRESH,
+        "text": text,
+    }
+    fields.update(overrides)
+    return PresentationDelivery(**fields)
+
+
+def _registered_outcome(handle: Any, session_id: Any = None, role: Any = WorkflowRole.PRODUCER):
+    return TaskPresentationSessionOutcome(
+        task_agent_session_id=session_id or handle.task_agent_session_id,
+        role=role,
+        availability=PresentationInterestAvailability.REGISTERED,
+        interest=handle,
+    )
+
+
+def _unavailable_outcome(session_id: Any, reason: Any):
+    return TaskPresentationSessionOutcome(
+        task_agent_session_id=session_id,
+        role=WorkflowRole.REVIEWER,
+        availability=PresentationInterestAvailability.UNAVAILABLE,
+        unavailable_reason=reason,
+    )
+
+
+class _FakeTelemetryHost:
+    """Deterministic duck-typed stand-in for the G5b2 observation host."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[Any, Any, Any]] = []
+        self._acquisition: TaskPresentationInterestAcquisition | None = None
+        self._error: Exception | None = None
+        self._gate: threading.Event | None = None
+
+    def script(self, acquisition: TaskPresentationInterestAcquisition) -> None:
+        self._acquisition = acquisition
+
+    def script_error(self, error: Exception) -> None:
+        self._error = error
+
+    def script_gate(self, gate: threading.Event) -> None:
+        self._gate = gate
+
+    def acquire_task_presentation_interest(
+        self, *, profile_id: Any, workspace_id: Any, task_id: Any
+    ) -> Any:
+        self.calls.append((profile_id, workspace_id, task_id))
+        if self._gate is not None:
+            assert self._gate.wait(5), "the acquisition gate was never released"
+        if self._error is not None:
+            raise self._error
+        assert self._acquisition is not None
+        return self._acquisition
+
+
+def _wait_until(predicate: Any, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def _make_engine(
+    *,
+    host: Any = ...,
+    sessions: tuple[Any, ...] = (),
+    error: Exception | None = None,
+    gate: threading.Event | None = None,
+) -> tuple[WorkspaceStreamTelemetryEngine, _FakeTelemetryHost | None]:
+    """Build the engine with a deterministic fake host.
+
+    ``host=...`` (the default) wires a scripted success acquisition with the
+    given session outcomes; ``host=None`` wires a missing observation host.
+    """
+    fake_host: _FakeTelemetryHost | None = None
+    if host is ...:
+        fake_host = _FakeTelemetryHost()
+        if error is not None:
+            fake_host.script_error(error)
+        else:
+            fake_host.script(
+                TaskPresentationInterestAcquisition(task_id=_TASK_ID, sessions=sessions)
+            )
+        if gate is not None:
+            fake_host.script_gate(gate)
+    engine = WorkspaceStreamTelemetryEngine(
+        host=fake_host,
+        profile_id=_PROFILE_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+    )
+    return engine, fake_host
+
+
+def test_the_engine_reports_the_registration_outcome_before_its_observations() -> None:
+    handle = _FakeTelemetryInterest(_SESSION_ID_T)
+    handle.script([_telemetry_delivery("nice progress")])
+    engine, fake_host = _make_engine(
+        sessions=(
+            _registered_outcome(handle),
+            _unavailable_outcome(
+                _SESSION_ID_T2, PresentationInterestRefusalReason.SESSION_NOT_ESTABLISHED
+            ),
+        )
+    )
+
+    engine.start_acquisition()
+    registration: Any = None
+
+    def _consume_registration() -> bool:
+        nonlocal registration
+        registration, _ = engine.poll(max_frames=8)
+        return registration is not None
+
+    assert _wait_until(_consume_registration)
+    assert registration is not None
+    assert registration.available is True
+    assert registration.task_unavailable_reason is None
+    assert len(registration.sessions) == 2
+    registered_outcome = registration.sessions[0]
+    assert registered_outcome.task_agent_session_id == _SESSION_ID_T
+    assert registered_outcome.availability == "registered"
+    assert registered_outcome.unavailable_reason is None
+    unavailable_outcome = registration.sessions[1]
+    assert unavailable_outcome.availability == "unavailable"
+    assert unavailable_outcome.unavailable_reason == "session_not_established"
+
+    # The registration outcome is one-shot: it never repeats.
+    assert engine.poll(max_frames=8)[0] is None
+
+    # Observations arrive only after the registration outcome was consumed.
+    engine.schedule_pull()
+    observations: list[Any] = []
+
+    def _consume_observations() -> bool:
+        observations.extend(engine.poll(max_frames=8)[1])
+        return len(observations) > 0
+
+    assert _wait_until(_consume_observations)
+    assert len(observations) == 1
+    observation = observations[0]
+    assert isinstance(observation, workspace_stream.WorkspaceStreamTelemetryObservation)
+    assert observation.task_agent_session_id == _SESSION_ID_T
+    assert observation.role is WorkflowRole.PRODUCER
+    assert observation.delivery.text == "nice progress"
+    engine.close()
+
+
+def test_a_missing_observation_host_reports_the_unavailable_registration() -> None:
+    engine, fake_host = _make_engine(host=None)
+
+    engine.start_acquisition()
+    registration, messages = engine.poll(max_frames=8)
+
+    assert fake_host is None
+    assert registration is not None
+    assert registration.available is False
+    assert registration.task_unavailable_reason == "host_unavailable"
+    assert registration.sessions == ()
+    assert messages == []
+    engine.close()
+
+
+def test_a_failed_acquisition_reports_the_task_scoped_unavailable_outcome() -> None:
+    engine, _fake_host = _make_engine(error=NotFoundError("absent task"))
+
+    engine.start_acquisition()
+    registration: Any = None
+
+    def _consume_registration() -> bool:
+        nonlocal registration
+        registration, _ = engine.poll(max_frames=8)
+        return registration is not None
+
+    assert _wait_until(_consume_registration)
+
+    assert registration is not None
+    assert registration.available is False
+    assert registration.task_unavailable_reason == "task_unavailable"
+    assert registration.sessions == ()
+    assert engine.poll(max_frames=8)[1] == []
+    engine.close()
+
+
+def test_the_no_session_case_is_reported_without_fabricated_ids() -> None:
+    engine, fake_host = _make_engine(sessions=())
+
+    engine.start_acquisition()
+    registration: Any = None
+
+    def _consume_registration() -> bool:
+        nonlocal registration
+        registration, _ = engine.poll(max_frames=8)
+        return registration is not None
+
+    assert _wait_until(_consume_registration)
+
+    assert registration is not None
+    assert registration.available is True
+    assert registration.sessions == ()
+    assert engine.poll(max_frames=8)[1] == []
+    # No handles: pulls are never scheduled.
+    engine.schedule_pull()
+    assert fake_host is not None
+    # The acquisition ran exactly once, with the exact claimed scope.
+    assert fake_host.calls == [(_PROFILE_ID, _WORKSPACE_ID, _TASK_ID)]
+    engine.close()
+
+
+def test_known_loss_status_discards_evidence_and_reports_scoped_loss() -> None:
+    handle = _FakeTelemetryInterest(_SESSION_ID_T)
+    # First pull: healthy observation. Second pull: the handle reports loss.
+    handle.script([_telemetry_delivery("before loss")])
+    engine, _fake_host = _make_engine(sessions=(_registered_outcome(handle),))
+
+    collected: list[Any] = []
+
+    def _collect() -> None:
+        registration, messages = engine.poll(max_frames=8)
+        if registration is not None:
+            collected.append(registration)
+        collected.extend(messages)
+
+    engine.start_acquisition()
+    assert _wait_until(
+        lambda: (
+            _collect(),
+            any(
+                isinstance(m, workspace_stream.WorkspaceStreamTelemetryRegistration)
+                for m in collected
+            ),
+        )[1]
+    )
+    engine.schedule_pull()
+    assert _wait_until(
+        lambda: (
+            _collect(),
+            any(
+                isinstance(m, workspace_stream.WorkspaceStreamTelemetryObservation)
+                for m in collected
+            ),
+        )[1]
+    )
+    # The handle transitions to known loss before the next pull.
+    handle._scripted = []
+    handle.set_status(PresentationInterestStatus.KNOWN_LOSS)
+    engine.schedule_pull()
+    assert _wait_until(
+        lambda: (
+            _collect(),
+            any(isinstance(m, workspace_stream.WorkspaceStreamTelemetryLoss) for m in collected),
+        )[1]
+    )
+
+    losses = [m for m in collected if isinstance(m, workspace_stream.WorkspaceStreamTelemetryLoss)]
+    observations = [
+        m for m in collected if isinstance(m, workspace_stream.WorkspaceStreamTelemetryObservation)
+    ]
+    assert len(losses) == 1
+    assert losses[0].task_agent_session_id == _SESSION_ID_T
+    assert losses[0].reason == "known_loss"
+    assert len(observations) == 1
+    assert observations[0].delivery.text == "before loss"
+    # The lost handle is retired: no further drains are ever issued.
+    drain_calls_after_loss = handle.drain_calls
+    engine.schedule_pull()
+    time.sleep(0.05)
+    assert handle.drain_calls == drain_calls_after_loss
+    engine.close()
+    assert _wait_until(lambda: handle.released == 1)
+
+
+def test_an_invalidated_delivery_discards_the_whole_batch() -> None:
+    handle = _FakeTelemetryInterest(_SESSION_ID_T)
+    # The batch contains healthy-looking evidence plus the INVALIDATED marker:
+    # all of it is discarded, only the scoped loss is exposed.
+    handle.script(
+        [
+            _telemetry_delivery("buffered before loss"),
+            _telemetry_delivery(None, kind=TelemetryEventKind.INVALIDATED),
+        ]
+    )
+    engine, _fake_host = _make_engine(sessions=(_registered_outcome(handle),))
+
+    collected: list[Any] = []
+
+    def _collect() -> None:
+        registration, messages = engine.poll(max_frames=8)
+        if registration is not None:
+            collected.append(registration)
+        collected.extend(messages)
+
+    engine.start_acquisition()
+    assert _wait_until(
+        lambda: (
+            _collect(),
+            any(
+                isinstance(m, workspace_stream.WorkspaceStreamTelemetryRegistration)
+                for m in collected
+            ),
+        )[1]
+    )
+    engine.schedule_pull()
+    assert _wait_until(
+        lambda: (
+            _collect(),
+            any(isinstance(m, workspace_stream.WorkspaceStreamTelemetryLoss) for m in collected),
+        )[1]
+    )
+
+    losses = [m for m in collected if isinstance(m, workspace_stream.WorkspaceStreamTelemetryLoss)]
+    observations = [
+        m for m in collected if isinstance(m, workspace_stream.WorkspaceStreamTelemetryObservation)
+    ]
+    assert observations == []
+    assert len(losses) == 1
+    assert losses[0].reason == "invalidated"
+    engine.close()
+    assert _wait_until(lambda: handle.released == 1)
+
+
+def test_staging_overflow_discards_excess_and_reports_scoped_loss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(workspace_stream, "TELEMETRY_STAGING_DEPTH", 2)
+    handle = _FakeTelemetryInterest(_SESSION_ID_T)
+    handle.script([_telemetry_delivery(f"obs {i}") for i in range(5)])
+    engine, _fake_host = _make_engine(sessions=(_registered_outcome(handle),))
+
+    collected: list[Any] = []
+
+    def _collect() -> None:
+        registration, messages = engine.poll(max_frames=8)
+        if registration is not None:
+            collected.append(registration)
+        collected.extend(messages)
+
+    engine.start_acquisition()
+    assert _wait_until(
+        lambda: (
+            _collect(),
+            any(
+                isinstance(m, workspace_stream.WorkspaceStreamTelemetryRegistration)
+                for m in collected
+            ),
+        )[1]
+    )
+    engine.schedule_pull()
+    assert _wait_until(
+        lambda: (
+            _collect(),
+            any(isinstance(m, workspace_stream.WorkspaceStreamTelemetryLoss) for m in collected),
+        )[1]
+    )
+
+    observations = [
+        m for m in collected if isinstance(m, workspace_stream.WorkspaceStreamTelemetryObservation)
+    ]
+    losses = [m for m in collected if isinstance(m, workspace_stream.WorkspaceStreamTelemetryLoss)]
+    # Only the staging depth fits; the excess is discarded with one scoped loss.
+    assert len(observations) == 2
+    assert len(losses) == 1
+    assert losses[0].reason == "overflow"
+    assert losses[0].task_agent_session_id == _SESSION_ID_T
+    engine.close()
+
+
+def test_only_one_pull_is_outstanding_at_any_time() -> None:
+    gate = threading.Event()
+    handle = _FakeTelemetryInterest(_SESSION_ID_T)
+    handle.script_gate(gate)
+    engine, _fake_host = _make_engine(sessions=(_registered_outcome(handle),))
+
+    engine.start_acquisition()
+    assert _wait_until(lambda: engine.poll(max_frames=8)[0] is not None)
+
+    # Repeated scheduling while the first pull is blocked: nothing accumulates.
+    engine.schedule_pull()
+    assert _wait_until(lambda: handle.drain_calls == 1)
+    engine.schedule_pull()
+    engine.schedule_pull()
+    time.sleep(0.05)
+    assert handle.drain_calls == 1
+
+    gate.set()
+    assert _wait_until(lambda: handle.drain_calls == 1 and handle._in_drain == 0)
+    # Once the slot is free, a new pull can be scheduled.
+    engine.schedule_pull()
+    assert _wait_until(lambda: handle.drain_calls == 2)
+    # The single-slot bound was never exceeded.
+    assert handle.max_concurrent_drains == 1
+    engine.close()
+    assert _wait_until(lambda: handle.released == 1)
+
+
+def test_close_releases_handles_even_when_a_pull_is_outstanding() -> None:
+    gate = threading.Event()
+    handle = _FakeTelemetryInterest(_SESSION_ID_T)
+    handle.script_gate(gate)
+    engine, _fake_host = _make_engine(sessions=(_registered_outcome(handle),))
+
+    engine.start_acquisition()
+    assert _wait_until(lambda: engine.poll(max_frames=8)[0] is not None)
+    engine.schedule_pull()
+    assert _wait_until(lambda: handle.drain_calls == 1)
+
+    # The stream ends while the drain is still running: the release is queued
+    # behind it and runs off the event loop without the loop waiting.
+    engine.close()
+    gate.set()
+    assert _wait_until(lambda: handle.released == 1)
+    # No further results are staged or emitted after the close.
+    assert engine.poll(max_frames=8) == (None, [])
+
+
+def test_a_late_acquisition_after_close_releases_its_handles() -> None:
+    gate = threading.Event()
+    handle = _FakeTelemetryInterest(_SESSION_ID_T)
+    acquisition = TaskPresentationInterestAcquisition(
+        task_id=_TASK_ID, sessions=(_registered_outcome(handle),)
+    )
+    engine, fake_host = _make_engine(gate=gate)
+    assert fake_host is not None
+    fake_host.script(acquisition)
+
+    engine.start_acquisition()
+    # The stream ends before the acquisition completes.
+    engine.close()
+    gate.set()
+    # The late acquisition observes the closed engine and releases every
+    # handle it created.
+    assert _wait_until(lambda: handle.released == 1)
+    assert engine.poll(max_frames=8) == (None, [])
+    engine.close()  # idempotent

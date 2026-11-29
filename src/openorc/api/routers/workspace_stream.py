@@ -37,20 +37,32 @@ Transport rules owned here:
   acknowledgement, or subscriber state. Clients deduplicate
   ``workflow_event`` by the event UUID and treat durable reads as
   authoritative.
+- Optional Task telemetry interest (issue #422, G5c): with the
+  ``telemetry_task_id`` query parameter the stream additionally carries the
+  ``runtime_telemetry`` application message category over the G5b2
+  pull-based presentation consumers, owned by the service-layer engine.
+  The Task is authorized before the response starts and before any runtime
+  access (uniform not-found for absent/foreign Tasks); the acquisition is
+  optional, bounded, and never awaited by the stream loop — G4 delivery,
+  enforcement, and teardown run independently of telemetry progress; every
+  acquired handle is released on every exit path. Without the parameter the
+  stream is byte-identical to the G4-only surface and no presentation
+  interest is acquired.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from starlette.responses import StreamingResponse
 
+from openorc.adapters.agent_runtime.telemetry import TelemetryUsage
 from openorc.api.dependencies.application_errors import (
     DOCUMENTED_AUTH_401,
     DOCUMENTED_NOT_FOUND_404,
@@ -61,7 +73,14 @@ from openorc.api.dependencies.authentication import (
     authenticated_session,
 )
 from openorc.api.schemas.events import WorkflowEventRead
-from openorc.api.schemas.stream import WorkspaceStreamDataChangedRead
+from openorc.api.schemas.stream import (
+    WorkspaceStreamDataChangedRead,
+    WorkspaceStreamTelemetryLossRead,
+    WorkspaceStreamTelemetryObservationRead,
+    WorkspaceStreamTelemetryRegistrationRead,
+    WorkspaceStreamTelemetrySessionRegistrationRead,
+)
+from openorc.api.schemas.tasks import TaskTelemetryUsageRead
 from openorc.config import Settings
 from openorc.notifications.listener import NotificationConsumerRegistration
 from openorc.persistence.pool import get_database_pool
@@ -71,11 +90,23 @@ from openorc.services.event_reads import PublicWorkflowEvent
 from openorc.services.workspace_stream import (
     WorkspaceStreamMessage,
     WorkspaceStreamSubscription,
+    WorkspaceStreamTelemetryMessage,
 )
 
 router = APIRouter(tags=["workspace-stream"])
 
 AuthenticatedStreamSession = Annotated[AuthenticatedSession, Depends(authenticated_session)]
+
+TelemetryTaskInterest = Annotated[
+    UUID | None,
+    Query(
+        description=(
+            "Optional Task interest (issue #422): adds the runtime_telemetry "
+            "message category for this Task's sessions. One Task per "
+            "subscription; changing interest requires a fresh connection."
+        ),
+    ),
+]
 
 _STREAM_PATH = "/workspaces/{workspace_id}/stream"
 
@@ -100,28 +131,46 @@ _HEARTBEAT_COMMENT = ": heartbeat\n\n"
 
 _STREAM_OK_200: dict[str, Any] = {
     "description": (
-        "Authorized Workspace SSE live stream (issue #399). One subscription "
-        "covers every Task and Repository in the Workspace and carries exactly "
-        "two named application message kinds: workflow_event — the durable "
-        "WorkflowEvent audit fact in the exact G2c WorkflowEventRead shape "
-        "(id, workspace_id, nullable task_id, event_type, actor_type, nullable "
-        "actor_id, paired nullable subject_type/subject_id, safe context, "
-        "created_at UTC; deduplicate by id) — and data_changed — the "
+        "Authorized Workspace SSE live stream (issues #399, #422). One "
+        "subscription covers every Task and Repository in the Workspace and "
+        "carries the two named application message kinds of the G4 surface — "
+        "workflow_event (the durable WorkflowEvent audit fact in the exact G2c "
+        "WorkflowEventRead shape; deduplicate by id) and data_changed (the "
         'identifier-only invalidation envelope {"workspace_id", '
-        '"resource_type", "resource_id"} over the closed vocabulary '
-        "(workspace, project, repository, issue, task, connection, "
-        "role_binding, refresh; the resource may already be deleted). SSE "
-        "comment lines are transport-level only: the initial ': openorc "
+        '"resource_type", "resource_id"} over the closed vocabulary) — plus, '
+        "only when the optional telemetry_task_id query parameter addresses an "
+        "authorized Task, the runtime_telemetry category with three explicitly "
+        "discriminated payload variants (variant=registration | observation | "
+        "loss): the Task-scoped presentation registration outcome emitted "
+        "exactly once after the optional acquisition and before that "
+        "interest's observations (per-existing-session registered/unavailable "
+        "outcomes with safe machine reasons; the no-session case is an "
+        "available outcome with an empty session list), neutral per-session "
+        "observations (internal task/session identity, explicit role, the G5a "
+        "kind/freshness vocabulary, bounded commentary/tool/notice/error/usage "
+        "fields; no raw reasoning, transcript, formal result, credential, "
+        "native coordinate, or audit fact), and scoped loss/unavailable "
+        "outcomes (safe tokens: known_loss, invalidated, retired, overflow, "
+        "task_unavailable) that discard the affected pending evidence. "
+        "SSE comment lines are transport-level only: the initial ': openorc "
         "workspace stream ready' comment signals the live subscription's start "
         "(register-before-readiness; no replay before or after it) and ': "
-        "heartbeat' comments keep quiet streams observable. Delivery is "
-        "best-effort: messages may be lost, duplicated, or reordered; there is "
-        "no Last-Event-ID, cursor, watermark, replay, or acknowledgement. "
-        "Clients reconnect by establishing a fresh subscription (with a fresh "
-        "session JWT — the stream ends no later than credential expiry), then "
-        "reload relevant current resources and bounded audit history through "
-        "the existing reads, buffering and coalescing invalidations during "
-        "those reads; durable reads are always authoritative."
+        "heartbeat' comments keep quiet streams observable; neither "
+        "establishes native runtime liveness nor successful presentation "
+        "registration. Delivery is best-effort: messages may be lost, "
+        "duplicated, or reordered; there is no Last-Event-ID, cursor, "
+        "watermark, replay, acknowledgement, or server telemetry cache. "
+        "Documented client sequence with Task interest: establish this stream "
+        "with telemetry_task_id, wait for the explicit registration outcome, "
+        "then fetch GET /api/v1/workspaces/{workspace_id}/tasks/{task_id}/"
+        "telemetry for current facts (bounding observations received during "
+        "the read; never overwrite demonstrably newer comparable evidence "
+        "with older snapshots). On disconnect/reconnect or a known "
+        "presentation loss, invalidate affected stale live state and "
+        "establish a fresh interest before reading current facts again; "
+        "unsupported/unavailable telemetry or a no-session Task does not "
+        "require endless reconnects, and changing Task interest uses a fresh "
+        "connection. Durable reads are always authoritative."
     ),
     "content": {"text/event-stream": {"schema": {"type": "string"}}},
 }
@@ -171,22 +220,137 @@ def _workflow_event_to_wire(event: PublicWorkflowEvent) -> WorkflowEventRead:
     )
 
 
-def _frame_for(message: WorkspaceStreamMessage) -> str:
+def _frame_for(
+    message: WorkspaceStreamMessage | WorkspaceStreamTelemetryMessage,
+) -> str:
     """Frame one public stream message as its exact named SSE application message.
 
-    Exactly two kinds exist: ``workflow_event`` carries the G2c DTO JSON and
-    ``data_changed`` carries the identifier-only invalidation envelope; each
-    JSON body is single-line, so the ``event``/``data`` framing is exact.
+    The G4 kinds: ``workflow_event`` carries the G2c DTO JSON and
+    ``data_changed`` carries the identifier-only invalidation envelope. The
+    optional G5c kind: ``runtime_telemetry`` carries one of the three
+    explicitly discriminated telemetry payload variants (registration,
+    observation, loss). Each JSON body is single-line, so the
+    ``event``/``data`` framing is exact.
     """
     if isinstance(message, workspace_stream.WorkspaceStreamWorkflowEvent):
         payload = _workflow_event_to_wire(message.event).model_dump_json()
         return f"event: workflow_event\ndata: {payload}\n\n"
-    payload = WorkspaceStreamDataChangedRead(
+    if isinstance(message, workspace_stream.WorkspaceStreamDataChanged):
+        payload = WorkspaceStreamDataChangedRead(
+            workspace_id=message.workspace_id,
+            resource_type=message.resource_type,
+            resource_id=message.resource_id,
+        ).model_dump_json()
+        return f"event: data_changed\ndata: {payload}\n\n"
+    return f"event: runtime_telemetry\ndata: {_telemetry_payload(message).model_dump_json()}\n\n"
+
+
+def _telemetry_usage(usage: TelemetryUsage | None) -> TaskTelemetryUsageRead | None:
+    """Project one G5a neutral usage reading onto the G5b1 wire shape."""
+    if usage is None:
+        return None
+    return TaskTelemetryUsageRead(
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        cache_read_tokens=usage.cache_read_tokens,
+        cache_write_tokens=usage.cache_write_tokens,
+        cost_usd=usage.cost_usd,
+    )
+
+
+def _telemetry_payload(
+    message: WorkspaceStreamTelemetryMessage,
+) -> (
+    WorkspaceStreamTelemetryRegistrationRead
+    | WorkspaceStreamTelemetryObservationRead
+    | WorkspaceStreamTelemetryLossRead
+):
+    """Project one service telemetry message onto its exact wire variant."""
+    if isinstance(message, workspace_stream.WorkspaceStreamTelemetryRegistration):
+        return WorkspaceStreamTelemetryRegistrationRead(
+            workspace_id=message.workspace_id,
+            task_id=message.task_id,
+            available=message.available,
+            task_unavailable_reason=message.task_unavailable_reason,
+            sessions=[
+                WorkspaceStreamTelemetrySessionRegistrationRead(
+                    task_agent_session_id=outcome.task_agent_session_id,
+                    role=outcome.role.value,
+                    availability=outcome.availability,
+                    unavailable_reason=outcome.unavailable_reason,
+                )
+                for outcome in message.sessions
+            ],
+        )
+    if isinstance(message, workspace_stream.WorkspaceStreamTelemetryObservation):
+        delivery = message.delivery
+        return WorkspaceStreamTelemetryObservationRead(
+            workspace_id=message.workspace_id,
+            task_id=message.task_id,
+            task_agent_session_id=message.task_agent_session_id,
+            role=message.role.value,
+            kind=delivery.kind.value,
+            freshness=delivery.freshness.value,
+            text=delivery.text,
+            truncated=delivery.truncated,
+            tool_name=delivery.tool_name,
+            tool_call_id=delivery.tool_call_id,
+            tool_category=delivery.tool_category,
+            duration_ms=delivery.duration_ms,
+            iteration=delivery.iteration,
+            had_tool_calls=delivery.had_tool_calls,
+            tool_call_count=delivery.tool_call_count,
+            notice_category=delivery.notice_category,
+            notice_reason=delivery.notice_reason,
+            error_class=delivery.error_class,
+            recoverable=delivery.recoverable,
+            turn_usage=_telemetry_usage(delivery.turn_usage),
+            cumulative_usage=_telemetry_usage(delivery.cumulative_usage),
+            reasoning_tokens=delivery.reasoning_tokens,
+            usage_scope=delivery.usage_scope,
+        )
+    return WorkspaceStreamTelemetryLossRead(
         workspace_id=message.workspace_id,
-        resource_type=message.resource_type,
-        resource_id=message.resource_id,
-    ).model_dump_json()
-    return f"event: data_changed\ndata: {payload}\n\n"
+        task_id=message.task_id,
+        task_agent_session_id=message.task_agent_session_id,
+        reason=message.reason,
+    )
+
+
+def _bounded_telemetry_frames(
+    messages: Sequence[WorkspaceStreamTelemetryMessage],
+) -> list[str]:
+    """Frame staged telemetry messages under the encoded frame-size bound.
+
+    The documented encoded-frame bound (issue #422): an observation whose
+    encoded ``runtime_telemetry`` frame would exceed the fixed maximum is
+    discarded — never truncated into fabricated evidence — and reported as
+    one scoped overflow loss per affected session for the batch; registration
+    and loss payloads are small by construction and always emitted.
+    """
+    frames: list[str] = []
+    reported_scopes: set[UUID] = set()
+    for message in messages:
+        frame = _frame_for(message)
+        if (
+            isinstance(message, workspace_stream.WorkspaceStreamTelemetryObservation)
+            and len(frame.encode()) > workspace_stream.TELEMETRY_MAX_ENCODED_FRAME_BYTES
+        ):
+            if message.task_agent_session_id not in reported_scopes:
+                reported_scopes.add(message.task_agent_session_id)
+                frames.append(
+                    _frame_for(
+                        workspace_stream.WorkspaceStreamTelemetryLoss(
+                            workspace_id=message.workspace_id,
+                            task_id=message.task_id,
+                            task_agent_session_id=message.task_agent_session_id,
+                            reason=workspace_stream.TelemetryDeliveryLossReason.OVERFLOW.value,
+                        )
+                    )
+                )
+            continue
+        frames.append(frame)
+    return frames
 
 
 @router.get(
@@ -199,8 +363,9 @@ async def stream_workspace_updates(
     request: Request,
     session: AuthenticatedStreamSession,
     workspace_id: UUID,
+    telemetry_task_id: TelemetryTaskInterest = None,
 ) -> StreamingResponse:
-    """Subscribe to one Workspace's authorized live-update stream (issue #399).
+    """Subscribe to one Workspace's authorized live-update stream (issues #399, #422).
 
     One subscription covers every Task and Repository in the Workspace.
     Authorization is re-proved off the event loop before the response starts;
@@ -209,6 +374,12 @@ async def stream_workspace_updates(
     the earlier of the verified credential expiry and the fixed maximum
     lifetime. Termination is silent by design (the stream simply ends); the
     client reconnects and reloads.
+
+    With ``telemetry_task_id`` the stream additionally delivers the optional
+    ``runtime_telemetry`` category for the addressed Task. The Task must be
+    authorized before the response starts; the presentation interest is then
+    acquired in the background and its registration outcome is emitted before
+    any telemetry observations.
     """
     settings: Settings = request.app.state.settings
     pool = get_database_pool(settings)
@@ -222,6 +393,17 @@ async def stream_workspace_updates(
         profile_id=session.profile.id,
         workspace_id=workspace_id,
     )
+    if telemetry_task_id is not None:
+        # The Task-interest authorization happens strictly before the HTTP
+        # response starts and before any runtime access; absent/foreign Tasks
+        # keep the uniform not-found semantics.
+        await asyncio.to_thread(
+            workspace_stream.authorize_workspace_stream_task,
+            pool,
+            profile_id=session.profile.id,
+            workspace_id=workspace_id,
+            task_id=telemetry_task_id,
+        )
     # Honest live-stream readiness: an unavailable listener fails closed
     # instead of reporting a healthy live stream. Readiness is checked
     # strictly before registration and the readiness comment.
@@ -260,6 +442,19 @@ async def stream_workspace_updates(
         raise IntegrationNotConfiguredError(
             "the live Workspace update stream is not available in this serving process"
         )
+    # Optional telemetry engine (issue #422): the Task interest was already
+    # authorized above; the acquisition itself runs in the background on the
+    # engine's dedicated worker and is never awaited by the stream loop.
+    engine = None
+    if telemetry_task_id is not None:
+        host = getattr(request.app.state, "detached_turn_observer", None)
+        engine = workspace_stream.WorkspaceStreamTelemetryEngine(
+            host=host,
+            profile_id=session.profile.id,
+            workspace_id=workspace_id,
+            task_id=telemetry_task_id,
+        )
+        engine.start_acquisition()
     return StreamingResponse(
         _stream_events(
             pool=pool,
@@ -273,6 +468,7 @@ async def stream_workspace_updates(
             heartbeat_interval=_HEARTBEAT_INTERVAL_SECONDS,
             revalidation_interval=workspace_stream.STREAM_REVALIDATION_INTERVAL_SECONDS,
             drain_batch_cap=_MAX_DRAIN_BATCHES_PER_CYCLE,
+            engine=engine,
         ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
@@ -292,22 +488,27 @@ async def _stream_events(
     heartbeat_interval: float,
     revalidation_interval: float,
     drain_batch_cap: int,
+    engine: workspace_stream.WorkspaceStreamTelemetryEngine | None = None,
 ) -> AsyncIterator[str]:
-    """Run one authorized stream to its termination (issue #399).
+    """Run one authorized stream to its termination (issues #399, #422).
 
     Drains the subscription's bounded staging buffer terminal-first, frames
-    the two named application message kinds, emits comment-line heartbeats,
-    and re-proves access on the fixed bounded cadence — including on quiet
-    streams. Enforcement is volume-independent: the deadline and the
-    authorization revalidation run at the top of every bounded drain cycle,
-    and every emitted frame is re-checked against the deadline and the
-    subscription's terminal facts, so sustained delivery or a slow consumer
-    can never carry an already-drained batch past credential expiry or past a
-    known invalidation. Termination is the generator ending: the deadline
-    (credential expiry or maximum lifetime), a listener-loss or overflow
-    terminal fact, or any typed revalidation failure. Cleanup unregisters
-    the consumer and releases the buffer on every exit path, including
-    client disconnect and shutdown.
+    the named application message kinds (``workflow_event``, ``data_changed``
+    and, with an optional telemetry engine, ``runtime_telemetry``), emits
+    comment-line heartbeats, and re-proves access on the fixed bounded
+    cadence — including on quiet streams. Enforcement is volume-independent:
+    the deadline and the authorization revalidation run at the top of every
+    bounded drain cycle, and every emitted frame is re-checked against the
+    deadline and the subscription's terminal facts, so sustained delivery or
+    a slow consumer can never carry an already-drained batch past credential
+    expiry or past a known invalidation. Telemetry is consumed non-blockingly
+    (bounded outstanding pull work on the engine's own worker), so optional
+    telemetry can never stall G4 delivery or enforcement. Termination is the
+    generator ending: the deadline (credential expiry or maximum lifetime), a
+    listener-loss or overflow terminal fact, or any typed revalidation
+    failure. Cleanup unregisters the consumer, releases the buffer and closes
+    the telemetry engine (releasing all its handles) on every exit path,
+    including client disconnect and shutdown.
     """
     try:
         # Readiness is re-checked before the comment: an invalidated
@@ -321,6 +522,11 @@ async def _stream_events(
         yield _READY_COMMENT
         next_heartbeat = _utcnow() + timedelta(seconds=heartbeat_interval)
         next_revalidation = _utcnow() + timedelta(seconds=revalidation_interval)
+        next_telemetry = (
+            _utcnow() + timedelta(seconds=workspace_stream.TELEMETRY_PULL_INTERVAL_SECONDS)
+            if engine is not None
+            else None
+        )
         while True:
             # The per-cycle enforcement checkpoint: deadline first, then the
             # fixed-cadence re-proof — both effective regardless of
@@ -359,10 +565,34 @@ async def _stream_events(
                     if _utcnow() >= deadline or subscription.terminal is not None:
                         return
                     yield _frame_for(message)
-            # Bounded wait: the next wake, heartbeat, revalidation, or the
-            # deadline — whichever comes first.
+            # Optional telemetry step (issue #422): non-blocking only. The
+            # pull is submitted to the engine's own worker when its single
+            # slot is free; completed results are consumed with a per-cycle
+            # frame cap. The loop never awaits telemetry, so a slow or
+            # stalled drain cannot delay G4 delivery or enforcement.
+            if engine is not None:
+                engine.schedule_pull()
+                telemetry_registration, telemetry_messages = engine.poll(
+                    max_frames=workspace_stream.TELEMETRY_MAX_FRAMES_PER_CYCLE
+                )
+                if telemetry_registration is not None:
+                    # The registration outcome precedes the interest's
+                    # observations and is subject to the same per-frame
+                    # deadline/terminal checks as every other frame.
+                    if _utcnow() >= deadline or subscription.terminal is not None:
+                        return
+                    yield _frame_for(telemetry_registration)
+                for telemetry_message in _bounded_telemetry_frames(telemetry_messages):
+                    if _utcnow() >= deadline or subscription.terminal is not None:
+                        return
+                    yield telemetry_message
+            # Bounded wait: the next wake, heartbeat, revalidation, telemetry
+            # cadence, or the deadline — whichever comes first.
             wait_until = min(next_heartbeat, next_revalidation, deadline)
+            if next_telemetry is not None:
+                wait_until = min(wait_until, next_telemetry)
             remaining = (wait_until - _utcnow()).total_seconds()
+            print("DEBUG WAIT: remaining=", remaining, "nh=", next_heartbeat, "nt=", next_telemetry)  # noqa: T201
             if remaining > 0:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(wake.wait(), timeout=remaining)
@@ -371,6 +601,10 @@ async def _stream_events(
             if now >= next_heartbeat:
                 yield _HEARTBEAT_COMMENT
                 next_heartbeat = now + timedelta(seconds=heartbeat_interval)
+            if next_telemetry is not None and now >= next_telemetry:
+                next_telemetry = now + timedelta(
+                    seconds=workspace_stream.TELEMETRY_PULL_INTERVAL_SECONDS
+                )
     except ApplicationError:
         # Access/identity loss and every other typed application failure
         # terminate the affected stream only; the client reconnects.
@@ -380,3 +614,6 @@ async def _stream_events(
         # cancellation, and shutdown. Late listener deliveries are dropped.
         listener.unregister_consumer(registration)
         subscription.mark_closed()
+        if engine is not None:
+            # Non-blocking: handles are released on the engine's own worker.
+            engine.close()
