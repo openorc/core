@@ -539,6 +539,44 @@ def test_known_backend_loss_invalidates_only_presentation() -> None:
     ]
 
 
+def test_mandatory_registration_replaces_a_dead_presentation_only_observation() -> None:
+    # Presentation-loss remediation: a stale optional presentation observation
+    # with a known subscription loss must never refuse the mandatory
+    # registration nor implicate the whole Connection attachment. The dead
+    # presentation-only lease is closed and replaced by a fresh observation
+    # for the exact session; only its own presentations are invalidated.
+    backend = FakeClineSdkBackend()
+    loss = threading.Event()
+    subscribe = backend.subscribe_hub
+
+    def marked_subscribe(session_id: str | None, listener: Any) -> Subscription:
+        original = subscribe(session_id, listener)
+        return Subscription(original.unsubscribe, loss_state=loss.is_set)
+
+    backend.subscribe_hub = marked_subscribe  # type: ignore[method-assign]
+    source = ClineHubTurnObservationSource(backend_factory=lambda: backend)
+    _attach(source, backend)
+    stale = source.observe_presentation(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+    )
+    loss.set()
+    delivered: list[Any] = []
+    lease = source.observe_session(
+        connection_id=_CONNECTION_ID,
+        external_session_id=_EXTERNAL_SESSION,
+        deliver=delivered.append,
+    )
+    # The registration succeeded on a fresh subscription, without dropping
+    # the connection attachment.
+    assert len([call for call in backend.calls() if call.operation == "subscribe_hub"]) == 2
+    assert source.connection_attached(_CONNECTION_ID)
+    backend.emit(_activity_event())
+    assert [evidence.family for evidence in delivered] == [TurnEvidenceFamily.TURN_ACTIVITY]
+    # The stale presentation consumer is invalidated; it is never delivered on.
+    assert [event.kind for event in stale.drain()] == [TelemetryEventKind.INVALIDATED]
+    source.release_observation(lease)
+
+
 def test_operational_release_preserves_presentation_and_reuses_subscription() -> None:
     delivered: list[Any] = []
     backend, source, old_lease = _observe_session(delivered)

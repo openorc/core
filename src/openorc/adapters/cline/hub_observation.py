@@ -488,22 +488,14 @@ class ClineHubTurnObservationSource:
         with self._session_registration_locks.hold(
             (connection_id, external_session_id), mandatory=True
         ):
+            lease = self._replace_dead_presentation_lease(connection_id, external_session_id)
             with self._lock:
-                lease = self._observations.get((connection_id, external_session_id))
-                if lease is not None and (
-                    lease.subscription is None or lease.activity_subscription is None
-                ):
-                    raise DetachedTurnObservationSourceError(
-                        DetachedTurnObservationSourceError.ATTACHMENT_UNAVAILABLE
-                    )
                 if lease is not None:
-                    if lease.operational_count == 0 and (
-                        (lease.subscription is not None and lease.subscription.lost)
-                        or (
-                            lease.activity_subscription is not None
-                            and lease.activity_subscription.lost
-                        )
-                    ):
+                    if lease.subscription is None or lease.activity_subscription is None:
+                        # Defensive: a closed observation is removed from the
+                        # registry, so a live operational lease never loses its
+                        # handles here. Fail closed rather than reuse unknown
+                        # handles; this is a genuine attachment failure.
                         raise DetachedTurnObservationSourceError(
                             DetachedTurnObservationSourceError.ATTACHMENT_UNAVAILABLE
                         )
@@ -528,6 +520,38 @@ class ClineHubTurnObservationSource:
                     )
                 lease.operational_count = 1
             return handle
+
+    def _replace_dead_presentation_lease(
+        self, connection_id: UUID, external_session_id: str
+    ) -> _ClineObservationLease | None:
+        """Close a dead presentation-only lease so mandatory registration succeeds.
+
+        A stale or failed optional presentation observation — a known hub or
+        activity subscription loss, or missing handles — must never refuse the
+        mandatory registration and must never implicate the whole Connection
+        attachment (whose drop would invalidate unrelated sessions' settlement
+        and cost attestation). The dead lease is closed here, invalidating only
+        its own presentations, and the mandatory registration establishes a
+        fresh observation for the exact session. A genuine fresh-subscription
+        failure still surfaces through the normal ``SUBSCRIPTION_FAILED`` path.
+        """
+        key = (connection_id, external_session_id)
+        with self._lock:
+            lease = self._observations.get(key)
+            dead = (
+                lease is not None
+                and lease.operational_count == 0
+                and (
+                    lease.subscription is None
+                    or lease.activity_subscription is None
+                    or lease.subscription.lost
+                    or lease.activity_subscription.lost
+                )
+            )
+        if dead and lease is not None:
+            self._close_observation(lease)
+            return None
+        return lease
 
     def _create_observation(
         self,
