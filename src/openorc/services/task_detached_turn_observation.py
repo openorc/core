@@ -80,22 +80,52 @@ interprets native evidence.
   (:class:`openorc.services.cline_usage_observation.SessionCostEvaluationDriver`)
   over the neutral usage consultation and this attestation, so the
   existing cost policy enforces while the dispatch worker is gone — the
-  composition-rooted post-commit Interrupt dispatcher is injected
-  alongside the source consultation capability, and without either the
-  usage signals attest but never trigger evaluations.
+- The Task-scoped presentation-interest lifecycle (issue #425): beside the
+  operational registration seam, the host acquires and releases bounded,
+  demand-driven presentation interest for authorized Task sessions through
+  the source's optional ``observe_presentation`` capability (duck-typed
+  fail-closed exactly like the usage consultation). Acquisition authorizes
+  the authenticated Owner Workspace/Task strictly before any runtime access,
+  resolves only the Task's own existing exact bindings and their admitted
+  Connections (idle sessions included), and returns opaque per-consumer
+  handles exposing only the scoped internal identity — never the external
+  session identity. Multiple consumers share the underlying source
+  observation; release is idempotent and retires exactly that consumer;
+  known loss arrives as the source's ``INVALIDATED`` event. The delivery
+  boundary re-proves the retained authenticated Profile's current
+  authorization and the exact unchanged binding identity before exposing
+  anything — a revocation or binding change discards the buffered
+  observations and retires the consumer's resources — and delivers only the
+  neutral internal-identity projection: the source event's external runtime
+  coordinates are never exposed. Presentation-
+  created Connection attachments are host-tracked and released once no
+  presentation consumer and no operational registry entry requires them; a
+  disconnected connection with operational registry entries defers to the
+  mandatory operational attach, and presentation acquisition never invokes
+  the operational reconnect reconciliation. Presentation interest never
+  creates or renews a receipt attestation epoch, never drives a cost
+  evaluation, and carries no workflow authority; at any bound it reports a
+  typed availability outcome and always yields to mandatory operational
+  observation.
 """
 
 from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final, Protocol
 from uuid import UUID
 
-from openorc.domain.connections import AdapterType, Connection
+from openorc.adapters.agent_runtime.telemetry import (
+    PresentationObservation,
+    TelemetryEventKind,
+    TelemetryFreshness,
+    TelemetryUsage,
+)
+from openorc.domain.connections import AdapterType, Connection, WorkflowRole
 from openorc.domain.detached_turns import (
     OWNER_REVIEWER_DISCUSSION_FAMILY,
     DetachedTurnObservationSourceError,
@@ -109,6 +139,7 @@ from openorc.domain.detached_turns import (
     TurnEvidenceFamily,
 )
 from openorc.domain.pending_interactions import PendingTaskRuntimeInteractionOperation
+from openorc.domain.sessions import TaskAgentSession, TaskSessionLifecycleStatus
 from openorc.observability import annotate_span, application_span
 from openorc.persistence.detached_turns import (
     find_outstanding_session_initialization_receipt,
@@ -116,7 +147,11 @@ from openorc.persistence.detached_turns import (
     list_outstanding_turn_observation_candidates,
 )
 from openorc.persistence.pool import DatabasePool
-from openorc.persistence.sessions import find_task_agent_session_binding
+from openorc.persistence.sessions import (
+    find_task_agent_session_binding,
+    get_task_agent_session_by_id,
+    list_task_agent_sessions,
+)
 from openorc.services.cline_usage_observation import (
     InterruptDispatch,
     SessionCostEvaluationDriver,
@@ -131,6 +166,7 @@ from openorc.services.errors import (
     NotFoundError,
     ObservationRegistrationRefusedError,
 )
+from openorc.services.profile_lifecycle_guard import require_account_operational
 from openorc.services.task_authorized_retry_submission import AuthorizedRetrySubmission
 from openorc.services.task_completion_handoff import DetachedTurnCompletionHandoff
 from openorc.services.task_detached_turn_correlation import (
@@ -142,6 +178,8 @@ from openorc.services.task_detached_turn_correlation import (
     classify_acknowledged_turn_status,
     settle_observed_turn_completion,
 )
+from openorc.services.transaction_composition import composed_transaction
+from openorc.services.workspace_authorization import require_workspace_task
 
 __all__ = [
     "DetachedTurnObservationRegistrar",
@@ -150,7 +188,14 @@ __all__ = [
     "DetachedTurnObservationSource",
     "ObservationAttachmentInputs",
     "ObservationRegistrationRefusalReason",
+    "PresentationDelivery",
+    "PresentationInterestAvailability",
+    "PresentationInterestRefusalReason",
+    "PresentationInterestStatus",
     "SessionUsageConsultationSource",
+    "TaskPresentationInterestAcquisition",
+    "TaskSessionPresentationInterest",
+    "TaskPresentationSessionOutcome",
 ]
 
 logger = logging.getLogger(__name__)
@@ -309,6 +354,306 @@ class SessionUsageConsultationSource(Protocol):
     ) -> SessionUsageReading:
         """Read one bounded cumulative usage consultation."""
         ...
+
+
+# --- the Task-scoped presentation-interest lifecycle (issue #425) ---------------
+
+# The host's own defensive presentation-consumer bound beyond the source's
+# per-session and per-attachment bounds: an optional consumer exists only for
+# an authorized Task session and is always refused — never evicted — beyond
+# the cap, yielding to mandatory operational observation.
+_MAX_CONCURRENT_PRESENTATION_CONSUMERS: Final[int] = 256
+
+_PRESENTATION_SPAN_NAME: Final[str] = "detached_turn_observation.acquire_task_presentation_interest"
+
+
+class PresentationInterestAvailability(StrEnum):
+    """The explicit acquisition outcome of one session's presentation interest."""
+
+    REGISTERED = "registered"
+    UNAVAILABLE = "unavailable"
+
+
+class PresentationInterestRefusalReason(StrEnum):
+    """The closed vocabulary of presentation-interest unavailability.
+
+    Safe machine tokens only — no endpoint, credential, identity, or payload
+    material ever appears in a reason. Deliberately disjoint from the
+    detached-dispatch registration refusal vocabulary: an optional
+    presentation outcome is never a workflow pre-effect failure and never
+    blocks or degrades an admission.
+    """
+
+    HOST_UNAVAILABLE = "host_unavailable"
+    PRESENTATION_UNSUPPORTED = "presentation_unsupported"
+    OBSERVER_UNAVAILABLE = "observer_unavailable"
+    OBSERVER_AT_CAPACITY = "observer_at_capacity"
+    OBSERVATION_ATTACHMENT_FAILED = "observation_attachment_failed"
+    OPERATIONAL_REGISTRATION_PENDING = "operational_registration_pending"
+    SESSION_NOT_ESTABLISHED = "session_not_established"
+
+
+class PresentationInterestStatus(StrEnum):
+    """The lifecycle status of one acquired presentation-interest handle."""
+
+    ACTIVE = "active"
+    KNOWN_LOSS = "known_loss"
+    RELEASED = "released"
+
+
+@dataclass(frozen=True, slots=True)
+class PresentationDelivery:
+    """One neutral presentation observation bound to its internal identity.
+
+    The consumed G5a event's own external runtime session identity (and its
+    opaque native turn reference) are verified privately and never exposed:
+    the delivery carries the internal TaskAgentSession identity plus the
+    event's safe observational content only. Invalidation deliveries carry
+    the same boundary. This is the shared host's consumer contract — the
+    G5a adapter-internal event contract is unchanged.
+    """
+
+    task_agent_session_id: UUID
+    kind: TelemetryEventKind
+    freshness: TelemetryFreshness = TelemetryFreshness.UNKNOWN
+    text: str | None = None
+    truncated: bool = False
+    tool_name: str | None = None
+    tool_call_id: str | None = None
+    tool_category: str | None = None
+    duration_ms: int | float | None = None
+    iteration: int | None = None
+    had_tool_calls: bool | None = None
+    tool_call_count: int | None = None
+    notice_category: str | None = None
+    notice_reason: str | None = None
+    error_class: str | None = None
+    recoverable: bool | None = None
+    turn_usage: TelemetryUsage | None = None
+    cumulative_usage: TelemetryUsage | None = None
+    reasoning_tokens: int | float | None = None
+    # The usage scope is unknown unless the runtime established it
+    # independently; carried verbatim.
+    usage_scope: str = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class TaskPresentationSessionOutcome:
+    """The explicit acquisition outcome of one existing Task role session.
+
+    A registered outcome carries exactly the opaque per-consumer handle; an
+    unavailable outcome carries exactly one safe machine reason and never a
+    handle.
+    """
+
+    task_agent_session_id: UUID
+    role: WorkflowRole
+    availability: PresentationInterestAvailability
+    interest: TaskSessionPresentationInterest | None = None
+    unavailable_reason: PresentationInterestRefusalReason | None = None
+
+    def __post_init__(self) -> None:
+        if self.availability is PresentationInterestAvailability.REGISTERED:
+            if self.interest is None or self.unavailable_reason is not None:
+                raise ValueError(
+                    "a registered presentation outcome carries exactly one interest handle"
+                )
+        elif self.interest is not None or self.unavailable_reason is None:
+            raise ValueError("an unavailable presentation outcome carries exactly one safe reason")
+
+
+@dataclass(frozen=True, slots=True)
+class TaskPresentationInterestAcquisition:
+    """The Task-scoped presentation acquisition outcome (issue #425).
+
+    One outcome per existing Task role session in the bindings' durable
+    order; an empty tuple means the Task has no existing sessions. Nothing
+    here is durable and no workflow consequence exists.
+    """
+
+    task_id: UUID
+    sessions: tuple[TaskPresentationSessionOutcome, ...]
+
+    def registered(self) -> tuple[TaskSessionPresentationInterest, ...]:
+        """Return the handles this acquisition registered, in outcome order."""
+        return tuple(outcome.interest for outcome in self.sessions if outcome.interest is not None)
+
+
+class TaskSessionPresentationInterest:
+    """The opaque per-consumer handle of one acquired presentation interest.
+
+    The neutral consumer contract of G5b2 (issue #425): only the scoped
+    internal identity — Workspace, Task, internal TaskAgentSession ID, and
+    the explicit role — is exposed; the external session identity and the
+    underlying source observation stay host-private and never enter
+    ``repr``, errors, logs, or any consumer-visible field. Observations are
+    pull-based and bounded (the source's own ``PresentationObservation``
+    buffer); known loss surfaces as the G5a ``INVALIDATED`` event from
+    :meth:`drain`, which also retires this consumer; :meth:`release` is
+    idempotent and retires exactly this consumer without touching any other
+    consumer of the same session or any operational registration.
+    """
+
+    __slots__ = (
+        "_buffer",
+        "_connection_id",
+        "_delivery_lock",
+        "_external_session_id",
+        "_host",
+        "_lost",
+        "_profile_id",
+        "_retired",
+        "role",
+        "task_agent_session_id",
+        "task_id",
+        "workspace_id",
+    )
+
+    def __init__(
+        self,
+        *,
+        host: DetachedTurnObservationHost,
+        profile_id: UUID,
+        workspace_id: UUID,
+        task_id: UUID,
+        task_agent_session_id: UUID,
+        role: WorkflowRole,
+        connection_id: UUID,
+        external_session_id: str,
+        buffer: PresentationObservation,
+    ) -> None:
+        self._host = host
+        self.workspace_id = workspace_id
+        self.task_id = task_id
+        self.task_agent_session_id = task_agent_session_id
+        self.role = role
+        self._profile_id = profile_id
+        self._connection_id = connection_id
+        self._external_session_id = external_session_id
+        self._buffer = buffer
+        self._lost = False
+        self._retired = False
+        self._delivery_lock = threading.Lock()
+
+    def __repr__(self) -> str:
+        return (
+            f"TaskSessionPresentationInterest(workspace_id={self.workspace_id!r}, "
+            f"task_id={self.task_id!r}, "
+            f"task_agent_session_id={self.task_agent_session_id!r}, "
+            f"role={self.role!r})"
+        )
+
+    def drain(self) -> Sequence[PresentationDelivery]:
+        """Drain this consumer's bounded buffered observations.
+
+        The delivery boundary re-proves the retained authenticated Profile's
+        current authorization and the exact unchanged binding identity before
+        exposing anything (issue #425): a revoked authorization or a changed
+        binding discards every buffered observation and retires this
+        consumer's resources — invalidated interest can never publish again.
+        Delivery is coordinated with concurrent release under this consumer's
+        own delivery lock, so retired interest never returns newly drained
+        evidence. Every delivery is the neutral :class:`PresentationDelivery`
+        projection bound to the internal TaskAgentSession identity; the
+        source event's external runtime coordinates are verified privately
+        and never exposed. Known loss — source attachment loss, an overflow
+        invalidation, a failed currentness proof, or host disposal — arrives
+        as the G5a ``INVALIDATED`` delivery.
+        """
+        if self._retired:
+            return ()
+        if not self._host._presentation_consumer_is_current(self):
+            self._invalidate()
+            return ()
+        with self._delivery_lock:
+            if self._retired:
+                return ()
+            deliveries: list[PresentationDelivery] = []
+            for event in self._buffer.drain():
+                if event.session_id != self._external_session_id:
+                    # Defensive private identity verification: the source
+                    # buffer already isolates sessions; a foreign identity is
+                    # never projected and invalidates the interest.
+                    self._invalidate()
+                    return ()
+                deliveries.append(
+                    PresentationDelivery(
+                        task_agent_session_id=self.task_agent_session_id,
+                        kind=event.kind,
+                        freshness=event.freshness,
+                        text=event.text,
+                        truncated=event.truncated,
+                        tool_name=event.tool_name,
+                        tool_call_id=event.tool_call_id,
+                        tool_category=event.tool_category,
+                        duration_ms=event.duration_ms,
+                        iteration=event.iteration,
+                        had_tool_calls=event.had_tool_calls,
+                        tool_call_count=event.tool_call_count,
+                        notice_category=event.notice_category,
+                        notice_reason=event.notice_reason,
+                        error_class=event.error_class,
+                        recoverable=event.recoverable,
+                        turn_usage=event.turn_usage,
+                        cumulative_usage=event.cumulative_usage,
+                        reasoning_tokens=event.reasoning_tokens,
+                        usage_scope=event.usage_scope,
+                    )
+                )
+            if any(delivery.kind is TelemetryEventKind.INVALIDATED for delivery in deliveries):
+                self._invalidate()
+            return tuple(deliveries)
+
+    def release(self) -> None:
+        """Release exactly this consumer's interest; idempotent.
+
+        Coordinated with concurrent drains under this consumer's delivery
+        lock: once released, no further drain returns evidence. Other
+        consumers of the same session, and any operational registration, are
+        untouched; the underlying shared source resource is released only
+        when its final consumer leaves it.
+        """
+        with self._delivery_lock:
+            if self._retired:
+                return
+            self._retired = True
+            try:
+                self._buffer.release()
+            except Exception as error:  # noqa: BLE001 - best-effort teardown
+                logger.warning("presentation interest release failed (%s)", type(error).__name__)
+            self._host._retire_presentation_consumer(self)
+
+    def status(self) -> PresentationInterestStatus:
+        """Return the handle's lifecycle status for consumer bookkeeping."""
+        if self._lost:
+            return PresentationInterestStatus.KNOWN_LOSS
+        if self._retired:
+            return PresentationInterestStatus.RELEASED
+        return PresentationInterestStatus.ACTIVE
+
+    def _invalidate(self) -> None:
+        """Discard buffered observations and retire this consumer's resources.
+
+        Invalidated interest — a failed delivery-boundary currentness proof,
+        a foreign source identity, or a source-level invalidation — can
+        never publish again.
+        """
+        self._lost = True
+        self._retired = True
+        try:
+            self._buffer.release()
+        except Exception as error:  # noqa: BLE001 - best-effort teardown
+            logger.warning("presentation interest release failed (%s)", type(error).__name__)
+        self._host._retire_presentation_consumer(self)
+
+    def _release_quietly(self) -> None:
+        """Host-teardown or doomed-install release: no bookkeeping calls."""
+        with self._delivery_lock:
+            self._retired = True
+            try:
+                self._buffer.release()
+            except Exception as error:  # noqa: BLE001 - best-effort teardown
+                logger.warning("presentation interest release failed (%s)", type(error).__name__)
 
 
 class DetachedTurnObservationRegistrar(Protocol):
@@ -478,6 +823,19 @@ class DetachedTurnObservationHost:
         self._cost_evaluation_supported = (
             callable(self._usage_consultation) and cost_limit_interrupt_dispatch is not None
         )
+        # The optional G5a presentation capability (issue #425): duck-typed
+        # fail-closed exactly like the usage consultation. A source without
+        # it keeps every operational behavior and reports presentation
+        # honestly unsupported.
+        self._observe_presentation = getattr(observation_source, "observe_presentation", None)
+        self._presentation_consumers: set[TaskSessionPresentationInterest] = set()
+        self._presentation_consumer_counts: dict[UUID, int] = {}
+        # The presentation-created Connection attachments this host owns
+        # (issue #425): released once no presentation consumer and no
+        # operational registry entry requires them — an operationally owned
+        # attachment is never dropped here and existing operational
+        # attachment management is unchanged.
+        self._presentation_created_attachments: set[UUID] = set()
         self._lock = threading.Lock()
         self._started = False
         self._disposed = False
@@ -525,6 +883,12 @@ class DetachedTurnObservationHost:
                 driver.dispose()
             if lease is not None:
                 self._release_lease_quietly(lease)
+        consumers = list(self._presentation_consumers)
+        self._presentation_consumers.clear()
+        self._presentation_consumer_counts.clear()
+        self._presentation_created_attachments.clear()
+        for consumer in consumers:
+            consumer._release_quietly()
         self._source.dispose()
 
     def register_session(
@@ -783,6 +1147,429 @@ class DetachedTurnObservationHost:
         if entry is not None and entry.observed:
             self._reconcile_session_receipt(entry)
 
+    # --- the Task-scoped presentation-interest lifecycle (issue #425) -----------
+
+    def acquire_task_presentation_interest(
+        self,
+        *,
+        profile_id: UUID,
+        workspace_id: UUID,
+        task_id: UUID,
+    ) -> TaskPresentationInterestAcquisition:
+        """Acquire bounded Task-scoped presentation interest for its Owner.
+
+        The demand-driven presentation entry the authorized live-delivery
+        transport (#422) consumes: one authorized acquisition of the exact
+        Task's existing role sessions' optional presentation interest through
+        the source's ``observe_presentation`` capability. The authenticated
+        Owner Workspace/Task scope is proven in one short transaction
+        strictly before any credential resolution, attachment, or runtime
+        access; absent and foreign Tasks keep the uniform not-found
+        semantics. Only the Task's own existing durable bindings and their
+        admitted Connections are resolved — never client-supplied runtime
+        coordinates or Workspace role settings.
+
+        Every outcome is explicit: a registered session returns an opaque
+        per-consumer handle exposing only the scoped internal identity; an
+        unaddressable session (a non-READY binding, no external identity),
+        an unsupported or unavailable source capability, or a bound the
+        optional demand yields to mandatory operational observation is a
+        typed unavailable outcome — never the dispatch
+        :class:`ObservationRegistrationRefusedError` and never a workflow
+        failure. After any external I/O, one short revalidation transaction
+        re-proves the current authorization and every registered session's
+        exact unchanged binding identity; a changed subject releases every
+        handle this acquisition created and fails closed. Presentation
+        interest carries no workflow authority: it never creates or renews
+        a receipt attestation epoch, never drives a cost evaluation, and
+        never changes settlement, Task state, or retry/interrupt policy.
+        """
+        for name, value in (
+            ("profile_id", profile_id),
+            ("workspace_id", workspace_id),
+            ("task_id", task_id),
+        ):
+            if not isinstance(value, UUID):
+                raise InvalidCommandError(f"{name} must be a UUID")
+        with application_span(_TRACER_SCOPE, _PRESENTATION_SPAN_NAME) as span:
+            annotate_span(
+                span,
+                operation=_PRESENTATION_SPAN_NAME,
+                workspace_id=str(workspace_id),
+                task_id=str(task_id),
+            )
+            # --- Phase 1: authorization (one short transaction, strictly
+            # before any attachment, credential resolution, or runtime
+            # access). ---
+            with composed_transaction(self._pool_provider()) as transaction_pool:
+                require_account_operational(transaction_pool, profile_id=profile_id)
+                require_workspace_task(
+                    transaction_pool,
+                    profile_id=profile_id,
+                    workspace_id=workspace_id,
+                    task_id=task_id,
+                )
+            with self._lock:
+                host_unavailable = not self._started or self._disposed
+                presentation_supported = callable(self._observe_presentation)
+            # --- Phase 2: the Task's own existing durable bindings. ---
+            bindings = [
+                binding
+                for binding in list_task_agent_sessions(self._pool_provider(), task_id=task_id)
+                if binding.workspace_id == workspace_id
+            ]
+            acquired: list[tuple[TaskSessionPresentationInterest, str]] = []
+            outcomes: list[TaskPresentationSessionOutcome] = []
+            try:
+                # --- Phase 3: the bounded per-session acquisitions (no
+                # transaction open; a connection-level failure is attempted
+                # once per acquisition and memoized for that connection). ---
+                connection_failures: dict[UUID, PresentationInterestRefusalReason] = {}
+                for binding in bindings:
+                    outcome = self._presentation_outcome_for_binding(
+                        binding,
+                        profile_id=profile_id,
+                        workspace_id=workspace_id,
+                        task_id=task_id,
+                        host_unavailable=host_unavailable,
+                        presentation_supported=presentation_supported,
+                        connection_failures=connection_failures,
+                    )
+                    outcomes.append(outcome)
+                    external_session_id = binding.external_session_id
+                    if outcome.availability is PresentationInterestAvailability.REGISTERED:
+                        assert outcome.interest is not None  # registered outcome
+                        # A registered outcome implies the established-binding
+                        # candidate filter proved the exact external identity.
+                        assert external_session_id is not None
+                        acquired.append((outcome.interest, external_session_id))
+                # --- Phase 4: revalidation after external I/O (one short
+                # transaction): the exact binding/current authorization of
+                # every registered session must still hold before any
+                # interest is exposed. ---
+                if acquired:
+                    with composed_transaction(self._pool_provider()) as transaction_pool:
+                        require_account_operational(transaction_pool, profile_id=profile_id)
+                        require_workspace_task(
+                            transaction_pool,
+                            profile_id=profile_id,
+                            workspace_id=workspace_id,
+                            task_id=task_id,
+                        )
+                        for interest, external_session_id in acquired:
+                            current = get_task_agent_session_by_id(
+                                transaction_pool,
+                                task_agent_session_id=interest.task_agent_session_id,
+                            )
+                            if (
+                                current is None
+                                or current.workspace_id != workspace_id
+                                or current.task_id != task_id
+                                or current.external_session_id != external_session_id
+                                or current.lifecycle_status is not TaskSessionLifecycleStatus.READY
+                            ):
+                                raise ConflictError(
+                                    "the addressed task session binding changed during the "
+                                    "presentation acquisition; no interest is exposed"
+                                )
+            except BaseException:
+                # Fail closed: every handle this acquisition created is
+                # released before the failure propagates; a stale or foreign
+                # subject can never retain live interest.
+                for interest, _external_session_id in acquired:
+                    interest.release()
+                raise
+            return TaskPresentationInterestAcquisition(task_id=task_id, sessions=tuple(outcomes))
+
+    def _presentation_outcome_for_binding(
+        self,
+        binding: TaskAgentSession,
+        *,
+        profile_id: UUID,
+        workspace_id: UUID,
+        task_id: UUID,
+        host_unavailable: bool,
+        presentation_supported: bool,
+        connection_failures: dict[UUID, PresentationInterestRefusalReason],
+    ) -> TaskPresentationSessionOutcome:
+        """Classify and acquire one candidate binding's presentation interest.
+
+        A non-READY binding or one without an external identity is honestly
+        unestablished, never fabricated; a host that is not running and a
+        source without the optional capability are reported per session;
+        a connection-level failure is attempted once per acquisition and
+        memoized for that connection.
+        """
+        if (
+            binding.lifecycle_status is not TaskSessionLifecycleStatus.READY
+            or binding.external_session_id is None
+            or not binding.external_session_id.strip()
+        ):
+            return self._unavailable_presentation_outcome(
+                binding, PresentationInterestRefusalReason.SESSION_NOT_ESTABLISHED
+            )
+        if host_unavailable:
+            return self._unavailable_presentation_outcome(
+                binding, PresentationInterestRefusalReason.HOST_UNAVAILABLE
+            )
+        if not presentation_supported:
+            return self._unavailable_presentation_outcome(
+                binding, PresentationInterestRefusalReason.PRESENTATION_UNSUPPORTED
+            )
+        memoized = connection_failures.get(binding.connection_id)
+        if memoized is not None:
+            return self._unavailable_presentation_outcome(binding, memoized)
+        outcome = self._acquire_presentation_for_binding(
+            binding,
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            task_id=task_id,
+        )
+        if (
+            outcome.availability is PresentationInterestAvailability.UNAVAILABLE
+            and outcome.unavailable_reason is not None
+            and outcome.unavailable_reason
+            in (
+                PresentationInterestRefusalReason.OBSERVER_UNAVAILABLE,
+                PresentationInterestRefusalReason.OBSERVATION_ATTACHMENT_FAILED,
+                PresentationInterestRefusalReason.OPERATIONAL_REGISTRATION_PENDING,
+            )
+        ):
+            connection_failures[binding.connection_id] = outcome.unavailable_reason
+        return outcome
+
+    @staticmethod
+    def _unavailable_presentation_outcome(
+        binding: TaskAgentSession, reason: PresentationInterestRefusalReason
+    ) -> TaskPresentationSessionOutcome:
+        return TaskPresentationSessionOutcome(
+            task_agent_session_id=binding.id,
+            role=binding.role,
+            availability=PresentationInterestAvailability.UNAVAILABLE,
+            unavailable_reason=reason,
+        )
+
+    @staticmethod
+    def _presentation_reason(source_reason: str) -> PresentationInterestRefusalReason:
+        """Map a typed source failure onto the presentation vocabulary."""
+        if source_reason == DetachedTurnObservationSourceError.ATTACHMENT_FAILED:
+            return PresentationInterestRefusalReason.OBSERVATION_ATTACHMENT_FAILED
+        return PresentationInterestRefusalReason.OBSERVER_UNAVAILABLE
+
+    def _acquire_presentation_for_binding(
+        self,
+        binding: TaskAgentSession,
+        *,
+        profile_id: UUID,
+        workspace_id: UUID,
+        task_id: UUID,
+    ) -> TaskPresentationSessionOutcome:
+        """Acquire one session's presentation interest under its attach lock.
+
+        The attach decision never triggers the operational reconnect
+        reconciliation (issue #425 review): an already-live attachment is
+        reused as-is; a disconnected connection with operational registry
+        entries defers to the mandatory operational attach — the next
+        operational registration performs the fresh attach AND its reconnect
+        reconciliation, and a presentation-created attachment here could
+        strand the still-registered operational sessions on the replaced
+        attachment; only a connection with no operational entries is freshly
+        attached, and the presentation-created attachment is host-tracked
+        for cleanup. The whole acquisition runs under the connection's
+        attach lock, exactly like the operational registration it must
+        never race. A failed acquisition releases the attachment it just
+        created.
+        """
+        connection_id = binding.connection_id
+        external_session_id = binding.external_session_id
+        assert external_session_id is not None  # the candidate filter proved it
+        with self._connection_attach_lock(connection_id):
+            with self._lock:
+                if self._disposed:
+                    return self._unavailable_presentation_outcome(
+                        binding, PresentationInterestRefusalReason.HOST_UNAVAILABLE
+                    )
+            created_here = False
+            if not self._source.connection_attached(connection_id):
+                with self._lock:
+                    has_operational = any(
+                        entry.connection_id == connection_id for entry in self._sessions.values()
+                    )
+                if has_operational:
+                    return self._unavailable_presentation_outcome(
+                        binding,
+                        PresentationInterestRefusalReason.OPERATIONAL_REGISTRATION_PENDING,
+                    )
+                try:
+                    inputs = self._attachment_inputs(
+                        workspace_id=workspace_id, connection_id=connection_id
+                    )
+                except ObservationRegistrationRefusedError:
+                    return self._unavailable_presentation_outcome(
+                        binding,
+                        PresentationInterestRefusalReason.OBSERVATION_ATTACHMENT_FAILED,
+                    )
+                try:
+                    self._source.attach_connection(connection_id=connection_id, inputs=inputs)
+                except DetachedTurnObservationSourceError as error:
+                    return self._unavailable_presentation_outcome(
+                        binding, self._presentation_reason(error.reason)
+                    )
+                with self._lock:
+                    self._presentation_created_attachments.add(connection_id)
+                created_here = True
+            with self._lock:
+                if self._disposed:
+                    doomed_reason: PresentationInterestRefusalReason | None = (
+                        PresentationInterestRefusalReason.HOST_UNAVAILABLE
+                    )
+                elif len(self._presentation_consumers) >= _MAX_CONCURRENT_PRESENTATION_CONSUMERS:
+                    doomed_reason = PresentationInterestRefusalReason.OBSERVER_AT_CAPACITY
+                else:
+                    doomed_reason = None
+            if doomed_reason is not None:
+                if created_here:
+                    self._release_presentation_attachment_if_unconsumed(connection_id)
+                return self._unavailable_presentation_outcome(binding, doomed_reason)
+            assert self._observe_presentation is not None  # guarded by presentation_supported
+            observe_presentation = self._observe_presentation
+            try:
+                buffer = observe_presentation(
+                    connection_id=connection_id, external_session_id=external_session_id
+                )
+            except DetachedTurnObservationSourceError as error:
+                if created_here:
+                    self._release_presentation_attachment_if_unconsumed(connection_id)
+                return self._unavailable_presentation_outcome(
+                    binding, self._presentation_reason(error.reason)
+                )
+            interest = TaskSessionPresentationInterest(
+                host=self,
+                profile_id=profile_id,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                task_agent_session_id=binding.id,
+                role=binding.role,
+                connection_id=connection_id,
+                external_session_id=external_session_id,
+                buffer=buffer,
+            )
+            with self._lock:
+                if self._disposed:
+                    doomed_reason = PresentationInterestRefusalReason.HOST_UNAVAILABLE
+                elif len(self._presentation_consumers) >= _MAX_CONCURRENT_PRESENTATION_CONSUMERS:
+                    doomed_reason = PresentationInterestRefusalReason.OBSERVER_AT_CAPACITY
+                else:
+                    self._presentation_consumers.add(interest)
+                    self._presentation_consumer_counts[connection_id] = (
+                        self._presentation_consumer_counts.get(connection_id, 0) + 1
+                    )
+                    doomed_reason = None
+            if doomed_reason is not None:
+                interest._release_quietly()
+                if created_here:
+                    self._release_presentation_attachment_if_unconsumed(connection_id)
+                return self._unavailable_presentation_outcome(binding, doomed_reason)
+            return TaskPresentationSessionOutcome(
+                task_agent_session_id=binding.id,
+                role=binding.role,
+                availability=PresentationInterestAvailability.REGISTERED,
+                interest=interest,
+            )
+
+    def _presentation_consumer_is_current(self, consumer: TaskSessionPresentationInterest) -> bool:
+        """Re-prove the delivery boundary's current authorization and binding.
+
+        The drain-time guard (issue #425): the retained authenticated
+        Profile's account-operational state and exact Owner Workspace/Task
+        scope, plus the consumer's exact unchanged READY binding identity,
+        must still hold before any observation is exposed. A revoked
+        authorization, a moved-on subject, or a changed binding fails closed
+        — as does any unexpected failure of the proof — so stale interest
+        can never publish; the consumer then discards its buffered
+        observations and retires its resources. One short transaction; no
+        runtime I/O inside it.
+        """
+        try:
+            with composed_transaction(self._pool_provider()) as transaction_pool:
+                require_account_operational(transaction_pool, profile_id=consumer._profile_id)
+                require_workspace_task(
+                    transaction_pool,
+                    profile_id=consumer._profile_id,
+                    workspace_id=consumer.workspace_id,
+                    task_id=consumer.task_id,
+                )
+                current = get_task_agent_session_by_id(
+                    transaction_pool, task_agent_session_id=consumer.task_agent_session_id
+                )
+        except Exception as error:  # noqa: BLE001 - fail closed at the boundary
+            logger.warning(
+                "presentation delivery currentness proof failed (%s) for task session %s",
+                type(error).__name__,
+                consumer.task_agent_session_id,
+            )
+            return False
+        return (
+            current is not None
+            and current.workspace_id == consumer.workspace_id
+            and current.task_id == consumer.task_id
+            and current.external_session_id == consumer._external_session_id
+            and current.lifecycle_status is TaskSessionLifecycleStatus.READY
+        )
+
+    def _release_presentation_attachment_if_unconsumed(self, connection_id: UUID) -> None:
+        """Release a presentation-created attachment nobody requires.
+
+        Called under the connection's attach lock. A presentation-created
+        Connection attachment is dropped once no presentation consumer and
+        no operational registry entry requires it — sequential presentation
+        requests can never accumulate unused attachments. A concurrent
+        operational registration is serialized by the same attach lock:
+        either it installed its entry first and the attachment is retained
+        (operationally owned from then on), or the drop happens first and
+        that registration re-attaches through its own trusted read and
+        reconnect reconciliation. An operationally created attachment is
+        never dropped here: existing operational attachment management is
+        unchanged.
+        """
+        with self._lock:
+            if self._presentation_consumer_counts.get(connection_id, 0) > 0:
+                return
+            if connection_id not in self._presentation_created_attachments:
+                return
+            if any(entry.connection_id == connection_id for entry in self._sessions.values()):
+                return
+            self._presentation_created_attachments.discard(connection_id)
+        try:
+            self._source.drop_connection(connection_id)
+        except Exception as error:  # noqa: BLE001 - best-effort teardown
+            logger.warning(
+                "presentation attachment release failed (%s) for connection %s",
+                type(error).__name__,
+                connection_id,
+            )
+
+    def _retire_presentation_consumer(self, consumer: TaskSessionPresentationInterest) -> None:
+        """Retire one drained or released presentation consumer; idempotent.
+
+        The last consumer of a presentation-created connection releases the
+        attachment under the connection's attach lock — the registry lock is
+        never held across the source call, and the attach-before-registry
+        lock ordering is preserved.
+        """
+        with self._lock:
+            if consumer not in self._presentation_consumers:
+                return
+            self._presentation_consumers.discard(consumer)
+            connection_id = consumer._connection_id
+            remaining = self._presentation_consumer_counts.get(connection_id, 0) - 1
+            if remaining > 0:
+                self._presentation_consumer_counts[connection_id] = remaining
+                return
+            self._presentation_consumer_counts.pop(connection_id, None)
+        with self._connection_attach_lock(connection_id):
+            self._release_presentation_attachment_if_unconsumed(connection_id)
+
     def _register_proven_session(
         self,
         *,
@@ -1001,6 +1788,10 @@ class DetachedTurnObservationHost:
                     if epoch is not None:
                         epoch.start_claimed = False
                         epoch.activity_observed = False
+            # The attachment no longer exists; a stale presentation-created
+            # ownership marker must never release a later, different
+            # attachment on this connection.
+            self._presentation_created_attachments.discard(connection_id)
         self._source.drop_connection(connection_id)
 
     def _install_observation(
