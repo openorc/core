@@ -91,7 +91,13 @@ interprets native evidence.
   handles exposing only the scoped internal identity — never the external
   session identity. Multiple consumers share the underlying source
   observation; release is idempotent and retires exactly that consumer;
-  known loss arrives as the source's ``INVALIDATED`` event. Presentation-
+  known loss arrives as the source's ``INVALIDATED`` event. The delivery
+  boundary re-proves the retained authenticated Profile's current
+  authorization and the exact unchanged binding identity before exposing
+  anything — a revocation or binding change discards the buffered
+  observations and retires the consumer's resources — and delivers only the
+  neutral internal-identity projection: the source event's external runtime
+  coordinates are never exposed. Presentation-
   created Connection attachments are host-tracked and released once no
   presentation consumer and no operational registry entry requires them; a
   disconnected connection with operational registry entries defers to the
@@ -115,8 +121,9 @@ from uuid import UUID
 
 from openorc.adapters.agent_runtime.telemetry import (
     PresentationObservation,
-    TelemetryEvent,
     TelemetryEventKind,
+    TelemetryFreshness,
+    TelemetryUsage,
 )
 from openorc.domain.connections import AdapterType, Connection, WorkflowRole
 from openorc.domain.detached_turns import (
@@ -181,6 +188,7 @@ __all__ = [
     "DetachedTurnObservationSource",
     "ObservationAttachmentInputs",
     "ObservationRegistrationRefusalReason",
+    "PresentationDelivery",
     "PresentationInterestAvailability",
     "PresentationInterestRefusalReason",
     "PresentationInterestStatus",
@@ -394,6 +402,42 @@ class PresentationInterestStatus(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class PresentationDelivery:
+    """One neutral presentation observation bound to its internal identity.
+
+    The consumed G5a event's own external runtime session identity (and its
+    opaque native turn reference) are verified privately and never exposed:
+    the delivery carries the internal TaskAgentSession identity plus the
+    event's safe observational content only. Invalidation deliveries carry
+    the same boundary. This is the shared host's consumer contract — the
+    G5a adapter-internal event contract is unchanged.
+    """
+
+    task_agent_session_id: UUID
+    kind: TelemetryEventKind
+    freshness: TelemetryFreshness = TelemetryFreshness.UNKNOWN
+    text: str | None = None
+    truncated: bool = False
+    tool_name: str | None = None
+    tool_call_id: str | None = None
+    tool_category: str | None = None
+    duration_ms: int | float | None = None
+    iteration: int | None = None
+    had_tool_calls: bool | None = None
+    tool_call_count: int | None = None
+    notice_category: str | None = None
+    notice_reason: str | None = None
+    error_class: str | None = None
+    recoverable: bool | None = None
+    turn_usage: TelemetryUsage | None = None
+    cumulative_usage: TelemetryUsage | None = None
+    reasoning_tokens: int | float | None = None
+    # The usage scope is unknown unless the runtime established it
+    # independently; carried verbatim.
+    usage_scope: str = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
 class TaskPresentationSessionOutcome:
     """The explicit acquisition outcome of one existing Task role session.
 
@@ -453,9 +497,11 @@ class TaskSessionPresentationInterest:
     __slots__ = (
         "_buffer",
         "_connection_id",
+        "_delivery_lock",
         "_external_session_id",
         "_host",
         "_lost",
+        "_profile_id",
         "_retired",
         "role",
         "task_agent_session_id",
@@ -467,6 +513,7 @@ class TaskSessionPresentationInterest:
         self,
         *,
         host: DetachedTurnObservationHost,
+        profile_id: UUID,
         workspace_id: UUID,
         task_id: UUID,
         task_agent_session_id: UUID,
@@ -480,11 +527,13 @@ class TaskSessionPresentationInterest:
         self.task_id = task_id
         self.task_agent_session_id = task_agent_session_id
         self.role = role
+        self._profile_id = profile_id
         self._connection_id = connection_id
         self._external_session_id = external_session_id
         self._buffer = buffer
         self._lost = False
         self._retired = False
+        self._delivery_lock = threading.Lock()
 
     def __repr__(self) -> str:
         return (
@@ -494,38 +543,85 @@ class TaskSessionPresentationInterest:
             f"role={self.role!r})"
         )
 
-    def drain(self) -> Sequence[TelemetryEvent]:
+    def drain(self) -> Sequence[PresentationDelivery]:
         """Drain this consumer's bounded buffered observations.
 
-        A released or lost consumer drains nothing. Known loss — a source
-        attachment loss, an overflow invalidation, or host disposal —
-        arrives as the G5a ``INVALIDATED`` event and retires this consumer:
-        stale interest can never publish again.
+        The delivery boundary re-proves the retained authenticated Profile's
+        current authorization and the exact unchanged binding identity before
+        exposing anything (issue #425): a revoked authorization or a changed
+        binding discards every buffered observation and retires this
+        consumer's resources — invalidated interest can never publish again.
+        Delivery is coordinated with concurrent release under this consumer's
+        own delivery lock, so retired interest never returns newly drained
+        evidence. Every delivery is the neutral :class:`PresentationDelivery`
+        projection bound to the internal TaskAgentSession identity; the
+        source event's external runtime coordinates are verified privately
+        and never exposed. Known loss — source attachment loss, an overflow
+        invalidation, a failed currentness proof, or host disposal — arrives
+        as the G5a ``INVALIDATED`` delivery.
         """
         if self._retired:
             return ()
-        events = self._buffer.drain()
-        if any(event.kind is TelemetryEventKind.INVALIDATED for event in events):
-            self._lost = True
-            self._retired = True
-            self._host._retire_presentation_consumer(self)
-        return events
+        if not self._host._presentation_consumer_is_current(self):
+            self._invalidate()
+            return ()
+        with self._delivery_lock:
+            if self._retired:
+                return ()
+            deliveries: list[PresentationDelivery] = []
+            for event in self._buffer.drain():
+                if event.session_id != self._external_session_id:
+                    # Defensive private identity verification: the source
+                    # buffer already isolates sessions; a foreign identity is
+                    # never projected and invalidates the interest.
+                    self._invalidate()
+                    return ()
+                deliveries.append(
+                    PresentationDelivery(
+                        task_agent_session_id=self.task_agent_session_id,
+                        kind=event.kind,
+                        freshness=event.freshness,
+                        text=event.text,
+                        truncated=event.truncated,
+                        tool_name=event.tool_name,
+                        tool_call_id=event.tool_call_id,
+                        tool_category=event.tool_category,
+                        duration_ms=event.duration_ms,
+                        iteration=event.iteration,
+                        had_tool_calls=event.had_tool_calls,
+                        tool_call_count=event.tool_call_count,
+                        notice_category=event.notice_category,
+                        notice_reason=event.notice_reason,
+                        error_class=event.error_class,
+                        recoverable=event.recoverable,
+                        turn_usage=event.turn_usage,
+                        cumulative_usage=event.cumulative_usage,
+                        reasoning_tokens=event.reasoning_tokens,
+                        usage_scope=event.usage_scope,
+                    )
+                )
+            if any(delivery.kind is TelemetryEventKind.INVALIDATED for delivery in deliveries):
+                self._invalidate()
+            return tuple(deliveries)
 
     def release(self) -> None:
         """Release exactly this consumer's interest; idempotent.
 
-        Other consumers of the same session, and any operational
-        registration, are untouched; the underlying shared source resource
-        is released only when its final consumer leaves it.
+        Coordinated with concurrent drains under this consumer's delivery
+        lock: once released, no further drain returns evidence. Other
+        consumers of the same session, and any operational registration, are
+        untouched; the underlying shared source resource is released only
+        when its final consumer leaves it.
         """
-        if self._retired:
-            return
-        self._retired = True
-        try:
-            self._buffer.release()
-        except Exception as error:  # noqa: BLE001 - best-effort teardown
-            logger.warning("presentation interest release failed (%s)", type(error).__name__)
-        self._host._retire_presentation_consumer(self)
+        with self._delivery_lock:
+            if self._retired:
+                return
+            self._retired = True
+            try:
+                self._buffer.release()
+            except Exception as error:  # noqa: BLE001 - best-effort teardown
+                logger.warning("presentation interest release failed (%s)", type(error).__name__)
+            self._host._retire_presentation_consumer(self)
 
     def status(self) -> PresentationInterestStatus:
         """Return the handle's lifecycle status for consumer bookkeeping."""
@@ -535,13 +631,29 @@ class TaskSessionPresentationInterest:
             return PresentationInterestStatus.RELEASED
         return PresentationInterestStatus.ACTIVE
 
-    def _release_quietly(self) -> None:
-        """Host-teardown or doomed-install release: no bookkeeping calls."""
+    def _invalidate(self) -> None:
+        """Discard buffered observations and retire this consumer's resources.
+
+        Invalidated interest — a failed delivery-boundary currentness proof,
+        a foreign source identity, or a source-level invalidation — can
+        never publish again.
+        """
+        self._lost = True
         self._retired = True
         try:
             self._buffer.release()
         except Exception as error:  # noqa: BLE001 - best-effort teardown
             logger.warning("presentation interest release failed (%s)", type(error).__name__)
+        self._host._retire_presentation_consumer(self)
+
+    def _release_quietly(self) -> None:
+        """Host-teardown or doomed-install release: no bookkeeping calls."""
+        with self._delivery_lock:
+            self._retired = True
+            try:
+                self._buffer.release()
+            except Exception as error:  # noqa: BLE001 - best-effort teardown
+                logger.warning("presentation interest release failed (%s)", type(error).__name__)
 
 
 class DetachedTurnObservationRegistrar(Protocol):
@@ -1116,6 +1228,7 @@ class DetachedTurnObservationHost:
                 for binding in bindings:
                     outcome = self._presentation_outcome_for_binding(
                         binding,
+                        profile_id=profile_id,
                         workspace_id=workspace_id,
                         task_id=task_id,
                         host_unavailable=host_unavailable,
@@ -1168,6 +1281,7 @@ class DetachedTurnObservationHost:
         self,
         binding: TaskAgentSession,
         *,
+        profile_id: UUID,
         workspace_id: UUID,
         task_id: UUID,
         host_unavailable: bool,
@@ -1202,7 +1316,10 @@ class DetachedTurnObservationHost:
         if memoized is not None:
             return self._unavailable_presentation_outcome(binding, memoized)
         outcome = self._acquire_presentation_for_binding(
-            binding, workspace_id=workspace_id, task_id=task_id
+            binding,
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            task_id=task_id,
         )
         if (
             outcome.availability is PresentationInterestAvailability.UNAVAILABLE
@@ -1235,7 +1352,12 @@ class DetachedTurnObservationHost:
         return PresentationInterestRefusalReason.OBSERVER_UNAVAILABLE
 
     def _acquire_presentation_for_binding(
-        self, binding: TaskAgentSession, *, workspace_id: UUID, task_id: UUID
+        self,
+        binding: TaskAgentSession,
+        *,
+        profile_id: UUID,
+        workspace_id: UUID,
+        task_id: UUID,
     ) -> TaskPresentationSessionOutcome:
         """Acquire one session's presentation interest under its attach lock.
 
@@ -1318,6 +1440,7 @@ class DetachedTurnObservationHost:
                 )
             interest = TaskSessionPresentationInterest(
                 host=self,
+                profile_id=profile_id,
                 workspace_id=workspace_id,
                 task_id=task_id,
                 task_agent_session_id=binding.id,
@@ -1348,6 +1471,46 @@ class DetachedTurnObservationHost:
                 availability=PresentationInterestAvailability.REGISTERED,
                 interest=interest,
             )
+
+    def _presentation_consumer_is_current(self, consumer: TaskSessionPresentationInterest) -> bool:
+        """Re-prove the delivery boundary's current authorization and binding.
+
+        The drain-time guard (issue #425): the retained authenticated
+        Profile's account-operational state and exact Owner Workspace/Task
+        scope, plus the consumer's exact unchanged READY binding identity,
+        must still hold before any observation is exposed. A revoked
+        authorization, a moved-on subject, or a changed binding fails closed
+        — as does any unexpected failure of the proof — so stale interest
+        can never publish; the consumer then discards its buffered
+        observations and retires its resources. One short transaction; no
+        runtime I/O inside it.
+        """
+        try:
+            with composed_transaction(self._pool_provider()) as transaction_pool:
+                require_account_operational(transaction_pool, profile_id=consumer._profile_id)
+                require_workspace_task(
+                    transaction_pool,
+                    profile_id=consumer._profile_id,
+                    workspace_id=consumer.workspace_id,
+                    task_id=consumer.task_id,
+                )
+                current = get_task_agent_session_by_id(
+                    transaction_pool, task_agent_session_id=consumer.task_agent_session_id
+                )
+        except Exception as error:  # noqa: BLE001 - fail closed at the boundary
+            logger.warning(
+                "presentation delivery currentness proof failed (%s) for task session %s",
+                type(error).__name__,
+                consumer.task_agent_session_id,
+            )
+            return False
+        return (
+            current is not None
+            and current.workspace_id == consumer.workspace_id
+            and current.task_id == consumer.task_id
+            and current.external_session_id == consumer._external_session_id
+            and current.lifecycle_status is TaskSessionLifecycleStatus.READY
+        )
 
     def _release_presentation_attachment_if_unconsumed(self, connection_id: UUID) -> None:
         """Release a presentation-created attachment nobody requires.

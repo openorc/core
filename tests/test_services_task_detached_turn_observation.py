@@ -2341,6 +2341,7 @@ def _wire_presentation(
     *,
     task_results: list[Any] | None = None,
     revalidated: dict[UUID, TaskAgentSession] | None = None,
+    by_id_results: list[TaskAgentSession | None] | None = None,
 ) -> _PresentationWiring:
     """Monkeypatch the authorization/binding seams the acquisition consumes."""
     wiring = _PresentationWiring()
@@ -2373,6 +2374,8 @@ def _wire_presentation(
 
     def _by_id(pool: Any, *, task_agent_session_id: UUID) -> TaskAgentSession | None:
         wiring.by_id.append(task_agent_session_id)
+        if by_id_results:
+            return by_id_results.pop(0)
         for binding in bindings:
             if binding.id == task_agent_session_id:
                 return current.get(task_agent_session_id, binding)
@@ -2450,12 +2453,25 @@ def test_presentation_acquisition_registers_idle_sessions_with_scoped_neutral_ha
     assert _connect_count(backend) == 1
     assert len(_subscribe_calls(backend)) == 2
     assert wiring.by_id == [_SESSION_ID, _SESSION_ID_2]  # post-I/O revalidation ran
-    # Scoped delivery: only the addressed session's consumer sees its event.
+    # Scoped delivery: only the addressed session's consumer sees its event,
+    # projected onto the internal identity — the external runtime session
+    # coordinate is never exposed.
     backend.emit(_activity_pulse())
-    producer_events = handles[0].drain()
-    assert [event.kind for event in producer_events] == [TelemetryEventKind.THINKING_STARTED]
-    assert all(event.session_id == _EXTERNAL_SESSION for event in producer_events)
+    producer_deliveries = handles[0].drain()
+    assert [delivery.kind for delivery in producer_deliveries] == [
+        TelemetryEventKind.THINKING_STARTED
+    ]
+    assert all(delivery.task_agent_session_id == _SESSION_ID for delivery in producer_deliveries)
+    assert all(not hasattr(delivery, "session_id") for delivery in producer_deliveries)
+    assert "ext-session" not in repr(producer_deliveries[0])
     assert handles[1].drain() == ()
+    # The delivery boundary re-proved currentness for each drained consumer.
+    assert wiring.by_id == [
+        _SESSION_ID,
+        _SESSION_ID_2,
+        _SESSION_ID,
+        _SESSION_ID_2,
+    ]
 
 
 def test_presentation_consumers_are_independent_and_the_last_release_releases_the_attachment(
@@ -2797,3 +2813,62 @@ def test_presentation_acquisition_reports_an_unstarted_host(
     assert outcome.availability is PresentationInterestAvailability.UNAVAILABLE
     assert outcome.unavailable_reason is PresentationInterestRefusalReason.HOST_UNAVAILABLE
     assert backend.calls() == ()  # no runtime access of any kind
+
+
+def test_revoked_authorization_invalidates_interest_at_the_delivery_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Post-acquisition revocation: the delivery boundary re-proves the
+    # retained Profile's current authorization before exposing anything; a
+    # revoked authorization discards the buffered observations and retires
+    # the consumer's resources.
+    binding = _presentation_binding(_SESSION_ID, WorkflowRole.PRODUCER, external=_EXTERNAL_SESSION)
+    # Acquisition authorizes twice (entry + post-I/O revalidation); the
+    # first delivery-boundary proof is refused.
+    _wire_presentation(
+        monkeypatch,
+        bindings=[binding],
+        task_results=[None, None, NotFoundError("revoked")],
+    )
+    backend = FakeClineSdkBackend()
+    observer = _make_observer(ScriptedConnection(), backends=[backend])
+    interest = _acquire_presentation(observer).registered()[0]
+    backend.emit(_activity_pulse())  # buffered before the revocation
+
+    assert interest.drain() == ()  # nothing is exposed, nothing buffered survives
+    assert interest.status() is PresentationInterestStatus.KNOWN_LOSS
+    assert interest.drain() == ()  # invalidated interest can never publish again
+    assert observer._presentation_consumer_counts == {}
+    assert not source_connection_attached(observer)  # resources retired with it
+    assert _dispose_count(backend) == 1
+
+
+def test_a_changed_binding_invalidates_interest_at_the_delivery_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Post-acquisition binding change: the delivery boundary re-proves the
+    # exact unchanged binding identity before exposing anything; a changed
+    # binding discards the buffered observations and retires the consumer's
+    # resources.
+    binding = _presentation_binding(_SESSION_ID, WorkflowRole.PRODUCER, external=_EXTERNAL_SESSION)
+    replaced = _presentation_binding(
+        _SESSION_ID, WorkflowRole.PRODUCER, external="ext-session-changed"
+    )
+    # The acquisition's post-I/O revalidation still sees the original
+    # binding; the first delivery-boundary proof sees the change.
+    _wire_presentation(
+        monkeypatch,
+        bindings=[binding],
+        by_id_results=[binding, replaced],
+    )
+    backend = FakeClineSdkBackend()
+    observer = _make_observer(ScriptedConnection(), backends=[backend])
+    interest = _acquire_presentation(observer).registered()[0]
+    backend.emit(_activity_pulse())  # buffered before the change
+
+    assert interest.drain() == ()  # nothing is exposed, nothing buffered survives
+    assert interest.status() is PresentationInterestStatus.KNOWN_LOSS
+    assert interest.drain() == ()  # invalidated interest can never publish again
+    assert observer._presentation_consumer_counts == {}
+    assert not source_connection_attached(observer)  # resources retired with it
+    assert _dispose_count(backend) == 1
