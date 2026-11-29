@@ -34,15 +34,17 @@ from openorc.adapters.cline import (
 from openorc.adapters.cline import hub_observation as source_module
 from openorc.adapters.cline.errors import ClineBackendUncertainOutcomeError
 from openorc.adapters.cline.hub_observation import ClineHubTurnObservationSource
-from openorc.domain.connections import AdapterType
+from openorc.domain.connections import AdapterType, WorkflowRole
 from openorc.domain.detached_turns import (
     OWNER_REVIEWER_DISCUSSION_FAMILY,
+    DetachedTurnObservationSourceError,
     ObservedTurnEvidence,
     TaskDetachedTurnReceiptStatus,
     TurnActivityAttestation,
     TurnEvidenceFamily,
 )
 from openorc.domain.pending_interactions import PendingTaskRuntimeInteractionOperation
+from openorc.domain.sessions import TaskAgentSession, TaskSessionLifecycleStatus
 from openorc.persistence.pool import DatabasePool
 from openorc.services import task_cost_accounting
 from openorc.services import task_detached_turn_observation as observation_module
@@ -63,8 +65,15 @@ from openorc.services.task_detached_turn_correlation import (
 from openorc.services.task_detached_turn_observation import (
     DetachedTurnObservationHost,
     ObservationRegistrationRefusalReason,
+    PresentationInterestAvailability,
+    PresentationInterestRefusalReason,
+    PresentationInterestStatus,
 )
-from tests.fakes.cline_sdk_backend import FakeClineSdkBackend
+from tests.fakes.cline_sdk_backend import (
+    OP_CONNECT,
+    OP_DISPOSE,
+    FakeClineSdkBackend,
+)
 
 _OBSERVED = datetime(2026, 11, 15, 9, 0, 0, tzinfo=UTC)
 _WORKSPACE_ID = uuid4()
@@ -2282,3 +2291,509 @@ def test_reconciliation_requires_a_running_host() -> None:
     observer.dispose()
     with pytest.raises(ObservationRegistrationRefusedError):
         observer.reconcile_durable_outstanding_sessions()
+
+
+# --- the Task-scoped presentation-interest lifecycle (issue #425) ------------------
+
+
+_PROFILE_ID = uuid4()
+_SESSION_ID_2 = uuid4()
+
+
+@dataclass
+class _PresentationWiring:
+    account_calls: int = 0
+    task_calls: list[tuple[Any, ...]] = field(default_factory=list)
+    listed: list[UUID] = field(default_factory=list)
+    by_id: list[UUID] = field(default_factory=list)
+
+
+def _presentation_binding(
+    session_id: UUID,
+    role: WorkflowRole,
+    *,
+    external: str | None,
+    status: TaskSessionLifecycleStatus = TaskSessionLifecycleStatus.READY,
+    connection_id: UUID = _CONNECTION_ID,
+) -> TaskAgentSession:
+    return TaskAgentSession(
+        id=session_id,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        role=role,
+        connection_id=connection_id,
+        external_session_id=external,
+        lifecycle_status=status,
+        effective_config_snapshot={"repository_base": "/repo/base"} if external else None,
+        reported_provider=None,
+        reported_model=None,
+        reported_runtime_version=None,
+        initialized_at=_OBSERVED if external else None,
+        ended_at=_OBSERVED if status is TaskSessionLifecycleStatus.ENDED else None,
+        created_at=_OBSERVED,
+        updated_at=_OBSERVED,
+    )
+
+
+def _wire_presentation(
+    monkeypatch: pytest.MonkeyPatch,
+    bindings: list[TaskAgentSession],
+    *,
+    task_results: list[Any] | None = None,
+    revalidated: dict[UUID, TaskAgentSession] | None = None,
+) -> _PresentationWiring:
+    """Monkeypatch the authorization/binding seams the acquisition consumes."""
+    wiring = _PresentationWiring()
+
+    @contextmanager
+    def _fake_tx(pool: Any) -> Any:
+        yield pool
+
+    monkeypatch.setattr(observation_module, "composed_transaction", _fake_tx)
+    monkeypatch.setattr(
+        observation_module,
+        "require_account_operational",
+        lambda pool, *, profile_id: setattr(wiring, "account_calls", wiring.account_calls + 1),
+    )
+    results = list(task_results or [None, None])
+
+    def _task(pool: Any, *, profile_id: Any, workspace_id: Any, task_id: Any) -> None:
+        outcome = results.pop(0) if results else None
+        if isinstance(outcome, Exception):
+            raise outcome
+        wiring.task_calls.append((profile_id, workspace_id, task_id))
+
+    monkeypatch.setattr(observation_module, "require_workspace_task", _task)
+    monkeypatch.setattr(
+        observation_module,
+        "list_task_agent_sessions",
+        lambda pool, *, task_id: (wiring.listed.append(task_id), list(bindings))[1],
+    )
+    current = revalidated or {}
+
+    def _by_id(pool: Any, *, task_agent_session_id: UUID) -> TaskAgentSession | None:
+        wiring.by_id.append(task_agent_session_id)
+        for binding in bindings:
+            if binding.id == task_agent_session_id:
+                return current.get(task_agent_session_id, binding)
+        return current.get(task_agent_session_id)
+
+    monkeypatch.setattr(observation_module, "get_task_agent_session_by_id", _by_id)
+    return wiring
+
+
+def _acquire_presentation(observer: DetachedTurnObservationHost) -> Any:
+    return observer.acquire_task_presentation_interest(
+        profile_id=_PROFILE_ID, workspace_id=_WORKSPACE_ID, task_id=_TASK_ID
+    )
+
+
+def _connect_count(backend: FakeClineSdkBackend) -> int:
+    return sum(1 for call in backend.calls() if call.operation == OP_CONNECT)
+
+
+def _dispose_count(backend: FakeClineSdkBackend) -> int:
+    return sum(1 for call in backend.calls() if call.operation == OP_DISPOSE)
+
+
+def test_presentation_acquisition_authorizes_before_any_binding_or_runtime_access(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wiring = _wire_presentation(
+        monkeypatch,
+        bindings=[],
+        task_results=[NotFoundError("absent task")],
+    )
+    backend = FakeClineSdkBackend()
+    observer = _make_observer(ScriptedConnection(), backends=[backend])
+
+    with pytest.raises(NotFoundError):
+        _acquire_presentation(observer)
+
+    assert wiring.account_calls == 1
+    assert wiring.task_calls == []  # the absent/foreign Task never resolves
+    assert wiring.listed == []  # no binding enumeration
+    assert backend.calls() == ()  # no runtime access of any kind
+
+
+def test_presentation_acquisition_registers_idle_sessions_with_scoped_neutral_handles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    producer = _presentation_binding(_SESSION_ID, WorkflowRole.PRODUCER, external=_EXTERNAL_SESSION)
+    reviewer = _presentation_binding(_SESSION_ID_2, WorkflowRole.REVIEWER, external="ext-session-2")
+    wiring = _wire_presentation(monkeypatch, bindings=[producer, reviewer])
+    backend = FakeClineSdkBackend()
+    observer = _make_observer(ScriptedConnection(), backends=[backend])
+
+    acquisition = _acquire_presentation(observer)
+
+    assert [outcome.availability for outcome in acquisition.sessions] == [
+        PresentationInterestAvailability.REGISTERED,
+        PresentationInterestAvailability.REGISTERED,
+    ]
+    handles = acquisition.registered()
+    assert [handle.task_agent_session_id for handle in handles] == [_SESSION_ID, _SESSION_ID_2]
+    assert [handle.role for handle in handles] == [
+        WorkflowRole.PRODUCER,
+        WorkflowRole.REVIEWER,
+    ]
+    assert all(
+        handle.workspace_id == _WORKSPACE_ID and handle.task_id == _TASK_ID for handle in handles
+    )
+    assert all(handle.status() is PresentationInterestStatus.ACTIVE for handle in handles)
+    # The external session identity is host-private: it never appears in the
+    # neutral consumer contract's representation or attributes.
+    assert "ext-session" not in repr(handles[0])
+    assert not hasattr(handles[0], "external_session_id")
+    # One shared connection attachment; one exact-session subscription per
+    # session; idle sessions need no outstanding receipt.
+    assert _connect_count(backend) == 1
+    assert len(_subscribe_calls(backend)) == 2
+    assert wiring.by_id == [_SESSION_ID, _SESSION_ID_2]  # post-I/O revalidation ran
+    # Scoped delivery: only the addressed session's consumer sees its event.
+    backend.emit(_activity_pulse())
+    producer_events = handles[0].drain()
+    assert [event.kind for event in producer_events] == [TelemetryEventKind.THINKING_STARTED]
+    assert all(event.session_id == _EXTERNAL_SESSION for event in producer_events)
+    assert handles[1].drain() == ()
+
+
+def test_presentation_consumers_are_independent_and_the_last_release_releases_the_attachment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    binding = _presentation_binding(_SESSION_ID, WorkflowRole.PRODUCER, external=_EXTERNAL_SESSION)
+    _wire_presentation(monkeypatch, bindings=[binding])
+    backend = FakeClineSdkBackend()
+    observer = _make_observer(ScriptedConnection(), backends=[backend])
+    source = cast(ClineHubTurnObservationSource, observer._source)
+
+    first = _acquire_presentation(observer).registered()[0]
+    second = _acquire_presentation(observer).registered()[0]
+    assert _connect_count(backend) == 1  # the second consumer shares the attachment
+
+    backend.emit(_activity_pulse())
+    assert len(first.drain()) == 1
+    assert len(second.drain()) == 1
+
+    first.release()
+    assert first.status() is PresentationInterestStatus.RELEASED
+    first.release()  # idempotent
+    assert observer._presentation_consumer_counts[_CONNECTION_ID] == 1
+    backend.emit(_activity_pulse())
+    assert len(second.drain()) == 1  # the surviving consumer is untouched
+
+    second.release()
+    second.release()  # idempotent
+    assert second.status() is PresentationInterestStatus.RELEASED
+    assert observer._presentation_consumer_counts == {}
+    # The presentation-created Connection attachment is released once no
+    # consumer requires it: sequential presentation requests never
+    # accumulate unused attachments.
+    assert not source.connection_attached(_CONNECTION_ID)
+    assert _connect_count(backend) == 1
+    assert _dispose_count(backend) == 1
+
+
+def test_the_shared_lifecycle_promotes_and_preserves_each_interest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # One representative shared host lifecycle: presentation first (creating
+    # the attachment), operational registration promoting it, operational
+    # settlement with the presentation interest remaining, a successor
+    # operational registration the last presentation release must not
+    # disrupt, and the eventual release once nobody requires the attachment.
+    conn = ScriptedConnection()
+    _script_bindings(conn, _BindingRow(rows={_EXTERNAL_SESSION: _binding_row()}))
+    _script_outstanding_receipts(conn, _ReceiptRow(rows={_SESSION_ID: _admitted_receipt_row()}))
+    backend = FakeClineSdkBackend()
+    settle = _SettleRecorder(outcome_kind=TurnSettlementKind.SETTLED_VALIDATED_RESULT)
+    observer = _test_observer(monkeypatch, conn, backends=[backend], settle=settle)
+    source = cast(ClineHubTurnObservationSource, observer._source)
+    _wire_presentation(
+        monkeypatch,
+        bindings=[
+            _presentation_binding(_SESSION_ID, WorkflowRole.PRODUCER, external=_EXTERNAL_SESSION)
+        ],
+    )
+
+    interest = _acquire_presentation(observer).registered()[0]
+    assert source.connection_attached(_CONNECTION_ID)
+    _register(observer)
+    # Promotion: the operational registration reuses the presentation-created
+    # attachment AND its exact-session subscriptions — one dial, one shared
+    # subscription pair serving both interests.
+    assert _connect_count(backend) == 1
+    assert len(_subscribe_calls(backend)) == 1
+
+    backend.emit_hub(_started_event())
+    backend.emit(_activity_pulse())
+    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+    assert len(interest.drain()) >= 1  # the presentation consumer sees activity too
+
+    backend.emit_hub(_terminal_event())
+    assert len(settle.calls) == 1
+    assert _SESSION_ID not in observer._sessions  # operational cleanup happened
+    assert source.connection_attached(_CONNECTION_ID)  # presentation still holds it
+    assert interest.status() is PresentationInterestStatus.ACTIVE
+
+    _register(observer)  # a successor operational registration
+    backend.emit_hub(_started_event(sequence=9, request_id=_RUN_ID))
+    backend.emit(_activity_pulse())
+    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+
+    interest.release()
+    assert source.connection_attached(_CONNECTION_ID)  # the successor keeps it
+    backend.emit_hub(_started_event(sequence=11, request_id=_RUN_ID))
+    backend.emit(_activity_pulse())
+    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+
+    backend.emit_hub(_terminal_event(sequence=13))
+    assert len(settle.calls) == 2
+    assert _SESSION_ID not in observer._sessions
+    # Eventually nobody requires the presentation-created attachment: the
+    # next presentation release cycle drops it.
+    final_interest = _acquire_presentation(observer).registered()[0]
+    final_interest.release()
+    assert not source.connection_attached(_CONNECTION_ID)
+
+
+def test_presentation_demand_yields_to_mandatory_operational_observation_at_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(observation_module, "_MAX_CONCURRENT_PRESENTATION_CONSUMERS", 1)
+    conn = ScriptedConnection()
+    _script_bindings(conn, _BindingRow(rows={_EXTERNAL_SESSION: _binding_row()}))
+    _script_outstanding_receipts(conn, _ReceiptRow(rows={_SESSION_ID: _admitted_receipt_row()}))
+    producer = _presentation_binding(_SESSION_ID, WorkflowRole.PRODUCER, external=_EXTERNAL_SESSION)
+    reviewer = _presentation_binding(_SESSION_ID_2, WorkflowRole.REVIEWER, external="ext-session-2")
+    _wire_presentation(monkeypatch, bindings=[producer, reviewer])
+    backend = FakeClineSdkBackend()
+    observer = _make_observer(conn, backends=[backend])
+
+    acquisition = _acquire_presentation(observer)
+
+    assert acquisition.sessions[0].availability is PresentationInterestAvailability.REGISTERED
+    assert acquisition.sessions[1].availability is PresentationInterestAvailability.UNAVAILABLE
+    assert (
+        acquisition.sessions[1].unavailable_reason
+        is PresentationInterestRefusalReason.OBSERVER_AT_CAPACITY
+    )
+    assert acquisition.sessions[1].interest is None
+    # The mandatory operational gate is unaffected by the presentation bound:
+    # the existing pre-enqueue registration succeeds on the same host.
+    _register(observer)
+    assert observer._sessions[_SESSION_ID].observed
+    assert source_connection_attached(observer)
+
+
+def source_connection_attached(observer: DetachedTurnObservationHost) -> bool:
+    return cast(ClineHubTurnObservationSource, observer._source).connection_attached(_CONNECTION_ID)
+
+
+def test_lost_presentation_interest_is_invalidated_and_cannot_publish(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    binding = _presentation_binding(_SESSION_ID, WorkflowRole.PRODUCER, external=_EXTERNAL_SESSION)
+    _wire_presentation(monkeypatch, bindings=[binding])
+    backend = _LossyHubBackend()
+    observer = _make_observer(ScriptedConnection(), backends=[backend, FakeClineSdkBackend()])
+
+    interest = _acquire_presentation(observer).registered()[0]
+    backend.lose_hub(_EXTERNAL_SESSION)
+
+    assert [event.kind for event in interest.drain()] == [TelemetryEventKind.INVALIDATED]
+    assert interest.drain() == ()  # a stale consumer can never publish again
+    assert interest.status() is PresentationInterestStatus.KNOWN_LOSS
+    interest.release()  # idempotent after loss
+    assert observer._presentation_consumer_counts == {}
+    # The loss retired the last consumer: the presentation-created
+    # attachment is released with it.
+    assert not source_connection_attached(observer)
+
+
+def test_presentation_interest_never_touches_attestation_or_cost_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = ScriptedConnection()
+    _script_bindings(conn, _BindingRow(rows={_EXTERNAL_SESSION: _binding_row()}))
+    _script_outstanding_receipts(conn, _ReceiptRow(rows={_SESSION_ID: _admitted_receipt_row()}))
+    backend = FakeClineSdkBackend()
+    dispatches: list[Any] = []
+    observer = _make_observer(
+        conn,
+        backends=[backend],
+        cost_limit_interrupt_dispatch=lambda intent, session: dispatches.append((intent, session)),
+    )
+    _register(observer)
+    backend.emit_hub(_started_event())
+    backend.emit(_activity_pulse())
+    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+    entry = observer._sessions[_SESSION_ID]
+    epoch = entry.attestation_epoch
+    assert epoch is not None and epoch.start_claimed and epoch.activity_observed
+
+    _wire_presentation(
+        monkeypatch,
+        bindings=[
+            _presentation_binding(_SESSION_ID, WorkflowRole.PRODUCER, external=_EXTERNAL_SESSION),
+            _presentation_binding(_SESSION_ID_2, WorkflowRole.REVIEWER, external="ext-session-2"),
+        ],
+    )
+    handles = _acquire_presentation(observer).registered()
+    handles[0].release()
+
+    # The operational epoch, its evidence, and the cost driver are untouched;
+    # no workflow consequence and no evaluation ran.
+    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+    assert entry.attestation_epoch is epoch
+    assert entry.attestation_epoch.start_claimed and entry.attestation_epoch.activity_observed
+    assert entry.cost_evaluation is not None
+    assert dispatches == []
+    # An idle session's presentation interest creates no operational
+    # registry entry and attests nothing.
+    assert _SESSION_ID_2 not in observer._sessions
+    assert (
+        observer.attest_session_activity(
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            task_agent_session_id=_SESSION_ID_2,
+            connection_id=_CONNECTION_ID,
+            external_session_id="ext-session-2",
+        )
+        is TurnActivityAttestation.UNATTESTED
+    )
+
+
+def test_presentation_acquisition_defers_to_the_operational_reconnection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A disconnected connection with existing operational registrations: the
+    # optional presentation demand neither attaches on its own nor triggers
+    # the operational reconnect reconciliation, and the subsequent mandatory
+    # registration still performs its own fresh attach and reconciliation.
+    conn = ScriptedConnection()
+    _script_bindings(conn, _BindingRow(rows={_EXTERNAL_SESSION: _binding_row()}))
+    _script_outstanding_receipts(conn, _ReceiptRow(rows={_SESSION_ID: _admitted_receipt_row()}))
+    dead_backend = FakeClineSdkBackend()
+    fresh_backend = FakeClineSdkBackend()
+    settle = _SettleRecorder(outcome_kind=TurnSettlementKind.SETTLED_VALIDATED_RESULT)
+    classify = _ClassifyRecorder()
+    observer = _test_observer(
+        monkeypatch, conn, backends=[dead_backend, fresh_backend], settle=settle
+    )
+    monkeypatch.setattr(
+        observation_module, "classify_acknowledged_turn_status", classify, raising=True
+    )
+    _register(observer)
+    observer._drop_attachment(_CONNECTION_ID)
+    assert not source_connection_attached(observer)
+
+    _wire_presentation(
+        monkeypatch,
+        bindings=[
+            _presentation_binding(_SESSION_ID, WorkflowRole.PRODUCER, external=_EXTERNAL_SESSION)
+        ],
+    )
+    acquisition = _acquire_presentation(observer)
+
+    outcome = acquisition.sessions[0]
+    assert outcome.availability is PresentationInterestAvailability.UNAVAILABLE
+    assert (
+        outcome.unavailable_reason
+        is PresentationInterestRefusalReason.OPERATIONAL_REGISTRATION_PENDING
+    )
+    assert outcome.interest is None
+    assert fresh_backend.calls() == ()  # no new attachment was dialed
+    assert classify.calls == []  # no receipt re-observation was triggered
+    assert settle.calls == []  # no status consultation, no settlement
+
+    # The mandatory path still owns the reconnection: a fresh attach plus the
+    # bounded status-only reconciliation.
+    fresh_backend.queue_list_runs(_EXTERNAL_SESSION, [{"runId": _RUN_ID, "state": "completed"}])
+    _register(observer)
+    assert len(classify.calls) == 1
+
+
+def test_a_failed_presentation_acquisition_releases_the_created_attachment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    binding = _presentation_binding(_SESSION_ID, WorkflowRole.PRODUCER, external=_EXTERNAL_SESSION)
+    _wire_presentation(monkeypatch, bindings=[binding])
+    backend = FakeClineSdkBackend()
+
+    def refuse(self: Any, *, connection_id: UUID, external_session_id: str) -> Any:
+        raise DetachedTurnObservationSourceError(
+            DetachedTurnObservationSourceError.ATTACHMENT_UNAVAILABLE
+        )
+
+    monkeypatch.setattr(ClineHubTurnObservationSource, "observe_presentation", refuse)
+    observer = _make_observer(ScriptedConnection(), backends=[backend])
+
+    acquisition = _acquire_presentation(observer)
+
+    outcome = acquisition.sessions[0]
+    assert outcome.availability is PresentationInterestAvailability.UNAVAILABLE
+    assert outcome.unavailable_reason is PresentationInterestRefusalReason.OBSERVER_UNAVAILABLE
+    # The attachment this failed acquisition created is released with it.
+    assert not source_connection_attached(observer)
+    assert _dispose_count(backend) == 1
+
+
+def test_a_source_without_the_presentation_capability_reports_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delattr(ClineHubTurnObservationSource, "observe_presentation")
+    producer = _presentation_binding(_SESSION_ID, WorkflowRole.PRODUCER, external=_EXTERNAL_SESSION)
+    _wire_presentation(monkeypatch, bindings=[producer])
+    backend = FakeClineSdkBackend()
+    observer = _make_observer(ScriptedConnection(), backends=[backend])
+
+    acquisition = _acquire_presentation(observer)
+
+    outcome = acquisition.sessions[0]
+    assert outcome.availability is PresentationInterestAvailability.UNAVAILABLE
+    assert outcome.unavailable_reason is PresentationInterestRefusalReason.PRESENTATION_UNSUPPORTED
+    assert backend.calls() == ()  # no runtime access of any kind
+
+
+def test_revalidation_releases_acquired_interest_on_a_changed_binding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    binding = _presentation_binding(_SESSION_ID, WorkflowRole.PRODUCER, external=_EXTERNAL_SESSION)
+    replaced = _presentation_binding(
+        _SESSION_ID, WorkflowRole.PRODUCER, external="ext-session-changed"
+    )
+    _wire_presentation(monkeypatch, bindings=[binding], revalidated={_SESSION_ID: replaced})
+    backend = FakeClineSdkBackend()
+    observer = _make_observer(ScriptedConnection(), backends=[backend])
+
+    with pytest.raises(ConflictError):
+        _acquire_presentation(observer)
+
+    # Fail closed: no interest survives a changed binding.
+    assert not source_connection_attached(observer)
+    assert observer._presentation_consumer_counts == {}
+    assert observer._presentation_created_attachments == set()
+    assert _dispose_count(backend) == 1
+
+
+def test_presentation_acquisition_reports_an_unstarted_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    producer = _presentation_binding(_SESSION_ID, WorkflowRole.PRODUCER, external=_EXTERNAL_SESSION)
+    _wire_presentation(monkeypatch, bindings=[producer])
+    backend = FakeClineSdkBackend()
+    conn = ScriptedConnection()
+    observer = DetachedTurnObservationHost(
+        lambda: _pool(conn),
+        observation_source=ClineHubTurnObservationSource(backend_factory=lambda: backend),
+        runtime_credential_resolver=_fake_credential_resolver,
+        control_endpoint_resolver=resolve_connection_control_endpoint,
+    )
+
+    acquisition = _acquire_presentation(observer)
+
+    outcome = acquisition.sessions[0]
+    assert outcome.availability is PresentationInterestAvailability.UNAVAILABLE
+    assert outcome.unavailable_reason is PresentationInterestRefusalReason.HOST_UNAVAILABLE
+    assert backend.calls() == ()  # no runtime access of any kind
