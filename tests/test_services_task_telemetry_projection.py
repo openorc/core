@@ -14,6 +14,7 @@ from __future__ import annotations
 import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -30,9 +31,11 @@ from openorc.domain.connections import WorkflowRole
 from openorc.domain.sessions import TaskAgentSession, TaskSessionLifecycleStatus
 from openorc.persistence.pool import DatabasePool
 from openorc.services import task_telemetry_projection as telemetry_module
+from openorc.services.cline_attachment import ClineAttachmentPhase
 from openorc.services.errors import ConflictError, InvalidCommandError, NotFoundError
 from openorc.services.task_telemetry_projection import (
     TaskSessionTelemetry,
+    build_cline_telemetry_factory,
     project_task_telemetry_snapshot,
 )
 
@@ -428,3 +431,32 @@ def test_binding_enumeration_is_scoped_to_the_exact_task_workspace(
 
     assert [entry.task_agent_session_id for entry in projection.sessions] == [own.id]
     assert factory.attached == [own]
+
+
+def test_the_production_factory_composes_the_observational_attachment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The production telemetry lease passes the narrowly scoped
+    observational option: the exact BOUND binding is attached with NO
+    usage-observer registration and NO boundary cost checkpoint (issue
+    #424) — the read-and-discard contract holds at the composition seam."""
+    recorded: dict[str, Any] = {}
+
+    @contextmanager
+    def _fake_attach(pool: Any, **kwargs: Any) -> Any:
+        recorded.update(kwargs)
+        yield SimpleNamespace(adapter=object())
+
+    monkeypatch.setattr(telemetry_module, "attach_cline_runtime", _fake_attach)
+    factory = build_cline_telemetry_factory(_POOL, workspace_id=_WORKSPACE_ID, task_id=_TASK_ID)
+    binding = _binding(WorkflowRole.PRODUCER, external="prod-1")
+
+    with factory(binding) as adapter:
+        assert adapter is not None
+
+    assert recorded["workspace_id"] == _WORKSPACE_ID
+    assert recorded["task_id"] == _TASK_ID
+    assert recorded["role"] is WorkflowRole.PRODUCER
+    assert recorded["phase"] is ClineAttachmentPhase.BOUND
+    assert recorded["external_session_id"] == "prod-1"
+    assert recorded["register_usage_observer"] is False

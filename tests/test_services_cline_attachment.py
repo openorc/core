@@ -1434,3 +1434,66 @@ def test_fresh_attachment_subscribes_no_usage_observer() -> None:
         assert attached.selected_configuration is not None
 
     assert [call.operation for call in backend.calls() if call.operation == "subscribe"] == []
+
+
+def test_observational_bound_attachment_registers_no_usage_observer() -> None:
+    """The narrowly scoped observational option (issue #424): a BOUND attach
+    with ``register_usage_observer=False`` — the authorized Task telemetry
+    snapshot read's production lease — acquires and releases the exact
+    session's adapter WITHOUT subscribing the usage observer and WITHOUT the
+    lease-boundary cost checkpoint: no additional live subscription beside
+    the operational observer and no durable cost-accounting side effect."""
+    workspace_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    reference = _auth_reference(uuid.uuid4())
+    conn = ScriptedConnection(
+        [
+            # Composition only: binding, connection validation, credential
+            # + Vault. No observer subscription reads, no boundary reads.
+            _binding_row(
+                workspace_id,
+                task_id,
+                connection_id,
+                lifecycle_status="ready",
+                external_session_id="ext-1",
+            ),
+            _connection_row(
+                workspace_id,
+                connection_id,
+                safe_config=_selected_config(),
+                auth_reference=reference,
+            ),
+            _connection_row(
+                workspace_id,
+                connection_id,
+                safe_config=_selected_config(),
+                auth_reference=reference,
+            ),
+            (_SECRET,),
+        ]
+    )
+    backend = FakeClineSdkBackend()
+    factory = _ScriptedBackendFactory(backend)
+
+    with attach_cline_runtime(
+        _pool(conn),
+        **_attach_kwargs(
+            workspace_id,
+            task_id,
+            phase=ClineAttachmentPhase.BOUND,
+            external_session_id="ext-1",
+            working_directory=_ORIGINAL_BASE,
+            backend_factory=factory,
+        ),
+        register_usage_observer=False,
+    ) as attached:
+        assert attached.selected_configuration is None
+        assert [call.operation for call in backend.calls() if call.operation == "subscribe"] == []
+        assert [call for call in backend.calls() if call.operation == "get_accumulated_usage"] == []
+
+    # The lease exit disposed the backend exactly once — and nothing else
+    # ever subscribed or checkpointed.
+    assert [call.operation for call in backend.calls()].count("dispose") == 1
+    assert [call.operation for call in backend.calls() if call.operation == "subscribe"] == []
+    assert [call for call in backend.calls() if call.operation == "get_accumulated_usage"] == []

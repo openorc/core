@@ -316,6 +316,7 @@ def attach_cline_runtime(
     external_session_id: str | None = None,
     working_directory: str | None = None,
     backend_factory: Callable[[], ClineSdkBackend] = ClineBridgeProcessBackend,
+    register_usage_observer: bool = True,
 ) -> Iterator[AttachedClineRuntime]:
     """Acquire one attached ``ClineAdapter`` for the exact admitted Connection.
 
@@ -326,6 +327,19 @@ def attach_cline_runtime(
     attachment, and yield the adapter wired to the durable construction-context
     resolver. Exit — normal, exceptional, or cancelled — disposes the backend
     exactly once.
+
+    ``register_usage_observer`` is the narrowly scoped observational option
+    (issue #424): the default ``True`` keeps the established F8f behavior —
+    every BOUND attachment owns the established binding's live usage-cost
+    observation, subscribed best-effort and checkpointed at the lease
+    boundary. A pure observational read-and-discard consumer (the authorized
+    Task telemetry snapshot read) passes ``False`` to acquire the same
+    exact-session adapter lease with NO usage-observer registration and NO
+    boundary cost checkpoint — no additional live subscription beside the
+    operational observer and no durable cost-accounting side effect. The
+    option changes nothing else: the same binding/connection/credential
+    validation, the same adapter composition, and the same guaranteed
+    single backend disposal apply.
 
     This composition performs no session effect and mutates no Task/session
     state: the caller owns workflow authorization, fresh establishment via
@@ -468,7 +482,7 @@ def attach_cline_runtime(
             # boundary-checkpoint failures are contained best-effort and
             # never fail the attachment or the workflow interaction.
             usage_observer: SessionUsageCostObserver | None = None
-            if phase is ClineAttachmentPhase.BOUND:
+            if phase is ClineAttachmentPhase.BOUND and register_usage_observer:
                 # The BOUND validation guarantees a non-blank external
                 # session identity for the established binding.
                 assert binding.external_session_id is not None  # caller-checked
