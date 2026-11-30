@@ -537,6 +537,84 @@ def test_bound_producer_identity_resolution_is_independent_of_construction_confi
     assert invalid_context.runtime_config is None
 
 
+def test_fresh_construction_fails_closed_when_the_route_points_at_another_connection() -> None:
+    # #433 review: a role reroute affects future admission only. The
+    # rerouted route's configuration is individually valid for ITS
+    # Connection, but the construction configuration must match the exact
+    # admitted Connection of the Task — the mismatch is a normalized
+    # configuration rejection before any runtime effect, never an
+    # application of the foreign configuration or override.
+    workspace_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    admitted_connection = uuid.uuid4()
+    rerouted_connection = uuid.uuid4()
+    conn = _fresh_results(
+        binding_row=_binding_row(workspace_id, task_id, admitted_connection),
+        connection_row=_connection_row(workspace_id, admitted_connection),
+    )
+    resolver = DurableClineConstructionContextResolver(
+        _pool(conn),
+        bootstrap_repository_base="/srv/selected/repositories",
+        selected_role_route=_route_binding(
+            workspace_id,
+            rerouted_connection,
+            runtime_config={"cline": {"provider": "rerouted-provider", "model": "rerouted-model"}},
+            override="# Rerouted verbatim override",
+        ),
+    )
+
+    with pytest.raises(AgentRuntimeConfigurationRejectedError):
+        resolver.resolve_construction_context(workspace_id, task_id, WorkflowRole.PRODUCER)
+
+
+def test_bound_rerouted_route_retains_identity_but_supplies_no_construction_inputs() -> None:
+    # #433 review: after a role reroute, the resident session's exact
+    # identity still resolves — otherwise authorized non-construction
+    # operations keep working — while the rerouted Connection's individually
+    # valid Cline configuration and role-prompt override are never applied.
+    # Construction and same-ID reconstruction fail closed adapter-side on
+    # the unavailable construction inputs before any runtime effect
+    # (including stopping the resident incarnation for reconstruction).
+    workspace_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    admitted_connection = uuid.uuid4()
+    rerouted_connection = uuid.uuid4()
+    original_base = "/srv/selected/repositories/base"
+    ready_row = _binding_row(
+        workspace_id,
+        task_id,
+        admitted_connection,
+        lifecycle_status="ready",
+        external_session_id="ext-1",
+        snapshot={"adapter": "cline", "configuration": {"repository_base": original_base}},
+    )
+    conn = _bound_results(
+        rows=[ready_row],
+        connection_row=_connection_row(workspace_id, admitted_connection),
+        route_row=_route_row(
+            workspace_id,
+            rerouted_connection,
+            runtime_config={"cline": {"provider": "rerouted-provider", "model": "rerouted-model"}},
+            override="# Rerouted verbatim override",
+        ),
+    )
+    resolver = DurableClineConstructionContextResolver(_pool(conn), working_directory=original_base)
+
+    context = resolver.resolve_bound_session_context("ext-1")
+
+    assert context is not None
+    # The exact admitted identity of the resident session is retained.
+    assert context.identity.workspace_id == workspace_id
+    assert context.identity.task_id == task_id
+    assert context.identity.connection_id == admitted_connection
+    # The rerouted route's construction inputs are unavailable.
+    assert context.runtime_config is None
+    assert context.role_prompt_override is None
+    # The admitted Connection's working-context rules still hold.
+    assert context.cwd == original_base
+    assert context.workspace_root == original_base
+
+
 def test_bound_producer_resolves_the_original_base_from_the_snapshot() -> None:
     workspace_id = uuid.uuid4()
     task_id = uuid.uuid4()
@@ -855,6 +933,11 @@ def test_bound_fails_closed_for_an_ineligible_admitted_connection() -> None:
 
 
 def test_bound_fails_closed_without_a_current_role_route() -> None:
+    # #433 review: even with the current route missing, the resident
+    # session's exact identity still resolves (otherwise authorized
+    # non-construction operations keep working) while the construction
+    # inputs are unavailable — construction and same-ID reconstruction fail
+    # closed adapter-side before any runtime effect.
     workspace_id = uuid.uuid4()
     task_id = uuid.uuid4()
     connection_id = uuid.uuid4()
@@ -873,7 +956,14 @@ def test_bound_fails_closed_without_a_current_role_route() -> None:
     )
     resolver = DurableClineConstructionContextResolver(_pool(conn))
 
-    assert resolver.resolve_bound_session_context("ext-1") is None
+    context = resolver.resolve_bound_session_context("ext-1")
+
+    assert context is not None
+    assert context.identity.workspace_id == workspace_id
+    assert context.identity.task_id == task_id
+    assert context.identity.connection_id == connection_id
+    assert context.runtime_config is None
+    assert context.role_prompt_override is None
 
 
 @pytest.mark.parametrize("malformed", ["", "   ", None, 7])

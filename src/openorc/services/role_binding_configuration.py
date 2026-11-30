@@ -242,23 +242,27 @@ def _require_valid_configuration(
     canonical JSON object mapping. The role-prompt override is ``None``
     (shipped default) or any verbatim string — including an
     empty/whitespace-only one, which is a deliberate explicit override Core
-    never interprets. The concrete adapter field rules are validated later,
-    through the addressed Connection's adapter-specific contract.
+    never interprets — and is validated independently of whether the runtime
+    configuration is configured, so a configured runtime value can never
+    carry an invalid override past command shape. The concrete adapter field
+    rules are validated later, through the addressed Connection's
+    adapter-specific contract.
     """
+    canonical: Mapping[str, object] | None = None
     if runtime_config is not None:
         if not isinstance(runtime_config, Mapping):
             raise InvalidCommandError(
                 "runtime_config must be None (unconfigured) or a canonical JSON object mapping"
             )
         try:
-            return canonical_runtime_config(runtime_config)
+            canonical = canonical_runtime_config(runtime_config)
         except ConnectionDomainError as error:
             raise InvalidCommandError(
                 "runtime_config must be None (unconfigured) or a canonical JSON object mapping"
             ) from error
     if role_prompt_override is not None and not isinstance(role_prompt_override, str):
         raise InvalidCommandError("the role-prompt override must be a string or null")
-    return None
+    return canonical
 
 
 def _validate_adapter_compatibility(

@@ -432,9 +432,16 @@ def test_set_role_binding_configuration_rejects_invalid_commands() -> None:
         update(runtime_config={1: "x"})  # type: ignore[dict-item]
     with pytest.raises(InvalidCommandError):
         update(runtime_config={"cline": {"provider": "p", "model": "m"}, "bad": object()})  # type: ignore[dict-item]
-    # The override is a string or null; any other type is not a command.
+    # The override is a string or null; any other type is not a command —
+    # validated independently of whether the runtime configuration is
+    # configured (review of #434), so a configured runtime value can never
+    # carry an invalid override past command shape.
     with pytest.raises(InvalidCommandError):
         update(role_prompt_override=123)
+    with pytest.raises(InvalidCommandError):
+        update(runtime_config=dict(_CLINE_CONFIG), role_prompt_override=123)
+    with pytest.raises(InvalidCommandError):
+        update(runtime_config=dict(_CLINE_CONFIG), role_prompt_override=["# not prose"])
     # Malformed identities and roles are invalid commands, never a
     # best-effort interpretation.
     with pytest.raises(InvalidCommandError):

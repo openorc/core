@@ -21,23 +21,32 @@ Boundary and discipline:
   resolution: the exact durable binding must exist for the addressed
   Task/role in its addressed Workspace and be CONNECTING, the ADMITTED
   Connection (never the mutable role-binding route) must be an available,
-  enabled Cline Connection of that Workspace, and the current #162 role
-  configuration supplies the opaque provider/model pair and prompt
-  override. The fresh Producer's working directory is the
+  enabled Cline Connection of that Workspace, the selected role route must
+  still point at that exact admitted Connection — a reroute affects future
+  admission only and another Connection's configuration, however valid for
+  itself, is never applied to an existing Task (issue #433) — and the
+  selected route's runtime configuration supplies the adapter-specific
+  construction inputs and prompt override. The fresh Producer's working
+  directory is the
   composition-selected bootstrap repository base and the fresh Reviewer's
   is the composition-supplied neutral non-repository directory — both are
   validated, never invented, and never substituted.
 - ``resolve_bound_session_context`` (bound path) is the continuity-side
   resolution: the exact external session identity must resolve to exactly
   one durable READY binding, whose admitted Connection is an available,
-  enabled Cline Connection and whose current role configuration is
-  established. The Producer's original repository base is recovered from
-  the binding's own durable ``effective_config_snapshot`` — a later
-  Connection configuration edit never relocates the Task — and a supplied
-  working directory is accepted only as that original base or the
+  enabled Cline Connection. The Producer's original repository base is
+  recovered from the binding's own durable ``effective_config_snapshot`` — a
+  later Connection configuration edit never relocates the Task — and a
+  supplied working directory is accepted only as that original base or the
   deterministic ``<original base>/<task id>`` checkout. A Reviewer session
   never requires a repository base: it resolves with its supplied neutral
-  working directory verbatim.
+  working directory verbatim. The current route supplies the bound
+  construction inputs only when it still points at the exact admitted
+  Connection; a missing or rerouted route resolves the exact resident
+  identity with unavailable construction inputs (issue #433), so otherwise
+  authorized non-construction operations keep working while construction
+  and same-ID reconstruction fail closed adapter-side before any runtime
+  effect.
 - Failure language follows the answering boundary: fresh-path failures are
   normalized adapter-boundary configuration rejections
   (:class:`AgentRuntimeConfigurationRejectedError`) so the adapter's
@@ -255,6 +264,16 @@ class DurableClineConstructionContextResolver(ClineConstructionContextResolver):
             raise AgentRuntimeConfigurationRejectedError(
                 "fresh construction requires the exact admitted CONNECTING Task/role binding"
             )
+        if route.connection_id != binding.connection_id:
+            # The construction configuration must match the exact admitted
+            # Connection (issue #433): a role reroute affects future
+            # admission only and never supplies another Connection's valid
+            # configuration — or role-prompt override — to an existing Task.
+            raise AgentRuntimeConfigurationRejectedError(
+                "the selected workflow role route no longer points at the "
+                "admitted Connection of this Task/role; a rerouted role "
+                "affects future admission only"
+            )
         connection = get_connection(self._pool, binding.connection_id)
         if (
             connection is None
@@ -329,8 +348,6 @@ class DurableClineConstructionContextResolver(ClineConstructionContextResolver):
         ):
             return None
         route = get_role_binding(self._pool, workspace_id=binding.workspace_id, role=binding.role)
-        if route is None or route.workspace_id != binding.workspace_id:
-            return None
         if binding.role is WorkflowRole.PRODUCER:
             original_base = _producer_snapshot_repository_base(binding)
             if original_base is None:
@@ -355,13 +372,36 @@ class DurableClineConstructionContextResolver(ClineConstructionContextResolver):
             # A Reviewer is constructed at its separately supplied neutral
             # non-repository directory and never requires a repository base.
             cwd = workspace_root = self._working_directory
+        identity = ClineSessionIdentity(
+            workspace_id=binding.workspace_id,
+            task_id=binding.task_id,
+            role=binding.role,
+            connection_id=binding.connection_id,
+        )
+        if (
+            route is None
+            or route.workspace_id != binding.workspace_id
+            or route.connection_id != binding.connection_id
+        ):
+            # The current mutable route is missing or no longer points at the
+            # exact admitted Connection (issue #433): a role reroute affects
+            # future admission only, and another Connection's configuration —
+            # however valid for itself — is never applied to an existing
+            # Task. The exact resident session identity still resolves, so
+            # otherwise authorized non-construction operations keep working;
+            # construction and same-ID reconstruction fail closed
+            # adapter-side on these unavailable construction inputs before
+            # any runtime effect (including stopping the resident
+            # incarnation for reconstruction).
+            return ClineConstructionContext(
+                identity=identity,
+                runtime_config=None,
+                role_prompt_override=None,
+                cwd=cwd,
+                workspace_root=workspace_root,
+            )
         return ClineConstructionContext(
-            identity=ClineSessionIdentity(
-                workspace_id=binding.workspace_id,
-                task_id=binding.task_id,
-                role=binding.role,
-                connection_id=binding.connection_id,
-            ),
+            identity=identity,
             runtime_config=_resolve_bound_route_runtime_config(route),
             role_prompt_override=route.role_prompt_override,
             cwd=cwd,
