@@ -233,6 +233,52 @@ describe("provider model discovery (list_provider_models)", () => {
     expect(resultOf(bridge.frames, 2)).toEqual({ models: [] });
   });
 
+  it("preserves explicit false capability values unchanged while wrong-typed facts still fail", async () => {
+    const fake = new FakeClineCoreClient();
+    fake.script("list_provider_models", [
+      {
+        ok: {
+          providerId: "anthropic",
+          models: [
+            {
+              id: "m",
+              name: "M",
+              supportsAttachments: false,
+              supportsVision: false,
+              supportsReasoning: false,
+            },
+          ],
+        },
+      },
+      // The malformed-value sentinel never collides with a legitimate
+      // `false`: a wrong-typed capability still fails the whole read.
+      { ok: { providerId: "anthropic", models: [{ id: "m", name: "M", supportsVision: "yes" }] } },
+    ]);
+    const bridge = await connectedBridge(fake);
+    bridge.feed(`${requestLine(1, "list_provider_models", { provider_id: "anthropic" })}\n`);
+    await until(() => (bridge.frames.some((frame) => frame["id"] === 1) ? true : undefined));
+    expect(resultOf(bridge.frames, 1)).toEqual({
+      models: [
+        {
+          id: "m",
+          name: "M",
+          description: null,
+          context_window: null,
+          supports_attachments: false,
+          supports_vision: false,
+          supports_reasoning: false,
+          operation: null,
+          operation_modes: null,
+          input_modalities: null,
+          output_modalities: null,
+        },
+      ],
+    });
+    bridge.feed(`${requestLine(2, "list_provider_models", { provider_id: "anthropic" })}\n`);
+    await until(() => (bridge.frames.some((frame) => frame["id"] === 2) ? true : undefined));
+    expect(errorOf(bridge.frames, 2).data).toEqual({ kind: "uncertain_outcome" });
+  });
+
   it("fails an unattributable model reply instead of projecting it", async () => {
     const fake = new FakeClineCoreClient();
     fake.script("list_provider_models", [

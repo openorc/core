@@ -798,6 +798,15 @@ function extractProviderModels(payload: unknown, requestedProviderId: string): J
   return { models: projected };
 }
 
+/** The unambiguous malformed-value sentinel of the optional-fact projectors.
+ *
+ * A dedicated unique symbol, never a plausible native value: a legitimate
+ * `false` capability or empty string must survive projection unchanged,
+ * so the malformed marker can never collide with projected fact. */
+const MALFORMED: unique symbol = Symbol("malformed");
+
+type Malformed = typeof MALFORMED;
+
 /** Project one native model record onto its allowlisted facts; a record
  * outside the projectable shape returns null for the caller to fail on.
  * Every optional fact is preserved verbatim when present with its declared
@@ -822,15 +831,15 @@ function projectProviderModel(record: unknown): WireProviderModel | null {
   const inputModalities = optionalStringArray(record["inputModalities"]);
   const outputModalities = optionalStringArray(record["outputModalities"]);
   if (
-    description === false ||
-    contextWindow === false ||
-    supportsAttachments === false ||
-    supportsVision === false ||
-    supportsReasoning === false ||
-    operation === false ||
-    operationModes === false ||
-    inputModalities === false ||
-    outputModalities === false
+    description === MALFORMED ||
+    contextWindow === MALFORMED ||
+    supportsAttachments === MALFORMED ||
+    supportsVision === MALFORMED ||
+    supportsReasoning === MALFORMED ||
+    operation === MALFORMED ||
+    operationModes === MALFORMED ||
+    inputModalities === MALFORMED ||
+    outputModalities === MALFORMED
   ) {
     return null;
   }
@@ -849,37 +858,38 @@ function projectProviderModel(record: unknown): WireProviderModel | null {
   };
 }
 
-/** Absent projects as undefined-mapped null; a present value must carry its
- * declared type — otherwise the sentinel `false` marks the record
- * malformed for the caller to fail on. */
-function optionalString(value: unknown): string | null | false {
+/** Absent projects as null; a present value must carry its declared type —
+ * otherwise the dedicated MALFORMED sentinel marks the record malformed for
+ * the caller to fail on. Valid declared values (including `false`) are
+ * returned unchanged. */
+function optionalString(value: unknown): string | null | Malformed {
   if (value === undefined || value === null) {
     return null;
   }
-  return typeof value === "string" ? value : false;
+  return typeof value === "string" ? value : MALFORMED;
 }
 
-function optionalBoolean(value: unknown): boolean | null | false {
+function optionalBoolean(value: unknown): boolean | null | Malformed {
   if (value === undefined || value === null) {
     return null;
   }
-  return typeof value === "boolean" ? value : false;
+  return typeof value === "boolean" ? value : MALFORMED;
 }
 
-function optionalSafeInteger(value: unknown): number | null | false {
+function optionalSafeInteger(value: unknown): number | null | Malformed {
   if (value === undefined || value === null) {
     return null;
   }
-  return typeof value === "number" && Number.isSafeInteger(value) ? value : false;
+  return typeof value === "number" && Number.isSafeInteger(value) ? value : MALFORMED;
 }
 
-function optionalStringArray(value: unknown): string[] | null | false {
+function optionalStringArray(value: unknown): string[] | null | Malformed {
   if (value === undefined || value === null) {
     return null;
   }
   return Array.isArray(value) && value.every((element) => typeof element === "string")
     ? (value as string[])
-    : false;
+    : MALFORMED;
 }
 
 /** Convert an SDK-native value to plain JSON. Dates serialize as ISO strings;
