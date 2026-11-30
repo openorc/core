@@ -60,6 +60,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID
 
+from openorc.adapters.cline.runtime_config import cline_provider_model_pair
 from openorc.domain.actions import OwnerGateActionToken, TaskActionToken
 from openorc.domain.blocks import TaskBlock
 from openorc.domain.connections import WorkflowRole
@@ -439,24 +440,30 @@ def _require_uuid_command(value: object, name: str) -> None:
 def _configured_pair(session: TaskAgentSession) -> tuple[str | None, str | None]:
     """Extract the session's captured configured provider/model, fail-closed.
 
-    The pair is read from the durable ``effective_config_snapshot``'s #376
-    capture keys — the effective configuration captured for that exact Task
-    session at initialization. A missing, non-canonical, or incomplete pair
-    fails closed as ``None``: honest unknown, never a substitute from the
-    current mutable Workspace role binding.
+    Historical/observational facts only, never configured role-binding
+    authority or a substitute from the current mutable Workspace role
+    binding. Two durable capture shapes are interpreted through the
+    adapter-specific contract (issue #433): the #376 legacy top-level
+    ``configured_provider``/``configured_model`` keys of sessions initialized
+    before the runtime-configuration capture, and the #433
+    ``runtime_config`` capture of new sessions, whose Cline pair the
+    authoritative adapter schema interprets. A missing, non-canonical,
+    invalid, or unconfigured capture honestly reads ``None``.
     """
     snapshot = session.effective_config_snapshot
     if not isinstance(snapshot, Mapping):
         return None, None
     provider = snapshot.get("configured_provider")
     model = snapshot.get("configured_model")
-    if (provider is None) != (model is None):
-        return None, None
-    if provider is None or model is None:
-        return None, None
-    if not isinstance(provider, str) or not isinstance(model, str):
-        return None, None
-    return provider, model
+    if provider is not None or model is not None:
+        if (provider is None) != (model is None):
+            return None, None
+        if not isinstance(provider, str) or not isinstance(model, str):
+            return None, None
+        return provider, model
+    # The #433 capture: the adapter-specific runtime configuration recorded
+    # at initialization, interpreted by the concrete adapter's contract.
+    return cline_provider_model_pair(snapshot.get("runtime_config"))
 
 
 def _cost_facts(task: Task, observation: TaskObservationRecord) -> TaskCostFacts:

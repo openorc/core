@@ -103,8 +103,7 @@ def _binding(role: WorkflowRole = WorkflowRole.PRODUCER, **overrides: Any) -> Wo
         "workspace_id": uuid4(),
         "role": role,
         "connection_id": uuid4(),
-        "configured_provider": None,
-        "configured_model": None,
+        "runtime_config": None,
         "role_prompt_override": None,
         "created_at": datetime(2026, 9, 17, 8, 0, 0, tzinfo=UTC),
         "updated_at": datetime(2026, 9, 17, 8, 0, 0, tzinfo=UTC),
@@ -199,8 +198,7 @@ def test_no_raw_secret_field_exists_on_domain_objects() -> None:
             "workspace_id",
             "role",
             "connection_id",
-            "configured_provider",
-            "configured_model",
+            "runtime_config",
             "role_prompt_override",
             "created_at",
             "updated_at",
@@ -234,50 +232,46 @@ def test_binding_requires_a_workflow_role() -> None:
         _binding(role="producer")  # type: ignore[arg-type]
 
 
-# --- concrete per-role runtime session configuration (issue #162) -------------
+# --- per-role runtime configuration (issue #433) ------------------------------
 
 
-def test_binding_provider_model_pair_may_be_fully_configured() -> None:
-    binding = _binding(configured_provider="provider-id-1", configured_model="model-id-x")
-    assert binding.configured_provider == "provider-id-1"
-    assert binding.configured_model == "model-id-x"
+def test_binding_runtime_config_may_be_configured() -> None:
+    # The domain carries the adapter-specific configuration as an opaque
+    # canonical mapping: no field rules, no vocabulary, no normalization of
+    # adapter values — the concrete adapter schema owns those.
+    config = {"cline": {"provider": "provider-id-1", "model": "model-id-x"}}
+    binding = _binding(runtime_config=config)
+    assert binding.runtime_config == config
 
 
-def test_binding_provider_model_pair_may_remain_unconfigured() -> None:
-    # Existing/legacy bindings migrate as unconfigured: both values absent is
-    # the honest, representable state with no invented defaults.
+def test_binding_runtime_config_may_remain_unconfigured() -> None:
+    # An unconfigured binding is a valid configuration state: None is the
+    # honest, representable state with no invented defaults.
     binding = _binding()
-    assert binding.configured_provider is None
-    assert binding.configured_model is None
+    assert binding.runtime_config is None
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("configured_provider", "provider-id-1"),
-        ("configured_model", "model-id-x"),
-    ],
-)
-def test_binding_partial_provider_model_pair_is_rejected(field: str, value: str) -> None:
-    # Configuration is complete only when both values are present; a partial
-    # one-value pair is an impossible configuration and cannot be represented.
-    overrides: dict[str, Any] = {field: value}
+def test_binding_runtime_config_is_canonicalized() -> None:
+    binding = _binding(runtime_config={"cline": {"provider": "p", "model": "m"}, "extra": ("a", 1)})
+    assert binding.runtime_config == {"cline": {"provider": "p", "model": "m"}, "extra": ["a", 1]}
+
+
+@pytest.mark.parametrize("bad", ["cline", 1, True, 1.5, ["cline"], ("a",)])
+def test_binding_runtime_config_non_mapping_is_rejected(bad: Any) -> None:
     with pytest.raises(ConnectionDomainError):
-        _binding(**overrides)
+        _binding(runtime_config=bad)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("blank", ["", "   ", "\t\n"])
-def test_binding_blank_pair_members_are_rejected(blank: str) -> None:
+def test_binding_runtime_config_non_string_keys_are_rejected() -> None:
     with pytest.raises(ConnectionDomainError):
-        _binding(configured_provider=blank, configured_model="model-id-x")
-    with pytest.raises(ConnectionDomainError):
-        _binding(configured_provider="provider-id-1", configured_model=blank)
+        _binding(runtime_config={1: "x"})  # type: ignore[dict-item]
 
 
-@pytest.mark.parametrize("bad", [1, True, 1.5])
-def test_binding_non_string_pair_members_are_rejected(bad: Any) -> None:
+def test_binding_runtime_config_non_json_values_are_rejected() -> None:
     with pytest.raises(ConnectionDomainError):
-        _binding(configured_provider=bad, configured_model="model-id-x")  # type: ignore[arg-type]
+        _binding(runtime_config={"cline": {"provider": "p", "model": "m"}, "bad": object()})  # type: ignore[dict-item]
+    with pytest.raises(ConnectionDomainError):
+        _binding(runtime_config={"cline": {"provider": "p", "model": "m"}, "bad": float("nan")})
 
 
 def test_binding_role_prompt_override_is_none_or_any_verbatim_string() -> None:

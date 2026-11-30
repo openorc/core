@@ -143,21 +143,20 @@ class AttachedClineRuntime:
     path: the invoking service passes it verbatim as
     ``establish_task_agent_session(..., effective_configuration=...)`` so the
     fresh construction and the durable READY snapshot agree by construction.
-    ``selected_configured_provider``/``selected_configured_model`` are the
-    #376 configured pair of the workflow-role route selected ONCE at this
+    ``selected_runtime_config`` is the #433 adapter-specific runtime
+    configuration of the workflow-role route selected ONCE at this
     composition boundary and shared between the fresh construction and the
     establishment service for the exact same reason: the invoking service
-    passes them verbatim as ``establish_task_agent_session(...,
-    configured_provider=..., configured_model=...)`` so the durable READY
-    snapshot records exactly the pair the constructed session was built
-    with. All three selections are ``None`` on the bound path, where the
-    durable READY snapshot is already authoritative.
+    passes it verbatim as ``establish_task_agent_session(...,
+    runtime_config=...)`` so the durable READY snapshot records exactly the
+    configuration the constructed session was built with. Both selections
+    are ``None`` on the bound path, where the durable READY snapshot is
+    already authoritative.
     """
 
     adapter: ClineAdapter
     selected_configuration: Mapping[str, object] | None
-    selected_configured_provider: str | None
-    selected_configured_model: str | None
+    selected_runtime_config: Mapping[str, object] | None
 
 
 def _require_uuid_command(value: object, name: str) -> UUID:
@@ -511,15 +510,8 @@ def attach_cline_runtime(
                     selected_configuration=(
                         selection if phase is ClineAttachmentPhase.FRESH else None
                     ),
-                    selected_configured_provider=(
-                        None
-                        if selected_role_route is None
-                        else selected_role_route.configured_provider
-                    ),
-                    selected_configured_model=(
-                        None
-                        if selected_role_route is None
-                        else selected_role_route.configured_model
+                    selected_runtime_config=(
+                        None if selected_role_route is None else selected_role_route.runtime_config
                     ),
                 )
             finally:

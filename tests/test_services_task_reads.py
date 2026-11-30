@@ -195,6 +195,50 @@ def test_configured_pair_extracts_the_captured_facts_fail_closed() -> None:
         _session({"configured_provider": "p", "configured_model": None})
     ) == (None, None)
 
+    # The #433 runtime-configuration capture of new sessions projects through
+    # the adapter-specific contract (issue #433) without substituting live
+    # Workspace role configuration.
+    assert task_reads._configured_pair(
+        _session(
+            {
+                "adapter": "cline",
+                "configuration": {"repository_base": "/srv/base"},
+                "runtime_config": {
+                    "cline": {"provider": "captured-provider", "model": "captured-model"}
+                },
+            }
+        )
+    ) == ("captured-provider", "captured-model")
+    # An unconfigured or invalid capture honestly reads unknown.
+    assert task_reads._configured_pair(
+        _session(
+            {
+                "adapter": "cline",
+                "configuration": {"repository_base": "/srv/base"},
+                "runtime_config": None,
+            }
+        )
+    ) == (None, None)
+    assert task_reads._configured_pair(
+        _session(
+            {
+                "adapter": "cline",
+                "configuration": {"repository_base": "/srv/base"},
+                "runtime_config": {"garbage": 1},
+            }
+        )
+    ) == (None, None)
+    # A historical top-level capture is authoritative when both shapes exist.
+    assert task_reads._configured_pair(
+        _session(
+            {
+                "configured_provider": "legacy-provider",
+                "configured_model": "legacy-model",
+                "runtime_config": {"cline": {"provider": "new", "model": "new"}},
+            }
+        )
+    ) == ("legacy-provider", "legacy-model")
+
 
 _GATE_PLAN_REVISION_ID = uuid.uuid4()
 _GATE_TASK_BLOCK_ID = uuid.uuid4()

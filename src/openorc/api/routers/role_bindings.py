@@ -20,6 +20,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 
+from openorc.adapters.cline.runtime_config import RoleRuntimeConfiguration
 from openorc.api.dependencies.application_errors import (
     DOCUMENTED_AUTH_401,
     DOCUMENTED_NOT_FOUND_404,
@@ -96,8 +97,9 @@ def update_role_binding_configuration(
         workspace_id=workspace_id,
         role=role,
         connection_id=payload.connection_id,
-        configured_provider=payload.configured_provider,
-        configured_model=payload.configured_model,
+        runtime_config=(
+            None if payload.runtime_config is None else payload.runtime_config.model_dump()
+        ),
         role_prompt_override=payload.role_prompt_override,
     )
     return _to_wire(result.binding)
@@ -110,8 +112,11 @@ def _to_wire(binding: WorkflowRoleBinding) -> RoleBindingConfigurationRead:
         workspace_id=binding.workspace_id,
         role=binding.role,
         connection_id=binding.connection_id,
-        configured_provider=binding.configured_provider,
-        configured_model=binding.configured_model,
+        runtime_config=(
+            None
+            if binding.runtime_config is None
+            else RoleRuntimeConfiguration.model_validate(dict(binding.runtime_config))
+        ),
         role_prompt_override=binding.role_prompt_override,
         created_at=binding.created_at,
         updated_at=binding.updated_at,

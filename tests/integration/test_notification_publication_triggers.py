@@ -533,8 +533,7 @@ def test_configuration_writes_publish_resource_hints(
         workspace_id=workspace_id,
         role=WorkflowRole.PRODUCER,
         connection_id=created.id,
-        configured_provider="provider-a",
-        configured_model="model-a",
+        runtime_config={"cline": {"provider": "provider-a", "model": "model-a"}},
         role_prompt_override=None,
     )
     assert changed
@@ -547,8 +546,7 @@ def test_configuration_writes_publish_resource_hints(
         workspace_id=workspace_id,
         role=WorkflowRole.PRODUCER,
         connection_id=created.id,
-        configured_provider="provider-a",
-        configured_model="model-a",
+        runtime_config={"cline": {"provider": "provider-a", "model": "model-a"}},
         role_prompt_override=None,
     )
     assert not unchanged
@@ -559,8 +557,7 @@ def test_configuration_writes_publish_resource_hints(
         workspace_id=workspace_id,
         role=WorkflowRole.PRODUCER,
         connection_id=created.id,
-        configured_provider="provider-a",
-        configured_model="model-b",
+        runtime_config={"cline": {"provider": "provider-a", "model": "model-b"}},
         role_prompt_override=None,
     )
     assert changed

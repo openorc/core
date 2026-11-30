@@ -26,6 +26,7 @@ from typing import Any, cast
 import pytest
 
 from openorc.adapters.agent_runtime.errors import AgentRuntimeConfigurationRejectedError
+from openorc.adapters.cline.runtime_config import ClineRuntimeConfiguration
 from openorc.domain.connections import WorkflowRole, WorkflowRoleBinding
 from openorc.domain.sessions import TaskAgentSessionDomainError
 from openorc.persistence.pool import DatabasePool
@@ -152,8 +153,7 @@ def _route_row(
     connection_id: Any,
     *,
     role: str = "producer",
-    provider: str | None = None,
-    model: str | None = None,
+    runtime_config: dict[str, object] | None = None,
     override: str | None = None,
 ) -> tuple[Any, ...]:
     """One canned WorkflowRoleBinding row (unconfigured by default)."""
@@ -162,8 +162,7 @@ def _route_row(
         workspace_id,
         role,
         connection_id,
-        provider,
-        model,
+        runtime_config,
         override,
         _OBSERVED,
         _OBSERVED,
@@ -196,8 +195,7 @@ def _route_binding(
     connection_id: Any,
     *,
     role: WorkflowRole = WorkflowRole.PRODUCER,
-    provider: str | None = None,
-    model: str | None = None,
+    runtime_config: dict[str, object] | None = None,
     override: str | None = None,
 ) -> WorkflowRoleBinding:
     """The composition-selected workflow-role route (the #376 construction
@@ -207,8 +205,7 @@ def _route_binding(
         workspace_id=workspace_id,
         role=role,
         connection_id=connection_id,
-        configured_provider=provider,
-        configured_model=model,
+        runtime_config=runtime_config,
         role_prompt_override=override,
         created_at=_OBSERVED,
         updated_at=_OBSERVED,
@@ -258,8 +255,9 @@ def test_fresh_producer_resolves_the_selected_bootstrap_base_and_role_configurat
         selected_role_route=_route_binding(
             workspace_id,
             connection_id,
-            provider="configured-provider",
-            model="configured-model",
+            runtime_config={
+                "cline": {"provider": "configured-provider", "model": "configured-model"}
+            },
             override="# Owner's verbatim override",
         ),
     )
@@ -271,8 +269,9 @@ def test_fresh_producer_resolves_the_selected_bootstrap_base_and_role_configurat
     assert context.identity.role is WorkflowRole.PRODUCER
     assert context.identity.connection_id == connection_id
     # The current per-role configuration is resolved verbatim (issue #162).
-    assert context.configured_provider == "configured-provider"
-    assert context.configured_model == "configured-model"
+    assert context.runtime_config == ClineRuntimeConfiguration(
+        provider="configured-provider", model="configured-model"
+    )
     assert context.role_prompt_override == "# Owner's verbatim override"
     # The selected bootstrap base is the fresh Producer's working directory;
     # the Connection's current repository_base is never substituted.
@@ -290,6 +289,54 @@ def test_fresh_producer_fails_closed_without_a_selected_bootstrap_base() -> None
     )
     resolver = DurableClineConstructionContextResolver(
         _pool(conn), selected_role_route=_route_binding(workspace_id, connection_id)
+    )
+
+    with pytest.raises(AgentRuntimeConfigurationRejectedError):
+        resolver.resolve_construction_context(workspace_id, task_id, WorkflowRole.PRODUCER)
+
+
+def test_fresh_construction_of_an_unconfigured_route_resolves_honestly_unconfigured() -> None:
+    # An unconfigured binding is valid configuration state (issue #433): the
+    # resolver resolves the context with runtime_config None — the honest
+    # unconfigured construction input — and the adapter fails closed on it
+    # before any runtime effect.
+    workspace_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    conn = _fresh_results(
+        binding_row=_binding_row(workspace_id, task_id, connection_id),
+        connection_row=_connection_row(workspace_id, connection_id),
+    )
+    resolver = DurableClineConstructionContextResolver(
+        _pool(conn),
+        bootstrap_repository_base="/srv/selected/repositories",
+        selected_role_route=_route_binding(workspace_id, connection_id),
+    )
+
+    context = resolver.resolve_construction_context(workspace_id, task_id, WorkflowRole.PRODUCER)
+
+    assert context.runtime_config is None
+    assert context.cwd == "/srv/selected/repositories"
+
+
+def test_fresh_construction_fails_closed_on_an_invalid_stored_runtime_config() -> None:
+    # A stored value that is not the exact adapter-specific shape is a
+    # durable-state invariant failure: a normalized adapter-boundary
+    # configuration rejection before any runtime effect, never a
+    # substitution (issue #433).
+    workspace_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    conn = _fresh_results(
+        binding_row=_binding_row(workspace_id, task_id, connection_id),
+        connection_row=_connection_row(workspace_id, connection_id),
+    )
+    resolver = DurableClineConstructionContextResolver(
+        _pool(conn),
+        bootstrap_repository_base="/srv/selected/repositories",
+        selected_role_route=_route_binding(
+            workspace_id, connection_id, runtime_config={"not-the-cline-shape": 1}
+        ),
     )
 
     with pytest.raises(AgentRuntimeConfigurationRejectedError):
@@ -404,8 +451,7 @@ def test_fresh_reviewer_resolves_the_supplied_neutral_directory() -> None:
             workspace_id,
             connection_id,
             role=WorkflowRole.REVIEWER,
-            provider="reviewer-provider",
-            model="reviewer-model",
+            runtime_config={"cline": {"provider": "reviewer-provider", "model": "reviewer-model"}},
         ),
     )
 
@@ -413,8 +459,9 @@ def test_fresh_reviewer_resolves_the_supplied_neutral_directory() -> None:
 
     assert context.identity.role is WorkflowRole.REVIEWER
     assert context.identity.connection_id == connection_id
-    assert context.configured_provider == "reviewer-provider"
-    assert context.configured_model == "reviewer-model"
+    assert context.runtime_config == ClineRuntimeConfiguration(
+        provider="reviewer-provider", model="reviewer-model"
+    )
     assert context.cwd == "/srv/neutral/review"
     assert context.workspace_root == "/srv/neutral/review"
 
@@ -440,6 +487,134 @@ def test_fresh_reviewer_fails_closed_without_a_supplied_directory() -> None:
 # --- bound sessions ------------------------------------------------------
 
 
+def test_bound_producer_identity_resolution_is_independent_of_construction_configuration() -> None:
+    # Bound-session identity resolution (issue #433) is distinct from
+    # construction-input resolution: an unconfigured current route still
+    # resolves the resident session's exact identity context (with
+    # runtime_config None — the adapter fails closed only on construction),
+    # while an invalid stored route shape fails closed as an establishment
+    # miss, never evidence of exact-session loss.
+    workspace_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    original_base = "/srv/selected/repositories/base"
+    ready_row = _binding_row(
+        workspace_id,
+        task_id,
+        connection_id,
+        lifecycle_status="ready",
+        external_session_id="ext-1",
+        snapshot={"adapter": "cline", "configuration": {"repository_base": original_base}},
+    )
+    conn = _bound_results(
+        rows=[ready_row],
+        connection_row=_connection_row(workspace_id, connection_id),
+        route_row=_route_row(workspace_id, connection_id),
+    )
+    resolver = DurableClineConstructionContextResolver(_pool(conn), working_directory=original_base)
+
+    context = resolver.resolve_bound_session_context("ext-1")
+
+    assert context is not None
+    assert context.runtime_config is None
+    assert context.cwd == original_base
+
+    invalid = _bound_results(
+        rows=[ready_row],
+        connection_row=_connection_row(workspace_id, connection_id),
+        route_row=_route_row(workspace_id, connection_id, runtime_config={"garbage": 1}),
+    )
+    invalid_resolver = DurableClineConstructionContextResolver(
+        _pool(invalid), working_directory=original_base
+    )
+
+    # An unusable stored route shape resolves the same honest None
+    # construction input — the exact resident identity is retained and
+    # construction alone fails closed adapter-side.
+    invalid_context = invalid_resolver.resolve_bound_session_context("ext-1")
+    assert invalid_context is not None
+    assert invalid_context.identity == context.identity
+    assert invalid_context.runtime_config is None
+
+
+def test_fresh_construction_fails_closed_when_the_route_points_at_another_connection() -> None:
+    # #433 review: a role reroute affects future admission only. The
+    # rerouted route's configuration is individually valid for ITS
+    # Connection, but the construction configuration must match the exact
+    # admitted Connection of the Task — the mismatch is a normalized
+    # configuration rejection before any runtime effect, never an
+    # application of the foreign configuration or override.
+    workspace_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    admitted_connection = uuid.uuid4()
+    rerouted_connection = uuid.uuid4()
+    conn = _fresh_results(
+        binding_row=_binding_row(workspace_id, task_id, admitted_connection),
+        connection_row=_connection_row(workspace_id, admitted_connection),
+    )
+    resolver = DurableClineConstructionContextResolver(
+        _pool(conn),
+        bootstrap_repository_base="/srv/selected/repositories",
+        selected_role_route=_route_binding(
+            workspace_id,
+            rerouted_connection,
+            runtime_config={"cline": {"provider": "rerouted-provider", "model": "rerouted-model"}},
+            override="# Rerouted verbatim override",
+        ),
+    )
+
+    with pytest.raises(AgentRuntimeConfigurationRejectedError):
+        resolver.resolve_construction_context(workspace_id, task_id, WorkflowRole.PRODUCER)
+
+
+def test_bound_rerouted_route_retains_identity_but_supplies_no_construction_inputs() -> None:
+    # #433 review: after a role reroute, the resident session's exact
+    # identity still resolves — otherwise authorized non-construction
+    # operations keep working — while the rerouted Connection's individually
+    # valid Cline configuration and role-prompt override are never applied.
+    # Construction and same-ID reconstruction fail closed adapter-side on
+    # the unavailable construction inputs before any runtime effect
+    # (including stopping the resident incarnation for reconstruction).
+    workspace_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    admitted_connection = uuid.uuid4()
+    rerouted_connection = uuid.uuid4()
+    original_base = "/srv/selected/repositories/base"
+    ready_row = _binding_row(
+        workspace_id,
+        task_id,
+        admitted_connection,
+        lifecycle_status="ready",
+        external_session_id="ext-1",
+        snapshot={"adapter": "cline", "configuration": {"repository_base": original_base}},
+    )
+    conn = _bound_results(
+        rows=[ready_row],
+        connection_row=_connection_row(workspace_id, admitted_connection),
+        route_row=_route_row(
+            workspace_id,
+            rerouted_connection,
+            runtime_config={"cline": {"provider": "rerouted-provider", "model": "rerouted-model"}},
+            override="# Rerouted verbatim override",
+        ),
+    )
+    resolver = DurableClineConstructionContextResolver(_pool(conn), working_directory=original_base)
+
+    context = resolver.resolve_bound_session_context("ext-1")
+
+    assert context is not None
+    # The exact admitted identity of the resident session is retained.
+    assert context.identity.workspace_id == workspace_id
+    assert context.identity.task_id == task_id
+    assert context.identity.connection_id == admitted_connection
+    # The rerouted route's construction inputs are unavailable.
+    assert context.runtime_config is None
+    assert context.role_prompt_override is None
+    # The admitted Connection's working-context rules still hold.
+    assert context.cwd == original_base
+    assert context.workspace_root == original_base
+
+
 def test_bound_producer_resolves_the_original_base_from_the_snapshot() -> None:
     workspace_id = uuid.uuid4()
     task_id = uuid.uuid4()
@@ -462,7 +637,11 @@ def test_bound_producer_resolves_the_original_base_from_the_snapshot() -> None:
             workspace_id, connection_id, safe_config={"repository_base": "/srv/edited/base"}
         ),
         route_row=_route_row(
-            workspace_id, connection_id, provider="configured-provider", model="configured-model"
+            workspace_id,
+            connection_id,
+            runtime_config={
+                "cline": {"provider": "configured-provider", "model": "configured-model"}
+            },
         ),
     )
     resolver = DurableClineConstructionContextResolver(
@@ -475,8 +654,9 @@ def test_bound_producer_resolves_the_original_base_from_the_snapshot() -> None:
     assert context.identity.workspace_id == workspace_id
     assert context.identity.task_id == task_id
     assert context.identity.connection_id == connection_id
-    assert context.configured_provider == "configured-provider"
-    assert context.configured_model == "configured-model"
+    assert context.runtime_config == ClineRuntimeConfiguration(
+        provider="configured-provider", model="configured-model"
+    )
     # The deterministic isolated Task checkout at the ORIGINAL base is the
     # accepted working context; the edited Connection base never relocates it.
     assert context.cwd == f"{original_base}/{task_id}"
@@ -635,8 +815,7 @@ def test_bound_reviewer_resolves_without_a_repository_base() -> None:
             workspace_id,
             connection_id,
             role="reviewer",
-            provider="reviewer-provider",
-            model="reviewer-model",
+            runtime_config={"cline": {"provider": "reviewer-provider", "model": "reviewer-model"}},
             override="# Reviewer override",
         ),
     )
@@ -649,8 +828,9 @@ def test_bound_reviewer_resolves_without_a_repository_base() -> None:
     assert context is not None
     assert context.identity.role is WorkflowRole.REVIEWER
     assert context.identity.connection_id == connection_id
-    assert context.configured_provider == "reviewer-provider"
-    assert context.configured_model == "reviewer-model"
+    assert context.runtime_config == ClineRuntimeConfiguration(
+        provider="reviewer-provider", model="reviewer-model"
+    )
     assert context.role_prompt_override == "# Reviewer override"
     assert context.cwd == "/srv/neutral/review"
     assert context.workspace_root == "/srv/neutral/review"
@@ -753,6 +933,11 @@ def test_bound_fails_closed_for_an_ineligible_admitted_connection() -> None:
 
 
 def test_bound_fails_closed_without_a_current_role_route() -> None:
+    # #433 review: even with the current route missing, the resident
+    # session's exact identity still resolves (otherwise authorized
+    # non-construction operations keep working) while the construction
+    # inputs are unavailable — construction and same-ID reconstruction fail
+    # closed adapter-side before any runtime effect.
     workspace_id = uuid.uuid4()
     task_id = uuid.uuid4()
     connection_id = uuid.uuid4()
@@ -771,7 +956,14 @@ def test_bound_fails_closed_without_a_current_role_route() -> None:
     )
     resolver = DurableClineConstructionContextResolver(_pool(conn))
 
-    assert resolver.resolve_bound_session_context("ext-1") is None
+    context = resolver.resolve_bound_session_context("ext-1")
+
+    assert context is not None
+    assert context.identity.workspace_id == workspace_id
+    assert context.identity.task_id == task_id
+    assert context.identity.connection_id == connection_id
+    assert context.runtime_config is None
+    assert context.role_prompt_override is None
 
 
 @pytest.mark.parametrize("malformed", ["", "   ", None, 7])

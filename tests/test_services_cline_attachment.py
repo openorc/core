@@ -242,8 +242,7 @@ def _route_row(
     connection_id: Any,
     *,
     role: str = "producer",
-    provider: str | None = None,
-    model: str | None = None,
+    runtime_config: dict[str, object] | None = None,
     override: str | None = None,
 ) -> tuple[Any, ...]:
     """One canned WorkflowRoleBinding row (unconfigured by default)."""
@@ -252,8 +251,7 @@ def _route_row(
         workspace_id,
         role,
         connection_id,
-        provider,
-        model,
+        runtime_config,
         override,
         _OBSERVED,
         _OBSERVED,
@@ -360,8 +358,9 @@ def test_fresh_producer_attachment_selects_one_configuration_and_agrees_with_est
             _route_row(
                 workspace_id,
                 connection_id,
-                provider="configured-provider",
-                model="configured-model",
+                runtime_config={
+                    "cline": {"provider": "configured-provider", "model": "configured-model"}
+                },
             ),
             _connection_row(
                 workspace_id, connection_id, safe_config=selected, auth_reference=reference
@@ -421,8 +420,7 @@ def test_fresh_producer_attachment_selects_one_configuration_and_agrees_with_est
             task_id=task_id,
             role=WorkflowRole.PRODUCER,
             effective_configuration=attached.selected_configuration,
-            configured_provider=attached.selected_configured_provider,
-            configured_model=attached.selected_configured_model,
+            runtime_config=attached.selected_runtime_config,
         )
 
     assert session.lifecycle_status is TaskSessionLifecycleStatus.READY
@@ -449,13 +447,14 @@ def test_fresh_producer_attachment_selects_one_configuration_and_agrees_with_est
     ]
     (update_params,) = updates
     assert update_params is not None
-    # The #376 configured pair is captured for this Task session exactly as
-    # the durable route reported it at establishment.
+    # The #433 adapter-specific runtime configuration is captured for this
+    # Task session exactly as the durable route reported it at establishment.
     assert update_params[1].obj == {
         "adapter": "cline",
         "configuration": selected,
-        "configured_provider": "configured-provider",
-        "configured_model": "configured-model",
+        "runtime_config": {
+            "cline": {"provider": "configured-provider", "model": "configured-model"}
+        },
     }
 
 
@@ -484,7 +483,9 @@ def test_bound_producer_attachment_keeps_the_snapshot_base_and_exact_identity() 
         workspace_id, connection_id, safe_config=edited, auth_reference=reference
     )
     route_row = _route_row(
-        workspace_id, connection_id, provider="configured-provider", model="configured-model"
+        workspace_id,
+        connection_id,
+        runtime_config={"cline": {"provider": "configured-provider", "model": "configured-model"}},
     )
     conn = ScriptedConnection(
         [
@@ -567,8 +568,9 @@ def test_fresh_reviewer_attachment_uses_the_supplied_neutral_directory() -> None
                 workspace_id,
                 connection_id,
                 role="reviewer",
-                provider="configured-provider",
-                model="configured-model",
+                runtime_config={
+                    "cline": {"provider": "configured-provider", "model": "configured-model"}
+                },
             ),
             _connection_row(
                 workspace_id, connection_id, safe_config=selected, auth_reference=reference
@@ -625,8 +627,9 @@ def test_a_changed_role_route_never_redirects_the_attachment() -> None:
             _route_row(
                 workspace_id,
                 connection_id,
-                provider="configured-provider",
-                model="configured-model",
+                runtime_config={
+                    "cline": {"provider": "configured-provider", "model": "configured-model"}
+                },
             ),
             _connection_row(
                 workspace_id,
@@ -734,8 +737,9 @@ def _refusal_script(
                 _route_row(
                     workspace_id,
                     connection_id,
-                    provider="configured-provider",
-                    model="configured-model",
+                    runtime_config={
+                        "cline": {"provider": "configured-provider", "model": "configured-model"}
+                    },
                 ),
                 _connection_row(
                     workspace_id,
@@ -761,8 +765,9 @@ def _refusal_script(
                 _route_row(
                     workspace_id,
                     connection_id,
-                    provider="configured-provider",
-                    model="configured-model",
+                    runtime_config={
+                        "cline": {"provider": "configured-provider", "model": "configured-model"}
+                    },
                 ),
                 _connection_row(
                     workspace_id, connection_id, safe_config=malformed, auth_reference=reference
@@ -781,8 +786,9 @@ def _refusal_script(
                 _route_row(
                     workspace_id,
                     connection_id,
-                    provider="configured-provider",
-                    model="configured-model",
+                    runtime_config={
+                        "cline": {"provider": "configured-provider", "model": "configured-model"}
+                    },
                 ),
                 _connection_row(workspace_id, connection_id, safe_config=_selected_config()),
             ],
@@ -798,8 +804,9 @@ def _refusal_script(
                 _route_row(
                     workspace_id,
                     connection_id,
-                    provider="configured-provider",
-                    model="configured-model",
+                    runtime_config={
+                        "cline": {"provider": "configured-provider", "model": "configured-model"}
+                    },
                 ),
                 _connection_row(
                     workspace_id,
@@ -820,8 +827,9 @@ def _refusal_script(
                 _route_row(
                     workspace_id,
                     connection_id,
-                    provider="configured-provider",
-                    model="configured-model",
+                    runtime_config={
+                        "cline": {"provider": "configured-provider", "model": "configured-model"}
+                    },
                 ),
                 good_connection,
                 None,
@@ -977,8 +985,9 @@ def test_attachment_failures_preserve_the_normalized_taxonomy(
             _route_row(
                 workspace_id,
                 connection_id,
-                provider="configured-provider",
-                model="configured-model",
+                runtime_config={
+                    "cline": {"provider": "configured-provider", "model": "configured-model"}
+                },
             ),
             _connection_row(
                 workspace_id,
@@ -1059,8 +1068,9 @@ def test_an_unexpected_or_interrupted_connect_still_disposes_the_backend_exactly
             _route_row(
                 workspace_id,
                 connection_id,
-                provider="configured-provider",
-                model="configured-model",
+                runtime_config={
+                    "cline": {"provider": "configured-provider", "model": "configured-model"}
+                },
             ),
             _connection_row(
                 workspace_id,
@@ -1155,8 +1165,9 @@ def test_the_lease_disposes_on_success_and_a_new_attachment_never_replays() -> N
             _route_row(
                 workspace_id,
                 connection_id,
-                provider="configured-provider",
-                model="configured-model",
+                runtime_config={
+                    "cline": {"provider": "configured-provider", "model": "configured-model"}
+                },
             ),
             _connection_row(
                 workspace_id,
@@ -1217,8 +1228,9 @@ def test_attachment_failures_never_leak_secret_or_endpoint_material(
             _route_row(
                 workspace_id,
                 connection_id,
-                provider="configured-provider",
-                model="configured-model",
+                runtime_config={
+                    "cline": {"provider": "configured-provider", "model": "configured-model"}
+                },
             ),
             _connection_row(
                 workspace_id, connection_id, safe_config=selected, auth_reference=reference
@@ -1285,8 +1297,9 @@ def test_attachment_failures_never_leak_secret_or_endpoint_material(
             _route_row(
                 workspace_id,
                 connection_id,
-                provider="configured-provider",
-                model="configured-model",
+                runtime_config={
+                    "cline": {"provider": "configured-provider", "model": "configured-model"}
+                },
             ),
             _connection_row(
                 workspace_id,
@@ -1341,7 +1354,9 @@ def test_bound_attachment_subscribes_the_usage_observer_and_disposes_at_the_leas
         workspace_id, connection_id, safe_config=_selected_config(), auth_reference=reference
     )
     route_row = _route_row(
-        workspace_id, connection_id, provider="configured-provider", model="configured-model"
+        workspace_id,
+        connection_id,
+        runtime_config={"cline": {"provider": "configured-provider", "model": "configured-model"}},
     )
     read_group = ([binding], connection_row, route_row)
     conn = ScriptedConnection(
@@ -1405,8 +1420,9 @@ def test_fresh_attachment_subscribes_no_usage_observer() -> None:
             _route_row(
                 workspace_id,
                 connection_id,
-                provider="configured-provider",
-                model="configured-model",
+                runtime_config={
+                    "cline": {"provider": "configured-provider", "model": "configured-model"}
+                },
             ),
             _connection_row(
                 workspace_id, connection_id, safe_config=selected, auth_reference=reference

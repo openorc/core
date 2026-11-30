@@ -74,6 +74,10 @@ from openorc.adapters.cline.reconciliation import (
     ClineSettlementOutcome,
     ClineSettlementRefusal,
 )
+from openorc.adapters.cline.runtime_config import (
+    ClineRuntimeConfiguration,
+    RoleRuntimeConfiguration,
+)
 from openorc.adapters.cline.values import (
     ClineConstructionMode,
     ClineHubEvent,
@@ -119,6 +123,7 @@ __all__ = [
     "ClineResumeRequest",
     "ClineResumeResult",
     "ClineRunAdmission",
+    "ClineRuntimeConfiguration",
     "ClineRuntimeEndedActivity",
     "ClineRuntimeErrorActivity",
     "ClineRuntimeStatusActivity",
@@ -141,6 +146,7 @@ __all__ = [
     "HubRunClassificationError",
     "JsonObject",
     "OPENORC_CLIENT_IDENTITY",
+    "RoleRuntimeConfiguration",
     "Subscription",
     "classify_backend_failure",
     "parse_control_endpoint_url",

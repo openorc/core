@@ -83,7 +83,12 @@ from openorc.adapters.agent_runtime.results import (
     AgentSessionCreated,
     AgentSessionCreationRequest,
 )
-from openorc.domain.connections import AdapterType, WorkflowRole
+from openorc.domain.connections import (
+    AdapterType,
+    ConnectionDomainError,
+    WorkflowRole,
+    canonical_runtime_config,
+)
 from openorc.domain.detached_turns import TaskDetachedTurnReceipt
 from openorc.domain.operational_failures import OriginalAttemptKind
 from openorc.domain.ownership import Workspace
@@ -310,37 +315,36 @@ def _require_effective_configuration(
         ) from error
 
 
-def _require_configured_pair(
-    configured_provider: str | None, configured_model: str | None
-) -> tuple[str | None, str | None]:
-    """Validate the #376 selected configured provider/model pair at command shape.
+def _require_runtime_config(
+    runtime_config: Mapping[str, object] | None,
+) -> Mapping[str, object] | None:
+    """Validate the #433 selected runtime configuration at command shape.
 
-    The pair is the composition-selected workflow-role route's captured
-    construction facts, carried verbatim into the immutable READY snapshot,
-    so it is validated before any authorization, persistence mutation, or
-    telemetry: complete or absent together (the binding's own coherence
-    rule), and present members are non-empty strings. An unconfigured legacy
-    route honestly carries ``None``/``None``.
+    The configuration is the composition-selected workflow-role route's
+    captured adapter-specific construction configuration, carried verbatim
+    into the immutable READY snapshot, so it is validated before any
+    authorization, persistence mutation, or telemetry: ``None`` is the valid
+    unconfigured state, and a present value must be a canonical JSON object.
+    Concrete adapter field rules are validated by the owning adapter's schema
+    at its own boundary — never duplicated here. The raw value is never
+    echoed into the error text.
     """
-    if (configured_provider is None) != (configured_model is None):
+    if runtime_config is None:
+        return None
+    try:
+        return canonical_runtime_config(runtime_config)
+    except ConnectionDomainError as error:
         raise InvalidCommandError(
-            "the selected configured provider/model pair is complete or absent together"
-        )
-    for name, value in (
-        ("configured_provider", configured_provider),
-        ("configured_model", configured_model),
-    ):
-        if value is not None and (not isinstance(value, str) or not value.strip()):
-            raise InvalidCommandError(f"the selected {name} must be a non-empty string or None")
-    return configured_provider, configured_model
+            "the selected runtime configuration must be None (unconfigured) or "
+            "a canonical JSON object"
+        ) from error
 
 
 def _assemble_effective_config_snapshot(
     adapter_type: AdapterType,
     effective_configuration: Mapping[str, object],
     *,
-    configured_provider: str | None = None,
-    configured_model: str | None = None,
+    runtime_config: Mapping[str, object] | None = None,
 ) -> Mapping[str, object]:
     """Deliberately assemble the non-secret effective configuration snapshot.
 
@@ -356,24 +360,21 @@ def _assemble_effective_config_snapshot(
     credentials/tokens/auth secrets, initialization Markdown, rendered
     schemas, Workspace guidance, control/prompt bodies, or transcripts.
 
-    Issue #376 adds the Task session's configured provider/model pair — the
-    composition-selected workflow-role route the construction context was
-    built with, captured once at initialization so the authorized read
-    surface presents the historical configured facts and never silently
-    substitutes the current mutable Workspace role binding. The pair is
-    complete-or-absent together (the binding's own coherence rule); the
-    caller supplies exactly what the durable route reported.
+    Issue #433 adds the Task session's adapter-specific runtime
+    configuration capture: the composition-selected workflow-role route's
+    ``runtime_config``, captured once at initialization so the authorized
+    read surface presents the historical configured facts through the
+    adapter-specific contract and never silently substitutes the current
+    mutable Workspace role binding. The generic layers carry the value as an
+    opaque canonical mapping without depending on any adapter's fields.
     """
-    if (configured_provider is None) != (configured_model is None):
-        raise ConflictError("the configured provider/model pair is complete or absent together")
     try:
         assembled: dict[str, object] = {
             "adapter": adapter_type.value,
             "configuration": dict(effective_configuration),
         }
-        if configured_provider is not None and configured_model is not None:
-            assembled["configured_provider"] = configured_provider
-            assembled["configured_model"] = configured_model
+        if runtime_config is not None:
+            assembled["runtime_config"] = dict(runtime_config)
         return canonical_effective_config_snapshot(assembled)
     except TaskAgentSessionDomainError as error:
         raise ConflictError(
@@ -503,8 +504,7 @@ def establish_task_agent_session(
     task_id: UUID,
     role: WorkflowRole,
     effective_configuration: Mapping[str, object],
-    configured_provider: str | None,
-    configured_model: str | None,
+    runtime_config: Mapping[str, object] | None,
 ) -> TaskAgentSession:
     """Establish one admitted Task/role binding through runtime readiness.
 
@@ -526,16 +526,15 @@ def establish_task_agent_session(
     instead of silently diverging. No database transaction is open when the
     selection is read.
 
-    ``configured_provider``/``configured_model`` are the #376 captured
-    construction facts: the non-secret configured pair of the
-    composition-selected workflow-role route, selected ONCE at the
-    composition boundary and shared with the injected construction-context
-    resolver, so the durable READY snapshot records exactly the pair the
-    fresh session was constructed with — never a second, independently timed
-    durable read. An unconfigured legacy route carries ``None``/``None``
-    (honestly unknown, never zero-substituted); a changed route remains
-    future admission state (issue #189) and never invalidates the admitted
-    binding.
+    ``runtime_config`` is the #433 captured construction configuration: the
+    adapter-specific runtime configuration of the composition-selected
+    workflow-role route, selected ONCE at the composition boundary and
+    shared with the injected construction-context resolver, so the durable
+    READY snapshot records exactly the configuration the fresh session was
+    constructed with — never a second, independently timed durable read. An
+    unconfigured route carries ``None`` (honestly unconfigured, never
+    zero-substituted); a changed route remains future admission state
+    (issue #189) and never invalidates the admitted binding.
 
     Returns the READY binding. An exact already-READY binding is idempotent
     success with no runtime call. Raises the typed authorization/not-found
@@ -561,7 +560,7 @@ def establish_task_agent_session(
         _require_workflow_role(role)
         _require_runtime_adapter(adapter)
         _require_effective_configuration(effective_configuration)
-        _require_configured_pair(configured_provider, configured_model)
+        _require_runtime_config(runtime_config)
         annotate_span(
             span,
             operation=_ESTABLISH_SPAN_NAME,
@@ -606,18 +605,17 @@ def establish_task_agent_session(
         # canonical #66 initialization is composed through the protocol
         # boundary and the non-secret snapshot is assembled deliberately. ---
         initialization = compose_initialization(role.value, workspace.guidance)
-        # The #376 configured provider/model capture: the composition-selected
-        # workflow-role route pair carried into this establishment — the
-        # exact pair the injected construction-context resolver builds the
-        # fresh session with — never a second, independently timed durable
-        # read. A between-reads configuration change is absorbed by the
-        # selection (issue #189); the pair is complete or absent together
-        # (the binding's own coherence rule).
+        # The #433 runtime-configuration capture: the composition-selected
+        # workflow-role route's adapter-specific runtime configuration carried
+        # into this establishment — the exact configuration the injected
+        # construction-context resolver builds the fresh session with — never
+        # a second, independently timed durable read. A between-reads
+        # configuration change is absorbed by the selection (issue #189);
+        # an unconfigured route is captured as absent.
         snapshot = _assemble_effective_config_snapshot(
             connection.adapter,
             effective_configuration,
-            configured_provider=configured_provider,
-            configured_model=configured_model,
+            runtime_config=runtime_config,
         )
         request = AgentSessionCreationRequest(
             workspace_id=workspace_id,
@@ -755,8 +753,7 @@ def dispatch_task_agent_session_establishment(
     task_id: UUID,
     role: WorkflowRole,
     effective_configuration: Mapping[str, object],
-    configured_provider: str | None,
-    configured_model: str | None,
+    runtime_config: Mapping[str, object] | None,
     original_attempt_kind: OriginalAttemptKind,
     original_attempt_id: UUID,
     observation_registrar: EstablishmentObservationRegistrar,
@@ -773,13 +770,13 @@ def dispatch_task_agent_session_establishment(
     this path, and no database transaction is ever held across a runtime
     call.
 
-    ``configured_provider``/``configured_model`` are the #376 captured
-    construction facts — the composition-selected workflow-role route pair
-    selected ONCE at the composition boundary and shared with the injected
-    construction-context resolver — carried verbatim into the
-    dispatch-composed snapshot, so the durable READY snapshot records exactly
-    the pair the allocated session was built with (an unconfigured legacy
-    route honestly carries ``None``/``None``).
+    ``runtime_config`` is the #433 captured construction configuration — the
+    adapter-specific runtime configuration of the composition-selected
+    workflow-role route selected ONCE at the composition boundary and shared
+    with the injected construction-context resolver — carried verbatim into
+    the dispatch-composed snapshot, so the durable READY snapshot records
+    exactly the configuration the allocated session was built with (an
+    unconfigured route honestly carries ``None``).
 
     Durable semantics:
 
@@ -824,7 +821,7 @@ def dispatch_task_agent_session_establishment(
             raise InvalidCommandError(
                 "dispatch_task_agent_session_establishment requires an OriginalAttemptKind"
             )
-        _require_configured_pair(configured_provider, configured_model)
+        _require_runtime_config(runtime_config)
         registrar = _require_observation_registrar(observation_registrar)
         runtime = _require_detached_capability(adapter)
         annotate_span(
@@ -883,18 +880,17 @@ def dispatch_task_agent_session_establishment(
         # canonical #66 initialization is composed through the protocol
         # boundary and the non-secret snapshot is assembled deliberately. ---
         initialization = compose_initialization(role.value, workspace.guidance)
-        # The #376 configured provider/model capture: the composition-selected
-        # workflow-role route pair carried into this dispatch — the exact pair
-        # the injected construction-context resolver builds the allocated
-        # session with — never a second, independently timed durable read. A
-        # between-reads configuration change is absorbed by the selection
-        # (issue #189); the pair is complete or absent together (the binding's
-        # own coherence rule).
+        # The #433 runtime-configuration capture: the composition-selected
+        # workflow-role route's adapter-specific runtime configuration carried
+        # into this dispatch — the exact configuration the injected
+        # construction-context resolver builds the allocated session with —
+        # never a second, independently timed durable read. A between-reads
+        # configuration change is absorbed by the selection (issue #189); an
+        # unconfigured route is captured as absent.
         snapshot = _assemble_effective_config_snapshot(
             connection.adapter,
             effective_configuration,
-            configured_provider=configured_provider,
-            configured_model=configured_model,
+            runtime_config=runtime_config,
         )
         request = AgentSessionCreationRequest(
             workspace_id=workspace_id,

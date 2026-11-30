@@ -564,8 +564,7 @@ class _Live:
                 workspace_id=workspace_id,
                 role=role,
                 connection_id=connection.id,
-                configured_provider=provider,
-                configured_model=model,
+                runtime_config={"cline": {"provider": provider, "model": model}},
                 role_prompt_override=None,
             )
         configure_connection_credential(
@@ -1008,8 +1007,7 @@ def _establish_fresh(
         task_id=state.task_id,
         role=role,
         effective_configuration=runtime.selected_configuration,
-        configured_provider=runtime.selected_configured_provider,
-        configured_model=runtime.selected_configured_model,
+        runtime_config=runtime.selected_runtime_config,
     )
     assert session.lifecycle_status is TaskSessionLifecycleStatus.READY
     assert session.external_session_id is not None and session.external_session_id.strip()

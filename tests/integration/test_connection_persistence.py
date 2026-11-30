@@ -104,22 +104,20 @@ def _insert_binding(
     workspace_id: uuid.UUID,
     role: str,
     connection_id: uuid.UUID,
-    configured_provider: str | None = None,
-    configured_model: str | None = None,
+    runtime_config: dict[str, object] | None = None,
     role_prompt_override: str | None = None,
 ) -> uuid.UUID:
     binding_id = uuid.uuid4()
     conn.execute(
         "insert into openorc.workflow_role_bindings "
-        "(id, workspace_id, role, connection_id, configured_provider, configured_model, "
-        "role_prompt_override) values (%s, %s, %s, %s, %s, %s, %s)",
+        "(id, workspace_id, role, connection_id, runtime_config, "
+        "role_prompt_override) values (%s, %s, %s, %s, %s, %s)",
         (
             binding_id,
             workspace_id,
             role,
             connection_id,
-            configured_provider,
-            configured_model,
+            Jsonb(runtime_config) if runtime_config is not None else None,
             role_prompt_override,
         ),
     )
@@ -423,8 +421,7 @@ def test_observation_retirement_roundtrip_preserves_connection_and_session_contr
         workspace_id=workspace_id,
         role=WorkflowRole.PRODUCER,
         connection_id=connection_id,
-        configured_provider="configured-provider",
-        configured_model="configured-model",
+        runtime_config={"cline": {"provider": "configured-provider", "model": "configured-model"}},
         role_prompt_override=None,
     )
     assert binding.connection_id == connection_id
@@ -482,8 +479,7 @@ def test_repository_upsert_repoints_binding_and_preserves_identity(
         workspace_id=workspace_id,
         role=WorkflowRole.PRODUCER,
         connection_id=connection_one,
-        configured_provider=None,
-        configured_model=None,
+        runtime_config=None,
         role_prompt_override=None,
     )
     repointed, _ = connection_repositories.set_role_binding(
@@ -491,8 +487,7 @@ def test_repository_upsert_repoints_binding_and_preserves_identity(
         workspace_id=workspace_id,
         role=WorkflowRole.PRODUCER,
         connection_id=connection_two,
-        configured_provider=None,
-        configured_model=None,
+        runtime_config=None,
         role_prompt_override=None,
     )
 
@@ -523,8 +518,7 @@ def test_direct_duplicate_insert_still_raises_unique_violation(
         workspace_id=workspace_id,
         role=WorkflowRole.REVIEWER,
         connection_id=connection_id,
-        configured_provider=None,
-        configured_model=None,
+        runtime_config=None,
         role_prompt_override=None,
     )
 
@@ -578,8 +572,7 @@ def test_connection_round_trip_through_persistence_layer(conn: Connection[Any]) 
         workspace_id=workspace_id,
         role=WorkflowRole.PRODUCER,
         connection_id=created.id,
-        configured_provider=None,
-        configured_model=None,
+        runtime_config=None,
         role_prompt_override=None,
     )
     reviewer, _ = connection_repositories.set_role_binding(
@@ -587,8 +580,7 @@ def test_connection_round_trip_through_persistence_layer(conn: Connection[Any]) 
         workspace_id=workspace_id,
         role=WorkflowRole.REVIEWER,
         connection_id=created.id,
-        configured_provider=None,
-        configured_model=None,
+        runtime_config=None,
         role_prompt_override=None,
     )
     assert (
@@ -622,13 +614,13 @@ def test_binding_configuration_defaults_to_unconfigured(conn: Connection[Any]) -
     )
 
     row = conn.execute(
-        "select configured_provider, configured_model, role_prompt_override "
+        "select runtime_config, role_prompt_override "
         "from openorc.workflow_role_bindings where id = %s",
         (binding_id,),
     ).fetchone()
 
     assert row is not None
-    assert row == (None, None, None)
+    assert row == (None, None)
 
 
 def test_binding_configuration_round_trip_through_the_repository(
@@ -644,8 +636,7 @@ def test_binding_configuration_round_trip_through_the_repository(
         workspace_id=workspace_id,
         role=WorkflowRole.PRODUCER,
         connection_id=connection_id,
-        configured_provider="provider-id-⚡",
-        configured_model="model-id-ünicode",
+        runtime_config={"cline": {"provider": "provider-id-⚡", "model": "model-id-ünicode"}},
         role_prompt_override="# Override 第二段落",
     )
     assert changed is True
@@ -656,8 +647,9 @@ def test_binding_configuration_round_trip_through_the_repository(
     assert loaded.id == binding.id
     # Opaque Owner-supplied values round-trip verbatim: no vocabulary, no
     # normalization, no catalog validation.
-    assert loaded.configured_provider == "provider-id-⚡"
-    assert loaded.configured_model == "model-id-ünicode"
+    assert loaded.runtime_config == {
+        "cline": {"provider": "provider-id-⚡", "model": "model-id-ünicode"}
+    }
     assert loaded.role_prompt_override == "# Override 第二段落"
 
     # An empty string is a verbatim explicit override, not the NULL default.
@@ -666,8 +658,7 @@ def test_binding_configuration_round_trip_through_the_repository(
         workspace_id=workspace_id,
         role=WorkflowRole.REVIEWER,
         connection_id=connection_id,
-        configured_provider=None,
-        configured_model=None,
+        runtime_config=None,
         role_prompt_override="",
     )
     assert empty.role_prompt_override == ""
@@ -678,15 +669,13 @@ def test_binding_configuration_round_trip_through_the_repository(
         workspace_id=workspace_id,
         role=WorkflowRole.PRODUCER,
         connection_id=connection_id,
-        configured_provider=None,
-        configured_model=None,
+        runtime_config=None,
         role_prompt_override=None,
     )
     assert changed is True
     assert cleared.id == binding.id
     assert cleared.created_at == binding.created_at
-    assert cleared.configured_provider is None
-    assert cleared.configured_model is None
+    assert cleared.runtime_config is None
     assert cleared.role_prompt_override is None
 
 
@@ -703,8 +692,7 @@ def test_binding_identity_preserved_across_configuration_update(
         workspace_id=workspace_id,
         role=WorkflowRole.PRODUCER,
         connection_id=connection_id,
-        configured_provider=None,
-        configured_model=None,
+        runtime_config=None,
         role_prompt_override=None,
     )
     reconfigured, changed = connection_repositories.set_role_binding(
@@ -712,8 +700,7 @@ def test_binding_identity_preserved_across_configuration_update(
         workspace_id=workspace_id,
         role=WorkflowRole.PRODUCER,
         connection_id=connection_id,
-        configured_provider="provider-id-1",
-        configured_model="model-id-x",
+        runtime_config={"cline": {"provider": "provider-id-1", "model": "model-id-x"}},
         role_prompt_override="/# Override",
     )
 
@@ -747,8 +734,7 @@ def test_identical_configuration_rewrite_is_a_no_op(conn: Connection[Any]) -> No
         workspace_id=workspace_id,
         role=WorkflowRole.REVIEWER,
         connection_id=connection_id,
-        configured_provider="provider-id-1",
-        configured_model="model-id-x",
+        runtime_config={"cline": {"provider": "provider-id-1", "model": "model-id-x"}},
         role_prompt_override="/# Override",
     )
     assert changed is True
@@ -758,8 +744,7 @@ def test_identical_configuration_rewrite_is_a_no_op(conn: Connection[Any]) -> No
         workspace_id=workspace_id,
         role=WorkflowRole.REVIEWER,
         connection_id=connection_id,
-        configured_provider="provider-id-1",
-        configured_model="model-id-x",
+        runtime_config={"cline": {"provider": "provider-id-1", "model": "model-id-x"}},
         role_prompt_override="/# Override",
     )
 
@@ -767,44 +752,10 @@ def test_identical_configuration_rewrite_is_a_no_op(conn: Connection[Any]) -> No
     assert second.id == first.id
     assert second.created_at == first.created_at
     assert second.updated_at == first.updated_at
-    assert second.configured_provider == "provider-id-1"
+    assert second.runtime_config == {"cline": {"provider": "provider-id-1", "model": "model-id-x"}}
     count = conn.execute(
         "select count(*) from openorc.workflow_role_bindings where workspace_id = %s and role = %s",
         (workspace_id, "reviewer"),
     ).fetchone()
     assert count is not None
     assert count[0] == 1
-
-
-def test_partial_provider_model_pair_cannot_be_committed(conn: Connection[Any]) -> None:
-    # The durable backstop for the pair invariant: a one-value configuration
-    # state cannot be committed even bypassing the domain/repository layers.
-    profile_id = _insert_profile(conn)
-    workspace_id = _insert_workspace(conn, profile_id)
-    connection_id = _insert_connection(conn, workspace_id=workspace_id)
-
-    with pytest.raises(CheckViolation):
-        conn.execute(
-            "insert into openorc.workflow_role_bindings "
-            "(id, workspace_id, role, connection_id, configured_provider) "
-            "values (%s, %s, 'producer', %s, 'provider-only')",
-            (uuid.uuid4(), workspace_id, connection_id),
-        )
-
-
-def test_blank_configured_identifiers_cannot_be_committed(conn: Connection[Any]) -> None:
-    # Opaque configured identifiers are NULL-or-nonblank, mirroring the
-    # Connection's auth_reference durable rule.
-    profile_id = _insert_profile(conn)
-    workspace_id = _insert_workspace(conn, profile_id)
-    connection_id = _insert_connection(conn, workspace_id=workspace_id)
-
-    with pytest.raises(CheckViolation):
-        _insert_binding(
-            conn,
-            workspace_id=workspace_id,
-            role="reviewer",
-            connection_id=connection_id,
-            configured_provider="   ",
-            configured_model="model-id-x",
-        )

@@ -269,15 +269,17 @@ def _extract_reply_candidate(result: JsonObject | None, *, phase: str) -> str:
 def _require_construction_inputs(context: ClineConstructionContext) -> None:
     """Fail closed on absent construction inputs before any runtime effect.
 
-    The provider/model pair and the workflow-selected working directory are
-    the adapter's complete construction inputs. Absent values are known
-    pre-effect construction failures — never defaults, never substitutions,
-    and never a reason to probe the local filesystem for runtime-side paths.
+    The adapter-specific runtime configuration and the workflow-selected
+    working directory are the adapter's complete construction inputs. Absent
+    values are known pre-effect construction failures — never defaults,
+    never substitutions, and never a reason to probe the local filesystem
+    for runtime-side paths. An unconfigured binding is valid configuration
+    state but cannot construct a Cline session (issue #433).
     """
-    if context.configured_provider is None or context.configured_model is None:
+    if context.runtime_config is None:
         raise AgentRuntimeConfigurationRejectedError(
-            "the workflow role binding has no complete configured provider/model "
-            "pair for cline session construction"
+            "the workflow role binding has no configured runtime configuration "
+            "for cline session construction"
         )
     if context.cwd is None or context.workspace_root is None:
         raise AgentRuntimeConfigurationRejectedError(
@@ -308,8 +310,8 @@ def _build_start_request(
     :class:`ClineResumeRequest` instead (issue #408).
     """
     return ClineStartRequest(
-        provider_id=context.configured_provider or "",
-        model_id=context.configured_model or "",
+        provider_id=context.runtime_config.provider if context.runtime_config else "",
+        model_id=context.runtime_config.model if context.runtime_config else "",
         mode=mode,
         rules=resolve_role_markdown(context.identity.role, context.role_prompt_override),
         system_prompt="",
@@ -339,8 +341,8 @@ def _build_resume_request(
     """
     return ClineResumeRequest(
         session_id=session_id,
-        provider_id=context.configured_provider or "",
-        model_id=context.configured_model or "",
+        provider_id=context.runtime_config.provider if context.runtime_config else "",
+        model_id=context.runtime_config.model if context.runtime_config else "",
         mode=mode,
         rules=resolve_role_markdown(context.identity.role, context.role_prompt_override),
         system_prompt="",

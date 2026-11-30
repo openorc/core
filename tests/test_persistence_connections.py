@@ -124,8 +124,7 @@ def _binding_row(**overrides: Any) -> tuple[Any, ...]:
         "workspace_id": uuid.uuid4(),
         "role": "producer",
         "connection_id": uuid.uuid4(),
-        "configured_provider": None,
-        "configured_model": None,
+        "runtime_config": None,
         "role_prompt_override": None,
         "created_at": _observed_at(),
         "updated_at": _observed_at(),
@@ -136,8 +135,7 @@ def _binding_row(**overrides: Any) -> tuple[Any, ...]:
         values["workspace_id"],
         values["role"],
         values["connection_id"],
-        values["configured_provider"],
-        values["configured_model"],
+        values["runtime_config"],
         values["role_prompt_override"],
         values["created_at"],
         values["updated_at"],
@@ -320,8 +318,7 @@ def test_set_role_binding_upsert_repoints_and_preserves_identity() -> None:
         workspace_id=workspace_id,
         role=WorkflowRole.PRODUCER,
         connection_id=repointed_row[3],
-        configured_provider=None,
-        configured_model=None,
+        runtime_config=None,
         role_prompt_override=None,
     )
 
@@ -334,7 +331,7 @@ def test_set_role_binding_upsert_repoints_and_preserves_identity() -> None:
     assert "openorc.workflow_role_bindings" in sql
     assert "on conflict (workspace_id, role) do update" in sql
     assert "set connection_id = excluded.connection_id" in sql
-    assert params == (workspace_id, "producer", repointed_row[3], None, None, None)
+    assert params == (workspace_id, "producer", repointed_row[3], None, None)
 
 
 def test_get_role_binding_maps_row_or_none() -> None:
@@ -426,8 +423,7 @@ class _ScriptedConnection:
 
 def test_set_role_binding_writes_the_full_configuration() -> None:
     row = _binding_row(
-        configured_provider="provider-id-⚡",
-        configured_model="model-id-ünicode",
+        runtime_config={"cline": {"provider": "provider-id-⚡", "model": "model-id-ünicode"}},
         role_prompt_override="",
     )
     fake_conn = FakeConnection(row)
@@ -438,14 +434,14 @@ def test_set_role_binding_writes_the_full_configuration() -> None:
         workspace_id=row[1],
         role=WorkflowRole.PRODUCER,
         connection_id=row[3],
-        configured_provider="provider-id-⚡",
-        configured_model="model-id-ünicode",
+        runtime_config={"cline": {"provider": "provider-id-⚡", "model": "model-id-ünicode"}},
         role_prompt_override="",
     )
 
     assert changed is True
-    assert binding.configured_provider == "provider-id-⚡"
-    assert binding.configured_model == "model-id-ünicode"
+    assert binding.runtime_config == {
+        "cline": {"provider": "provider-id-⚡", "model": "model-id-ünicode"}
+    }
     # An empty string is a verbatim explicit override, preserved exactly.
     assert binding.role_prompt_override == ""
 
@@ -454,18 +450,15 @@ def test_set_role_binding_writes_the_full_configuration() -> None:
     # columns from excluded and guards the write with the row-wise change
     # condition, so an identical stored configuration can never advance
     # updated_at or fabricate a change.
-    assert "configured_provider = excluded.configured_provider" in sql
-    assert "configured_model = excluded.configured_model" in sql
+    assert "runtime_config = excluded.runtime_config" in sql
     assert "role_prompt_override = excluded.role_prompt_override" in sql
     assert "is distinct from" in sql
-    assert params == (
-        row[1],
-        "producer",
-        row[3],
-        "provider-id-⚡",
-        "model-id-ünicode",
-        "",
-    )
+    assert params is not None
+    assert params[:3] == (row[1], "producer", row[3])
+    # The runtime configuration is supplied as an explicit Jsonb adapter.
+    assert isinstance(params[3], Jsonb)
+    assert params[3].obj == {"cline": {"provider": "provider-id-⚡", "model": "model-id-ünicode"}}
+    assert params[4] == ""
 
 
 def test_set_role_binding_identical_write_reports_no_change() -> None:
@@ -475,8 +468,7 @@ def test_set_role_binding_identical_write_reports_no_change() -> None:
     # is the exact path a concurrent identical creation takes when it loses
     # the upsert race.
     row = _binding_row(
-        configured_provider="provider-id-1",
-        configured_model="model-id-x",
+        runtime_config={"cline": {"provider": "provider-id-1", "model": "model-id-x"}},
         role_prompt_override=None,
     )
     scripted = _ScriptedConnection([None, row])
@@ -487,8 +479,7 @@ def test_set_role_binding_identical_write_reports_no_change() -> None:
         workspace_id=row[1],
         role=WorkflowRole.PRODUCER,
         connection_id=row[3],
-        configured_provider="provider-id-1",
-        configured_model="model-id-x",
+        runtime_config={"cline": {"provider": "provider-id-1", "model": "model-id-x"}},
         role_prompt_override=None,
     )
 
@@ -501,11 +492,10 @@ def test_set_role_binding_identical_write_reports_no_change() -> None:
     assert reselect_params == (row[1], "producer")
 
 
-def test_get_role_binding_maps_configured_values() -> None:
+def test_get_role_binding_maps_runtime_config_values() -> None:
     row = _binding_row(
         role="reviewer",
-        configured_provider="provider-id-1",
-        configured_model="model-id-x",
+        runtime_config={"cline": {"provider": "provider-id-1", "model": "model-id-x"}},
         role_prompt_override="# Override",
     )
     found = get_role_binding(
@@ -514,6 +504,5 @@ def test_get_role_binding_maps_configured_values() -> None:
         role=WorkflowRole.REVIEWER,
     )
     assert found is not None
-    assert found.configured_provider == "provider-id-1"
-    assert found.configured_model == "model-id-x"
+    assert found.runtime_config == {"cline": {"provider": "provider-id-1", "model": "model-id-x"}}
     assert found.role_prompt_override == "# Override"
