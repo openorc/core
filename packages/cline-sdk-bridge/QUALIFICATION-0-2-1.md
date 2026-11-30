@@ -131,3 +131,39 @@ remain SDK2c work (this change never provisions or executes `--testdb`);
 Cloud runner defaults/overrides remain openorc/cloud#64; native
 `session.resume` remains #408; adapter/session/usage/interrupt qualification
 remains #413.
+
+## Discovery seam evidence (issue #409)
+
+Owner-relayed research on the qualified MicroCline v1.0.0-sdk-0.2.1 /
+CLI 3.0.75 / Core+SDK 0.2.1 pairing through the public `NodeHubClient` via
+a secure relay, recorded here sanitized (no real API key was injected; all
+bridge tests use synthetic replies):
+
+- Session-independent `providers.list` (ordinary default payload) returned
+  327 providers (328 with the Cline Pass flag), 1.77 MB with the embedded
+  `modelList`, 2.58 s first / 0.65 s warm. The pinned reply schema embeds
+  every provider's full model list and carries plaintext `apiKey` and
+  potentially secret `configValues` — hence the Node-side allowlisted
+  projection (`id`/`name`/`enabled`/`configured`/model-count only) that
+  never forwards those fields to Python.
+- Provider-scoped `providers.models.list({providerId})` (ordinary defaults;
+  no `includeCloudModels` forced refresh) returned 0–492 models in
+  representative probes (~0.3–0.6 s, largest observed 87 KB). The reply
+  carries the requested `providerId`, which the bridge validates verbatim
+  before projecting.
+- Native schemas have no pagination or search; native caching/external-feed
+  paths exist and the cold-fetch path was not separately isolated —
+  discovery results are the runtime's own current read, never an OpenOrc
+  catalog cache, and no availability guarantee is claimed.
+- Error shapes observed: an unknown provider and an unconfigured `openai`
+  returned an empty success (projected honestly as `[]`); `ollama` returned
+  a `provider_error` refusal (surfaced as the safe machine code and mapped
+  to unavailable); an invalid payload returned `invalid_payload` (mapped to
+  unavailable, never an empty answer).
+- The `ProviderModel` DTO fields exposed by the projection (description,
+  context window, attachment/vision/reasoning support, operation, operation
+  modes, input/output modalities) are supported by the pinned declarations
+  and the live evidence; no pricing, cache pricing, or reasoning options are
+  exposed. Discovery/configuration does not imply actual inference
+  usability (see the SDK1 evidence link above); no hardcoded free model and
+  no test inference exist in the product code.

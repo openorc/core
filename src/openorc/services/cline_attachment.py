@@ -61,12 +61,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
 from uuid import UUID
 
+from openorc.adapters.agent_runtime.discovery import ProviderModelDiscovery
 from openorc.adapters.agent_runtime.errors import AgentRuntimeUncertainOutcomeError
 from openorc.adapters.cline.adapter import ClineAdapter
 from openorc.adapters.cline.bridge_process import ClineBridgeProcessBackend
@@ -76,6 +77,7 @@ from openorc.adapters.cline.connection_endpoint import (
     resolve_connection_control_endpoint,
 )
 from openorc.adapters.cline.contract import ClineSdkBackend
+from openorc.adapters.cline.discovery import ClineProviderDiscovery
 from openorc.adapters.cline.errors import ClineSdkBackendError
 from openorc.adapters.cline.hub_observation import OPENORC_CLIENT_IDENTITY
 from openorc.adapters.cline.values import ClineRemoteConfig
@@ -90,6 +92,7 @@ from openorc.services import task_abort
 from openorc.services.cline_construction import DurableClineConstructionContextResolver
 from openorc.services.cline_usage_observation import SessionUsageCostObserver
 from openorc.services.connection_credentials import resolve_connection_runtime_credential
+from openorc.services.connection_discovery import DISCOVERY_UNSUPPORTED_MESSAGE
 from openorc.services.errors import (
     ConflictError,
     ExternalOperationFailedError,
@@ -105,12 +108,14 @@ __all__ = [
     "ClineAttachmentPhase",
     "OwnerAbortInterruptDispatcher",
     "attach_cline_runtime",
+    "build_cline_discovery_factory",
     "dispatch_cost_limit_interrupt",
     "settle_observed_detached_interrupt",
 ]
 
 _SERVICE_TRACER_SCOPE = "openorc.services.cline_attachment"
 _ATTACH_SPAN_NAME = "cline_attachment.attach_cline_runtime"
+_DISCOVERY_ATTACH_SPAN_NAME = "cline_attachment.attach_cline_discovery"
 
 _CONNECT_OPERATION: Final = "connect"
 
@@ -525,6 +530,129 @@ def attach_cline_runtime(
                             binding.id,
                         )
                     usage_observer.dispose()
+        finally:
+            backend.dispose()
+
+
+def build_cline_discovery_factory(
+    pool: DatabasePool,
+    *,
+    workspace_id: UUID,
+    connection_id: UUID,
+    backend_factory: Callable[[], ClineSdkBackend] = ClineBridgeProcessBackend,
+) -> Callable[[Connection], AbstractContextManager[ProviderModelDiscovery]]:
+    """Compose the production session-independent discovery attachment factory.
+
+    The deferred-attachment seam the shared discovery service consumes: the
+    service decides WHEN the capability is acquired (strictly after its
+    authorization, for the exact resolved Connection), and this composition
+    owns HOW — the Cline adapter selection with its adapter-specific
+    eligibility classification, the exact addressed Workspace Connection's
+    current authenticated public SDK endpoint and credential. Construction
+    composes no attachment and touches no runtime.
+
+    The composition performs no session effect and mutates no durable state:
+    discovery is session-independent by contract (issue #409), so unlike
+    :func:`attach_cline_runtime` there is no Task/role binding, no external
+    session identity, no construction-context resolver, and no usage
+    observer — only the adapter-specific eligibility classification, the
+    trusted credential/endpoint selection, and the guaranteed single backend
+    disposal. Raises the typed application vocabulary: the stable safe
+    unsupported-discovery conflict for a non-Cline Connection, the
+    established not-attachable conflict for a disabled one, uniform
+    not-found for a missing or cross-Workspace Connection,
+    ``ExternalOperationFailedError`` with the normalized adapter-typed cause
+    for known attachment failures, and ``ExternalOperationUncertainError``
+    when the attachment outcome itself is unknown.
+    """
+
+    def factory(connection: Connection) -> AbstractContextManager[ProviderModelDiscovery]:
+        return _attach_cline_discovery(
+            pool,
+            connection,
+            workspace_id=workspace_id,
+            connection_id=connection_id,
+            backend_factory=backend_factory,
+        )
+
+    return factory
+
+
+@contextmanager
+def _attach_cline_discovery(
+    pool: DatabasePool,
+    connection: Connection,
+    *,
+    workspace_id: UUID,
+    connection_id: UUID,
+    backend_factory: Callable[[], ClineSdkBackend],
+) -> Iterator[ProviderModelDiscovery]:
+    """Acquire one session-independent ``ClineProviderDiscovery`` lease."""
+    with application_span(_SERVICE_TRACER_SCOPE, _DISCOVERY_ATTACH_SPAN_NAME) as span:
+        annotate_span(
+            span,
+            operation=_DISCOVERY_ATTACH_SPAN_NAME,
+            workspace_id=str(workspace_id),
+            connection_id=str(connection_id),
+        )
+
+        # --- Phase 1: the adapter-specific eligibility classification of
+        # the caller-resolved Connection (no secret access, no external
+        # I/O). A non-Cline Connection is the stable unsupported-discovery
+        # conflict — the durable configuration fact this composition owns —
+        # and a disabled Connection is the established not-attachable
+        # conflict. Both fail closed before any secret access or dial; the
+        # Workspace scoping was the calling service's authorization and the
+        # credential resolution below re-proves the Workspace-scoped read
+        # fail-closed. ---
+        if connection.adapter is not AdapterType.CLINE:
+            raise ConflictError(DISCOVERY_UNSUPPORTED_MESSAGE)
+        if not connection.enabled:
+            raise ConflictError("the addressed connection is not an enabled cline connection")
+
+        # --- Phase 2: trusted credential resolution (the #55 boundary's own
+        # current read) and the ONE non-secret endpoint selection, so the
+        # dialed attachment is mutually current. All Postgres/Vault reads
+        # finish before any bridge/SDK network I/O and no transaction is
+        # held across attachment. ---
+        credential_connection, secret = resolve_connection_runtime_credential(
+            pool, workspace_id=workspace_id, connection_id=connection_id
+        )
+        if credential_connection.adapter is not AdapterType.CLINE:
+            # Defensive durable-state invariant: the pre-read validated a
+            # Cline Connection; a divergence is never guessed around.
+            raise ConflictError("the addressed connection is not an enabled cline connection")
+        endpoint = _resolve_selected_endpoint(dict(credential_connection.safe_config))
+
+        # --- Phase 3: the authenticated SDK attachment and the bounded
+        # discovery lease under ONE outer ownership: from the moment the
+        # backend exists, its disposal is guaranteed exactly once. The
+        # backend's own dispose is idempotent and local-only. ---
+        backend = backend_factory()
+        try:
+            try:
+                backend.connect(
+                    ClineRemoteConfig(
+                        endpoint=endpoint,
+                        client_identity=OPENORC_CLIENT_IDENTITY,
+                        auth_token=secret.secret_value(),
+                    )
+                )
+            except ClineSdkBackendError as error:
+                failure = classify_backend_failure(error, operation=_CONNECT_OPERATION)
+                if isinstance(failure, AgentRuntimeUncertainOutcomeError):
+                    logger.warning(
+                        "cline discovery attachment ended with an uncertain outcome; "
+                        "local bridge resources are released"
+                    )
+                    raise ExternalOperationUncertainError(
+                        "the outcome of the cline runtime attachment is unknown; "
+                        "no discovery read was dispatched and nothing is retried here"
+                    ) from failure
+                raise ExternalOperationFailedError(
+                    "the cline runtime attachment failed before any discovery read"
+                ) from failure
+            yield ClineProviderDiscovery(backend)
         finally:
             backend.dispose()
 

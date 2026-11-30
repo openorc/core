@@ -170,6 +170,14 @@ export function validateListRunsParams(params: unknown): { session_id: string | 
   return { session_id: requireSessionId(object) };
 }
 
+/** `list_provider_models` params (issue #409): the exact opaque requested
+ * provider ID, preserved verbatim. `list_providers` (issue #409) takes no
+ * parameters. */
+export function validateListProviderModelsParams(params: unknown): { provider_id: string } {
+  const object = requireObject(params);
+  return { provider_id: requireNonEmptyString(object, "provider_id") };
+}
+
 /** `abort` params: exact target session ID with optional opaque reason. */
 export function validateAbortParams(params: unknown): { session_id: string; reason?: string | null } {
   const object = requireObject(params);

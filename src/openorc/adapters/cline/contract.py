@@ -84,6 +84,13 @@ Operation semantics (exactly the qualified v1 surface):
   forwards Hub event envelopes with envelope-owned session identity, event
   name, durable-log sequence, and unchanged payload. Both are transport
   observations only.
+- ``list_providers`` and ``list_provider_models`` (issue #409) expose the
+  attachment's session-independent provider/model discovery reads through
+  the public SDK Hub command surface, already projected to the typed
+  allowlisted facts by the bridge. They are pure observational reads of
+  runtime-owned provider state — never credentials, settings values, raw
+  native payloads, or an OpenOrc catalog cache, and never evidence of
+  inference readiness or usability.
 - ``subscribe`` receives session-scoped or unfiltered ``CoreSessionEvent``
   observations, retaining the session ID, event kind, and JSON payload.
   The returned handle supports explicit idempotent unsubscribe. This is an
@@ -109,6 +116,8 @@ from typing import Protocol, runtime_checkable
 
 from openorc.adapters.cline.values import (
     ClineHubEvent,
+    ClineProvider,
+    ClineProviderModel,
     ClineRemoteConfig,
     ClineResumeRequest,
     ClineResumeResult,
@@ -227,6 +236,36 @@ class ClineSdkBackend(Protocol):
     def get_accumulated_usage(self, session_id: str) -> JsonObject | None:
         """Read the session's accumulated usage observation, or None where
         the SDK permits absence. May reset across Hub lifetimes."""
+        ...
+
+    def list_providers(self) -> list[ClineProvider]:
+        """Read the attachment's session-independent provider discovery
+        catalog (issue #409), already projected to the typed allowlisted
+        facts.
+
+        One pure observational read of the runtime's own provider state
+        through the public SDK Hub command surface: identifiers/names are
+        preserved verbatim and absent optional facts stay ``None``. No
+        credential, settings value, or raw native payload ever crosses this
+        boundary, and no result here implies inference readiness or
+        usability. A missing or malformed observation fails as a backend
+        error instead of returning an empty list, because an empty list
+        must never become false "no providers" evidence downstream.
+        """
+        ...
+
+    def list_provider_models(self, provider_id: str) -> list[ClineProviderModel]:
+        """Read one addressed provider's session-independent model discovery
+        catalog (issue #409), already projected to the typed allowlisted
+        facts.
+
+        The read addresses the exact supplied opaque provider ID verbatim
+        (never an extra native listing to validate it) and only that
+        provider. The bridge validates the reply's own provider identity
+        against the request; a mismatched or malformed reply fails as a
+        backend error instead of returning an empty list. Same observational
+        discipline as ``list_providers``.
+        """
         ...
 
     def subscribe(

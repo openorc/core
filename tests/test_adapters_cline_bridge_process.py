@@ -31,6 +31,8 @@ from openorc.adapters.cline import (
     ClineBridgeProtocolError,
     ClineConstructionMode,
     ClineHubEvent,
+    ClineProvider,
+    ClineProviderModel,
     ClineRemoteAttachmentRejectedError,
     ClineRemoteAttachmentUnavailableError,
     ClineRemoteConfig,
@@ -301,6 +303,18 @@ def handle(method, params, request_id):
     if method == "list_runs":
         record({"method": "list_runs", "args": params})
         apply(method, request_id, lambda: [])
+        return
+    if method == "list_providers":
+        record({"method": "list_providers", "args": params})
+        apply(method, request_id, lambda: {"providers": []})
+        return
+    if method == "list_provider_models":
+        record({"method": "list_provider_models", "args": params})
+        apply(
+            method,
+            request_id,
+            lambda: {"providerId": params.get("provider_id"), "models": []},
+        )
         return
     if method == "get_accumulated_usage":
         record({"method": "get_accumulated_usage", "args": params})
@@ -1245,6 +1259,105 @@ def node_seam(tmp_path: Path) -> Iterator[tuple[list[str], dict[str, str], Path]
     yield command, child_env, record_path
 
 
+def _require_seam_launch(
+    tmp_path: Path, harness_script: dict[str, Any]
+) -> tuple[list[str], dict[str, str], Path] | None:
+    """Launch prerequisites for an extra seam scenario, or None to skip.
+
+    Mirrors the ``node_seam`` gating: a hard failure under
+    ``OPENORC_BRIDGE_SEAM_REQUIRED=1``, a skip otherwise."""
+    reason = _seam_missing_reason()
+    if reason is not None:
+        if os.environ.get(_SEAM_REQUIRED_ENV) == "1":
+            pytest.fail(f"required Python-to-Node bridge seam test could not execute: {reason}")
+        pytest.skip(f"bridge seam prerequisites unavailable: {reason}")
+    script_path = tmp_path / "seam-script.json"
+    script_path.write_text(json.dumps(harness_script), encoding="utf-8")
+    record_path = tmp_path / "seam-record.jsonl"
+    command = ["node", str(_SPAWN_HARNESS)]
+    child_env = {
+        "OPENORC_BRIDGE_FAKE_SCRIPT": str(script_path),
+        "OPENORC_BRIDGE_FAKE_RECORD": str(record_path),
+    }
+    return command, child_env, record_path
+
+
+def test_real_bridge_seam_projects_only_the_discovery_allowlist(tmp_path: Path) -> None:
+    # The end-to-end containment proof: the REAL Node bridge receives a
+    # secret-bearing native providers.list reply and the Python backend only
+    # ever sees the allowlisted projected facts.
+    launch = _require_seam_launch(
+        tmp_path,
+        {
+            "outcomes": {
+                "list_providers": [
+                    {
+                        "ok": {
+                            "providers": [
+                                {
+                                    "id": "anthropic",
+                                    "name": "Anthropic",
+                                    "enabled": True,
+                                    "configured": True,
+                                    "models": 3,
+                                    "apiKey": "sk-ant-SECRET-VALUE",
+                                    "configValues": {"apiKey": "SECRET"},
+                                    "modelList": [{"id": "m", "name": "M"}],
+                                }
+                            ],
+                            "settingsPath": "/home/user/.cline/settings.json",
+                        }
+                    }
+                ],
+                "list_provider_models": [
+                    {
+                        "ok": {
+                            "providerId": "anthropic",
+                            "models": [
+                                {
+                                    "id": "anthropic/claude-sonnet-4",
+                                    "name": "Claude Sonnet 4",
+                                    "contextWindow": 200000,
+                                    "featured": {"tier": "recommended", "rank": 1},
+                                }
+                            ],
+                        }
+                    }
+                ],
+            }
+        },
+    )
+    assert launch is not None
+    command, child_env, record_path = launch
+    backend = _make_backend(command, child_env)
+    backend.connect(_remote_config())
+    assert backend.list_providers() == [
+        ClineProvider(
+            id="anthropic", name="Anthropic", enabled=True, configured=True, model_count=3
+        )
+    ]
+    assert backend.list_provider_models("anthropic") == [
+        ClineProviderModel(
+            id="anthropic/claude-sonnet-4",
+            name="Claude Sonnet 4",
+            description=None,
+            context_window=200000,
+            supports_attachments=None,
+            supports_vision=None,
+            supports_reasoning=None,
+            operation=None,
+            operation_modes=None,
+            input_modalities=None,
+            output_modalities=None,
+        )
+    ]
+    backend.dispose()
+
+    # No secret-bearing value ever crossed into any recorded call or reply.
+    recorded = _recorded_calls(record_path)
+    assert not any("SECRET" in json.dumps(call) for call in recorded)
+
+
 def test_real_python_to_node_bridge_seam(node_seam: tuple[list[str], dict[str, str], Path]) -> None:
     command, child_env, record_path = node_seam
     backend = _make_backend(command, child_env)
@@ -1365,6 +1478,102 @@ def test_list_runs_malformed_observation_is_uncertain_not_empty_evidence(tmp_pat
     backend.dispose()
 
 
+def test_list_providers_returns_the_typed_allowlisted_projection(tmp_path: Path) -> None:
+    # The wire result is the bridge's post-projection allowlist; the extra
+    # unknown key proves containment — a projected record can never carry a
+    # field the declared value type does not declare.
+    projected = [
+        {
+            "id": "anthropic",
+            "name": "Anthropic",
+            "enabled": True,
+            "configured": True,
+            "model_count": 12,
+            "apiKey": "sk-ant-SECRET-VALUE",
+        },
+        {
+            "id": "bare",
+            "name": "Bare",
+            "enabled": False,
+            "configured": False,
+            "model_count": None,
+        },
+    ]
+    script = {"outcomes": {"list_providers": [{"ok": {"providers": projected}}]}}
+    command, child_env, record_path = _scripted_child(tmp_path, "providers", script)
+    backend = _make_backend(command, child_env)
+    backend.connect(_remote_config())
+    assert backend.list_providers() == [
+        ClineProvider(
+            id="anthropic", name="Anthropic", enabled=True, configured=True, model_count=12
+        ),
+        ClineProvider(id="bare", name="Bare", enabled=False, configured=False, model_count=None),
+    ]
+    backend.dispose()
+
+    calls = [call for call in _recorded_calls(record_path) if call["method"] == "list_providers"]
+    assert calls[0]["args"] == {}
+
+
+def test_list_provider_models_forwards_the_verbatim_provider_id(tmp_path: Path) -> None:
+    projected = [
+        {
+            "id": "anthropic/claude-sonnet-4",
+            "name": "Claude Sonnet 4",
+            "description": "balanced",
+            "context_window": 200000,
+            "supports_attachments": True,
+            "supports_vision": True,
+            "supports_reasoning": False,
+            "operation": "completion",
+            "operation_modes": ["plan", "act"],
+            "input_modalities": ["text", "image"],
+            "output_modalities": ["text"],
+            "featured": {"tier": "recommended", "rank": 1},
+        },
+        {"id": "m2", "name": "Minimal"},
+    ]
+    script = {"outcomes": {"list_provider_models": [{"ok": {"models": projected}}]}}
+    command, child_env, record_path = _scripted_child(tmp_path, "models", script)
+    backend = _make_backend(command, child_env)
+    backend.connect(_remote_config())
+    requested = "openrouter/anthropic/claude-3"
+    assert backend.list_provider_models(requested) == [
+        ClineProviderModel(
+            id="anthropic/claude-sonnet-4",
+            name="Claude Sonnet 4",
+            description="balanced",
+            context_window=200000,
+            supports_attachments=True,
+            supports_vision=True,
+            supports_reasoning=False,
+            operation="completion",
+            operation_modes=("plan", "act"),
+            input_modalities=("text", "image"),
+            output_modalities=("text",),
+        ),
+        ClineProviderModel(
+            id="m2",
+            name="Minimal",
+            description=None,
+            context_window=None,
+            supports_attachments=None,
+            supports_vision=None,
+            supports_reasoning=None,
+            operation=None,
+            operation_modes=None,
+            input_modalities=None,
+            output_modalities=None,
+        ),
+    ]
+    backend.dispose()
+
+    calls = [
+        call for call in _recorded_calls(record_path) if call["method"] == "list_provider_models"
+    ]
+    assert calls[0]["args"] == {"provider_id": requested}
+
+
 def test_subscribe_hub_forwards_hub_event_envelopes_with_envelope_identity(tmp_path: Path) -> None:
     script = {
         "hub_events": [
@@ -1446,3 +1655,82 @@ def test_subscribe_hub_unfiltered_receives_identity_less_envelopes(tmp_path: Pat
     assert received[0] == ClineHubEvent(
         session_id=None, kind="usage.updated", sequence=None, payload={"tokens": 5}
     )
+
+
+def test_discovery_malformed_projections_are_uncertain_never_empty(tmp_path: Path) -> None:
+    # A malformed matched result conservatively invalidates the attachment
+    # (the established D4 discipline), so each malformed outcome is followed
+    # by an explicit reconnect. The malformed set includes declared provider
+    # and model facts present outside their declared types: a wrong-typed
+    # fact is a failed read, never a silently rewritten null.
+    script = {
+        "outcomes": {
+            "list_providers": [
+                {"ok": {}},
+                {"ok": {"providers": [{"name": "no id"}]}},
+                {
+                    "ok": {
+                        "providers": [
+                            {"id": "x", "name": "X", "enabled": True, "configured": "yes"}
+                        ]
+                    }
+                },
+            ],
+            "list_provider_models": [
+                {"ok": {}},
+                {"ok": {"models": [{"id": "m", "name": 7}]}},
+                {"ok": {"models": [{"id": "m", "name": "M", "supportsVision": "yes"}]}},
+                {
+                    "ok": {
+                        "models": [
+                            {"id": "m", "name": "M", "inputModalities": ["text", {"deep": 1}]}
+                        ]
+                    }
+                },
+            ],
+        }
+    }
+    command, child_env, _ = _scripted_child(tmp_path, "discovery-bad", script)
+    backend = _make_backend(command, child_env)
+    backend.connect(_remote_config())
+    for _ in range(3):
+        with pytest.raises(ClineBackendUncertainOutcomeError):
+            backend.list_providers()
+        backend.connect(_remote_config())  # explicit reconnect after invalidation
+    for _ in range(4):
+        with pytest.raises(ClineBackendUncertainOutcomeError):
+            backend.list_provider_models("anthropic")
+        backend.connect(_remote_config())  # explicit reconnect after invalidation
+    backend.dispose()
+
+
+def test_discovery_native_refusal_maps_to_the_safe_machine_code(tmp_path: Path) -> None:
+    script = {
+        "outcomes": {
+            "list_providers": [
+                {"error": {"kind": "sdk_operation_rejected", "code": "provider_error"}}
+            ],
+            "list_provider_models": [
+                {"error": {"kind": "sdk_operation_rejected", "code": "provider_error"}}
+            ],
+        }
+    }
+    command, child_env, _ = _scripted_child(tmp_path, "discovery-refusal", script)
+    backend = _make_backend(command, child_env)
+    backend.connect(_remote_config())
+    with pytest.raises(ClineSdkOperationRejectedError) as refused_providers:
+        backend.list_providers()
+    assert refused_providers.value.code == "provider_error"
+    with pytest.raises(ClineSdkOperationRejectedError) as refused_models:
+        backend.list_provider_models("anthropic")
+    assert refused_models.value.code == "provider_error"
+    backend.dispose()
+
+
+def test_blank_provider_id_fails_before_any_dispatch(tmp_path: Path) -> None:
+    script = {"outcomes": {}}
+    command, child_env, _ = _scripted_child(tmp_path, "blank-provider", script)
+    backend = _make_backend(command, child_env)
+    with pytest.raises(ValueError):
+        backend.list_provider_models("   ")  # never attached, never dispatched
+    backend.dispose()

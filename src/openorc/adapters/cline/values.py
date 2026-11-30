@@ -27,7 +27,7 @@ boundary only transports the current inputs.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -35,6 +35,8 @@ from typing import Any
 __all__ = [
     "ClineConstructionMode",
     "ClineHubEvent",
+    "ClineProvider",
+    "ClineProviderModel",
     "ClineRemoteConfig",
     "ClineResumeRequest",
     "ClineResumeResult",
@@ -436,3 +438,222 @@ class Subscription:
     def lost(self) -> bool:
         """Known local delivery loss; false does not establish healthy delivery."""
         return self._loss_state is not None and self._loss_state()
+
+
+@dataclass(frozen=True)
+class ClineProvider:
+    """One allowlisted projected provider of the pinned discovery catalog
+    (issue #409).
+
+    The Node bridge projects the pinned ``providers.list`` ok reply down to
+    exactly these fields before anything crosses into Python: the provider's
+    opaque ``id`` and ``name`` preserved verbatim, the native ``enabled`` and
+    ``configured`` boolean facts, and the nullable native model count
+    (``None`` when absent — never invented zero). A declared fact present
+    outside its declared type is a malformed native response, never silently
+    rewritten. Every other native field — ``apiKey``, ``auth``,
+    ``configValues``, ``configFields``, ``baseUrl``, the descriptions, and
+    the embedded ``modelList`` — is deliberately never carried across this
+    boundary.
+
+    All fields are safe machine values carrying no credential or settings
+    content, so the representation carries them in full.
+    """
+
+    id: str
+    name: str
+    enabled: bool
+    configured: bool
+    model_count: int | None
+
+    def __post_init__(self) -> None:
+        _require_non_empty_string("ClineProvider", "id", self.id)
+        _require_non_empty_string("ClineProvider", "name", self.name)
+        if not isinstance(self.enabled, bool):
+            raise ValueError("ClineProvider.enabled must be a boolean")
+        if not isinstance(self.configured, bool):
+            raise ValueError("ClineProvider.configured must be a boolean")
+        if self.model_count is not None and (
+            type(self.model_count) is not int or self.model_count < 0
+        ):
+            raise ValueError("ClineProvider.model_count must be None or a non-negative integer")
+
+    @classmethod
+    def from_projected(cls, record: Mapping[str, object]) -> ClineProvider | None:
+        """Project one bridge allowlisted provider record onto this value.
+
+        Mirrors the Node projection's semantics exactly: the required
+        ``id``/``name``/``enabled``/``configured`` facts must carry their
+        declared types or the record is outside the projectable shape
+        (``None`` — a malformed native response, never silently rewritten);
+        the nullable model count projects as ``None`` when absent or null
+        and rejects any other non-integer value. Unknown keys are ignored:
+        the bridge allowlist owns containment.
+        """
+        provider_id = record.get("id")
+        name = record.get("name")
+        enabled = record.get("enabled")
+        configured = record.get("configured")
+        if not isinstance(provider_id, str) or not provider_id.strip():
+            return None
+        if not isinstance(name, str) or not name.strip():
+            return None
+        if not isinstance(enabled, bool) or not isinstance(configured, bool):
+            return None
+        model_count = record.get("model_count")
+        if model_count is not None and (type(model_count) is not int or model_count < 0):
+            return None
+        return cls(
+            id=provider_id,
+            name=name,
+            enabled=enabled,
+            configured=configured,
+            model_count=model_count,
+        )
+
+
+@dataclass(frozen=True)
+class ClineProviderModel:
+    """One allowlisted projected model of one provider's discovery catalog
+    (issue #409).
+
+    The Node bridge projects the pinned ``providers.models.list`` ok reply
+    down to exactly these fields before anything crosses into Python: the
+    model's opaque ``id`` and ``name`` preserved verbatim and the optional
+    native model facts the pinned declarations declare. Every absent
+    optional fact stays ``None`` — never an invented false/zero — and the
+    native category tokens (``operation``, ``operation_modes``,
+    ``input_modalities``, ``output_modalities``) are preserved verbatim.
+    Promotional feed metadata is deliberately never carried across this
+    boundary.
+
+    All fields are safe machine values carrying no credential or settings
+    content, so the representation carries them in full.
+    """
+
+    id: str
+    name: str
+    description: str | None
+    context_window: int | None
+    supports_attachments: bool | None
+    supports_vision: bool | None
+    supports_reasoning: bool | None
+    operation: str | None
+    operation_modes: tuple[str, ...] | None
+    input_modalities: tuple[str, ...] | None
+    output_modalities: tuple[str, ...] | None
+
+    def __post_init__(self) -> None:
+        _require_non_empty_string("ClineProviderModel", "id", self.id)
+        _require_non_empty_string("ClineProviderModel", "name", self.name)
+        for name in (
+            "description",
+            "operation",
+        ):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"ClineProviderModel.{name} must be None or a string")
+        if self.context_window is not None and type(self.context_window) is not int:
+            raise ValueError("ClineProviderModel.context_window must be None or an integer")
+        for name in (
+            "supports_attachments",
+            "supports_vision",
+            "supports_reasoning",
+        ):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, bool):
+                raise ValueError(f"ClineProviderModel.{name} must be None or a boolean")
+        for name in (
+            "operation_modes",
+            "input_modalities",
+            "output_modalities",
+        ):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if not isinstance(value, tuple) or any(
+                not isinstance(element, str) for element in value
+            ):
+                raise ValueError(f"ClineProviderModel.{name} must be None or a tuple of strings")
+
+    @classmethod
+    def from_projected(cls, record: Mapping[str, object]) -> ClineProviderModel | None:
+        """Project one bridge allowlisted model record onto this value.
+
+        Mirrors the Node projection's semantics exactly: the required
+        ``id``/``name`` facts must carry their declared types or the record
+        is outside the projectable shape (``None``); every optional native
+        fact is preserved verbatim when present with its declared type,
+        projects as ``None`` when absent, and makes the record malformed
+        (``None`` — a failed read, never a silently rewritten value) when
+        present outside its declared type. Unknown keys are ignored: the
+        bridge allowlist owns containment.
+        """
+        model_id = record.get("id")
+        name = record.get("name")
+        if not isinstance(model_id, str) or not model_id.strip():
+            return None
+        if not isinstance(name, str) or not name.strip():
+            return None
+        try:
+            return cls(
+                id=model_id,
+                name=name,
+                description=_optional_projected_string(record.get("description")),
+                context_window=_optional_projected_integer(record.get("context_window")),
+                supports_attachments=_optional_projected_boolean(
+                    record.get("supports_attachments")
+                ),
+                supports_vision=_optional_projected_boolean(record.get("supports_vision")),
+                supports_reasoning=_optional_projected_boolean(record.get("supports_reasoning")),
+                operation=_optional_projected_string(record.get("operation")),
+                operation_modes=_optional_projected_string_tuple(record.get("operation_modes")),
+                input_modalities=_optional_projected_string_tuple(record.get("input_modalities")),
+                output_modalities=_optional_projected_string_tuple(record.get("output_modalities")),
+            )
+        except _ProjectedFactError:
+            return None
+
+
+class _ProjectedFactError(Exception):
+    """A projected optional fact carried a value outside its declared type."""
+
+
+def _optional_projected_string(value: object) -> str | None:
+    """Absent projects as None; a present value must be a string."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise _ProjectedFactError
+    return value
+
+
+def _optional_projected_boolean(value: object) -> bool | None:
+    """Absent projects as None; a present value must be a boolean."""
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise _ProjectedFactError
+    return value
+
+
+def _optional_projected_integer(value: object) -> int | None:
+    """Absent projects as None; a present value must be an integer
+    (booleans excluded)."""
+    if value is None:
+        return None
+    if type(value) is not int:
+        raise _ProjectedFactError
+    return value
+
+
+def _optional_projected_string_tuple(value: object) -> tuple[str, ...] | None:
+    """Absent projects as None; a present value must be a sequence of
+    strings preserved verbatim."""
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)) or any(
+        not isinstance(element, str) for element in value
+    ):
+        raise _ProjectedFactError
+    return tuple(value)

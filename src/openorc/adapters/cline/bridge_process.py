@@ -88,6 +88,8 @@ from openorc.adapters.cline.errors import (
 )
 from openorc.adapters.cline.values import (
     ClineHubEvent,
+    ClineProvider,
+    ClineProviderModel,
     ClineRemoteConfig,
     ClineResumeRequest,
     ClineResumeResult,
@@ -116,6 +118,8 @@ _READ_MESSAGES_SPAN_NAME = "cline_bridge.read_messages"
 _LIST_HISTORY_SPAN_NAME = "cline_bridge.list_history"
 _LIST_RUNS_SPAN_NAME = "cline_bridge.list_runs"
 _GET_ACCUMULATED_USAGE_SPAN_NAME = "cline_bridge.get_accumulated_usage"
+_LIST_PROVIDERS_SPAN_NAME = "cline_bridge.list_providers"
+_LIST_PROVIDER_MODELS_SPAN_NAME = "cline_bridge.list_provider_models"
 _SUBSCRIBE_SPAN_NAME = "cline_bridge.subscribe"
 _SUBSCRIBE_HUB_SPAN_NAME = "cline_bridge.subscribe_hub"
 _UNSUBSCRIBE_SPAN_NAME = "cline_bridge.unsubscribe"
@@ -307,7 +311,49 @@ def _decode_result(method: str, value: Any) -> Any:
         if isinstance(value, list) and all(isinstance(item, dict) for item in value):
             return list(value)
         return _INVALID_RESULT
+    if method in ("list_providers", "list_provider_models"):
+        # The declared reply shape is one projected allowlist array keyed in
+        # the reply object; contents stay uninterpreted here.
+        if isinstance(value, dict):
+            records = value.get("providers" if method == "list_providers" else "models")
+            if isinstance(records, list) and all(isinstance(item, dict) for item in records):
+                return records
+        return _INVALID_RESULT
     return _INVALID_RESULT
+
+
+def _project_providers(records: list[JsonObject]) -> list[ClineProvider]:
+    """Project the bridge's allowlisted provider records into typed values.
+
+    A record outside the declared projected shape fails the whole
+    observation conservatively — a malformed catalog is never reshaped
+    into a partial or empty answer. The raised backend error is clean of
+    any chain: the failing record is discarded, never carried.
+    """
+    providers: list[ClineProvider] = []
+    for record in records:
+        provider = ClineProvider.from_projected(record)
+        if provider is None:
+            raise ClineBackendUncertainOutcomeError()
+        providers.append(provider)
+    return providers
+
+
+def _project_provider_models(records: list[JsonObject]) -> list[ClineProviderModel]:
+    """Project the bridge's allowlisted model records into typed values.
+
+    Same conservative whole-observation discipline as
+    :func:`_project_providers`: a record outside the declared projected
+    shape fails the entire read, and the raised backend error is clean of
+    any chain.
+    """
+    models: list[ClineProviderModel] = []
+    for record in records:
+        model = ClineProviderModel.from_projected(record)
+        if model is None:
+            raise ClineBackendUncertainOutcomeError()
+        models.append(model)
+    return models
 
 
 def _remote_params(remote: ClineRemoteConfig) -> JsonObject:
@@ -1071,6 +1117,36 @@ class ClineBridgeProcessBackend:
             outcome = self._rpc(attachment, "get_accumulated_usage", {"session_id": session_id})
             assert outcome is None or isinstance(outcome, dict)  # reader-validated invariant
             return outcome
+
+    def list_providers(self) -> list[ClineProvider]:
+        """Read the attachment's projected provider discovery catalog.
+
+        Session-independent, pure observational: the bridge has already
+        projected the pinned public reply to the allowlisted facts, and a
+        malformed projection fails as a backend error instead of an empty
+        list."""
+        with application_span(_TRACER_SCOPE, _LIST_PROVIDERS_SPAN_NAME) as span:
+            annotate_span(span, operation=_LIST_PROVIDERS_SPAN_NAME)
+            attachment = self._require_attached()
+            outcome = self._rpc(attachment, "list_providers", {})
+            assert isinstance(outcome, list)  # reader-validated invariant
+            return _project_providers(outcome)
+
+    def list_provider_models(self, provider_id: str) -> list[ClineProviderModel]:
+        """Read one addressed provider's projected model discovery catalog.
+
+        The exact supplied opaque provider ID is forwarded verbatim and only
+        that provider is fetched; the bridge has already validated the
+        reply's own provider identity against the request. A malformed
+        projection fails as a backend error instead of an empty list."""
+        if not isinstance(provider_id, str) or not provider_id.strip():
+            raise ValueError("provider_id must be a non-empty string")
+        with application_span(_TRACER_SCOPE, _LIST_PROVIDER_MODELS_SPAN_NAME) as span:
+            annotate_span(span, operation=_LIST_PROVIDER_MODELS_SPAN_NAME)
+            attachment = self._require_attached()
+            outcome = self._rpc(attachment, "list_provider_models", {"provider_id": provider_id})
+            assert isinstance(outcome, list)  # reader-validated invariant
+            return _project_provider_models(outcome)
 
     def subscribe(
         self,
