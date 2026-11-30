@@ -704,9 +704,10 @@ function extractRunRecords(payload: unknown): JsonValue {
  * `auth` metadata, `configFields`, `baseUrl`, and the full embedded
  * `modelList`. Only `id`/`name`/`enabled`/`configured`/model-count survive
  * this projection; everything else is dropped here and never forwarded to
- * Python. A record without a nonblank `id`/`name` or a boolean `enabled`
- * fails the whole catalog as an unavailable observation — never an empty
- * answer, which would be false "no providers" evidence downstream. */
+ * Python. A record whose declared facts are missing or outside their
+ * declared types fails the whole catalog as an unavailable observation —
+ * never an empty answer, which would be false "no providers" evidence
+ * downstream, and never a silently rewritten malformed fact. */
 function extractProviderCatalog(payload: unknown): JsonValue {
   if (!isJsonObject(payload)) {
     throw new WireBackendError({ kind: "uncertain_outcome" });
@@ -727,7 +728,11 @@ function extractProviderCatalog(payload: unknown): JsonValue {
 }
 
 /** Project one native provider record onto its allowlisted facts; a record
- * outside the projectable shape returns null for the caller to fail on. */
+ * outside the projectable shape returns null for the caller to fail on.
+ * The required id/name/enabled/configured facts must carry their declared
+ * types — a present fact outside its declared type is a malformed native
+ * response, never silently rewritten — while the nullable model count
+ * projects as null when absent or null. */
 function projectProvider(record: unknown): WireProvider | null {
   if (!isJsonObject(record)) {
     return null;
@@ -735,20 +740,27 @@ function projectProvider(record: unknown): WireProvider | null {
   const id = record["id"];
   const name = record["name"];
   const enabled = record["enabled"];
-  if (!isNonEmptyString(id) || !isNonEmptyString(name) || typeof enabled !== "boolean") {
+  const configured = record["configured"];
+  if (
+    !isNonEmptyString(id) ||
+    !isNonEmptyString(name) ||
+    typeof enabled !== "boolean" ||
+    typeof configured !== "boolean"
+  ) {
     return null;
   }
-  const configured = record["configured"];
   const modelCount = record["models"];
+  if (modelCount !== null && modelCount !== undefined) {
+    if (typeof modelCount !== "number" || !Number.isSafeInteger(modelCount) || modelCount < 0) {
+      return null;
+    }
+  }
   return {
     id,
     name,
     enabled,
-    configured: typeof configured === "boolean" ? configured : null,
-    model_count:
-      typeof modelCount === "number" && Number.isSafeInteger(modelCount) && modelCount >= 0
-        ? modelCount
-        : null,
+    configured,
+    model_count: typeof modelCount === "number" ? modelCount : null,
   };
 }
 
@@ -759,10 +771,11 @@ function projectProvider(record: unknown): WireProvider | null {
  * The reply must attribute itself to the exact requested opaque provider ID,
  * verbatim; an unattributable reply is an unavailable observation, never a
  * projection. Promotional feed metadata (`featured`) is deliberately
- * dropped, and a record without a nonblank `id`/`name` fails the whole read
- * — never an empty answer. Absent optional native facts project as null,
- * never an invented false/zero, and native category tokens are preserved
- * verbatim. */
+ * dropped, and a record whose declared facts are missing or outside their
+ * declared types fails the whole read — never an empty answer and never a
+ * silently rewritten malformed fact. Absent optional native facts project
+ * as null, never an invented false/zero, and native category tokens are
+ * preserved verbatim. */
 function extractProviderModels(payload: unknown, requestedProviderId: string): JsonValue {
   if (!isJsonObject(payload)) {
     throw new WireBackendError({ kind: "uncertain_outcome" });
@@ -786,7 +799,10 @@ function extractProviderModels(payload: unknown, requestedProviderId: string): J
 }
 
 /** Project one native model record onto its allowlisted facts; a record
- * outside the projectable shape returns null for the caller to fail on. */
+ * outside the projectable shape returns null for the caller to fail on.
+ * Every optional fact is preserved verbatim when present with its declared
+ * type, projects as null when absent, and makes the record malformed when
+ * present outside its declared type. */
 function projectProviderModel(record: unknown): WireProviderModel | null {
   if (!isJsonObject(record)) {
     return null;
@@ -796,37 +812,74 @@ function projectProviderModel(record: unknown): WireProviderModel | null {
   if (!isNonEmptyString(id) || !isNonEmptyString(name)) {
     return null;
   }
+  const description = optionalString(record["description"]);
+  const contextWindow = optionalSafeInteger(record["contextWindow"]);
+  const supportsAttachments = optionalBoolean(record["supportsAttachments"]);
+  const supportsVision = optionalBoolean(record["supportsVision"]);
+  const supportsReasoning = optionalBoolean(record["supportsReasoning"]);
+  const operation = optionalString(record["operation"]);
+  const operationModes = optionalStringArray(record["operationModes"]);
+  const inputModalities = optionalStringArray(record["inputModalities"]);
+  const outputModalities = optionalStringArray(record["outputModalities"]);
+  if (
+    description === false ||
+    contextWindow === false ||
+    supportsAttachments === false ||
+    supportsVision === false ||
+    supportsReasoning === false ||
+    operation === false ||
+    operationModes === false ||
+    inputModalities === false ||
+    outputModalities === false
+  ) {
+    return null;
+  }
   return {
     id,
     name,
-    description: optionalNonEmptyString(record["description"]),
-    context_window: optionalNonNegativeSafeInteger(record["contextWindow"]),
-    supports_attachments: optionalBoolean(record["supportsAttachments"]),
-    supports_vision: optionalBoolean(record["supportsVision"]),
-    supports_reasoning: optionalBoolean(record["supportsReasoning"]),
-    operation: optionalNonEmptyString(record["operation"]),
-    operation_modes: optionalStringArray(record["operationModes"]),
-    input_modalities: optionalStringArray(record["inputModalities"]),
-    output_modalities: optionalStringArray(record["outputModalities"]),
+    description,
+    context_window: contextWindow,
+    supports_attachments: supportsAttachments,
+    supports_vision: supportsVision,
+    supports_reasoning: supportsReasoning,
+    operation,
+    operation_modes: operationModes,
+    input_modalities: inputModalities,
+    output_modalities: outputModalities,
   };
 }
 
-function optionalNonEmptyString(value: unknown): string | null {
-  return isNonEmptyString(value) ? value : null;
+/** Absent projects as undefined-mapped null; a present value must carry its
+ * declared type — otherwise the sentinel `false` marks the record
+ * malformed for the caller to fail on. */
+function optionalString(value: unknown): string | null | false {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  return typeof value === "string" ? value : false;
 }
 
-function optionalBoolean(value: unknown): boolean | null {
-  return typeof value === "boolean" ? value : null;
+function optionalBoolean(value: unknown): boolean | null | false {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  return typeof value === "boolean" ? value : false;
 }
 
-function optionalNonNegativeSafeInteger(value: unknown): number | null {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+function optionalSafeInteger(value: unknown): number | null | false {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  return typeof value === "number" && Number.isSafeInteger(value) ? value : false;
 }
 
-function optionalStringArray(value: unknown): string[] | null {
-  return Array.isArray(value) && value.every((element) => isNonEmptyString(element))
+function optionalStringArray(value: unknown): string[] | null | false {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  return Array.isArray(value) && value.every((element) => typeof element === "string")
     ? (value as string[])
-    : null;
+    : false;
 }
 
 /** Convert an SDK-native value to plain JSON. Dates serialize as ISO strings;

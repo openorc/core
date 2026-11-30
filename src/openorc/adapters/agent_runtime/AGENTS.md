@@ -48,7 +48,9 @@ domain vocabulary.
   projecting the runtime's own allowlisted provider/model facts for
   authorized Connection-scoped role selection. Identifiers are opaque
   nonblank strings preserved verbatim; absent optional facts are `None`,
-  never invented false/zero; native order is retained. The reads take no
+  never invented false/zero, and a present fact outside its declared type is
+  a malformed native response (a failed read), never silently rewritten;
+  native order is retained. The reads take no
   effect, create no session, record nothing durable, and never imply
   inference readiness or usability. Failure classification is compact:
   `ProviderDiscoveryUnsupportedError` (the runtime offers no capability —

@@ -49,10 +49,14 @@ def _require_nonblank_identifier(value: object, field: str) -> str:
     return value
 
 
-def _optional_nonblank_string(value: object, field: str) -> str | None:
+def _optional_string(value: object, field: str) -> str | None:
+    """Absent projects as None; a present value must carry its declared
+    type verbatim — a malformed declared value is never rewritten."""
     if value is None:
         return None
-    return _require_nonblank_identifier(value, field)
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be None or a string")
+    return value
 
 
 def _optional_boolean(value: object, field: str) -> bool | None:
@@ -60,6 +64,14 @@ def _optional_boolean(value: object, field: str) -> bool | None:
         return None
     if not isinstance(value, bool):
         raise ValueError(f"{field} must be None or a boolean")
+    return value
+
+
+def _optional_integer(value: object, field: str) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int:
+        raise ValueError(f"{field} must be None or an integer")
     return value
 
 
@@ -77,8 +89,8 @@ def _optional_string_values(value: object, field: str) -> tuple[str, ...] | None
     if not isinstance(value, (list, tuple)):
         raise ValueError(f"{field} must be None or a sequence of strings")
     for element in value:
-        if not isinstance(element, str) or not element.strip():
-            raise ValueError(f"{field} must be None or a sequence of non-empty strings")
+        if not isinstance(element, str):
+            raise ValueError(f"{field} must be None or a sequence of strings")
 
 
 @dataclass(frozen=True)
@@ -86,17 +98,17 @@ class RuntimeProvider:
     """One projected provider of the runtime's currently visible catalog.
 
     ``id`` and ``name`` are the runtime's own opaque identifiers preserved
-    verbatim; ``enabled`` is the runtime's own enabled state; ``configured``
-    is the runtime's own whether-real-configuration fact when it declares
-    one (``None`` when absent — never invented false); ``model_count`` is
-    the runtime's own count of the provider's models when it declares one
-    (``None`` when absent — never invented zero).
+    verbatim; ``enabled`` and ``configured`` are the runtime's own boolean
+    state facts; ``model_count`` is the runtime's own count of the
+    provider's models when it declares one (``None`` when absent — never
+    invented zero). A provider fact outside its declared type is a
+    malformed native response, never silently rewritten.
     """
 
     id: str
     name: str
     enabled: bool
-    configured: bool | None
+    configured: bool
     model_count: int | None
 
     def __post_init__(self) -> None:
@@ -104,7 +116,8 @@ class RuntimeProvider:
         _require_nonblank_identifier(self.name, "RuntimeProvider.name")
         if not isinstance(self.enabled, bool):
             raise ValueError("RuntimeProvider.enabled must be a boolean")
-        _optional_boolean(self.configured, "RuntimeProvider.configured")
+        if not isinstance(self.configured, bool):
+            raise ValueError("RuntimeProvider.configured must be a boolean")
         _optional_non_negative_integer(self.model_count, "RuntimeProvider.model_count")
 
 
@@ -115,9 +128,10 @@ class RuntimeProviderModel:
     ``id`` and ``name`` are the runtime's own opaque identifiers preserved
     verbatim. Every other field is an optional native model fact projected
     with the runtime's own type and meaning, or ``None`` when the runtime
-    declares no value — never an invented default. ``operation``,
-    ``operation_modes``, ``input_modalities``, and ``output_modalities``
-    carry the runtime's own category tokens verbatim.
+    declares no value — never an invented default. A present fact outside
+    its declared type is a malformed native response, never silently
+    rewritten. ``operation``, ``operation_modes``, ``input_modalities``, and
+    ``output_modalities`` carry the runtime's own category tokens verbatim.
     """
 
     id: str
@@ -135,12 +149,12 @@ class RuntimeProviderModel:
     def __post_init__(self) -> None:
         _require_nonblank_identifier(self.id, "RuntimeProviderModel.id")
         _require_nonblank_identifier(self.name, "RuntimeProviderModel.name")
-        _optional_nonblank_string(self.description, "RuntimeProviderModel.description")
-        _optional_non_negative_integer(self.context_window, "RuntimeProviderModel.context_window")
+        _optional_string(self.description, "RuntimeProviderModel.description")
+        _optional_integer(self.context_window, "RuntimeProviderModel.context_window")
         _optional_boolean(self.supports_attachments, "RuntimeProviderModel.supports_attachments")
         _optional_boolean(self.supports_vision, "RuntimeProviderModel.supports_vision")
         _optional_boolean(self.supports_reasoning, "RuntimeProviderModel.supports_reasoning")
-        _optional_nonblank_string(self.operation, "RuntimeProviderModel.operation")
+        _optional_string(self.operation, "RuntimeProviderModel.operation")
         _optional_string_values(self.operation_modes, "RuntimeProviderModel.operation_modes")
         _optional_string_values(self.input_modalities, "RuntimeProviderModel.input_modalities")
         _optional_string_values(self.output_modalities, "RuntimeProviderModel.output_modalities")

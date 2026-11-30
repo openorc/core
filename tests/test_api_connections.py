@@ -603,7 +603,7 @@ def test_provider_list_delegates_and_maps_the_safe_allowlisted_dto(
                 id="anthropic", name="Anthropic", enabled=True, configured=True, model_count=12
             ),
             RuntimeProvider(
-                id="bare", name="Bare", enabled=False, configured=None, model_count=None
+                id="bare", name="Bare", enabled=False, configured=False, model_count=None
             ),
         ]
     )
@@ -627,7 +627,7 @@ def test_provider_list_delegates_and_maps_the_safe_allowlisted_dto(
             "id": "bare",
             "name": "Bare",
             "enabled": False,
-            "configured": None,
+            "configured": False,
             "model_count": None,
         },
     ]

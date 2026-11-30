@@ -1495,7 +1495,7 @@ def test_list_providers_returns_the_typed_allowlisted_projection(tmp_path: Path)
             "id": "bare",
             "name": "Bare",
             "enabled": False,
-            "configured": None,
+            "configured": False,
             "model_count": None,
         },
     ]
@@ -1507,7 +1507,7 @@ def test_list_providers_returns_the_typed_allowlisted_projection(tmp_path: Path)
         ClineProvider(
             id="anthropic", name="Anthropic", enabled=True, configured=True, model_count=12
         ),
-        ClineProvider(id="bare", name="Bare", enabled=False, configured=None, model_count=None),
+        ClineProvider(id="bare", name="Bare", enabled=False, configured=False, model_count=None),
     ]
     backend.dispose()
 
@@ -1660,23 +1660,44 @@ def test_subscribe_hub_unfiltered_receives_identity_less_envelopes(tmp_path: Pat
 def test_discovery_malformed_projections_are_uncertain_never_empty(tmp_path: Path) -> None:
     # A malformed matched result conservatively invalidates the attachment
     # (the established D4 discipline), so each malformed outcome is followed
-    # by an explicit reconnect.
+    # by an explicit reconnect. The malformed set includes declared provider
+    # and model facts present outside their declared types: a wrong-typed
+    # fact is a failed read, never a silently rewritten null.
     script = {
         "outcomes": {
-            "list_providers": [{"ok": {}}, {"ok": {"providers": [{"name": "no id"}]}}],
+            "list_providers": [
+                {"ok": {}},
+                {"ok": {"providers": [{"name": "no id"}]}},
+                {
+                    "ok": {
+                        "providers": [
+                            {"id": "x", "name": "X", "enabled": True, "configured": "yes"}
+                        ]
+                    }
+                },
+            ],
             "list_provider_models": [
                 {"ok": {}},
                 {"ok": {"models": [{"id": "m", "name": 7}]}},
+                {"ok": {"models": [{"id": "m", "name": "M", "supportsVision": "yes"}]}},
+                {
+                    "ok": {
+                        "models": [
+                            {"id": "m", "name": "M", "inputModalities": ["text", {"deep": 1}]}
+                        ]
+                    }
+                },
             ],
         }
     }
     command, child_env, _ = _scripted_child(tmp_path, "discovery-bad", script)
     backend = _make_backend(command, child_env)
     backend.connect(_remote_config())
-    for _ in range(2):
+    for _ in range(3):
         with pytest.raises(ClineBackendUncertainOutcomeError):
             backend.list_providers()
         backend.connect(_remote_config())  # explicit reconnect after invalidation
+    for _ in range(4):
         with pytest.raises(ClineBackendUncertainOutcomeError):
             backend.list_provider_models("anthropic")
         backend.connect(_remote_config())  # explicit reconnect after invalidation

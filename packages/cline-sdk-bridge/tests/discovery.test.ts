@@ -101,10 +101,14 @@ describe("provider discovery (list_providers)", () => {
     });
   });
 
-  it("projects absent optional facts as null, never an invented false/zero", async () => {
+  it("projects the nullable model count as null when absent and keeps native empty catalogs empty", async () => {
     const fake = new FakeClineCoreClient();
     fake.script("list_providers", [
-      { ok: { providers: [{ id: "bare", name: "Bare", enabled: false }] } },
+      {
+        ok: {
+          providers: [{ id: "bare", name: "Bare", enabled: false, configured: false }],
+        },
+      },
       { ok: { providers: [] } },
     ]);
     const bridge = await connectedBridge(fake);
@@ -112,7 +116,7 @@ describe("provider discovery (list_providers)", () => {
     await until(() => (bridge.frames.some((frame) => frame["id"] === 1) ? true : undefined));
     expect(resultOf(bridge.frames, 1)).toEqual({
       providers: [
-        { id: "bare", name: "Bare", enabled: false, configured: null, model_count: null },
+        { id: "bare", name: "Bare", enabled: false, configured: false, model_count: null },
       ],
     });
     bridge.feed(`${requestLine(2, "list_providers", {})}\n`);
@@ -126,12 +130,14 @@ describe("provider discovery (list_providers)", () => {
       { ok: {} },
       { ok: { providers: "not-an-array" } },
       { ok: { providers: [{ id: "x" }] } },
-      { ok: { providers: [{ id: "x", name: "X", enabled: "yes" }] } },
-      { ok: { providers: [{ id: "", name: "X", enabled: true }] } },
+      { ok: { providers: [{ id: "x", name: "X", enabled: "yes", configured: true }] } },
+      { ok: { providers: [{ id: "x", name: "X", enabled: true }] } },
+      { ok: { providers: [{ id: "", name: "X", enabled: true, configured: true }] } },
+      { ok: { providers: [{ id: "x", name: "X", enabled: true, configured: true, models: "many" }] } },
       { ok: "not-an-object" },
     ]);
     const bridge = await connectedBridge(fake);
-    for (let index = 1; index <= 6; index += 1) {
+    for (let index = 1; index <= 8; index += 1) {
       bridge.feed(`${requestLine(index, "list_providers", {})}\n`);
       await until(() => (bridge.frames.some((frame) => frame["id"] === index) ? true : undefined));
       expect(errorOf(bridge.frames, index).data).toEqual({ kind: "uncertain_outcome" });
@@ -247,9 +253,20 @@ describe("provider model discovery (list_provider_models)", () => {
       { ok: { providerId: "anthropic" } },
       { ok: { providerId: "anthropic", models: [{ name: "no id" }] } },
       { ok: { providerId: "anthropic", models: [{ id: "m", name: "" }] } },
+      // A declared optional fact present outside its declared type is a
+      // malformed native response — failed unavailable, never silently
+      // rewritten to null.
+      { ok: { providerId: "anthropic", models: [{ id: "m", name: "M", supportsVision: "yes" }] } },
+      {
+        ok: {
+          providerId: "anthropic",
+          models: [{ id: "m", name: "M", inputModalities: ["text", { deep: 1 }] }],
+        },
+      },
+      { ok: { providerId: "anthropic", models: [{ id: "m", name: "M", contextWindow: "big" }] } },
     ]);
     const bridge = await connectedBridge(fake);
-    for (let index = 1; index <= 3; index += 1) {
+    for (let index = 1; index <= 6; index += 1) {
       bridge.feed(`${requestLine(index, "list_provider_models", { provider_id: "anthropic" })}\n`);
       await until(() => (bridge.frames.some((frame) => frame["id"] === index) ? true : undefined));
       expect(errorOf(bridge.frames, index).data).toEqual({ kind: "uncertain_outcome" });

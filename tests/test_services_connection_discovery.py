@@ -33,15 +33,16 @@ from openorc.adapters.agent_runtime.discovery import (
 from openorc.domain.connections import AdapterType
 from openorc.persistence.pool import DatabasePool
 from openorc.services import connection_discovery as discovery_module
+from openorc.services.connection_discovery import (
+    DISCOVERY_UNAVAILABLE_MESSAGE,
+    DISCOVERY_UNSUPPORTED_MESSAGE,
+)
 from openorc.services.errors import (
     ConflictError,
     ExternalOperationFailedError,
     InvalidCommandError,
     NotFoundError,
 )
-
-_UNSUPPORTED_MESSAGE = "the addressed connection's runtime does not support provider discovery"
-_UNAVAILABLE_MESSAGE = "provider discovery is currently unavailable for the addressed connection"
 
 _PROFILE_ID = uuid.uuid4()
 _WORKSPACE_ID = uuid.uuid4()
@@ -125,9 +126,11 @@ class _RecordingFactory:
     def __init__(self, capability: Any) -> None:
         self._capability = capability
         self.acquired = 0
+        self.connections: list[Any] = []
 
-    def __call__(self) -> Any:
+    def __call__(self, connection: Any) -> Any:
         self.acquired += 1
+        self.connections.append(connection)
 
         @contextmanager
         def lease() -> Any:
@@ -164,7 +167,8 @@ def _model(identifier: str = "anthropic/claude-3") -> RuntimeProviderModel:
 def test_providers_authorization_precedes_the_read_and_projects_verbatim(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    wiring = _wire(monkeypatch, connection=_connection())
+    connection = _connection()
+    wiring = _wire(monkeypatch, connection=connection)
     capability = _FakeCapability(providers=[_provider()])
     factory = _RecordingFactory(capability)
 
@@ -178,9 +182,11 @@ def test_providers_authorization_precedes_the_read_and_projects_verbatim(
 
     assert providers == [_provider()]
     # The exact authenticated scope was authorized exactly once, strictly
-    # before the single capability acquisition and read.
+    # before the single capability acquisition and read, and the composed
+    # factory received the exact resolved Connection.
     assert wiring.account_calls == 1
     assert wiring.connection_calls == [(_PROFILE_ID, _WORKSPACE_ID, _CONNECTION_ID)]
+    assert factory.connections == [connection]
     assert factory.acquired == 1
     assert capability.released == 1
 
@@ -231,47 +237,13 @@ def test_an_empty_catalog_is_the_honest_success(monkeypatch: pytest.MonkeyPatch)
     assert models == []
 
 
-def test_a_non_cline_connection_is_unsupported_with_no_native_call(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _wire(monkeypatch, connection=_connection(adapter="not-a-runtime"))
-    factory = _RecordingFactory(_FakeCapability())
-
-    with pytest.raises(ConflictError) as providers_error:
-        discovery_module.list_workspace_connection_providers(
-            _pool(),
-            profile_id=_PROFILE_ID,
-            workspace_id=_WORKSPACE_ID,
-            connection_id=_CONNECTION_ID,
-            runtime_attachment=factory,
-        )
-
-    assert str(providers_error.value) == _UNSUPPORTED_MESSAGE
-    assert factory.acquired == 0  # no native effect on rejected access
-
-
-def test_a_disabled_connection_is_the_not_attachable_conflict(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _wire(monkeypatch, connection=_connection(enabled=False))
-    factory = _RecordingFactory(_FakeCapability())
-
-    with pytest.raises(ConflictError) as error:
-        discovery_module.list_workspace_connection_providers(
-            _pool(),
-            profile_id=_PROFILE_ID,
-            workspace_id=_WORKSPACE_ID,
-            connection_id=_CONNECTION_ID,
-            runtime_attachment=factory,
-        )
-
-    assert str(error.value) == "the addressed connection is not an enabled cline connection"
-    assert factory.acquired == 0
-
-
 def test_a_missing_or_foreign_connection_is_the_uniform_not_found(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Adapter-specific eligibility (a non-Cline or disabled Connection) is
+    # the composition boundary's classification and is covered by the
+    # attachment-composition tests; the shared service's own refusal here is
+    # the uniform not-found for a missing or foreign subject.
     _wire(
         monkeypatch,
         connection=_connection(),
@@ -309,7 +281,7 @@ def test_a_capability_without_the_methods_fails_closed_unsupported(
             runtime_attachment=factory,
         )
 
-    assert str(error.value) == _UNSUPPORTED_MESSAGE
+    assert str(error.value) == DISCOVERY_UNSUPPORTED_MESSAGE
     assert capability.released == 1  # the lease still disposed
 
 
@@ -341,8 +313,8 @@ def test_an_unavailable_read_maps_to_the_stable_safe_failure(
             runtime_attachment=factory,
         )
 
-    assert str(providers_error.value) == _UNAVAILABLE_MESSAGE
-    assert str(models_error.value) == _UNAVAILABLE_MESSAGE
+    assert str(providers_error.value) == DISCOVERY_UNAVAILABLE_MESSAGE
+    assert str(models_error.value) == DISCOVERY_UNAVAILABLE_MESSAGE
     # The lease still disposed on the exceptional exit path.
     assert capability.released == 2
 
@@ -362,7 +334,7 @@ def test_an_unsupported_runtime_declaration_maps_to_the_conflict(
             runtime_attachment=factory,
         )
 
-    assert str(error.value) == _UNSUPPORTED_MESSAGE
+    assert str(error.value) == DISCOVERY_UNSUPPORTED_MESSAGE
 
 
 def test_malformed_commands_are_rejected_before_any_authorization(

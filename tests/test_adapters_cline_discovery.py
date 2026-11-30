@@ -52,7 +52,9 @@ def test_list_providers_projects_the_native_facts_verbatim_in_native_order() -> 
             ClineProvider(
                 id="anthropic", name="Anthropic", enabled=True, configured=True, model_count=12
             ),
-            ClineProvider(id="bare", name="Bare", enabled=False, configured=None, model_count=None),
+            ClineProvider(
+                id="bare", name="Bare", enabled=False, configured=False, model_count=None
+            ),
         ]
     )
     providers = _discovery(backend).list_providers()
@@ -60,7 +62,7 @@ def test_list_providers_projects_the_native_facts_verbatim_in_native_order() -> 
         RuntimeProvider(
             id="anthropic", name="Anthropic", enabled=True, configured=True, model_count=12
         ),
-        RuntimeProvider(id="bare", name="Bare", enabled=False, configured=None, model_count=None),
+        RuntimeProvider(id="bare", name="Bare", enabled=False, configured=False, model_count=None),
     ]
     # The read is session-independent: no session was ever addressed.
     assert [call.operation for call in backend.calls()] == ["list_providers"]

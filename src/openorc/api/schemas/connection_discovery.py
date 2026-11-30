@@ -30,7 +30,7 @@ class ConnectionProviderRead(BaseModel):
     id: str
     name: str
     enabled: bool
-    configured: bool | None
+    configured: bool
     model_count: int | None
 
 

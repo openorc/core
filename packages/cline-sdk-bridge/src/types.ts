@@ -127,12 +127,14 @@ export type WireRunAdmission = {
 
 /** One allowlisted projected provider of the discovery catalog (issue #409).
  * Only these fields ever cross the bridge boundary; native secret-bearing
- * provider fields are dropped in the Node projection. */
+ * provider fields are dropped in the Node projection. The required
+ * id/name/enabled/configured facts carry their declared types; only the
+ * model count is nullable. */
 export type WireProvider = {
   id: string;
   name: string;
   enabled: boolean;
-  configured: boolean | null;
+  configured: boolean;
   model_count: number | null;
 };
 

@@ -32,6 +32,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+from openorc.adapters.agent_runtime.discovery import RuntimeProvider
 from openorc.adapters.agent_runtime.errors import (
     AgentRuntimeConfigurationRejectedError,
     AgentRuntimeDeliveryUncertainError,
@@ -47,8 +48,8 @@ from openorc.adapters.cline.errors import (
     ClineRemoteAttachmentRejectedError,
     ClineRemoteAttachmentUnavailableError,
 )
-from openorc.adapters.cline.values import ClineRemoteConfig, ClineStartResult
-from openorc.domain.connections import WorkflowRole
+from openorc.adapters.cline.values import ClineProvider, ClineRemoteConfig, ClineStartResult
+from openorc.domain.connections import AdapterType, Connection, WorkflowRole
 from openorc.domain.sessions import TaskSessionLifecycleStatus
 from openorc.observability import (
     CONNECTION_ID,
@@ -65,7 +66,9 @@ from openorc.services.cline_attachment import (
     ClineAttachmentPhase,
     _require_attachable_connection,
     attach_cline_runtime,
+    build_cline_discovery_factory,
 )
+from openorc.services.connection_discovery import DISCOVERY_UNSUPPORTED_MESSAGE
 from openorc.services.errors import (
     ConflictError,
     ExternalOperationFailedError,
@@ -1513,3 +1516,137 @@ def test_observational_bound_attachment_registers_no_usage_observer() -> None:
     assert [call.operation for call in backend.calls()].count("dispose") == 1
     assert [call.operation for call in backend.calls() if call.operation == "subscribe"] == []
     assert [call for call in backend.calls() if call.operation == "get_accumulated_usage"] == []
+
+
+# --- The session-independent discovery attachment composition (issue #409) ---
+
+
+def _discovery_connection_row(workspace_id: Any, connection_id: Any) -> tuple[Any, ...]:
+    return _connection_row(
+        workspace_id,
+        connection_id,
+        safe_config={"control_endpoint": _ENDPOINT},
+        auth_reference=_auth_reference(uuid.uuid4()),
+    )
+
+
+def test_the_discovery_factory_rejects_a_non_cline_connection_before_any_read() -> None:
+    # The adapter-specific eligibility classification is the composition
+    # boundary's decision: a non-Cline Connection is the stable
+    # unsupported-discovery conflict, decided with zero database reads,
+    # zero secret accesses, and zero backend connects.
+    connection = cast(Connection, SimpleNamespace(adapter="not-a-runtime", enabled=True))
+    workspace_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    conn = ScriptedConnection([])  # no statement may ever execute
+    factory = build_cline_discovery_factory(
+        _pool(conn), workspace_id=workspace_id, connection_id=connection_id
+    )
+
+    with pytest.raises(ConflictError) as error, factory(connection):
+        raise AssertionError("the lease must never be acquired")
+
+    assert str(error.value) == DISCOVERY_UNSUPPORTED_MESSAGE
+    assert conn.executed == []
+
+
+def test_the_discovery_factory_rejects_a_disabled_connection() -> None:
+    connection = cast(Connection, SimpleNamespace(adapter=AdapterType.CLINE, enabled=False))
+    conn = ScriptedConnection([])  # no statement may ever execute
+    factory = build_cline_discovery_factory(
+        _pool(conn), workspace_id=uuid.uuid4(), connection_id=uuid.uuid4()
+    )
+
+    with pytest.raises(ConflictError) as error, factory(connection):
+        raise AssertionError("the lease must never be acquired")
+
+    assert str(error.value) == "the addressed connection is not an enabled cline connection"
+    assert conn.executed == []
+
+
+def test_the_discovery_factory_leases_the_capability_and_disposes_exactly_once() -> None:
+    workspace_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    connection = cast(Connection, SimpleNamespace(adapter=AdapterType.CLINE, enabled=True))
+    conn = ScriptedConnection(
+        [
+            # Trusted credential resolution: the current connection read,
+            # then the Vault secret — both before any bridge I/O.
+            _discovery_connection_row(workspace_id, connection_id),
+            (_SECRET,),
+        ]
+    )
+    backend = FakeClineSdkBackend()
+    backend.queue_list_providers(
+        [
+            ClineProvider(
+                id="anthropic", name="Anthropic", enabled=True, configured=True, model_count=2
+            )
+        ]
+    )
+    factory = _ScriptedBackendFactory(backend)
+
+    with build_cline_discovery_factory(
+        _pool(conn),
+        workspace_id=workspace_id,
+        connection_id=connection_id,
+        backend_factory=factory,
+    )(connection) as capability:
+        providers = capability.list_providers()
+
+    assert providers == [
+        RuntimeProvider(
+            id="anthropic", name="Anthropic", enabled=True, configured=True, model_count=2
+        )
+    ]
+    assert factory.constructed == 1
+    assert [call.operation for call in backend.calls()].count("dispose") == 1
+    # The dial carried the validated endpoint and the exact client identity;
+    # secret material never enters recorded calls or diagnostics.
+    connect_call = next(call for call in backend.calls() if call.operation == "connect")
+    assert connect_call.remote is not None
+    assert connect_call.remote.endpoint == _ENDPOINT
+    assert connect_call.remote.client_identity == OPENORC_CLIENT_IDENTITY
+
+
+def test_the_discovery_factory_maps_attachment_failures_to_the_typed_vocabulary() -> None:
+    workspace_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    connection = cast(Connection, SimpleNamespace(adapter=AdapterType.CLINE, enabled=True))
+    conn = ScriptedConnection(
+        [
+            _discovery_connection_row(workspace_id, connection_id),
+            (_SECRET,),
+            _discovery_connection_row(workspace_id, connection_id),
+            (_SECRET,),
+        ]
+    )
+    unavailable_backend = FakeClineSdkBackend()
+    unavailable_backend.queue_connect(ClineRemoteAttachmentUnavailableError())
+    uncertain_backend = FakeClineSdkBackend()
+    uncertain_backend.queue_connect(ClineBackendUncertainOutcomeError())
+
+    with (
+        pytest.raises(ExternalOperationFailedError),
+        build_cline_discovery_factory(
+            _pool(conn),
+            workspace_id=workspace_id,
+            connection_id=connection_id,
+            backend_factory=_ScriptedBackendFactory(unavailable_backend),
+        )(connection),
+    ):
+        raise AssertionError("the lease must never be acquired")
+    with (
+        pytest.raises(ExternalOperationUncertainError),
+        build_cline_discovery_factory(
+            _pool(conn),
+            workspace_id=workspace_id,
+            connection_id=connection_id,
+            backend_factory=_ScriptedBackendFactory(uncertain_backend),
+        )(connection),
+    ):
+        raise AssertionError("the lease must never be acquired")
+
+    # Both failed attachments still disposed their backend exactly once.
+    assert [call.operation for call in unavailable_backend.calls()].count("dispose") == 1
+    assert [call.operation for call in uncertain_backend.calls()].count("dispose") == 1
