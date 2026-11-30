@@ -41,8 +41,7 @@ _OBSERVED = datetime(2026, 10, 9, 12, 0, 0, tzinfo=UTC)
 def _binding(
     *,
     role: WorkflowRole = WorkflowRole.PRODUCER,
-    configured_provider: str | None = None,
-    configured_model: str | None = None,
+    runtime_config: dict[str, Any] | None = None,
     role_prompt_override: str | None = None,
 ) -> WorkflowRoleBinding:
     return WorkflowRoleBinding(
@@ -50,8 +49,7 @@ def _binding(
         workspace_id=uuid.uuid4(),
         role=role,
         connection_id=uuid.uuid4(),
-        configured_provider=configured_provider,
-        configured_model=configured_model,
+        runtime_config=runtime_config,
         role_prompt_override=role_prompt_override,
         created_at=_OBSERVED,
         updated_at=_OBSERVED,
@@ -128,8 +126,7 @@ def test_get_returns_the_durable_configuration(
 ) -> None:
     binding = _binding(
         role=WorkflowRole.PRODUCER,
-        configured_provider="provider-id-1",
-        configured_model="model-id-x",
+        runtime_config={"cline": {"provider": "provider-id-1", "model": "model-id-x"}},
         role_prompt_override="/# Override",
     )
     seam = service_seam(read_result=binding)
@@ -143,8 +140,7 @@ def test_get_returns_the_durable_configuration(
     assert body["workspace_id"] == str(binding.workspace_id)
     assert body["role"] == "producer"
     assert body["connection_id"] == str(binding.connection_id)
-    assert body["configured_provider"] == "provider-id-1"
-    assert body["configured_model"] == "model-id-x"
+    assert body["runtime_config"] == {"cline": {"provider": "provider-id-1", "model": "model-id-x"}}
     assert body["role_prompt_override"] == "/# Override"
     assert body["created_at"]
     assert body["updated_at"]
@@ -164,8 +160,7 @@ def test_get_returns_the_durable_configuration(
 def test_put_delegates_the_full_record(service_seam, settings_factory, owner_profile) -> None:
     binding = _binding(
         role=WorkflowRole.REVIEWER,
-        configured_provider="provider-id-2",
-        configured_model="model-id-y",
+        runtime_config={"cline": {"provider": "provider-id-2", "model": "model-id-y"}},
         role_prompt_override=None,
     )
     seam = service_seam(
@@ -179,8 +174,7 @@ def test_put_delegates_the_full_record(service_seam, settings_factory, owner_pro
         f"/api/v1/workspaces/{binding.workspace_id}/role-bindings/reviewer",
         json={
             "connection_id": str(binding.connection_id),
-            "configured_provider": "provider-id-2",
-            "configured_model": "model-id-y",
+            "runtime_config": {"cline": {"provider": "provider-id-2", "model": "model-id-y"}},
             "role_prompt_override": None,
         },
     )
@@ -198,8 +192,7 @@ def test_put_delegates_the_full_record(service_seam, settings_factory, owner_pro
             "workspace_id": binding.workspace_id,
             "role": WorkflowRole.REVIEWER,
             "connection_id": binding.connection_id,
-            "configured_provider": "provider-id-2",
-            "configured_model": "model-id-y",
+            "runtime_config": {"cline": {"provider": "provider-id-2", "model": "model-id-y"}},
             "role_prompt_override": None,
         }
     ]
@@ -220,8 +213,7 @@ def test_put_passes_an_empty_override_verbatim(
         f"/api/v1/workspaces/{binding.workspace_id}/role-bindings/producer",
         json={
             "connection_id": str(binding.connection_id),
-            "configured_provider": None,
-            "configured_model": None,
+            "runtime_config": None,
             "role_prompt_override": "",
         },
     )
@@ -251,8 +243,7 @@ def test_application_errors_map_to_their_http_statuses(
         f"/api/v1/workspaces/{uuid.uuid4()}/role-bindings/producer",
         json={
             "connection_id": str(uuid.uuid4()),
-            "configured_provider": None,
-            "configured_model": None,
+            "runtime_config": None,
             "role_prompt_override": None,
         },
     )
@@ -456,11 +447,12 @@ def test_a_verified_identity_reaches_the_authorized_route(
 def test_omitted_configuration_fields_cannot_silently_clear(
     service_seam, settings_factory, owner_profile
 ) -> None:
-    # Full-record replacement regression (review of #172): the PUT schema
-    # requires every configuration field to be present. Omitting a field is
-    # a wire-validation error — never a silent supply of the null reset — so
-    # a caller submitting only connection_id can never erase an existing
-    # provider/model pair or override without explicitly requesting it.
+    # Full-record replacement regression (review of #172, issue #433): the
+    # PUT schema requires every configuration field to be present. Omitting
+    # a field is a wire-validation error — never a silent supply of the null
+    # reset — so a caller submitting only connection_id can never erase an
+    # existing runtime configuration or override without explicitly
+    # requesting it.
     seam = service_seam()
     client = _client(settings_factory(), owner_profile)
 
@@ -473,7 +465,8 @@ def test_omitted_configuration_fields_cannot_silently_clear(
     # The mutation service was never invoked: nothing was cleared.
     assert seam.updates == []
 
-    # Explicitly supplied nulls remain the valid reset form (full record).
+    # Explicitly supplied nulls remain the valid reset form (full record):
+    # runtime_config=null is the explicit unconfigured state.
     binding = _binding(role=WorkflowRole.PRODUCER)
     seam2 = service_seam(
         update_result=role_binding_configuration.RoleBindingConfigurationUpdate(
@@ -484,13 +477,42 @@ def test_omitted_configuration_fields_cannot_silently_clear(
         f"/api/v1/workspaces/{uuid.uuid4()}/role-bindings/producer",
         json={
             "connection_id": str(uuid.uuid4()),
-            "configured_provider": None,
-            "configured_model": None,
+            "runtime_config": None,
             "role_prompt_override": None,
         },
     )
 
     assert response.status_code == 200
     assert seam2.updates[0]["role_prompt_override"] is None
-    assert seam2.updates[0]["configured_provider"] is None
-    assert seam2.updates[0]["configured_model"] is None
+    assert seam2.updates[0]["runtime_config"] is None
+
+
+def test_an_invalid_runtime_config_shape_is_a_wire_validation_error(
+    service_seam, settings_factory, owner_profile
+) -> None:
+    # The wire schema reuses the adapter-owned authoritative typed shape
+    # (issue #433): incomplete pairs, blank members, unknown fields, and
+    # unknown adapter keys are rejected at the boundary without ever
+    # reaching the service.
+    seam = service_seam()
+    client = _client(settings_factory(), owner_profile)
+
+    for runtime_config in (
+        {"cline": {"provider": "provider-id-only"}},
+        {"cline": {"provider": "   ", "model": "model-id-x"}},
+        {"cline": {"provider": "p", "model": "m", "extra": 1}},
+        {"cline": {"provider": "p", "model": "m"}, "unknown": {}},
+        {"other": {}},
+        {},
+    ):
+        response = client.put(
+            f"/api/v1/workspaces/{uuid.uuid4()}/role-bindings/producer",
+            json={
+                "connection_id": str(uuid.uuid4()),
+                "runtime_config": runtime_config,
+                "role_prompt_override": None,
+            },
+        )
+        assert response.status_code == 422
+
+    assert seam.updates == []

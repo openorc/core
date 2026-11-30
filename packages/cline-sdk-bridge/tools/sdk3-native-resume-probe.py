@@ -109,6 +109,7 @@ from openorc.adapters.cline import (  # noqa: E402
 )
 from openorc.adapters.cline.bridge_process import ClineBridgeProcessBackend  # noqa: E402
 from openorc.adapters.cline.hub_observation import ClineHubTurnObservationSource  # noqa: E402
+from openorc.adapters.cline.runtime_config import ClineRuntimeConfiguration  # noqa: E402
 from openorc.adapters.cline.values import ClineResumeRequest  # noqa: E402
 from openorc.domain.connections import WorkflowRole  # noqa: E402
 from openorc.domain.detached_turns import (  # noqa: E402
@@ -268,8 +269,7 @@ class ProbeResolver(ClineConstructionContextResolver):
                     role=role,
                     connection_id=self._connection_id,
                 ),
-                configured_provider=PROVIDER,
-                configured_model=MODEL,
+                runtime_config=ClineRuntimeConfiguration(provider=PROVIDER, model=MODEL),
                 role_prompt_override=None,
                 cwd=producer_base if role is WorkflowRole.PRODUCER else PROBE_DIR,
                 workspace_root=(producer_base if role is WorkflowRole.PRODUCER else PROBE_DIR),
@@ -634,8 +634,7 @@ def _qualification(
             role=WorkflowRole.PRODUCER,
             connection_id=resolver.connection_id,
         ),
-        configured_provider=PROVIDER,
-        configured_model=MODEL,
+        runtime_config=ClineRuntimeConfiguration(provider=PROVIDER, model=MODEL),
         role_prompt_override=None,
         cwd=base,
         workspace_root=base,
@@ -702,8 +701,7 @@ def _qualification(
         producer_id,
         ClineConstructionContext(
             identity=producer_context.identity,
-            configured_provider=PROVIDER,
-            configured_model=MODEL,
+            runtime_config=ClineRuntimeConfiguration(provider=PROVIDER, model=MODEL),
             role_prompt_override=None,
             cwd=checkout,
             workspace_root=checkout,
@@ -927,8 +925,7 @@ def _qualification(
             role=WorkflowRole.REVIEWER,
             connection_id=resolver.connection_id,
         ),
-        configured_provider=PROVIDER,
-        configured_model=MODEL,
+        runtime_config=ClineRuntimeConfiguration(provider=PROVIDER, model=MODEL),
         role_prompt_override=None,
         cwd=PROBE_DIR,
         workspace_root=PROBE_DIR,

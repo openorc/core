@@ -1,8 +1,8 @@
 """Workflow role-binding configuration application service (issue #162).
 
 The concrete per-role runtime-session configuration established by the
-managed-Cline R3/R5 contract — the routed ``connection_id``, the
-Owner-supplied opaque configured provider/model pair, and the nullable
+managed-Cline R3/R5 contract — the routed ``connection_id``, the Owner-supplied
+adapter-specific ``runtime_config`` (issue #433), and the nullable
 Owner-authored role-prompt Markdown override — as ownership-gated use cases
 over the durable, typed columns on ``openorc.workflow_role_bindings``.
 
@@ -15,11 +15,19 @@ runtime-session state:
   legitimate runtime construction or same-ID reconstruction resolves the
   then-current configuration. This module composes no session persistence
   at all.
-- The configured provider/model pair is configuration authority only:
-  OpenOrc never validates it through a provider/model catalog,
-  configured-provider enumeration, private runtime state, or required
-  effective-identity readback. The pair is complete only when both values
-  are present; a partial one-value command is rejected before persistence.
+- ``runtime_config`` is configuration authority only: it is ``None`` (the
+  valid unconfigured state — such a binding cannot construct a session) or
+  the adapter-specific nested configuration mapping. The shared service
+  validates the canonical mapping form and delegates the concrete field
+  rules to the addressed Connection's adapter-specific contract (v1: the
+  authoritative Cline schema in ``openorc.adapters.cline.runtime_config``);
+  no field rules are duplicated here, no live runtime access, native
+  inventory membership, or inference readiness is required to save a
+  selection, and an adapter without a runtime-configuration contract fails
+  closed. OpenOrc never validates the configuration through any
+  provider/model catalog, configured-provider enumeration, private runtime
+  state, or required effective-identity readback, and no raw credentials or
+  secret-bearing settings belong in it.
 - ``role_prompt_override`` is ``None`` (use OpenOrc's current shipped default
   for the role) or the Owner's verbatim Markdown override — any non-NULL
   string, including an empty one, is an explicit override; Core does not
@@ -42,14 +50,22 @@ prohibition, or shipped-default deployment gate introduced.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from uuid import UUID
 
 from psycopg import errors as psycopg_errors
 
-from openorc.domain.connections import WorkflowRole, WorkflowRoleBinding
+from openorc.adapters.cline.runtime_config import validate_role_runtime_config
+from openorc.domain.connections import (
+    AdapterType,
+    ConnectionDomainError,
+    WorkflowRole,
+    WorkflowRoleBinding,
+    canonical_runtime_config,
+)
 from openorc.observability import annotate_span, application_span
-from openorc.persistence.connections import set_role_binding
+from openorc.persistence.connections import get_connection, set_role_binding
 from openorc.persistence.pool import DatabasePool
 from openorc.services import event_coordination
 from openorc.services.errors import InvalidCommandError, NotFoundError
@@ -69,7 +85,7 @@ __all__ = [
 # Application-service span boundaries (issues #108/#109): every public
 # use-case operation of this module opens one span at the established service
 # boundary. Only safe vocabulary attributes are attachable, so the Owner's
-# provider/model identifiers and role-prompt prose have no supported path
+# runtime configuration values and role-prompt prose have no supported path
 # into telemetry.
 _SERVICE_TRACER_SCOPE = "openorc.services.role_binding_configuration"
 _GET_CONFIGURATION_SPAN_NAME = "role_binding_configuration.get_role_binding_configuration"
@@ -121,21 +137,28 @@ def set_role_binding_configuration(
     workspace_id: UUID,
     role: WorkflowRole,
     connection_id: UUID,
-    configured_provider: str | None,
-    configured_model: str | None,
+    runtime_config: object,
     role_prompt_override: str | None,
 ) -> RoleBindingConfigurationUpdate:
     """Replace one role binding's full runtime configuration, failing closed.
 
     The command is the full desired configuration record (whole-record
-    semantics): ``role_prompt_override=None`` is the explicit reset to the
-    shipped default. The one-binding-per-``(Workspace, role)`` identity and
-    upsert semantics are preserved — the conditional upsert keeps the
-    binding's ``id``/``created_at`` across updates, treats an identical
-    write as a no-op, and reports ``changed`` from the durable statement
-    outcome. A missing or cross-Workspace Connection is the uniform
-    ``NotFoundError`` (the composite foreign key surfaces as
-    ``ForeignKeyViolation`` and is classified here, never leaked).
+    semantics): ``runtime_config=None`` is the explicit unconfigured state
+    and ``role_prompt_override=None`` is the explicit reset to the shipped
+    default. The one-binding-per-``(Workspace, role)`` identity and upsert
+    semantics are preserved — the conditional upsert keeps the binding's
+    ``id``/``created_at`` across updates, treats an identical write as a
+    no-op, and reports ``changed`` from the durable statement outcome. A
+    missing or cross-Workspace Connection is the uniform ``NotFoundError``
+    (classified from the pre-write Workspace-scoped read and the composite
+    foreign key, never leaked).
+
+    The canonical mapping form is validated at command shape; after the
+    exact Workspace/Connection authorization, the concrete configuration is
+    validated for compatibility through the addressed Connection's
+    adapter-specific contract (issue #433) — v1: the authoritative Cline
+    schema — and an adapter without a runtime-configuration contract fails
+    closed.
     """
     with application_span(_SERVICE_TRACER_SCOPE, _SET_CONFIGURATION_SPAN_NAME) as span:
         # Command-shape validation runs INSIDE the use-case span and BEFORE
@@ -145,7 +168,7 @@ def set_role_binding_configuration(
         _require_uuid_command(workspace_id, "workspace_id")
         _require_uuid_command(connection_id, "connection_id")
         _require_workflow_role(role)
-        _require_valid_configuration(configured_provider, configured_model, role_prompt_override)
+        canonical_config = _require_valid_configuration(runtime_config, role_prompt_override)
         annotate_span(
             span,
             operation=_SET_CONFIGURATION_SPAN_NAME,
@@ -160,14 +183,21 @@ def set_role_binding_configuration(
             require_profile_workspace(
                 transaction_pool, profile_id=profile_id, workspace_id=workspace_id
             )
+            # The exact Workspace/Connection authorization (issue #433): the
+            # addressed Connection must exist within this Workspace before
+            # its adapter-specific compatibility contract is consulted — a
+            # missing or foreign Connection is the uniform NotFoundError.
+            connection = get_connection(transaction_pool, connection_id)
+            if connection is None or connection.workspace_id != workspace_id:
+                raise NotFoundError("the requested connection is not available in this workspace")
+            _validate_adapter_compatibility(connection.adapter, canonical_config)
             try:
                 binding, changed = set_role_binding(
                     transaction_pool,
                     workspace_id=workspace_id,
                     role=role,
                     connection_id=connection_id,
-                    configured_provider=configured_provider,
-                    configured_model=configured_model,
+                    runtime_config=canonical_config,
                     role_prompt_override=role_prompt_override,
                 )
             except psycopg_errors.ForeignKeyViolation as error:
@@ -204,28 +234,52 @@ def _require_workflow_role(role: object) -> WorkflowRole:
 
 
 def _require_valid_configuration(
-    configured_provider: object, configured_model: object, role_prompt_override: object
-) -> None:
+    runtime_config: object, role_prompt_override: object
+) -> Mapping[str, object] | None:
     """Validate the configuration command shape before authorization/persistence.
 
-    The provider/model pair is complete only when both values are present,
-    and a present value is a nonblank opaque string. The role-prompt override
-    is ``None`` (shipped default) or any verbatim string — including an
+    ``runtime_config`` is ``None`` (the explicit unconfigured state) or a
+    canonical JSON object mapping. The role-prompt override is ``None``
+    (shipped default) or any verbatim string — including an
     empty/whitespace-only one, which is a deliberate explicit override Core
-    never interprets.
+    never interprets. The concrete adapter field rules are validated later,
+    through the addressed Connection's adapter-specific contract.
     """
-    if (configured_provider is None) != (configured_model is None):
-        raise InvalidCommandError(
-            "role provider/model configuration is complete only when both values are present"
-        )
-    if configured_provider is not None:
-        if not isinstance(configured_provider, str) or not configured_provider.strip():
+    if runtime_config is not None:
+        if not isinstance(runtime_config, Mapping):
             raise InvalidCommandError(
-                "the configured provider ID must be a nonblank opaque string when present"
+                "runtime_config must be None (unconfigured) or a canonical JSON object mapping"
             )
-        if not isinstance(configured_model, str) or not configured_model.strip():
+        try:
+            return canonical_runtime_config(runtime_config)
+        except ConnectionDomainError as error:
             raise InvalidCommandError(
-                "the configured model ID must be a nonblank opaque string when present"
-            )
+                "runtime_config must be None (unconfigured) or a canonical JSON object mapping"
+            ) from error
     if role_prompt_override is not None and not isinstance(role_prompt_override, str):
         raise InvalidCommandError("the role-prompt override must be a string or null")
+    return None
+
+
+def _validate_adapter_compatibility(
+    adapter: AdapterType, runtime_config: Mapping[str, object] | None
+) -> None:
+    """Validate runtime configuration compatibility through the adapter contract.
+
+    The addressed Connection's adapter owns the authoritative typed
+    configuration schema (issue #433). v1 has exactly the Cline contract; a
+    configured value is validated through it and an adapter without a
+    runtime-configuration contract fails closed — never silently accepted,
+    never validated through invented generic field rules.
+    """
+    if runtime_config is None:
+        return
+    if adapter is AdapterType.CLINE:
+        try:
+            validate_role_runtime_config(runtime_config)
+        except ValueError as error:
+            raise InvalidCommandError(str(error)) from error
+        return
+    raise InvalidCommandError(
+        "the addressed connection's adapter has no runtime configuration contract"
+    )

@@ -319,7 +319,6 @@ def _binding_row(role: str, connection_id: Any = _CONNECTION_ID) -> tuple[Any, .
         connection_id,
         None,
         None,
-        None,
         _OBSERVED,
         _OBSERVED,
     )

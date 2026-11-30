@@ -492,10 +492,12 @@ class OpenOrcTaskSessionRead(BaseModel):
     The role-array sessions carry the existing ``WorkflowRole`` values — no
     fixed producer/reviewer keys, no fictitious sessions, and the existing
     one-session-per-Task/role v1 invariant. Configured provider/model are
-    the effective configuration captured for that Task session at
-    initialization; reported fields are runtime observations. No raw
-    configuration snapshot, prompt, secret, auth reference, native run ID,
-    or internal control endpoint is ever exposed.
+    historical/observational facts — the effective adapter-specific
+    configuration captured for that Task session at initialization,
+    interpreted through the adapter-specific contract (issue #433), never
+    configured role-binding authority; reported fields are runtime
+    observations. No raw configuration snapshot, prompt, secret, auth
+    reference, native run ID, or internal control endpoint is ever exposed.
     """
 
     id: UUID

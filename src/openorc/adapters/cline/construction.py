@@ -9,8 +9,9 @@ resolver is the authoritative seam for both construction inputs and
 session-identity continuity:
 
 - ``resolve_construction_context`` is keyed by the exact Task/role and
-  supplies the construction inputs for a FRESH session: the current #162
-  ``WorkflowRoleBinding`` configuration (opaque provider/model pair plus the
+  supplies the construction inputs for a FRESH session: the current
+  ``WorkflowRoleBinding`` configuration (issue #433 — the adapter-specific
+  ``runtime_config`` resolved through the authoritative Cline schema, plus the
   nullable role-prompt Markdown override), the workflow-selected existing
   runtime-side working directory for the authorized construction phase
   (bootstrap repository base, Task checkout, cleanup base, or the Reviewer's
@@ -52,6 +53,7 @@ from importlib import resources
 from uuid import UUID
 
 from openorc.adapters.agent_runtime.errors import AgentRuntimeConfigurationRejectedError
+from openorc.adapters.cline.runtime_config import ClineRuntimeConfiguration
 from openorc.domain.connections import WorkflowRole
 
 __all__ = [
@@ -94,9 +96,12 @@ class ClineSessionIdentity:
 class ClineConstructionContext:
     """The typed construction inputs the wiring resolved for one construction.
 
-    ``configured_provider``/``configured_model`` mirror the #162 binding
-    configuration: opaque Owner-supplied identifiers, complete only when both
-    are present (a partial pair is not representable). ``role_prompt_override``
+    ``runtime_config`` is the #433 adapter-specific construction
+    configuration the wiring resolved from the binding's ``runtime_config``
+    through the authoritative Cline schema: ``None`` is the honest
+    unconfigured state (an unconfigured binding is valid configuration state
+    but cannot construct a Cline session — the adapter fails closed on it
+    before any runtime effect). ``role_prompt_override``
     is ``None`` (use the current packaged default for the role) or the Owner's
     verbatim Markdown — including an empty non-NULL string. ``cwd`` and
     ``workspace_root`` are the workflow-selected existing runtime-side working
@@ -107,8 +112,7 @@ class ClineConstructionContext:
     """
 
     identity: ClineSessionIdentity
-    configured_provider: str | None
-    configured_model: str | None
+    runtime_config: ClineRuntimeConfiguration | None
     role_prompt_override: str | None
     cwd: str | None
     workspace_root: str | None
@@ -116,16 +120,13 @@ class ClineConstructionContext:
     def __post_init__(self) -> None:
         if not isinstance(self.identity, ClineSessionIdentity):
             raise ValueError("ClineConstructionContext.identity must be a ClineSessionIdentity")
-        if (self.configured_provider is None) != (self.configured_model is None):
+        if self.runtime_config is not None and not isinstance(
+            self.runtime_config, ClineRuntimeConfiguration
+        ):
             raise ValueError(
-                "ClineConstructionContext provider/model configuration is complete "
-                "only when both values are present; a partial configuration cannot "
-                "be represented"
+                "ClineConstructionContext.runtime_config must be a "
+                "ClineRuntimeConfiguration or None (the unconfigured state)"
             )
-        for name in ("configured_provider", "configured_model"):
-            value = getattr(self, name)
-            if value is not None:
-                _require_non_empty_string("ClineConstructionContext", name, value)
         if self.role_prompt_override is not None and not isinstance(self.role_prompt_override, str):
             raise ValueError(
                 "ClineConstructionContext.role_prompt_override must be None (use "

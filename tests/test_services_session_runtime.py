@@ -52,6 +52,7 @@ from openorc.adapters.cline import (
     ClineConstructionContextResolver,
     ClineSessionIdentity,
 )
+from openorc.adapters.cline.runtime_config import ClineRuntimeConfiguration
 from openorc.adapters.cline.values import ClineStartResult
 from openorc.domain.connections import WorkflowRole, WorkflowRoleBinding
 from openorc.domain.detached_turns import TaskDetachedTurnReceiptStatus
@@ -317,10 +318,10 @@ def _establish_results(
     carried in), then the optional finalize-phase sequence (workspace,
     barrier, initialize write).
 
-    The #376 configured provider/model pair arrives as the composition
-    selection (``establish_task_agent_session(..., configured_provider=...,
-    configured_model=...)``) — the exact pair the construction context was
-    built with — so establishment never re-reads the mutable route.
+    The #433 adapter-specific runtime configuration arrives as the
+    composition selection (``establish_task_agent_session(...,
+    runtime_config=...)``) — the exact configuration the construction context
+    was built with — so establishment never re-reads the mutable route.
     """
     results: list[_CannedResult] = [
         _ws_row(workspace_id, owner_profile_id, guidance=guidance),
@@ -357,7 +358,7 @@ def _establish_kwargs(
     task_id: Any,
     *,
     effective_configuration: Any = None,
-    configured_pair: tuple[str, str] | None = None,
+    runtime_config: dict[str, object] | None = None,
 ) -> dict[str, Any]:
     return {
         "workspace_id": workspace_id,
@@ -366,8 +367,7 @@ def _establish_kwargs(
         "effective_configuration": (
             {} if effective_configuration is None else effective_configuration
         ),
-        "configured_provider": None if configured_pair is None else configured_pair[0],
-        "configured_model": None if configured_pair is None else configured_pair[1],
+        "runtime_config": runtime_config,
     }
 
 
@@ -1731,8 +1731,7 @@ def test_establish_malformed_role_fails_inside_the_span_without_database_access(
             task_id=uuid.uuid4(),
             role=malformed_role,
             effective_configuration={},
-            configured_provider=None,
-            configured_model=None,
+            runtime_config=None,
         )
 
     assert conn.executed == []
@@ -1754,8 +1753,7 @@ def test_establish_non_adapter_runtime_is_an_invalid_command() -> None:
             task_id=uuid.uuid4(),
             role=WorkflowRole.PRODUCER,
             effective_configuration={},
-            configured_provider=None,
-            configured_model=None,
+            runtime_config=None,
         )
 
     assert conn.executed == []
@@ -1788,8 +1786,7 @@ def test_establish_malformed_effective_configuration_is_an_invalid_command(
             task_id=uuid.uuid4(),
             role=WorkflowRole.PRODUCER,
             effective_configuration=malformed_selection,
-            configured_provider=None,
-            configured_model=None,
+            runtime_config=None,
         )
 
     assert conn.executed == []
@@ -1902,8 +1899,9 @@ def test_establishment_through_the_real_cline_adapter_and_scripted_backend() -> 
     )
     context = ClineConstructionContext(
         identity=identity,
-        configured_provider="configured-provider",
-        configured_model="configured-model",
+        runtime_config=ClineRuntimeConfiguration(
+            provider="configured-provider", model="configured-model"
+        ),
         role_prompt_override=None,
         cwd=repository_base,
         workspace_root=repository_base,
@@ -1954,18 +1952,17 @@ def _selected_route_binding(
     role: WorkflowRole,
     connection_id: Any,
     *,
-    configured_provider: str | None,
-    configured_model: str | None,
+    runtime_config: dict[str, object] | None,
 ) -> WorkflowRoleBinding:
     """The composition-selected workflow-role route the attachment lease and
-    the establishment service share (the #376 captured construction facts)."""
+    the establishment service share (the #433 captured construction
+    configuration)."""
     return WorkflowRoleBinding(
         id=uuid.uuid4(),
         workspace_id=workspace_id,
         role=role,
         connection_id=connection_id,
-        configured_provider=configured_provider,
-        configured_model=configured_model,
+        runtime_config=runtime_config,
         role_prompt_override=None,
         created_at=_OBSERVED,
         updated_at=_OBSERVED,
@@ -2000,8 +1997,9 @@ def test_establish_pins_the_composition_selected_base_agreeing_with_the_snapshot
         snapshot={
             "adapter": "cline",
             "configuration": selected_configuration,
-            "configured_provider": "configured-provider",
-            "configured_model": "configured-model",
+            "runtime_config": {
+                "cline": {"provider": "configured-provider", "model": "configured-model"}
+            },
         },
     )
     conn = ScriptedConnection(
@@ -2040,8 +2038,7 @@ def test_establish_pins_the_composition_selected_base_agreeing_with_the_snapshot
         workspace_id,
         WorkflowRole.PRODUCER,
         connection_id,
-        configured_provider="configured-provider",
-        configured_model="configured-model",
+        runtime_config={"cline": {"provider": "configured-provider", "model": "configured-model"}},
     )
     resolver = DurableClineConstructionContextResolver(
         _pool(conn),
@@ -2057,7 +2054,9 @@ def test_establish_pins_the_composition_selected_base_agreeing_with_the_snapshot
             workspace_id,
             task_id,
             effective_configuration=selected_configuration,
-            configured_pair=("configured-provider", "configured-model"),
+            runtime_config={
+                "cline": {"provider": "configured-provider", "model": "configured-model"}
+            },
         ),
     )
 
@@ -2078,8 +2077,9 @@ def test_establish_pins_the_composition_selected_base_agreeing_with_the_snapshot
     assert update_params[1].obj == {
         "adapter": "cline",
         "configuration": selected_configuration,
-        "configured_provider": "configured-provider",
-        "configured_model": "configured-model",
+        "runtime_config": {
+            "cline": {"provider": "configured-provider", "model": "configured-model"}
+        },
     }
     assert update_params[1].obj["configuration"]["repository_base"] == selected_base
 
@@ -2090,14 +2090,15 @@ def test_establish_pins_the_composition_selected_base_agreeing_with_the_snapshot
     )
 
 
-def test_establish_pins_the_selected_configured_pair_agreeing_with_the_snapshot() -> None:
-    """Regression (#376 review): the configured provider/model pair the READY
-    snapshot records is the exact composition-selected pair carried into the
-    establishment — the pair the fresh session was constructed with — never a
-    second, independently timed durable route read. Establishment never reads
-    the mutable route at all, so a between-reads configuration change cannot
-    make the constructed session's pair and the pinned snapshot disagree; a
-    changed route remains future admission state (issue #189)."""
+def test_establish_pins_the_selected_runtime_config_agreeing_with_the_snapshot() -> None:
+    """Regression (#376 review, issue #433): the adapter-specific runtime
+    configuration the READY snapshot records is the exact composition-selected
+    configuration carried into the establishment — the configuration the
+    fresh session was constructed with — never a second, independently timed
+    durable route read. Establishment never reads the mutable route at all,
+    so a between-reads configuration change cannot make the constructed
+    session's configuration and the pinned snapshot disagree; a changed route
+    remains future admission state (issue #189)."""
     owner_profile_id = uuid.uuid4()
     workspace_id = uuid.uuid4()
     task_id = uuid.uuid4()
@@ -2115,8 +2116,9 @@ def test_establish_pins_the_selected_configured_pair_agreeing_with_the_snapshot(
         snapshot={
             "adapter": "cline",
             "configuration": safe_config,
-            "configured_provider": "selected-provider",
-            "configured_model": "selected-model",
+            "runtime_config": {
+                "cline": {"provider": "selected-provider", "model": "selected-model"}
+            },
         },
     )
     conn = _establish_results(
@@ -2144,7 +2146,7 @@ def test_establish_pins_the_selected_configured_pair_agreeing_with_the_snapshot(
             workspace_id,
             task_id,
             effective_configuration=safe_config,
-            configured_pair=("selected-provider", "selected-model"),
+            runtime_config={"cline": {"provider": "selected-provider", "model": "selected-model"}},
         ),
     )
 
@@ -2155,8 +2157,7 @@ def test_establish_pins_the_selected_configured_pair_agreeing_with_the_snapshot(
     assert update_params[1].obj == {
         "adapter": "cline",
         "configuration": safe_config,
-        "configured_provider": "selected-provider",
-        "configured_model": "selected-model",
+        "runtime_config": {"cline": {"provider": "selected-provider", "model": "selected-model"}},
     }
     # The mutable route is never read at establishment: the pair arrived as
     # the composition selection shared with the construction context.
@@ -2165,10 +2166,10 @@ def test_establish_pins_the_selected_configured_pair_agreeing_with_the_snapshot(
     assert conn.lifecycle == _PHASE1_LIFECYCLE + ["create_session"] + _FINALIZE_LIFECYCLE
 
 
-def test_establish_records_an_unconfigured_route_as_an_absent_pair() -> None:
-    """Legacy-null behavior (#376): an unconfigured workflow-role route
-    honestly records no configured pair — never a zero-substituted value —
-    and the snapshot stays complete-or-absent together."""
+def test_establish_records_an_unconfigured_route_as_an_absent_capture() -> None:
+    """Unconfigured-route behavior (issue #433): an unconfigured workflow-role
+    route honestly records no runtime configuration — never a zero-substituted
+    value — and the snapshot capture stays absent."""
     owner_profile_id = uuid.uuid4()
     workspace_id = uuid.uuid4()
     task_id = uuid.uuid4()
@@ -2239,8 +2240,9 @@ def test_fresh_cline_construction_fails_closed_on_an_ineligible_admitted_connect
             workspace_id,
             WorkflowRole.PRODUCER,
             connection_id,
-            configured_provider="configured-provider",
-            configured_model="configured-model",
+            runtime_config={
+                "cline": {"provider": "configured-provider", "model": "configured-model"}
+            },
         ),
     )
     adapter = ClineAdapter(backend, resolver)
@@ -2392,7 +2394,7 @@ def _dispatch_kwargs(
     task_id: Any,
     *,
     effective_configuration: Any = None,
-    configured_pair: tuple[str, str] | None = None,
+    runtime_config: dict[str, object] | None = None,
 ) -> dict[str, Any]:
     return {
         "workspace_id": workspace_id,
@@ -2401,8 +2403,7 @@ def _dispatch_kwargs(
         "effective_configuration": (
             {} if effective_configuration is None else effective_configuration
         ),
-        "configured_provider": None if configured_pair is None else configured_pair[0],
-        "configured_model": None if configured_pair is None else configured_pair[1],
+        "runtime_config": runtime_config,
         "original_attempt_kind": OriginalAttemptKind.PLANNING_BOOTSTRAP_CLAIM,
         "original_attempt_id": uuid.uuid4(),
     }

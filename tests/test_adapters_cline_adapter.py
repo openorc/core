@@ -91,6 +91,7 @@ from openorc.adapters.cline.reconciliation import (
     ClineSessionEvidence,
     classify_session_evidence,
 )
+from openorc.adapters.cline.runtime_config import ClineRuntimeConfiguration
 from openorc.adapters.cline.values import (
     ClineResumeRequest,
     ClineResumeResult,
@@ -174,19 +175,22 @@ def _identity(
     )
 
 
+_CONFIGURED_RUNTIME_CONFIG = ClineRuntimeConfiguration(
+    provider="configured-provider", model="configured-model"
+)
+
+
 def _context(
     identity: ClineSessionIdentity | None = None,
     *,
-    provider: str | None = "configured-provider",
-    model: str | None = "configured-model",
+    runtime_config: ClineRuntimeConfiguration | None = _CONFIGURED_RUNTIME_CONFIG,
     override: str | None = None,
     cwd: str | None = _REPOSITORY_BASE,
     workspace_root: str | None = _REPOSITORY_BASE,
 ) -> ClineConstructionContext:
     return ClineConstructionContext(
         identity=identity if identity is not None else _identity(),
-        configured_provider=provider,
-        configured_model=model,
+        runtime_config=runtime_config,
         role_prompt_override=override,
         cwd=cwd,
         workspace_root=workspace_root,
@@ -366,7 +370,7 @@ def test_role_prompt_override_passes_verbatim_including_empty() -> None:
 
 def test_missing_provider_model_pair_fails_closed_before_start() -> None:
     backend = FakeClineSdkBackend()
-    resolver = ScriptedResolver(creation=_context(provider=None, model=None))
+    resolver = ScriptedResolver(creation=_context(runtime_config=None))
     adapter = ClineAdapter(backend, resolver)
 
     with pytest.raises(AgentRuntimeConfigurationRejectedError):

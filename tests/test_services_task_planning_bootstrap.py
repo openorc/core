@@ -346,8 +346,7 @@ class _ScriptedBootstrapRuntime(TaskBootstrapRuntimeComposition):
             yield TaskBootstrapEstablishmentLease(
                 adapter=self._adapters[role],
                 selected_configuration=dict(self._selected_configuration),
-                selected_configured_provider=None,
-                selected_configured_model=None,
+                selected_runtime_config=None,
             )
 
         return lease()

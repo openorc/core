@@ -34,17 +34,20 @@ a workflow role (Producer or Reviewer) at a Connection.
   obligation (infrastructure isolation and network controls, issue #190).
 - Exactly one binding exists per ``(Workspace, role)`` in v1 (no runtime
   pools, no failover). Producer and Reviewer bindings are independent and may
-  reference the same Connection or separate Connections. The settled concrete
-  role configuration (issue #162) is the Owner-supplied opaque configured
-  provider/model pair plus the nullable Owner-authored role-prompt Markdown
-  override — configuration authority, deliberately distinct from the
-  TaskAgentSession's nullable runtime-reported provenance observations. A
-  partial one-value pair is not representable, and a blank pair member is not
-  a valid opaque identifier. ``role_prompt_override`` is ``None`` (use
+  reference the same Connection or separate Connections. The per-role runtime
+  configuration (issue #433) is the nullable adapter-specific
+  ``runtime_config`` mapping plus the nullable Owner-authored role-prompt
+  Markdown override — configuration authority, deliberately distinct from the
+  TaskAgentSession's nullable runtime-reported provenance observations. The
+  domain carries ``runtime_config`` as an opaque canonical JSON-object
+  mapping without depending on any adapter's fields: the concrete adapter
+  (v1: the Cline integration, ``openorc.adapters.cline.runtime_config``)
+  owns the authoritative typed schema and validates compatibility through it.
+  ``role_prompt_override`` is ``None`` (use
   OpenOrc's current shipped default for the role) or stored and passed verbatim: Core never
   parses, classifies, or reasons about its prose, and the shipped default
   prompt bodies remain OpenOrc-owned code assets never materialized into
-  persistence. No provider catalog, generic runtime-config bag, prompt
+  persistence. No provider catalog, generic settings framework, prompt
   hash/version/history, or effective-config-snapshot interaction exists:
   editing these values is live Workspace configuration that never rewrites
   an already-resident runtime incarnation.
@@ -66,6 +69,7 @@ __all__ = [
     "ConnectionDomainError",
     "WorkflowRole",
     "WorkflowRoleBinding",
+    "canonical_runtime_config",
     "canonical_safe_config",
 ]
 
@@ -136,18 +140,17 @@ class WorkflowRoleBinding:
     """Mutable per-role runtime configuration within one Workspace.
 
     Exactly one binding per ``(workspace_id, role)`` in v1. The routed
-    Connection plus the Owner-supplied opaque configured provider/model pair
+    Connection plus the nullable adapter-specific ``runtime_config`` mapping
     and the nullable Owner-authored role-prompt Markdown override are the
     binding's whole shape: live, typed Workspace configuration — no runtime
-    pools, no provider/model catalog, and no generic configuration bag.
+    pools, no provider/model catalog, and no generic settings framework.
     """
 
     id: UUID
     workspace_id: UUID
     role: WorkflowRole
     connection_id: UUID
-    configured_provider: str | None
-    configured_model: str | None
+    runtime_config: Mapping[str, object] | None
     role_prompt_override: str | None
     created_at: datetime
     updated_at: datetime
@@ -157,37 +160,52 @@ class WorkflowRoleBinding:
             raise ConnectionDomainError(
                 "WorkflowRoleBinding.role must be a WorkflowRole (producer or reviewer)"
             )
-        # The configured provider/model pair is complete only when both values
-        # are present: a partial one-value configuration is an impossible pair
-        # and is rejected before it can be represented or persisted. Existing
-        # bindings may remain entirely unconfigured (both None).
-        if (self.configured_provider is None) != (self.configured_model is None):
-            raise ConnectionDomainError(
-                "WorkflowRoleBinding provider/model configuration is complete only "
-                "when both values are present; a partial configuration cannot be "
-                "represented"
+        # The runtime configuration is adapter-specific construction
+        # configuration the domain carries as an opaque canonical mapping: it
+        # is None (the valid unconfigured state) or a canonical JSON object.
+        # Concrete adapter field rules are validated through the owning
+        # adapter's schema, never duplicated here.
+        if self.runtime_config is not None:
+            object.__setattr__(
+                self, "runtime_config", canonical_runtime_config(self.runtime_config)
             )
-        if self.configured_provider is not None:
-            # Opaque Owner-supplied runtime identity: plain nonblank strings.
-            # No vocabulary, no enum, no catalog validation, no normalization.
-            provider = self.configured_provider
-            model = self.configured_model
-            if not isinstance(provider, str) or not provider.strip():
-                raise ConnectionDomainError(
-                    "WorkflowRoleBinding.configured_provider must be a nonblank "
-                    "opaque string when the pair is configured"
-                )
-            if not isinstance(model, str) or not model.strip():
-                raise ConnectionDomainError(
-                    "WorkflowRoleBinding.configured_model must be a nonblank "
-                    "opaque string when the pair is configured"
-                )
         if self.role_prompt_override is not None and not isinstance(self.role_prompt_override, str):
             raise ConnectionDomainError(
                 "WorkflowRoleBinding.role_prompt_override must be None (use the "
                 "current shipped default for this role) or the Owner's verbatim "
                 "Markdown override"
             )
+
+
+def canonical_runtime_config(value: Mapping[str, object]) -> Mapping[str, object]:
+    """Canonicalize a binding's opaque adapter-specific runtime configuration.
+
+    Canonical JSON-object semantics, identical in shape to Connection
+    ``safe_config``: string keys at every level, JSON-representable values
+    only, sequences normalized to lists, and nothing relying on silent key
+    coercion. This validates canonical form only — the concrete adapter
+    configuration schema defines and validates the allowed fields through the
+    adapter-owned contract (issue #433).
+    """
+    if not isinstance(value, Mapping):
+        raise ConnectionDomainError(
+            "WorkflowRoleBinding.runtime_config must be None (unconfigured) "
+            "or a canonical JSON object mapping"
+        )
+    canonical: dict[str, object] = {}
+    for key, item in value.items():
+        if not isinstance(key, str):
+            raise ConnectionDomainError(
+                "WorkflowRoleBinding.runtime_config keys must be strings at "
+                "every level (canonical JSON object keys)"
+            )
+        try:
+            canonical[key] = _canonical_json_value(item)
+        except ConnectionDomainError as error:
+            raise ConnectionDomainError(
+                f"WorkflowRoleBinding.runtime_config values must be canonical JSON ({error})"
+            ) from error
+    return MappingProxyType(canonical)
 
 
 def canonical_safe_config(value: object) -> Mapping[str, object]:
@@ -217,14 +235,18 @@ def canonical_safe_config(value: object) -> Mapping[str, object]:
 
 
 def _canonical_json_value(value: object) -> object:
-    """Return the canonical JSON representation of one safe-config value."""
+    """Return the canonical JSON representation of one configuration value.
+
+    Raises container-neutral messages so both callers (Connection
+    ``safe_config`` and the binding's ``runtime_config``) can wrap them with
+    their own container context.
+    """
     if isinstance(value, Mapping):
         nested: dict[str, object] = {}
         for key, item in value.items():
             if not isinstance(key, str):
                 raise ConnectionDomainError(
-                    "Connection.safe_config keys must be strings at every level "
-                    "(canonical JSON object keys)"
+                    "keys must be strings at every level (canonical JSON object keys)"
                 )
             nested[key] = _canonical_json_value(item)
         return nested
@@ -232,12 +254,10 @@ def _canonical_json_value(value: object) -> object:
         return [_canonical_json_value(item) for item in value]
     if isinstance(value, (str, bool, int, float)) or value is None:
         if isinstance(value, float) and (isnan(value) or isinf(value)):
-            raise ConnectionDomainError(
-                "Connection.safe_config must be canonical JSON; NaN and Infinity are not JSON"
-            )
+            raise ConnectionDomainError("NaN and Infinity are not JSON")
         return value
     raise ConnectionDomainError(
-        "Connection.safe_config values must be JSON-representable "
+        "values must be JSON-representable "
         f"(mapping, sequence, string, number, boolean, or null); got {type(value).__name__}"
     )
 

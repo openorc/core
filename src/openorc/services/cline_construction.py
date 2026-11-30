@@ -67,6 +67,10 @@ from openorc.adapters.cline.construction import (
     ClineConstructionContextResolver,
     ClineSessionIdentity,
 )
+from openorc.adapters.cline.runtime_config import (
+    ClineRuntimeConfiguration,
+    parse_cline_runtime_config,
+)
 from openorc.domain.connections import AdapterType, WorkflowRole, WorkflowRoleBinding
 from openorc.domain.sessions import TaskAgentSession, TaskSessionLifecycleStatus
 from openorc.persistence.connections import get_connection, get_role_binding
@@ -108,6 +112,47 @@ def _producer_snapshot_repository_base(binding: TaskAgentSession) -> str | None:
     return base
 
 
+def _resolve_route_runtime_config(
+    route: WorkflowRoleBinding,
+) -> ClineRuntimeConfiguration | None:
+    """Resolve the fresh-construction configuration of the selected route.
+
+    The route's adapter-specific ``runtime_config`` (issue #433) is parsed
+    through the authoritative Cline schema: ``None`` is the honest
+    unconfigured state the adapter fails closed on at construction, and a
+    stored value that is not the exact Cline shape is a durable-state
+    invariant failure — a normalized adapter-boundary configuration
+    rejection, never a substitution.
+    """
+    try:
+        return parse_cline_runtime_config(route.runtime_config)
+    except ValueError as error:
+        raise AgentRuntimeConfigurationRejectedError(
+            "the selected workflow role binding's stored runtime configuration "
+            "is not a valid adapter-specific configuration shape"
+        ) from error
+
+
+def _resolve_bound_route_runtime_config(
+    route: WorkflowRoleBinding,
+) -> ClineRuntimeConfiguration | None:
+    """Resolve the bound-path construction configuration of the current route.
+
+    Identity resolution is distinct from construction-input resolution
+    (issue #433): an unconfigured route — or a stored value that is not the
+    exact Cline shape, which cannot honestly be interpreted — resolves the
+    construction input as ``None``, so otherwise authorized non-construction
+    operations on the resident session keep their exact identity while any
+    construction fails closed adapter-side. No substitution is ever
+    manufactured, and the unestablishable-construction outcome is never
+    evidence of exact-session loss.
+    """
+    try:
+        return parse_cline_runtime_config(route.runtime_config)
+    except ValueError:
+        return None
+
+
 class DurableClineConstructionContextResolver(ClineConstructionContextResolver):
     """Resolve Cline construction inputs from durable Task/role/Connection facts.
 
@@ -127,17 +172,18 @@ class DurableClineConstructionContextResolver(ClineConstructionContextResolver):
       while reconstruction fails closed adapter-side).
     - ``selected_role_route`` — the Workspace workflow-role binding route
       selected ONCE at the composition boundary and shared with the
-      establishment service, so the configured provider/model pair the fresh
-      construction is built with and the pair the durable READY snapshot
-      records are the exact same captured construction facts (#376): a
-      configuration change between the selection and the runtime call is
-      absorbed by the selection instead of silently persisting a pair the
-      constructed session was never supplied. ``None`` means no route was
-      selected — fresh construction fails closed exactly as when the durable
-      read found none; an unconfigured legacy route (both members ``None``)
-      resolves honestly unconfigured. Subsequent bound-session
-      reconstruction is deliberately NEVER frozen to this selection: the
-      later reconstruction context keeps reading the current mutable route.
+      establishment service, so the adapter-specific runtime configuration
+      the fresh construction is built with and the configuration the durable
+      READY snapshot records are the exact same captured construction facts
+      (#376): a configuration change between the selection and the runtime
+      call is absorbed by the selection instead of silently persisting a
+      configuration the constructed session was never supplied. ``None``
+      means no route was selected — fresh construction fails closed exactly
+      as when the durable read found none; an unconfigured route resolves
+      honestly unconfigured and the adapter fails closed on construction.
+      Subsequent bound-session reconstruction is deliberately NEVER frozen to
+      this selection: the later reconstruction context keeps reading the
+      current mutable route.
     """
 
     def __init__(
@@ -244,8 +290,7 @@ class DurableClineConstructionContextResolver(ClineConstructionContextResolver):
                 role=role,
                 connection_id=binding.connection_id,
             ),
-            configured_provider=route.configured_provider,
-            configured_model=route.configured_model,
+            runtime_config=_resolve_route_runtime_config(route),
             role_prompt_override=route.role_prompt_override,
             cwd=cwd,
             workspace_root=workspace_root,
@@ -317,8 +362,7 @@ class DurableClineConstructionContextResolver(ClineConstructionContextResolver):
                 role=binding.role,
                 connection_id=binding.connection_id,
             ),
-            configured_provider=route.configured_provider,
-            configured_model=route.configured_model,
+            runtime_config=_resolve_bound_route_runtime_config(route),
             role_prompt_override=route.role_prompt_override,
             cwd=cwd,
             workspace_root=workspace_root,

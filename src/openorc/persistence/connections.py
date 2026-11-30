@@ -29,6 +29,7 @@ from openorc.domain.connections import (
     Connection,
     WorkflowRole,
     WorkflowRoleBinding,
+    canonical_runtime_config,
     canonical_safe_config,
 )
 from openorc.persistence.pool import DatabasePool
@@ -64,7 +65,7 @@ _CONNECTION_QUALIFIED_COLUMNS = (
 )
 
 _BINDING_COLUMNS = (
-    "id, workspace_id, role, connection_id, configured_provider, configured_model, "
+    "id, workspace_id, role, connection_id, runtime_config, "
     "role_prompt_override, created_at, updated_at"
 )
 
@@ -304,8 +305,7 @@ def set_role_binding(
     workspace_id: UUID,
     role: WorkflowRole,
     connection_id: UUID,
-    configured_provider: str | None,
-    configured_model: str | None,
+    runtime_config: Mapping[str, object] | None,
     role_prompt_override: str | None,
 ) -> tuple[WorkflowRoleBinding, bool]:
     """Write one role binding's complete runtime configuration (issue #162).
@@ -322,38 +322,43 @@ def set_role_binding(
     The upsert cannot point a binding at another Workspace's Connection: the
     composite foreign key makes that a ForeignKeyViolation.
 
+    ``runtime_config`` is the adapter-specific configuration the domain
+    carries as an opaque canonical mapping (issue #433): ``None`` is the
+    valid unconfigured state; a non-``None`` value is canonicalized through
+    the domain and supplied as an explicit ``Jsonb`` adapter, like every
+    jsonb write at this boundary. Concrete adapter field rules are validated
+    by the owning adapter's schema at the service boundary, never duplicated
+    as SQL field rules here.
+
     The ``changed`` fact comes from the statement outcome (whether a
     RETURNING row was produced), never from a prior read, so a concurrent
     identical creation that loses the upsert race reports ``changed=False``
     instead of emitting a phantom change. Row-wise ``IS DISTINCT FROM``
-    treats NULLs correctly, so the unconfigured state is a first-class
-    no-op value.
+    treats NULLs and JSONB values correctly, so the unconfigured state is a
+    first-class no-op value.
     """
+    config = None if runtime_config is None else canonical_runtime_config(runtime_config)
     with transaction(pool) as conn:
         row = conn.execute(
             "insert into openorc.workflow_role_bindings "
-            "(workspace_id, role, connection_id, configured_provider, "
-            "configured_model, role_prompt_override) "
-            "values (%s, %s, %s, %s, %s, %s) "
+            "(workspace_id, role, connection_id, runtime_config, role_prompt_override) "
+            "values (%s, %s, %s, %s, %s) "
             "on conflict (workspace_id, role) do update "
             "set connection_id = excluded.connection_id, "
-            "configured_provider = excluded.configured_provider, "
-            "configured_model = excluded.configured_model, "
+            "runtime_config = excluded.runtime_config, "
             "role_prompt_override = excluded.role_prompt_override, "
             "updated_at = now() "
             "where (openorc.workflow_role_bindings.connection_id, "
-            "openorc.workflow_role_bindings.configured_provider, "
-            "openorc.workflow_role_bindings.configured_model, "
+            "openorc.workflow_role_bindings.runtime_config, "
             "openorc.workflow_role_bindings.role_prompt_override) "
-            "is distinct from (excluded.connection_id, excluded.configured_provider, "
-            "excluded.configured_model, excluded.role_prompt_override) "
+            "is distinct from (excluded.connection_id, excluded.runtime_config, "
+            "excluded.role_prompt_override) "
             f"returning {_BINDING_COLUMNS}",
             (
                 workspace_id,
                 role.value,
                 connection_id,
-                configured_provider,
-                configured_model,
+                None if config is None else Jsonb(dict(config)),
                 role_prompt_override,
             ),
         ).fetchone()
@@ -405,9 +410,8 @@ def _binding_from_row(row: Sequence[Any]) -> WorkflowRoleBinding:
         workspace_id=row[1],
         role=WorkflowRole(row[2]),
         connection_id=row[3],
-        configured_provider=row[4],
-        configured_model=row[5],
-        role_prompt_override=row[6],
-        created_at=normalize_utc(row[7]),
-        updated_at=normalize_utc(row[8]),
+        runtime_config=row[4],
+        role_prompt_override=row[5],
+        created_at=normalize_utc(row[6]),
+        updated_at=normalize_utc(row[7]),
     )

@@ -7,14 +7,15 @@ established by the shared Workspace resolvers for reads and mutations alike
 statement-level change fact, the audit coordination (a
 ``WORKSPACE_CONFIGURATION_CHANGED`` event carrying setting+role context only,
 recorded inside the same composed transaction for actual changes including
-initial creation, and never for a no-op), the provider/model pair command
-validation before persistence, the verbatim role-prompt override (any
-non-NULL string, including empty, stored verbatim; explicit reset to NULL),
-and the non-interference contract: no statement touches
-``task_agent_sessions``, so a configuration edit can never rewrite an
-initialized ``TaskAgentSession`` or its historical effective snapshot.
-Database constraints and the real all-or-nothing rollback are proven by the
-integration-marked suite.
+initial creation, and never for a no-op), the runtime_config command
+validation before persistence (canonical mapping form at command shape, the
+adapter-specific contract after the exact Workspace/Connection authorization),
+the verbatim role-prompt override (any non-NULL string, including empty,
+stored verbatim; explicit reset to NULL), and the non-interference contract:
+no statement touches ``task_agent_sessions``, so a configuration edit can
+never rewrite an initialized ``TaskAgentSession`` or its historical effective
+snapshot. Database constraints and the real all-or-nothing rollback are
+proven by the integration-marked suite.
 """
 
 from __future__ import annotations
@@ -40,6 +41,10 @@ _OBSERVED = datetime(2026, 10, 9, 12, 0, 0, tzinfo=UTC)
 # operational account carries the all-NULL attempt-state tuple. The read
 # flow composes no barrier.
 _GUARD_OPERATIONAL_ROW = (None, None, None)
+
+# The adapter-specific runtime configuration of the sole v1 adapter (the
+# authoritative Cline shape; issue #433).
+_CLINE_CONFIG = {"cline": {"provider": "provider-id-1", "model": "model-id-x"}}
 
 
 class FakeCursor:
@@ -105,13 +110,28 @@ def _ws_row(owner_profile_id: Any) -> tuple[Any, ...]:
     )
 
 
+def _connection_row(*, workspace_id: Any) -> tuple[Any, ...]:
+    """A canned Connection row (the #433 adapter-compatibility read)."""
+    return (
+        uuid.uuid4(),
+        workspace_id,
+        "cline",
+        "Primary Cline",
+        {},
+        2,
+        True,
+        None,
+        _OBSERVED,
+        _OBSERVED,
+    )
+
+
 def _binding_row(
     *,
     workspace_id: Any,
     role: str = "producer",
     connection_id: Any = None,
-    configured_provider: str | None = None,
-    configured_model: str | None = None,
+    runtime_config: dict[str, Any] | None = None,
     role_prompt_override: str | None = None,
     binding_id: Any = None,
 ) -> tuple[Any, ...]:
@@ -120,8 +140,7 @@ def _binding_row(
         workspace_id,
         role,
         connection_id or uuid.uuid4(),
-        configured_provider,
-        configured_model,
+        runtime_config,
         role_prompt_override,
         _OBSERVED,
         _OBSERVED,
@@ -157,8 +176,7 @@ def test_get_role_binding_configuration_is_ownership_gated() -> None:
         role=WorkflowRole.PRODUCER,
     )
     assert loaded.id == binding[0]
-    assert loaded.configured_provider is None
-    assert loaded.configured_model is None
+    assert loaded.runtime_config is None
     assert loaded.role_prompt_override is None
 
     # Authentication does not establish Workspace access: another Profile's
@@ -189,14 +207,14 @@ def test_set_role_binding_configuration_creates_and_records_the_change() -> None
         workspace_id=workspace_id,
         role="producer",
         connection_id=connection_id,
-        configured_provider="provider-id-1",
-        configured_model="model-id-x",
+        runtime_config=dict(_CLINE_CONFIG),
         role_prompt_override="/# Producer override",
     )
     conn = ScriptedConnection(
         [
             _GUARD_OPERATIONAL_ROW,
             _ws_row(profile_id),
+            _connection_row(workspace_id=workspace_id),
             created,
             _event_row(actor_id=str(profile_id)),
         ]
@@ -208,34 +226,27 @@ def test_set_role_binding_configuration_creates_and_records_the_change() -> None
         workspace_id=workspace_id,
         role=WorkflowRole.PRODUCER,
         connection_id=connection_id,
-        configured_provider="provider-id-1",
-        configured_model="model-id-x",
+        runtime_config=dict(_CLINE_CONFIG),
         role_prompt_override="/# Producer override",
     )
 
     assert result.changed is True
     assert result.binding.id == created[0]
-    assert result.binding.configured_provider == "provider-id-1"
-    assert result.binding.configured_model == "model-id-x"
+    assert result.binding.runtime_config == _CLINE_CONFIG
     assert result.binding.role_prompt_override == "/# Producer override"
 
-    upsert_sql, upsert_params = conn.executed[2]
+    upsert_sql, upsert_params = conn.executed[3]
     assert "insert into openorc.workflow_role_bindings" in upsert_sql
     assert upsert_params is not None
-    assert upsert_params == (
-        workspace_id,
-        "producer",
-        connection_id,
-        "provider-id-1",
-        "model-id-x",
-        "/# Producer override",
-    )
+    assert upsert_params[:3] == (workspace_id, "producer", connection_id)
+    assert upsert_params[3].obj == _CLINE_CONFIG
+    assert upsert_params[4] == "/# Producer override"
 
     # Initial creation is an actual change: the coordinated event rides the
     # same composed transaction. Workspace-scoped, subject the Workspace,
     # OWNER actor carrying the authenticated Profile UUID, context only the
     # setting and role.
-    event_sql, event_params = conn.executed[3]
+    event_sql, event_params = conn.executed[4]
     assert "insert into openorc.workflow_events" in event_sql
     assert event_params is not None
     assert event_params[0] == workspace_id
@@ -250,10 +261,10 @@ def test_set_role_binding_configuration_creates_and_records_the_change() -> None
         "role": "producer",
     }
 
-    # The Owner's provider/model identifiers and role-prompt prose are never
-    # copied into the event: no value appears in the event statement or its
-    # parameters.
-    event_sql, event_params = conn.executed[3]
+    # The Owner's runtime configuration values and role-prompt prose are
+    # never copied into the event: no value appears in the event statement
+    # or its parameters.
+    event_sql, event_params = conn.executed[4]
     assert "provider-id-1" not in event_sql
     assert "/# Producer override" not in event_sql
     assert "provider-id-1" not in repr(event_params)
@@ -269,14 +280,14 @@ def test_set_role_binding_configuration_updates_in_place_and_can_clear() -> None
         workspace_id=workspace_id,
         role="reviewer",
         connection_id=connection_id,
-        configured_provider="provider-id-2",
-        configured_model="model-id-y",
+        runtime_config=dict(_CLINE_CONFIG),
         role_prompt_override=None,
     )
     conn = ScriptedConnection(
         [
             _GUARD_OPERATIONAL_ROW,
             _ws_row(profile_id),
+            _connection_row(workspace_id=workspace_id),
             updated,
             _event_row(actor_id=str(profile_id)),
         ]
@@ -288,26 +299,66 @@ def test_set_role_binding_configuration_updates_in_place_and_can_clear() -> None
         workspace_id=workspace_id,
         role=WorkflowRole.REVIEWER,
         connection_id=connection_id,
-        configured_provider="provider-id-2",
-        configured_model="model-id-y",
+        runtime_config=dict(_CLINE_CONFIG),
         role_prompt_override=None,
     )
 
     assert result.changed is True
     # The full record is written; a None override is the explicit reset (the
     # shipped default resumes on the next runtime construction).
-    assert result.binding.configured_provider == "provider-id-2"
-    assert result.binding.configured_model == "model-id-y"
+    assert result.binding.runtime_config == _CLINE_CONFIG
     assert result.binding.role_prompt_override is None
-    upsert_sql, upsert_params = conn.executed[2]
+    _upsert_sql, upsert_params = conn.executed[3]
     assert upsert_params is not None
     assert upsert_params[-1] is None
-    _sql, event_params = conn.executed[3]
+    _sql, event_params = conn.executed[4]
     assert event_params is not None
     assert event_params[7].obj == {
         "setting": "workflow_role_binding",
         "role": "reviewer",
     }
+
+
+def test_set_role_binding_configuration_explicit_null_is_the_unconfigured_state() -> None:
+    # Whole-record semantics (issue #433): runtime_config=None in a PUT is
+    # the explicit unconfigured state, persisted as SQL NULL. Such a binding
+    # remains valid configuration state that cannot construct a session.
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    updated = _binding_row(
+        binding_id=uuid.uuid4(),
+        workspace_id=workspace_id,
+        role="producer",
+        connection_id=connection_id,
+        runtime_config=None,
+        role_prompt_override="# Producer override",
+    )
+    conn = ScriptedConnection(
+        [
+            _GUARD_OPERATIONAL_ROW,
+            _ws_row(profile_id),
+            _connection_row(workspace_id=workspace_id),
+            updated,
+            _event_row(actor_id=str(profile_id)),
+        ]
+    )
+
+    result = role_binding_configuration.set_role_binding_configuration(
+        _pool(conn),
+        profile_id=profile_id,
+        workspace_id=workspace_id,
+        role=WorkflowRole.PRODUCER,
+        connection_id=connection_id,
+        runtime_config=None,
+        role_prompt_override="# Producer override",
+    )
+
+    assert result.changed is True
+    assert result.binding.runtime_config is None
+    _upsert_sql, upsert_params = conn.executed[3]
+    assert upsert_params is not None
+    assert upsert_params[3] is None
 
 
 def test_set_role_binding_configuration_identical_write_is_a_no_op() -> None:
@@ -318,14 +369,14 @@ def test_set_role_binding_configuration_identical_write_is_a_no_op() -> None:
         workspace_id=workspace_id,
         role="producer",
         connection_id=connection_id,
-        configured_provider="provider-id-1",
-        configured_model="model-id-x",
+        runtime_config=dict(_CLINE_CONFIG),
         role_prompt_override="   ",
     )
     conn = ScriptedConnection(
         [
             _GUARD_OPERATIONAL_ROW,
             _ws_row(profile_id),
+            _connection_row(workspace_id=workspace_id),
             None,  # suppressed upsert: the stored configuration is identical
             current,  # the re-selected current row
         ]
@@ -337,20 +388,19 @@ def test_set_role_binding_configuration_identical_write_is_a_no_op() -> None:
         workspace_id=workspace_id,
         role=WorkflowRole.PRODUCER,
         connection_id=connection_id,
-        configured_provider="provider-id-1",
-        configured_model="model-id-x",
+        runtime_config=dict(_CLINE_CONFIG),
         role_prompt_override="   ",
     )
 
     assert result.changed is False
     assert result.binding.id == current[0]
-    assert result.binding.updated_at == current[8]
+    assert result.binding.updated_at == current[7]
     # A no-op write records no event and attempts no event insert.
-    assert len(conn.executed) == 4
+    assert len(conn.executed) == 5
     assert all("insert into openorc.workflow_events" not in sql for sql, _ in conn.executed)
     # The reported state comes from the honest re-select, not from the
     # suppressed upsert.
-    assert "select" in conn.executed[3][0]
+    assert "select" in conn.executed[4][0]
 
 
 def test_set_role_binding_configuration_rejects_invalid_commands() -> None:
@@ -364,23 +414,24 @@ def test_set_role_binding_configuration_rejects_invalid_commands() -> None:
             "workspace_id": workspace_id,
             "role": WorkflowRole.PRODUCER,
             "connection_id": uuid.uuid4(),
-            "configured_provider": None,
-            "configured_model": None,
+            "runtime_config": None,
             "role_prompt_override": None,
         }
         command.update(overrides)
         role_binding_configuration.set_role_binding_configuration(_pool(conn), **command)
 
-    # A partial one-value pair is not a valid command.
+    # The runtime configuration is None (unconfigured) or a canonical JSON
+    # object mapping.
     with pytest.raises(InvalidCommandError):
-        update(configured_provider="provider-only")
+        update(runtime_config="cline")
     with pytest.raises(InvalidCommandError):
-        update(configured_model="model-only")
-    # A present pair member must be a nonblank opaque string.
+        update(runtime_config=1)
     with pytest.raises(InvalidCommandError):
-        update(configured_provider="   ", configured_model="model-id-x")
+        update(runtime_config=["cline"])
     with pytest.raises(InvalidCommandError):
-        update(configured_provider="provider-id-1", configured_model="   ")
+        update(runtime_config={1: "x"})  # type: ignore[dict-item]
+    with pytest.raises(InvalidCommandError):
+        update(runtime_config={"cline": {"provider": "p", "model": "m"}, "bad": object()})  # type: ignore[dict-item]
     # The override is a string or null; any other type is not a command.
     with pytest.raises(InvalidCommandError):
         update(role_prompt_override=123)
@@ -395,6 +446,51 @@ def test_set_role_binding_configuration_rejects_invalid_commands() -> None:
     assert conn.executed == []
 
 
+def test_set_role_binding_configuration_rejects_incompatible_adapter_configuration() -> None:
+    # The concrete field rules are validated through the addressed
+    # Connection's adapter-specific contract AFTER the exact
+    # Workspace/Connection authorization (issue #433): the canonical mapping
+    # form passes command shape, and the Cline schema rejects incomplete
+    # pairs, blank members, and unknown fields before any persistence.
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    for bad in (
+        {"cline": {"provider": "provider-id-only"}},
+        {"cline": {"model": "model-id-only"}},
+        {"cline": {"provider": "   ", "model": "model-id-x"}},
+        {"cline": {"provider": 1, "model": "model-id-x"}},
+        {"cline": {"provider": "p", "model": "m", "extra": 1}},
+        {"cline": {"provider": "p", "model": "m"}, "unknown": {}},
+        {"other": {"provider": "p", "model": "m"}},
+        {},
+    ):
+        scripted = ScriptedConnection(
+            [
+                _GUARD_OPERATIONAL_ROW,
+                _ws_row(profile_id),
+                _connection_row(workspace_id=workspace_id),
+            ]
+        )
+        with pytest.raises(InvalidCommandError):
+            role_binding_configuration.set_role_binding_configuration(
+                _pool(scripted),
+                profile_id=profile_id,
+                workspace_id=workspace_id,
+                role=WorkflowRole.PRODUCER,
+                connection_id=uuid.uuid4(),
+                runtime_config=bad,
+                role_prompt_override=None,
+            )
+
+        # The rejections happened after the authorized Workspace/Connection
+        # read and before any binding write or event.
+        assert len(scripted.executed) == 3
+        assert all(
+            "insert into openorc.workflow_role_bindings" not in sql for sql, _ in scripted.executed
+        )
+        assert all("insert into openorc.workflow_events" not in sql for sql, _ in scripted.executed)
+
+
 def test_set_role_binding_configuration_fails_closed_for_foreign_connections() -> None:
     profile_id = uuid.uuid4()
     workspace_id = uuid.uuid4()
@@ -402,6 +498,7 @@ def test_set_role_binding_configuration_fails_closed_for_foreign_connections() -
         [
             _GUARD_OPERATIONAL_ROW,
             _ws_row(profile_id),
+            _connection_row(workspace_id=uuid.uuid4()),  # a foreign Workspace's Connection
             psycopg_errors.ForeignKeyViolation("foreign key violation"),
         ]
     )
@@ -413,15 +510,36 @@ def test_set_role_binding_configuration_fails_closed_for_foreign_connections() -
             workspace_id=workspace_id,
             role=WorkflowRole.PRODUCER,
             connection_id=uuid.uuid4(),
-            configured_provider="provider-id-1",
-            configured_model="model-id-x",
+            runtime_config=dict(_CLINE_CONFIG),
             role_prompt_override=None,
         )
 
-    # The barriers ran and the composite-foreign-key rejection was classified
-    # into the uniform not-found outcome: no probing oracle, no event.
+    # The barriers ran and the cross-Workspace Connection was classified into
+    # the uniform not-found outcome: no probing oracle, no event.
     assert len(conn.executed) == 3
     assert all("insert into openorc.workflow_events" not in sql for sql, _ in conn.executed)
+
+    # A composite-foreign-key rejection from the upsert itself (a raced
+    # Connection change) classifies identically.
+    raced = ScriptedConnection(
+        [
+            _GUARD_OPERATIONAL_ROW,
+            _ws_row(profile_id),
+            _connection_row(workspace_id=workspace_id),
+            psycopg_errors.ForeignKeyViolation("foreign key violation"),
+        ]
+    )
+    with pytest.raises(NotFoundError):
+        role_binding_configuration.set_role_binding_configuration(
+            _pool(raced),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            role=WorkflowRole.PRODUCER,
+            connection_id=uuid.uuid4(),
+            runtime_config=dict(_CLINE_CONFIG),
+            role_prompt_override=None,
+        )
+    assert len(raced.executed) == 4
 
 
 def test_set_role_binding_configuration_fails_closed_for_non_owners() -> None:
@@ -435,8 +553,7 @@ def test_set_role_binding_configuration_fails_closed_for_non_owners() -> None:
             workspace_id=uuid.uuid4(),
             role=WorkflowRole.PRODUCER,
             connection_id=uuid.uuid4(),
-            configured_provider="provider-id-1",
-            configured_model="model-id-x",
+            runtime_config=dict(_CLINE_CONFIG),
             role_prompt_override=None,
         )
 
@@ -455,6 +572,7 @@ def test_set_role_binding_configuration_event_failure_rolls_back() -> None:
         [
             _GUARD_OPERATIONAL_ROW,
             _ws_row(profile_id),
+            _connection_row(workspace_id=workspace_id),
             updated,
             RuntimeError("event insertion failed"),
         ]
@@ -467,12 +585,11 @@ def test_set_role_binding_configuration_event_failure_rolls_back() -> None:
             workspace_id=workspace_id,
             role=WorkflowRole.PRODUCER,
             connection_id=uuid.uuid4(),
-            configured_provider="provider-id-1",
-            configured_model="model-id-x",
+            runtime_config=dict(_CLINE_CONFIG),
             role_prompt_override=None,
         )
 
-    assert "insert into openorc.workflow_events" in conn.executed[3][0]
+    assert "insert into openorc.workflow_events" in conn.executed[4][0]
 
 
 def test_configuration_edits_never_touch_task_agent_sessions() -> None:
@@ -488,6 +605,7 @@ def test_configuration_edits_never_touch_task_agent_sessions() -> None:
         [
             _GUARD_OPERATIONAL_ROW,
             _ws_row(profile_id),
+            _connection_row(workspace_id=workspace_id),
             updated,
             _event_row(actor_id=str(profile_id)),
         ]
@@ -499,8 +617,7 @@ def test_configuration_edits_never_touch_task_agent_sessions() -> None:
         workspace_id=workspace_id,
         role=WorkflowRole.PRODUCER,
         connection_id=uuid.uuid4(),
-        configured_provider="provider-id-2",
-        configured_model="model-id-y",
+        runtime_config=dict(_CLINE_CONFIG),
         role_prompt_override=None,
     )
 

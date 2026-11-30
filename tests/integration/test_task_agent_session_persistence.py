@@ -785,8 +785,7 @@ def test_later_configuration_changes_do_not_rewrite_historical_configuration(
         workspace_id=workspace_id,
         role=WorkflowRole.PRODUCER,
         connection_id=second_connection,
-        configured_provider="provider-id-later",
-        configured_model="model-id-later",
+        runtime_config={"cline": {"provider": "provider-id-later", "model": "model-id-later"}},
         role_prompt_override="/# Later override",
     )
 
