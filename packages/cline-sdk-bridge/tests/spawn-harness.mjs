@@ -166,6 +166,17 @@ const fake = {
       return undefined;
     });
   },
+  async listProviders() {
+    record({ method: "list_providers", args: {} });
+    return await apply("list_providers", () => ({ providers: [] }));
+  },
+  async listProviderModels(providerId) {
+    record({ method: "list_provider_models", args: { providerId } });
+    return await apply("list_provider_models", () => ({
+      providerId,
+      models: [],
+    }));
+  },
   subscribe(listener, options) {
     record({ method: "subscribe", args: { filter: options?.sessionId ?? null } });
     const entry = { filter: options?.sessionId ?? null, listener, active: true };

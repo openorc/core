@@ -47,6 +47,7 @@ from openorc.adapters.cline.construction import (
     ClineSessionIdentity,
 )
 from openorc.adapters.cline.contract import ClineSdkBackend
+from openorc.adapters.cline.discovery import ClineProviderDiscovery
 from openorc.adapters.cline.errors import (
     ClineBackendUncertainOutcomeError,
     ClineBridgeProtocolError,
@@ -81,6 +82,8 @@ from openorc.adapters.cline.runtime_config import (
 from openorc.adapters.cline.values import (
     ClineConstructionMode,
     ClineHubEvent,
+    ClineProvider,
+    ClineProviderModel,
     ClineRemoteConfig,
     ClineResumeRequest,
     ClineResumeResult,
@@ -116,6 +119,9 @@ __all__ = [
     "ClineIterationActivity",
     "ClineNoticeActivity",
     "ClineNoticeCategory",
+    "ClineProvider",
+    "ClineProviderDiscovery",
+    "ClineProviderModel",
     "ClineReconciliationResult",
     "ClineRemoteAttachmentRejectedError",
     "ClineRemoteAttachmentUnavailableError",

@@ -11,6 +11,13 @@ from openorc.adapters.agent_runtime.detached import (
     AgentTurnAdmission,
     DetachedTurnRuntime,
 )
+from openorc.adapters.agent_runtime.discovery import (
+    ProviderDiscoveryUnavailableError,
+    ProviderDiscoveryUnsupportedError,
+    ProviderModelDiscovery,
+    RuntimeProvider,
+    RuntimeProviderModel,
+)
 from openorc.adapters.agent_runtime.errors import (
     AgentRuntimeConfigurationRejectedError,
     AgentRuntimeDeliveryUncertainError,
@@ -64,6 +71,11 @@ __all__ = [
     "AgentTextResponse",
     "AgentTurnAdmission",
     "DetachedTurnRuntime",
+    "ProviderDiscoveryUnavailableError",
+    "ProviderDiscoveryUnsupportedError",
+    "ProviderModelDiscovery",
+    "RuntimeProvider",
+    "RuntimeProviderModel",
     "PresentationObservation",
     "RuntimePresentationSource",
     "RuntimeTelemetryReader",

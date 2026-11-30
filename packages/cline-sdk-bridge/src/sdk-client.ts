@@ -321,6 +321,28 @@ class ClineCoreBridgeClient implements BridgeSdkClient {
     return reply.payload ?? {};
   }
 
+  /** Session-independent provider discovery (issue #409): the public
+   * `providers.list` Hub command with ordinary defaults through the same
+   * authenticated hub attachment. The raw ok-reply payload is returned for
+   * bridge-side allowlisted projection; no secret-bearing field is
+   * interpreted or forwarded beyond this reply. */
+  async listProviders(): Promise<unknown> {
+    const hub = await this.requireHub();
+    const reply = await hub.command("providers.list", {});
+    return reply.payload ?? {};
+  }
+
+  /** One provider's session-independent model discovery (issue #409): the
+   * public `providers.models.list` Hub command with ordinary defaults (no
+   * `includeCloudModels` forced refresh) through the same authenticated hub
+   * attachment. The exact opaque provider ID is carried verbatim in the
+   * command payload. */
+  async listProviderModels(providerId: string): Promise<unknown> {
+    const hub = await this.requireHub();
+    const reply = await hub.command("providers.models.list", { providerId });
+    return reply.payload ?? {};
+  }
+
   async subscribeHub(
     listener: (event: SdkHubEvent) => void,
     options?: { sessionId?: string },

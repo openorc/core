@@ -75,6 +75,8 @@ from dataclasses import dataclass
 from openorc.adapters.cline.errors import ClineSdkBackendError, ClineSessionNotFoundError
 from openorc.adapters.cline.values import (
     ClineHubEvent,
+    ClineProvider,
+    ClineProviderModel,
     ClineRemoteConfig,
     ClineResumeRequest,
     ClineResumeResult,
@@ -98,6 +100,8 @@ OP_ENQUEUE = "enqueue"
 OP_GET = "get"
 OP_GET_ACCUMULATED_USAGE = "get_accumulated_usage"
 OP_LIST_HISTORY = "list_history"
+OP_LIST_PROVIDER_MODELS = "list_provider_models"
+OP_LIST_PROVIDERS = "list_providers"
 OP_LIST_RUNS = "list_runs"
 OP_READ_MESSAGES = "read_messages"
 OP_RESUME = "resume"
@@ -134,6 +138,7 @@ class FakeBackendCall:
     session_id: str | None = None
     prompt: str | None = None
     reason: str | None = None
+    provider_id: str | None = None
     request: ClineStartRequest | ClineResumeRequest | None = None
     remote: ClineRemoteConfig | None = None
 
@@ -141,6 +146,8 @@ class FakeBackendCall:
         parts = [f"operation={self.operation!r}"]
         if self.session_id is not None:
             parts.append(f"session_id={self.session_id!r}")
+        if self.provider_id is not None:
+            parts.append(f"provider_id={self.provider_id!r}")
         if self.reason is not None:
             parts.append(f"reason={self.reason!r}")
         if self.prompt is not None:
@@ -210,6 +217,10 @@ class FakeClineSdkBackend:
         self._list_runs_scripts: dict[
             str | None, deque[list[JsonObject] | ClineSdkBackendError]
         ] = {}
+        self._list_providers_scripts: deque[list[ClineProvider] | ClineSdkBackendError] = deque()
+        self._provider_models_scripts: dict[
+            str, deque[list[ClineProviderModel] | ClineSdkBackendError]
+        ] = {}
         self._usage_scripts: dict[str, deque[JsonObject | None | ClineSdkBackendError]] = {}
         self._gates: deque[_GateEntry] = deque()
 
@@ -274,6 +285,17 @@ class FakeClineSdkBackend:
     ) -> None:
         """Script one FIFO ``list_runs`` outcome for the exact filter."""
         self._list_runs_scripts.setdefault(session_id, deque()).append(outcome)
+
+    def queue_list_providers(self, outcome: list[ClineProvider] | ClineSdkBackendError) -> None:
+        """Script one FIFO ``list_providers`` outcome."""
+        self._list_providers_scripts.append(outcome)
+
+    def queue_list_provider_models(
+        self, provider_id: str, outcome: list[ClineProviderModel] | ClineSdkBackendError
+    ) -> None:
+        """Script one FIFO ``list_provider_models`` outcome for the exact
+        opaque provider ID."""
+        self._provider_models_scripts.setdefault(provider_id, deque()).append(outcome)
 
     # -- deterministic operation gates (test-only, FIFO) --------------------
 
@@ -534,6 +556,26 @@ class FakeClineSdkBackend:
         if session_id is None:
             return copy.deepcopy(self._runs)
         return copy.deepcopy([run for run in self._runs if run.get("sessionId") == session_id])
+
+    def list_providers(self) -> list[ClineProvider]:
+        self._calls.append(FakeBackendCall(OP_LIST_PROVIDERS))
+        scripted = self._list_providers_scripts
+        if scripted:
+            outcome = scripted.popleft()
+            if isinstance(outcome, ClineSdkBackendError):
+                raise outcome
+            return copy.deepcopy(outcome)
+        return []
+
+    def list_provider_models(self, provider_id: str) -> list[ClineProviderModel]:
+        self._calls.append(FakeBackendCall(OP_LIST_PROVIDER_MODELS, provider_id=provider_id))
+        scripted = self._provider_models_scripts.get(provider_id)
+        if scripted:
+            outcome = scripted.popleft()
+            if isinstance(outcome, ClineSdkBackendError):
+                raise outcome
+            return copy.deepcopy(outcome)
+        return []
 
     def get_accumulated_usage(self, session_id: str) -> JsonObject | None:
         self._calls.append(FakeBackendCall(OP_GET_ACCUMULATED_USAGE, session_id=session_id))

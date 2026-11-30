@@ -26,6 +26,10 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 
+from openorc.adapters.agent_runtime.discovery import (
+    RuntimeProvider,
+    RuntimeProviderModel,
+)
 from openorc.adapters.cline.connection_endpoint import (
     CONNECTION_CONTROL_ENDPOINT_CONFIG_KEY,
     CONNECTION_REPOSITORY_BASE_CONFIG_KEY,
@@ -38,6 +42,10 @@ from openorc.api.dependencies.application_errors import (
     DOCUMENTED_UNAVAILABLE_503,
 )
 from openorc.api.dependencies.authentication import authenticated_profile
+from openorc.api.schemas.connection_discovery import (
+    ConnectionProviderModelRead,
+    ConnectionProviderRead,
+)
 from openorc.api.schemas.connections import (
     ConnectionCreate,
     ConnectionCredentialValue,
@@ -48,7 +56,14 @@ from openorc.config import Settings
 from openorc.domain.connections import Connection
 from openorc.domain.ownership import Profile
 from openorc.persistence.pool import get_database_pool
-from openorc.services import administrative_deletion, connection_configuration
+from openorc.services import (
+    administrative_deletion,
+    connection_configuration,
+)
+from openorc.services import (
+    connection_discovery as connection_discovery_service,
+)
+from openorc.services.cline_attachment import build_cline_discovery_factory
 
 router = APIRouter(tags=["connections"])
 
@@ -327,6 +342,114 @@ def delete_connection(
         connection_id=connection_id,
     )
     return _to_wire(deleted)
+
+
+# The documented responses shared by the two discovery read routes (issue
+# #409): the stable safe unsupported-discovery conflict and the stable safe
+# unavailable-discovery failure, beside the uniform guards.
+_DISCOVERY_RESPONSES: dict[int | str, dict[str, Any]] = {
+    401: DOCUMENTED_AUTH_401,
+    404: DOCUMENTED_NOT_FOUND_404,
+    409: DOCUMENTED_CONFLICT_409,
+    503: DOCUMENTED_UNAVAILABLE_503,
+}
+
+
+@router.get(
+    "/workspaces/{workspace_id}/connections/{connection_id}/providers",
+    response_model=list[ConnectionProviderRead],
+    operation_id="list_workspace_connection_providers",
+    responses=_DISCOVERY_RESPONSES,
+)
+def list_connection_providers(
+    workspace_id: UUID,
+    connection_id: UUID,
+    request: Request,
+    profile: AuthenticatedProfile,
+) -> list[ConnectionProviderRead]:
+    """List the addressed Connection runtime's currently visible providers.
+
+    One authorized, read-only, session-independent discovery read for role
+    selection; the typed role-binding runtime configuration stays the sole
+    selection authority. The response is the runtime's own complete compact
+    provider list in native order — no pagination, no backend search, no
+    catalog cache — and never a claim of inference readiness or usability.
+    """
+    settings: Settings = request.app.state.settings
+    pool = get_database_pool(settings)
+    providers = connection_discovery_service.list_workspace_connection_providers(
+        pool,
+        profile_id=profile.id,
+        workspace_id=workspace_id,
+        connection_id=connection_id,
+        runtime_attachment=build_cline_discovery_factory(
+            pool, workspace_id=workspace_id, connection_id=connection_id
+        ),
+    )
+    return [_provider_to_wire(provider) for provider in providers]
+
+
+@router.get(
+    "/workspaces/{workspace_id}/connections/{connection_id}/providers/{provider_id:path}/models",
+    response_model=list[ConnectionProviderModelRead],
+    operation_id="list_workspace_connection_provider_models",
+    responses=_DISCOVERY_RESPONSES,
+)
+def list_connection_provider_models(
+    workspace_id: UUID,
+    connection_id: UUID,
+    provider_id: str,
+    request: Request,
+    profile: AuthenticatedProfile,
+) -> list[ConnectionProviderModelRead]:
+    """List one addressed provider's currently visible models.
+
+    The provider identifier is an opaque nonblank string preserved verbatim;
+    only the addressed provider's models are fetched. Same read-only,
+    session-independent discovery discipline as the provider list."""
+    settings: Settings = request.app.state.settings
+    pool = get_database_pool(settings)
+    models = connection_discovery_service.list_workspace_connection_provider_models(
+        pool,
+        profile_id=profile.id,
+        workspace_id=workspace_id,
+        connection_id=connection_id,
+        provider_id=provider_id,
+        runtime_attachment=build_cline_discovery_factory(
+            pool, workspace_id=workspace_id, connection_id=connection_id
+        ),
+    )
+    return [_model_to_wire(model) for model in models]
+
+
+def _provider_to_wire(provider: RuntimeProvider) -> ConnectionProviderRead:
+    """Map one neutral projected provider onto the wire DTO verbatim."""
+    return ConnectionProviderRead(
+        id=provider.id,
+        name=provider.name,
+        enabled=provider.enabled,
+        configured=provider.configured,
+        model_count=provider.model_count,
+    )
+
+
+def _model_to_wire(model: RuntimeProviderModel) -> ConnectionProviderModelRead:
+    """Map one neutral projected model onto the wire DTO verbatim."""
+    return ConnectionProviderModelRead(
+        id=model.id,
+        name=model.name,
+        description=model.description,
+        context_window=model.context_window,
+        supports_attachments=model.supports_attachments,
+        supports_vision=model.supports_vision,
+        supports_reasoning=model.supports_reasoning,
+        operation=model.operation,
+        operation_modes=(None if model.operation_modes is None else list(model.operation_modes)),
+        input_modalities=(None if model.input_modalities is None else list(model.input_modalities)),
+        output_modalities=(
+            None if model.output_modalities is None else list(model.output_modalities)
+        ),
+    )
 
 
 def _permitted_value(safe_config: Mapping[str, object], key: str) -> str | None:

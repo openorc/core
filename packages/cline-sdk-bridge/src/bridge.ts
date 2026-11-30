@@ -13,7 +13,9 @@
  * `abort`, `get`, `read_messages`, `list_history`, `get_accumulated_usage`,
  * `subscribe`, `unsubscribe`, `dispose`, plus the Hub-native
  * admission/observation methods `enqueue`, `list_runs`, and `subscribe_hub`
- * (issue #321). Asynchronous SDK session events are emitted as `cline.event`
+ * (issue #321) and the session-independent discovery reads `list_providers`
+ * and `list_provider_models` (issue #409). Asynchronous SDK session events
+ * are emitted as `cline.event`
  * notifications carrying the subscription handle, exact event session
  * identity, safe machine kind, and the unchanged JSON payload; asynchronous
  * Hub event envelopes are emitted as `cline.hub_event` notifications carrying
@@ -32,6 +34,7 @@ import {
   validateAbortParams,
   validateConnectParams,
   validateEnqueueParams,
+  validateListProviderModelsParams,
   validateListRunsParams,
   validateResumeParams,
   validateSendParams,
@@ -44,11 +47,13 @@ import type {
   JsonObject,
   JsonValue,
   WireHubEventParams,
+  WireProvider,
+  WireProviderModel,
   WireRemoteConfig,
   WireRunAdmission,
   WireSessionEventParams,
 } from "./types.js";
-import { isJsonObject } from "./types.js";
+import { isJsonObject, isNonEmptyString } from "./types.js";
 
 /** Notification method carrying asynchronous SDK session events. */
 export const EVENT_NOTIFICATION_METHOD = "cline.event";
@@ -164,6 +169,17 @@ export interface BridgeSdkClient {
   /** Status-only Hub `run.list` observation: resolves with the raw ok-reply
    * payload for bridge-side `runs` extraction. */
   listRuns(sessionId: string | null): Promise<unknown>;
+  /** Session-independent provider discovery read (issue #409): the public
+   * `NodeHubClient.command("providers.list", …)` surface with ordinary
+   * defaults. Resolves with the raw ok-reply payload for bridge-side
+   * allowlisted projection. */
+  listProviders(): Promise<unknown>;
+  /** One provider's session-independent model discovery read (issue #409):
+   * the public `NodeHubClient.command("providers.models.list", …)` surface
+   * with ordinary defaults (no forced refresh). Resolves with the raw
+   * ok-reply payload for bridge-side allowlisted projection and identity
+   * validation. */
+  listProviderModels(providerId: string): Promise<unknown>;
   /** Hub-event envelope subscription through the same hub client; async
    * because the hub attachment itself is established lazily on first hub
    * operation. */
@@ -285,6 +301,10 @@ export class BridgeCore {
         return await this.enqueue(params);
       case "list_runs":
         return await this.listRuns(params);
+      case "list_providers":
+        return await this.listProviders();
+      case "list_provider_models":
+        return await this.listProviderModels(params);
       case "subscribe_hub":
         return await this.subscribeHub(params);
       case "dispose":
@@ -480,6 +500,31 @@ export class BridgeCore {
     });
   }
 
+  /** Session-independent provider discovery read (issue #409). The wire
+   * result is the allowlisted projection only; the native reply's
+   * secret-bearing fields (apiKey, configValues, auth, settingsPath, …)
+   * never leave the bridge. */
+  private async listProviders(): Promise<JsonValue> {
+    const client = this.requireClient();
+    return await this.guarded("list_providers", async () => {
+      const payload = await client.listProviders();
+      return extractProviderCatalog(payload);
+    });
+  }
+
+  /** One provider's session-independent model discovery read (issue #409).
+   * The reply's own provider identity is validated against the requested
+   * opaque ID verbatim; a mismatched or malformed reply fails unavailable,
+   * never a fabricated empty list. */
+  private async listProviderModels(params: unknown): Promise<JsonValue> {
+    const request = validateListProviderModelsParams(params);
+    const client = this.requireClient();
+    return await this.guarded("list_provider_models", async () => {
+      const payload = await client.listProviderModels(request.provider_id);
+      return extractProviderModels(payload, request.provider_id);
+    });
+  }
+
   /** Hub-event envelope subscription (issue #321). Shares the subscription
    * registry and idempotent `unsubscribe` with session subscriptions; the
    * async hub attach happens inside the client surface. */
@@ -649,6 +694,139 @@ function extractRunRecords(payload: unknown): JsonValue {
     throw new WireBackendError({ kind: "uncertain_outcome" });
   }
   return runs as JsonValue;
+}
+
+/** Project the pinned `providers.list` ok reply (issue #409) down to the
+ * allowlisted provider facts.
+ *
+ * The qualified reply payload is `{providers: ProviderListItem[], …}` whose
+ * records carry plaintext `apiKey`, potentially secret `configValues`,
+ * `auth` metadata, `configFields`, `baseUrl`, and the full embedded
+ * `modelList`. Only `id`/`name`/`enabled`/`configured`/model-count survive
+ * this projection; everything else is dropped here and never forwarded to
+ * Python. A record without a nonblank `id`/`name` or a boolean `enabled`
+ * fails the whole catalog as an unavailable observation — never an empty
+ * answer, which would be false "no providers" evidence downstream. */
+function extractProviderCatalog(payload: unknown): JsonValue {
+  if (!isJsonObject(payload)) {
+    throw new WireBackendError({ kind: "uncertain_outcome" });
+  }
+  const providers = payload["providers"];
+  if (!Array.isArray(providers)) {
+    throw new WireBackendError({ kind: "uncertain_outcome" });
+  }
+  const projected: WireProvider[] = [];
+  for (const record of providers) {
+    const provider = projectProvider(record);
+    if (provider === null) {
+      throw new WireBackendError({ kind: "uncertain_outcome" });
+    }
+    projected.push(provider);
+  }
+  return { providers: projected };
+}
+
+/** Project one native provider record onto its allowlisted facts; a record
+ * outside the projectable shape returns null for the caller to fail on. */
+function projectProvider(record: unknown): WireProvider | null {
+  if (!isJsonObject(record)) {
+    return null;
+  }
+  const id = record["id"];
+  const name = record["name"];
+  const enabled = record["enabled"];
+  if (!isNonEmptyString(id) || !isNonEmptyString(name) || typeof enabled !== "boolean") {
+    return null;
+  }
+  const configured = record["configured"];
+  const modelCount = record["models"];
+  return {
+    id,
+    name,
+    enabled,
+    configured: typeof configured === "boolean" ? configured : null,
+    model_count:
+      typeof modelCount === "number" && Number.isSafeInteger(modelCount) && modelCount >= 0
+        ? modelCount
+        : null,
+  };
+}
+
+/** Project the pinned `providers.models.list` ok reply (issue #409) down to
+ * the allowlisted model facts.
+ *
+ * The qualified reply payload is `{providerId, models: ProviderModel[]}`.
+ * The reply must attribute itself to the exact requested opaque provider ID,
+ * verbatim; an unattributable reply is an unavailable observation, never a
+ * projection. Promotional feed metadata (`featured`) is deliberately
+ * dropped, and a record without a nonblank `id`/`name` fails the whole read
+ * — never an empty answer. Absent optional native facts project as null,
+ * never an invented false/zero, and native category tokens are preserved
+ * verbatim. */
+function extractProviderModels(payload: unknown, requestedProviderId: string): JsonValue {
+  if (!isJsonObject(payload)) {
+    throw new WireBackendError({ kind: "uncertain_outcome" });
+  }
+  if (payload["providerId"] !== requestedProviderId) {
+    throw new WireBackendError({ kind: "uncertain_outcome" });
+  }
+  const models = payload["models"];
+  if (!Array.isArray(models)) {
+    throw new WireBackendError({ kind: "uncertain_outcome" });
+  }
+  const projected: WireProviderModel[] = [];
+  for (const record of models) {
+    const model = projectProviderModel(record);
+    if (model === null) {
+      throw new WireBackendError({ kind: "uncertain_outcome" });
+    }
+    projected.push(model);
+  }
+  return { models: projected };
+}
+
+/** Project one native model record onto its allowlisted facts; a record
+ * outside the projectable shape returns null for the caller to fail on. */
+function projectProviderModel(record: unknown): WireProviderModel | null {
+  if (!isJsonObject(record)) {
+    return null;
+  }
+  const id = record["id"];
+  const name = record["name"];
+  if (!isNonEmptyString(id) || !isNonEmptyString(name)) {
+    return null;
+  }
+  return {
+    id,
+    name,
+    description: optionalNonEmptyString(record["description"]),
+    context_window: optionalNonNegativeSafeInteger(record["contextWindow"]),
+    supports_attachments: optionalBoolean(record["supportsAttachments"]),
+    supports_vision: optionalBoolean(record["supportsVision"]),
+    supports_reasoning: optionalBoolean(record["supportsReasoning"]),
+    operation: optionalNonEmptyString(record["operation"]),
+    operation_modes: optionalStringArray(record["operationModes"]),
+    input_modalities: optionalStringArray(record["inputModalities"]),
+    output_modalities: optionalStringArray(record["outputModalities"]),
+  };
+}
+
+function optionalNonEmptyString(value: unknown): string | null {
+  return isNonEmptyString(value) ? value : null;
+}
+
+function optionalBoolean(value: unknown): boolean | null {
+  return typeof value === "boolean" ? value : null;
+}
+
+function optionalNonNegativeSafeInteger(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function optionalStringArray(value: unknown): string[] | null {
+  return Array.isArray(value) && value.every((element) => isNonEmptyString(element))
+    ? (value as string[])
+    : null;
 }
 
 /** Convert an SDK-native value to plain JSON. Dates serialize as ISO strings;

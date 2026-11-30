@@ -252,6 +252,19 @@ export class FakeClineCoreClient implements BridgeSdkClient {
     return await this.apply("list_runs", () => ({ runs: [] }));
   }
 
+  async listProviders(): Promise<unknown> {
+    this.record("list_providers", {});
+    return await this.apply("list_providers", () => ({ providers: [] }));
+  }
+
+  async listProviderModels(providerId: string): Promise<unknown> {
+    this.record("list_provider_models", { providerId });
+    return await this.apply("list_provider_models", () => ({
+      providerId,
+      models: [],
+    }));
+  }
+
   async subscribeHub(
     listener: (event: SdkHubEvent) => void,
     options?: { sessionId?: string },

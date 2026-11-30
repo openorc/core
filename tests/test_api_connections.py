@@ -15,6 +15,7 @@ here.
 
 from __future__ import annotations
 
+import urllib.parse
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -523,3 +524,237 @@ def test_credential_response_fails_closed_on_a_malformed_persisted_endpoint(
     assert "user:pass" not in response.text
     assert _CREDENTIAL not in response.text
     assert len(seam.configures) == 1
+
+
+# --- Connection-scoped discovery reads (issue #409) ----------------------------
+
+
+class _DiscoverySeam:
+    """The patched discovery service/attachment seam with call records."""
+
+    def __init__(self) -> None:
+        self.provider_calls: list[dict[str, Any]] = []
+        self.model_calls: list[dict[str, Any]] = []
+        self.factory_calls: list[dict[str, Any]] = []
+        self.factory_leases: list[object] = []
+
+
+@pytest.fixture
+def discovery_seam(monkeypatch: pytest.MonkeyPatch):
+    def _make(
+        *,
+        providers_result: Any = None,
+        providers_error: Exception | None = None,
+        models_result: Any = None,
+        models_error: Exception | None = None,
+    ) -> _DiscoverySeam:
+        seam = _DiscoverySeam()
+
+        def _fake_get_database_pool(settings: Any) -> object:
+            return object()
+
+        def _factory(pool: Any, *, workspace_id: Any, connection_id: Any) -> Any:
+            lease = object()
+            seam.factory_calls.append(
+                {"pool": pool, "workspace_id": workspace_id, "connection_id": connection_id}
+            )
+            seam.factory_leases.append(lease)
+            return lease  # the patched service never enters the lease
+
+        def _providers(pool: Any, **command: Any) -> Any:
+            seam.provider_calls.append(command)
+            if providers_error is not None:
+                raise providers_error
+            return [] if providers_result is None else providers_result
+
+        def _models(pool: Any, **command: Any) -> Any:
+            seam.model_calls.append(command)
+            if models_error is not None:
+                raise models_error
+            return [] if models_result is None else models_result
+
+        monkeypatch.setattr(connections_router, "get_database_pool", _fake_get_database_pool)
+        monkeypatch.setattr(connections_router, "build_cline_discovery_factory", _factory)
+        monkeypatch.setattr(
+            connections_router.connection_discovery_service,
+            "list_workspace_connection_providers",
+            _providers,
+        )
+        monkeypatch.setattr(
+            connections_router.connection_discovery_service,
+            "list_workspace_connection_provider_models",
+            _models,
+        )
+        return seam
+
+    return _make
+
+
+def test_provider_list_delegates_and_maps_the_safe_allowlisted_dto(
+    discovery_seam, settings_factory, owner_profile
+) -> None:
+    from openorc.adapters.agent_runtime.discovery import RuntimeProvider
+
+    workspace_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    seam = discovery_seam(
+        providers_result=[
+            RuntimeProvider(
+                id="anthropic", name="Anthropic", enabled=True, configured=True, model_count=12
+            ),
+            RuntimeProvider(
+                id="bare", name="Bare", enabled=False, configured=None, model_count=None
+            ),
+        ]
+    )
+    client = _client(settings_factory(), owner_profile)
+
+    response = client.get(
+        f"/api/v1/workspaces/{workspace_id}/connections/{connection_id}/providers"
+    )
+
+    assert response.status_code == 200
+    items = response.json()
+    assert items == [
+        {
+            "id": "anthropic",
+            "name": "Anthropic",
+            "enabled": True,
+            "configured": True,
+            "model_count": 12,
+        },
+        {
+            "id": "bare",
+            "name": "Bare",
+            "enabled": False,
+            "configured": None,
+            "model_count": None,
+        },
+    ]
+    assert seam.provider_calls == [
+        {
+            "profile_id": owner_profile.id,
+            "workspace_id": workspace_id,
+            "connection_id": connection_id,
+            "runtime_attachment": seam.factory_leases[0],
+        }
+    ]
+
+
+def test_provider_list_projects_an_honest_empty_catalog(
+    discovery_seam, settings_factory, owner_profile
+) -> None:
+    workspace_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    discovery_seam(providers_result=[])
+    client = _client(settings_factory(), owner_profile)
+
+    response = client.get(
+        f"/api/v1/workspaces/{workspace_id}/connections/{connection_id}/providers"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+def test_model_list_delegates_the_verbatim_opaque_identifier_and_maps_nulls(
+    discovery_seam, settings_factory, owner_profile
+) -> None:
+    from openorc.adapters.agent_runtime.discovery import RuntimeProviderModel
+
+    workspace_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    opaque = "openrouter/anthropic/claude-3.5 sonnet"
+    seam = discovery_seam(
+        models_result=[
+            RuntimeProviderModel(
+                id=opaque,
+                name="Claude",
+                description=None,
+                context_window=200000,
+                supports_attachments=True,
+                supports_vision=None,
+                supports_reasoning=None,
+                operation="completion",
+                operation_modes=("plan", "act"),
+                input_modalities=("text",),
+                output_modalities=None,
+            )
+        ]
+    )
+    client = _client(settings_factory(), owner_profile)
+
+    quoted = urllib.parse.quote(opaque, safe="")
+    response = client.get(
+        f"/api/v1/workspaces/{workspace_id}/connections/{connection_id}/providers/{quoted}/models"
+    )
+
+    assert response.status_code == 200
+    # The opaque identifier round-trips verbatim through the encoded path,
+    # and the tuple facts map onto JSON arrays with honest nulls elsewhere.
+    assert response.json() == [
+        {
+            "id": opaque,
+            "name": "Claude",
+            "description": None,
+            "context_window": 200000,
+            "supports_attachments": True,
+            "supports_vision": None,
+            "supports_reasoning": None,
+            "operation": "completion",
+            "operation_modes": ["plan", "act"],
+            "input_modalities": ["text"],
+            "output_modalities": None,
+        }
+    ]
+    assert seam.model_calls[0]["provider_id"] == opaque
+
+
+def test_discovery_maps_the_typed_service_failures(
+    discovery_seam, settings_factory, owner_profile
+) -> None:
+    from openorc.services.errors import (
+        ConflictError,
+        ExternalOperationFailedError,
+        NotFoundError,
+    )
+
+    workspace_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    discovery_seam(
+        providers_error=NotFoundError(
+            "the requested connection is not available in this workspace"
+        ),
+    )
+    client = _client(settings_factory(), owner_profile)
+    response = client.get(
+        f"/api/v1/workspaces/{workspace_id}/connections/{connection_id}/providers"
+    )
+    assert response.status_code == 404
+
+    discovery_seam(
+        providers_error=ConflictError(
+            "the addressed connection's runtime does not support provider discovery"
+        ),
+    )
+    client = _client(settings_factory(), owner_profile)
+    response = client.get(
+        f"/api/v1/workspaces/{workspace_id}/connections/{connection_id}/providers"
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == (
+        "the addressed connection's runtime does not support provider discovery"
+    )
+
+    discovery_seam(
+        models_error=ExternalOperationFailedError(
+            "provider discovery is currently unavailable for the addressed connection"
+        ),
+    )
+    response = client.get(
+        f"/api/v1/workspaces/{workspace_id}/connections/{connection_id}/providers/anthropic/models"
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"] == (
+        "provider discovery is currently unavailable for the addressed connection"
+    )

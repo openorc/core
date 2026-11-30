@@ -125,6 +125,34 @@ export type WireRunAdmission = {
   queue_position: number;
 };
 
+/** One allowlisted projected provider of the discovery catalog (issue #409).
+ * Only these fields ever cross the bridge boundary; native secret-bearing
+ * provider fields are dropped in the Node projection. */
+export type WireProvider = {
+  id: string;
+  name: string;
+  enabled: boolean;
+  configured: boolean | null;
+  model_count: number | null;
+};
+
+/** One allowlisted projected model of one provider's discovery catalog
+ * (issue #409). Absent optional native facts project as null, never an
+ * invented false/zero; native category tokens are preserved verbatim. */
+export type WireProviderModel = {
+  id: string;
+  name: string;
+  description: string | null;
+  context_window: number | null;
+  supports_attachments: boolean | null;
+  supports_vision: boolean | null;
+  supports_reasoning: boolean | null;
+  operation: string | null;
+  operation_modes: string[] | null;
+  input_modalities: string[] | null;
+  output_modalities: string[] | null;
+};
+
 export function isJsonObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

@@ -40,6 +40,21 @@ domain vocabulary.
   projection. The read takes no effect, records nothing durable, and a
   runtime without the capability keeps its conversation runtime-owned and
   unread by OpenOrc.
+- Provider/model discovery (issue #409) is likewise an optional runtime
+  capability, never a universal operation: the `ProviderModelDiscovery`
+  protocol beside `AgentRuntimeAdapter` carries the two session-independent
+  observational reads `list_providers` (`RuntimeProvider` records) and
+  `list_provider_models(provider_id)` (`RuntimeProviderModel` records),
+  projecting the runtime's own allowlisted provider/model facts for
+  authorized Connection-scoped role selection. Identifiers are opaque
+  nonblank strings preserved verbatim; absent optional facts are `None`,
+  never invented false/zero; native order is retained. The reads take no
+  effect, create no session, record nothing durable, and never imply
+  inference readiness or usability. Failure classification is compact:
+  `ProviderDiscoveryUnsupportedError` (the runtime offers no capability —
+  decided before any I/O) vs `ProviderDiscoveryUnavailableError` (the read
+  failed: a native provider error, an attachment/transport failure, or a
+  malformed native response — never fabricated empty evidence).
 - No provider/model selection, no Cline modes or any runtime's native action
   vocabulary, no telemetry streams, no approvals, no filesystem/Git
   operations, and no capability marketplace on the universal interface.

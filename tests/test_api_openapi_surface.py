@@ -29,6 +29,10 @@ _CONNECTION_PATH = "/api/v1/workspaces/{workspace_id}/connections/{connection_id
 _CONNECTION_CREDENTIALS_PATH = (
     "/api/v1/workspaces/{workspace_id}/connections/{connection_id}/credentials"
 )
+_CONNECTION_PROVIDERS_PATH = (
+    "/api/v1/workspaces/{workspace_id}/connections/{connection_id}/providers"
+)
+_CONNECTION_PROVIDER_MODELS_PATH = _CONNECTION_PROVIDERS_PATH + "/{provider_id}/models"
 _INSTALLATIONS_PATH = "/api/v1/workspaces/{workspace_id}/github/installations"
 _INSTALLATION_PATH = "/api/v1/workspaces/{workspace_id}/github/installations/{installation_id}"
 _PROJECTS_PATH = "/api/v1/workspaces/{workspace_id}/projects"
@@ -89,6 +93,8 @@ _PUBLIC_V1_OPERATIONS: dict[tuple[str, str], str] = {
     (_CONNECTION_PATH, "put"): "replace_workspace_connection",
     (_CONNECTION_CREDENTIALS_PATH, "post"): "configure_connection_credential",
     (_CONNECTION_CREDENTIALS_PATH, "put"): "rotate_connection_credential",
+    (_CONNECTION_PROVIDERS_PATH, "get"): "list_workspace_connection_providers",
+    (_CONNECTION_PROVIDER_MODELS_PATH, "get"): "list_workspace_connection_provider_models",
     (_INSTALLATIONS_PATH, "get"): "list_workspace_installation_claims",
     (_INSTALLATIONS_PATH, "post"): "record_workspace_installation_claim",
     (_INSTALLATION_PATH, "get"): "read_workspace_installation_claim",
@@ -154,6 +160,8 @@ _OPERATION_TAGS: dict[tuple[str, str], str] = {
     (_CONNECTION_PATH, "put"): "connections",
     (_CONNECTION_CREDENTIALS_PATH, "post"): "connections",
     (_CONNECTION_CREDENTIALS_PATH, "put"): "connections",
+    (_CONNECTION_PROVIDERS_PATH, "get"): "connections",
+    (_CONNECTION_PROVIDER_MODELS_PATH, "get"): "connections",
     (_INSTALLATIONS_PATH, "get"): "github-installations",
     (_INSTALLATIONS_PATH, "post"): "github-installations",
     (_INSTALLATION_PATH, "get"): "github-installations",
@@ -219,6 +227,8 @@ _DOCUMENTED_ERROR_STATUSES: dict[tuple[str, str], set[str]] = {
     (_CONNECTION_PATH, "put"): {"401", "404", "409", "422", "503"},
     (_CONNECTION_CREDENTIALS_PATH, "post"): {"401", "404", "409", "422", "503"},
     (_CONNECTION_CREDENTIALS_PATH, "put"): {"401", "404", "409", "422", "503"},
+    (_CONNECTION_PROVIDERS_PATH, "get"): {"401", "404", "409", "503"},
+    (_CONNECTION_PROVIDER_MODELS_PATH, "get"): {"401", "404", "409", "503"},
     (_INSTALLATIONS_PATH, "get"): {"401", "404", "503"},
     (_INSTALLATIONS_PATH, "post"): {"401", "404", "409", "422", "503"},
     (_INSTALLATION_PATH, "get"): {"401", "404", "503"},
