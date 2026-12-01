@@ -27,6 +27,7 @@ from typing import Final, Protocol, cast
 from uuid import UUID
 
 from openorc.adapters.agent_runtime.contract import AgentRuntimeAdapter
+from openorc.adapters.agent_runtime.conversation import ConversationMessage
 from openorc.domain.connections import WorkflowRole
 from openorc.domain.sessions import TaskAgentSession, TaskSessionLifecycleStatus
 from openorc.observability import annotate_span, application_span
@@ -60,9 +61,15 @@ ReviewerRuntimeAttachmentFactory = Callable[
 
 
 class ConversationReaderRuntime(Protocol):
-    """The duck-typed conversation-read capability of the attached runtime."""
+    """The duck-typed conversation-read capability of the attached runtime.
 
-    def read_conversation(self, session_id: str) -> list[object]:
+    The existing runtime-neutral ``SessionConversationReader`` contract: the
+    attached adapter returns its own ``ConversationMessage`` records — the
+    application service reuses that capability directly instead of requiring
+    incompatible parallel record types or raw runtime message dictionaries.
+    """
+
+    def read_conversation(self, session_id: str) -> list[ConversationMessage]:
         """Project the session's current conversation records, in order."""
         ...
 
@@ -226,28 +233,10 @@ def project_task_reviewer_conversation(
                     "the reviewer conversation read failed; the projection is "
                     "unavailable and nothing was recorded"
                 ) from error
-        projected: list[ReviewerConversationMessage] = []
-        for message in messages:
-            if isinstance(message, ReviewerConversationMessage):
-                projected.append(message)
-            elif isinstance(message, dict):
-                # Tolerate plain mapping records from duck-typed fakes with
-                # the same defensive extraction the adapter performs.
-                kind = message.get("kind")
-                text = message.get("text")
-                index = message.get("index")
-                projected.append(
-                    ReviewerConversationMessage(
-                        index=index if isinstance(index, int) and index >= 0 else len(projected),
-                        kind=kind if isinstance(kind, str) else None,
-                        text=text if isinstance(text, str) else None,
-                    )
-                )
-            else:
-                raise ExternalOperationFailedError(
-                    "the reviewer runtime returned an unreadable conversation record; "
-                    "the projection is unavailable"
-                )
+        projected: list[ReviewerConversationMessage] = [
+            ReviewerConversationMessage(index=message.index, kind=message.kind, text=message.text)
+            for message in messages
+        ]
         return ReviewerConversationProjection(
             task_id=task_id,
             reviewer_session_id=binding.id,

@@ -266,6 +266,33 @@ def _extract_reply_candidate(result: JsonObject | None, *, phase: str) -> str:
     return text
 
 
+def _conversation_text(content: object) -> str | None:
+    """The recognized textual content of one native message content value.
+
+    The pinned SDK message contract carries ``content`` either as a plain
+    string or as an array of typed content blocks (verified against the
+    0.2.1 ``@cline/shared`` message types, issue #419). A string is the
+    textual content verbatim; in an array, only ``type: "text"`` blocks
+    carry recognized textual content. Tool payloads, thinking, image/file/
+    media, redacted-thinking, and every other block type are never
+    stringified, and arbitrary message metadata is never read. Blank or
+    whitespace-only content and content without recognized text are
+    honestly unknown, never invented.
+    """
+    if isinstance(content, str):
+        return content if content.strip() else None
+    if not isinstance(content, list):
+        return None
+    parts: list[str] = []
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "text":
+            continue
+        block_text = block.get("text")
+        if isinstance(block_text, str) and block_text.strip():
+            parts.append(block_text)
+    return "\n\n".join(parts) if parts else None
+
+
 def _require_construction_inputs(context: ClineConstructionContext) -> None:
     """Fail closed on absent construction inputs before any runtime effect.
 
@@ -770,9 +797,12 @@ class ClineAdapter(AgentRuntimeAdapter):
         ``read_messages`` read of the exact addressed external session — no
         effect, no durable record, never a send. The runtime's own message
         records are projected into the neutral shape: the zero-based
-        conversation index, the message's own category token when its native
-        ``type`` field carries a string, and its textual content when its
-        native ``text`` field carries a string. A message shaped beyond the
+        conversation index, the native ``role`` as the message's own
+        category token when it carries a nonblank string, and the
+        recognized textual content — a plain string content value, or the
+        ``type: "text"`` blocks of a content-block array — while every
+        other block type and message metadata are never stringified. A
+        message shaped beyond the
         projection projects with ``None`` kind/text rather than failing the
         whole read: the runtime owns its conversation, and an unknown shape
         is honestly projected as unknown, never guessed.
@@ -796,13 +826,12 @@ class ClineAdapter(AgentRuntimeAdapter):
                 if not isinstance(message, dict):
                     projected.append(ConversationMessage(index=index, kind=None, text=None))
                     continue
-                kind = message.get("type")
-                text = message.get("text")
+                kind = message.get("role")
                 projected.append(
                     ConversationMessage(
                         index=index,
-                        kind=kind if isinstance(kind, str) else None,
-                        text=text if isinstance(text, str) else None,
+                        kind=kind if isinstance(kind, str) and kind.strip() else None,
+                        text=_conversation_text(message.get("content")),
                     )
                 )
             return projected
