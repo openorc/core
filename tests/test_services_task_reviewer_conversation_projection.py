@@ -143,9 +143,7 @@ def test_real_adapter_and_service_project_the_reviewer_conversation() -> None:
 
     account_guard.assert_called_once()
     workspace_guard.assert_called_once()
-    session_lookup.assert_called_once_with(
-        _FAKE_POOL, task_id=_TASK_ID, role=WorkflowRole.REVIEWER
-    )
+    session_lookup.assert_called_once_with(_FAKE_POOL, task_id=_TASK_ID, role=WorkflowRole.REVIEWER)
 
     assert projection.task_id == _TASK_ID
     assert projection.reviewer_session_id == binding.id
