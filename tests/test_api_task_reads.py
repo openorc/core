@@ -20,10 +20,12 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 
 from openorc.api.app import create_app
 from openorc.api.dependencies import authentication as authentication_dependency
 from openorc.api.routers import task_reads as task_reads_router
+from openorc.api.schemas.tasks import OpenOrcTaskExecutionRead, TaskHistoryExecutionRead
 from openorc.domain.gates import OwnerGate, OwnerGateStatus, OwnerGateType
 from openorc.domain.github_issues import (
     GitHubIssueIdentity,
@@ -420,3 +422,32 @@ def test_the_history_delegates_the_collection_selection_and_per_collection_curso
         params={"collections": "audit_events"},
     )
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "wire_model",
+    [
+        OpenOrcTaskExecutionRead,
+        TaskHistoryExecutionRead,
+    ],
+)
+def test_the_execution_wire_schemas_never_expose_the_retired_activity_marker(
+    wire_model: type[BaseModel],
+) -> None:
+    """The retired qualifying-activity marker (issue #420) is absent from both
+    Execution wire schemas: the field is gone from the declared model schema
+    and a serialized execution record never emits it."""
+    assert "last_qualifying_activity_at" not in wire_model.model_fields
+
+    record = wire_model(
+        id=uuid.uuid4(),
+        execution_number=1,
+        status="running",
+        producer_session_id=uuid.uuid4(),
+        review_iteration_id=None,
+        created_at=_OBSERVED,
+        updated_at=_OBSERVED,
+        result=None,
+    )
+    serialized = record.model_dump(mode="json")
+    assert "last_qualifying_activity_at" not in serialized
