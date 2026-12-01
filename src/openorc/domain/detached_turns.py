@@ -84,7 +84,6 @@ __all__ = [
     "TaskDetachedTurnEarlyCompletion",
     "TaskDetachedTurnReceipt",
     "TaskDetachedTurnReceiptStatus",
-    "TurnActivityAttestation",
     "TurnAttribution",
     "TurnEvidenceFamily",
     "TurnFreshness",
@@ -184,18 +183,16 @@ class TurnEvidenceFamily(StrEnum):
     """The neutral family of one delivered turn observation.
 
     The concrete integration recognizes which of its native observations
-    speak about a turn's start, terminal outcome, or (issue #341) the
-    actual model-backed activity of the observed session, and delivers
-    only those, each with its own opaque native evidence. Every other
-    native event is not a turn observation and is never delivered. The
-    activity families carry the bare fact that qualified model-backed
-    activity (or a usage signal) was observed for the exact session —
-    never any kind, content, or payload material.
+    speak about a turn's start, terminal outcome, or (issue #341) a usage
+    signal of the observed session, and delivers only those, each with its
+    own opaque native evidence. Every other native event is not a turn
+    observation and is never delivered. The usage family carries the bare
+    fact that a usage signal was observed for the exact session — never any
+    kind, content, or payload material.
     """
 
     TURN_START = "turn_start"
     TURN_TERMINAL = "turn_terminal"
-    TURN_ACTIVITY = "turn_activity"
     TURN_USAGE = "turn_usage"
 
 
@@ -251,24 +248,6 @@ class TurnStatusEvidenceVerdict(StrEnum):
     FAILURE_EVIDENCE = "failure_evidence"
     COMPLETION_WITHOUT_RESULT_EVIDENCE = "completion_without_result_evidence"
     UNRESOLVED_EVIDENCE = "unresolved_evidence"
-
-
-class TurnActivityAttestation(StrEnum):
-    """The neutral activity attestation of one observed exact session (issue #341).
-
-    ``ACTIVE``: positively corroborated evidence — an outstanding
-    autonomous (formal-family) admitted turn whose start was attributed and
-    whose qualified model-backed activity/usage was observed since that
-    start — attests the session's currently interruptible autonomous turn.
-    ``UNATTESTED``: absent, insufficient, or non-autonomous evidence. An
-    unattested session is never attested by admission alone, by a start
-    claim without activity, by a session record, or by silence; the value
-    is advisory attestation evidence for the application cost/interrupt
-    policy and is never a workflow decision.
-    """
-
-    ACTIVE = "active"
-    UNATTESTED = "unattested"
 
 
 @dataclass(frozen=True, slots=True)

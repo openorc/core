@@ -27,7 +27,6 @@ from openorc.adapters.cline.activity import (
     ClineTurnFinishReason,
     ClineUsageActivity,
     aggregate_usage_cost_usd,
-    project_qualifying_pulse,
     project_session_event,
     project_usage_summary,
 )
@@ -160,7 +159,6 @@ __all__ = [
     "classify_hub_run_statuses",
     "classify_terminal_hub_run",
     "hub_evidence_family",
-    "project_qualifying_pulse",
     "project_session_event",
     "classify_terminal_hub_run",
     "project_usage_summary",

@@ -125,8 +125,8 @@ def test_duplicate_connection_attach_keeps_existing_observation() -> None:
     )
     with pytest.raises(DetachedTurnObservationSourceError):
         source.attach_connection(connection_id=_CONNECTION_ID, inputs=cast(Any, _Inputs()))
-    backend.emit(_activity_event())
-    assert delivered[-1].family is TurnEvidenceFamily.TURN_ACTIVITY
+    backend.emit(_usage_signal_event())
+    assert delivered[-1].family is TurnEvidenceFamily.TURN_USAGE
     assert [c.operation for c in backend.calls()].count("connect") == 1
     assert not any(c.operation == "dispose" for c in backend.calls())
 
@@ -356,7 +356,7 @@ def _observe_session(
     return backend, source, lease
 
 
-def test_the_observation_delivers_content_free_activity_and_usage_pulses() -> None:
+def test_the_observation_delivers_only_the_content_free_usage_pulse() -> None:
     delivered: list[Any] = []
     backend, _source, _lease = _observe_session(delivered)
 
@@ -369,10 +369,10 @@ def test_the_observation_delivers_content_free_activity_and_usage_pulses() -> No
         ClineSessionEvent(session_id=_EXTERNAL_SESSION, kind="ended", payload={"reason": "done"})
     )
 
-    assert [evidence.family for evidence in delivered] == [
-        TurnEvidenceFamily.TURN_ACTIVITY,
-        TurnEvidenceFamily.TURN_USAGE,
-    ]
+    # A qualifying activity event feeds only the presentation stream; it
+    # never broadens into an operational pulse (issue #444). Only the usage
+    # signal delivers.
+    assert [evidence.family for evidence in delivered] == [TurnEvidenceFamily.TURN_USAGE]
     for evidence in delivered:
         assert evidence.external_session_id == _EXTERNAL_SESSION
         # The pulse carrier is content-free: no kind, detail, or event
@@ -455,16 +455,13 @@ def test_presentation_shares_existing_subscriptions_and_cannot_affect_pulses() -
         TelemetryEventKind.THINKING_STARTED,
         TelemetryEventKind.USAGE,
     ]
-    assert [e.family for e in delivered] == [
-        TurnEvidenceFamily.TURN_ACTIVITY,
-        TurnEvidenceFamily.TURN_USAGE,
-    ]
+    assert [e.family for e in delivered] == [TurnEvidenceFamily.TURN_USAGE]
     assert [c.operation for c in backend.calls()].count("subscribe_hub") == 1
     assert [c.operation for c in backend.calls()].count("subscribe") == 1
     presentation.release()
-    backend.emit(_activity_event())
+    backend.emit(_usage_signal_event())
     assert presentation.drain() == ()
-    assert delivered[-1].family is TurnEvidenceFamily.TURN_ACTIVITY
+    assert delivered[-1].family is TurnEvidenceFamily.TURN_USAGE
     source.release_observation(lease)
 
 
@@ -483,10 +480,7 @@ def test_presentation_projection_failure_does_not_change_operational_delivery(
     monkeypatch.setattr(source_module, "project_live", fail)
     backend.emit(_activity_event())
     backend.emit(_usage_signal_event())
-    assert [e.family for e in delivered] == [
-        TurnEvidenceFamily.TURN_ACTIVITY,
-        TurnEvidenceFamily.TURN_USAGE,
-    ]
+    assert [e.family for e in delivered] == [TurnEvidenceFamily.TURN_USAGE]
     assert [e.kind for e in presentation.drain()] == [TelemetryEventKind.INVALIDATED]
 
 
@@ -497,7 +491,7 @@ def test_presentation_overflow_or_source_loss_invalidates_only_presentation() ->
         connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
     )
     for _ in range(70):
-        backend.emit(_activity_event())
+        backend.emit(_usage_signal_event())
     assert len(delivered) == 70
     assert [event.kind for event in presentation.drain()] == [TelemetryEventKind.INVALIDATED]
     another = source.observe_presentation(
@@ -533,10 +527,7 @@ def test_known_backend_loss_invalidates_only_presentation() -> None:
     loss.set()
     assert [event.kind for event in presentation.drain()] == [TelemetryEventKind.INVALIDATED]
     backend.emit(_usage_signal_event())
-    assert [e.family for e in delivered] == [
-        TurnEvidenceFamily.TURN_ACTIVITY,
-        TurnEvidenceFamily.TURN_USAGE,
-    ]
+    assert [e.family for e in delivered] == [TurnEvidenceFamily.TURN_USAGE]
 
 
 def test_mandatory_registration_replaces_a_dead_presentation_only_observation() -> None:
@@ -570,8 +561,8 @@ def test_mandatory_registration_replaces_a_dead_presentation_only_observation() 
     # the connection attachment.
     assert len([call for call in backend.calls() if call.operation == "subscribe_hub"]) == 2
     assert source.connection_attached(_CONNECTION_ID)
-    backend.emit(_activity_event())
-    assert [evidence.family for evidence in delivered] == [TurnEvidenceFamily.TURN_ACTIVITY]
+    backend.emit(_usage_signal_event())
+    assert [evidence.family for evidence in delivered] == [TurnEvidenceFamily.TURN_USAGE]
     # The stale presentation consumer is invalidated; it is never delivered on.
     assert [event.kind for event in stale.drain()] == [TelemetryEventKind.INVALIDATED]
     source.release_observation(lease)
@@ -592,8 +583,8 @@ def test_operational_release_preserves_presentation_and_reuses_subscription() ->
         external_session_id=_EXTERNAL_SESSION,
         deliver=delivered.append,
     )
-    backend.emit(_activity_event())
-    assert delivered[-1].family is TurnEvidenceFamily.TURN_ACTIVITY
+    backend.emit(_usage_signal_event())
+    assert delivered[-1].family is TurnEvidenceFamily.TURN_USAGE
     source.release_observation(new_lease)
     presentation.release()
     assert [c.operation for c in backend.calls()].count("subscribe_hub") == 1
@@ -616,8 +607,8 @@ def test_presentation_only_subscription_can_be_promoted_and_released() -> None:
         deliver=delivered.append,
     )
     presentation.release()
-    backend.emit(_activity_event())
-    assert delivered[-1].family is TurnEvidenceFamily.TURN_ACTIVITY
+    backend.emit(_usage_signal_event())
+    assert delivered[-1].family is TurnEvidenceFamily.TURN_USAGE
     source.release_observation(lease)
     assert [c.operation for c in backend.calls()].count("subscribe_hub") == 1
     assert [c.operation for c in backend.calls()].count("subscribe") == 1
@@ -641,8 +632,8 @@ def test_presentation_only_capacity_does_not_refuse_operational_registration(
         external_session_id=_EXTERNAL_SESSION,
         deliver=delivered.append,
     )
-    backend.emit(_activity_event())
-    assert delivered[-1].family is TurnEvidenceFamily.TURN_ACTIVITY
+    backend.emit(_usage_signal_event())
+    assert delivered[-1].family is TurnEvidenceFamily.TURN_USAGE
     source.release_observation(lease)
     presentation.release()
 
@@ -679,8 +670,8 @@ def test_slow_presentation_setup_does_not_block_unrelated_operational_registrati
             external_session_id=_EXTERNAL_SESSION,
             deliver=delivered.append,
         )
-        backend.emit(_activity_event())
-        assert delivered[-1].family is TurnEvidenceFamily.TURN_ACTIVITY
+        backend.emit(_usage_signal_event())
+        assert delivered[-1].family is TurnEvidenceFamily.TURN_USAGE
         source.release_observation(lease)
     finally:
         release.set()
@@ -977,12 +968,12 @@ def test_stale_operational_release_cannot_remove_successor_interest() -> None:
         connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION, deliver=second.append
     )
     source.release_observation(old)
-    backend.emit(_activity_event())
+    backend.emit(_usage_signal_event())
     assert first == []
-    assert second[-1].family is TurnEvidenceFamily.TURN_ACTIVITY
+    assert second[-1].family is TurnEvidenceFamily.TURN_USAGE
     source.release_observation(new)
     source.release_observation(new)
-    backend.emit(_activity_event())
+    backend.emit(_usage_signal_event())
     assert len(second) == 1
 
 
@@ -1148,7 +1139,9 @@ def test_presentation_notice_and_commentary_are_safe_and_do_not_broaden_pulses()
     assert events[0].notice_reason == "api_error"
     assert events[1].text == "progress"
     assert "secret" not in repr(events)
-    assert [e.family for e in delivered] == [TurnEvidenceFamily.TURN_ACTIVITY]
+    # Notices and commentary feed only the presentation stream; they never
+    # broaden into an operational pulse (issue #444).
+    assert delivered == []
 
 
 def test_formal_payload_and_unproven_compaction_phase_are_not_exposed() -> None:

@@ -40,7 +40,6 @@ from openorc.domain.detached_turns import (
     DetachedTurnObservationSourceError,
     ObservedTurnEvidence,
     TaskDetachedTurnReceiptStatus,
-    TurnActivityAttestation,
     TurnEvidenceFamily,
 )
 from openorc.domain.pending_interactions import PendingTaskRuntimeInteractionOperation
@@ -1409,7 +1408,7 @@ def test_an_observed_failure_without_an_explicit_handoff_family_routes_nothing(
     assert handoff.calls == []
 
 
-# --- the receipt-epoch attestation and the detached cost path (issue #341) --------
+# --- the receipt operation epoch and the detached cost path (issue #341, #444) ----
 
 _RECEIPT_B_ID = uuid4()
 _RUN_B_ID = "hub-run-2"
@@ -1456,13 +1455,13 @@ def _started_event(*, sequence: int = 3, request_id: str = _RUN_ID) -> ClineHubE
     )
 
 
-def _attest(
+def _eligible_receipt(
     observer: DetachedTurnObservationHost,
     *,
     task_agent_session_id: UUID = _SESSION_ID,
     external_session_id: str = _EXTERNAL_SESSION,
-) -> TurnActivityAttestation:
-    return observer.attest_session_activity(
+) -> UUID | None:
+    return observer.eligible_operation_receipt_id(
         workspace_id=_WORKSPACE_ID,
         task_id=_TASK_ID,
         task_agent_session_id=task_agent_session_id,
@@ -1471,7 +1470,7 @@ def _attest(
     )
 
 
-def _attestation_observer(
+def _eligibility_observer(
     monkeypatch: pytest.MonkeyPatch,
     conn: ScriptedConnection,
     *,
@@ -1492,57 +1491,57 @@ def _attestation_observer(
     return observer
 
 
-def test_attestation_requires_the_attributed_start_and_qualifying_activity(
+def test_eligibility_requires_the_attributed_start_and_no_activity_proof(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The exact outstanding turn attests only through positively corroborated
-    # native evidence: its own attributed start plus qualifying model-backed
-    # activity since that start. Admission, a start claim alone, and silence
-    # never attest (issue #341) — the pinned #320 started-then-failed
-    # qualification cannot become a cost-interruptible state.
+    # The exact outstanding turn is eligible only through its receipt/operation/
+    # start correlation: the outstanding autonomous receipt plus the pinned,
+    # positively attributed start. Admission alone never qualifies (issue
+    # #341), and — issue #444 — no model-activity proof exists or is
+    # required: the representative admitted+started crossing is eligible
+    # with no activity pulses at all, and activity telemetry contributes
+    # nothing to eligibility.
     conn = ScriptedConnection()
     backend = FakeClineSdkBackend()
-    observer = _attestation_observer(monkeypatch, conn, backends=[backend])
+    observer = _eligibility_observer(monkeypatch, conn, backends=[backend])
 
-    assert _attest(observer) is TurnActivityAttestation.UNATTESTED
-    # Qualifying activity before any attributed start never attests.
+    # Admission alone never qualifies: no attributed start yet.
+    assert _eligible_receipt(observer) is None
+    # An activity pulse before any attributed start contributes nothing.
     backend.emit(_activity_pulse())
-    assert _attest(observer) is TurnActivityAttestation.UNATTESTED
+    assert _eligible_receipt(observer) is None
 
-    # The pinned start attribution, through the real corroboration seam.
+    # The pinned start attribution, through the real corroboration seam —
+    # with no activity pulse before or after.
     backend.emit_hub(_started_event())
-    assert _attest(observer) is TurnActivityAttestation.UNATTESTED
-
-    # The turn's own qualifying activity since that start attests it.
-    backend.emit(_activity_pulse())
-    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+    assert _eligible_receipt(observer) == _RECEIPT_ID
 
 
-def test_a_discussion_receipt_never_attests(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_discussion_receipt_never_qualifies(monkeypatch: pytest.MonkeyPatch) -> None:
     # The Owner-Reviewer discussion turn is not a cost-interruptible
-    # autonomous turn: no amount of qualifying activity on its session
-    # attests a discussion receipt's epoch (issue #341).
+    # autonomous turn: an attributed start on its session never qualifies a
+    # discussion receipt's epoch (issue #341, as amended by issue #444).
     conn = ScriptedConnection()
     backend = FakeClineSdkBackend()
     receipts = _ReceiptRow(
         rows={_SESSION_ID: _receipt_row_for(expected_family=OWNER_REVIEWER_DISCUSSION_FAMILY)}
     )
-    observer = _attestation_observer(monkeypatch, conn, backends=[backend], receipts=receipts)
+    observer = _eligibility_observer(monkeypatch, conn, backends=[backend], receipts=receipts)
 
     backend.emit_hub(_started_event())
     backend.emit(_activity_pulse())
 
-    assert _attest(observer) is TurnActivityAttestation.UNATTESTED
+    assert _eligible_receipt(observer) is None
 
 
-def test_a_pre_start_usage_signal_triggers_the_evaluation_but_never_attests(
+def test_a_pre_start_usage_signal_triggers_the_evaluation_but_never_qualifies(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # A usage signal requests the cumulative evaluation — the same
     # usage-only evaluation trigger as the lease-attached observer — and
     # its observed crossing checkpoints truthfully without blocking while
     # the start attribution is still missing (issue #341; the idle/
-    # unattested crossing rule).
+    # ineligible crossing rule).
     conn = ScriptedConnection()
     backend = FakeClineSdkBackend()
     dispatches: list[Any] = []
@@ -1550,7 +1549,7 @@ def test_a_pre_start_usage_signal_triggers_the_evaluation_but_never_attests(
     def dispatch(intent: Any, external_session_id: str) -> None:
         dispatches.append((intent, external_session_id))
 
-    observer = _attestation_observer(
+    observer = _eligibility_observer(
         monkeypatch,
         conn,
         backends=[backend],
@@ -1573,15 +1572,16 @@ def test_a_pre_start_usage_signal_triggers_the_evaluation_but_never_attests(
     assert observations[0]["workspace_id"] == _WORKSPACE_ID
     assert observations[0]["task_agent_session_id"] == _SESSION_ID
     assert observations[0]["aggregate_total_cost"] == Decimal("26.0")
-    assert observations[0]["send_in_flight"] is False
+    assert observations[0]["eligible_operation_receipt_id"] is None
     assert dispatches == []
-    assert _attest(observer) is TurnActivityAttestation.UNATTESTED
+    assert _eligible_receipt(observer) is None
 
 
-def test_an_attested_activity_crossing_blocks_and_dispatches_through_the_composition(
+def test_an_eligible_crossing_blocks_and_dispatches_through_the_composition(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The retained cost rule on the detached path: an attested crossing of
+    # The retained cost rule on the detached path: an eligible crossing —
+    # the admitted, start-correlated operation, no activity pulses — of
     # the cumulative threshold composes the existing E10b COST_LIMIT block
     # through the unchanged accounting service, and the post-commit
     # Interrupt dispatches route through the composition-rooted dispatcher
@@ -1594,7 +1594,7 @@ def test_an_attested_activity_crossing_blocks_and_dispatches_through_the_composi
     def dispatch(recorded_intent: Any, external_session_id: str) -> None:
         dispatches.append((recorded_intent, external_session_id))
 
-    observer = _attestation_observer(
+    observer = _eligibility_observer(
         monkeypatch,
         conn,
         backends=[backend],
@@ -1612,25 +1612,24 @@ def test_an_attested_activity_crossing_blocks_and_dispatches_through_the_composi
     backend.queue_get_accumulated_usage(_EXTERNAL_SESSION, {"aggregateUsage": {"totalCost": 31.0}})
 
     backend.emit_hub(_started_event())
-    backend.emit(_activity_pulse())
     backend.emit(_usage_pulse())
 
-    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+    assert _eligible_receipt(observer) == _RECEIPT_ID
     assert len(observations) == 1
-    assert observations[0]["send_in_flight"] is True
+    assert observations[0]["eligible_operation_receipt_id"] == _RECEIPT_ID
     assert observations[0]["aggregate_total_cost"] == Decimal("31.0")
     assert dispatches == [(intent, _EXTERNAL_SESSION)]
 
 
-def test_a_delivered_terminal_clears_the_attestation_immediately(
+def test_a_delivered_terminal_clears_the_operation_epoch_immediately(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # A delivered terminal observation ends the observed run: the epoch's
     # in-progress evidence clears at delivery, before the settlement even
-    # routes, so a finished turn is never left attested (issue #341).
+    # routes, so a finished turn is never left eligible (issue #341).
     conn = ScriptedConnection()
     backend = FakeClineSdkBackend()
-    observer = _attestation_observer(monkeypatch, conn, backends=[backend])
+    observer = _eligibility_observer(monkeypatch, conn, backends=[backend])
     start = _StartRecorder()
     monkeypatch.setattr(observation_module, "check_turn_start_identity", start, raising=True)
     settle = _SettleRecorder(outcome_kind=TurnSettlementKind.SETTLED_VALIDATED_RESULT)
@@ -1638,32 +1637,32 @@ def test_a_delivered_terminal_clears_the_attestation_immediately(
 
     backend.emit_hub(_started_event())
     backend.emit(_activity_pulse())
-    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+    assert _eligible_receipt(observer) is not None
 
     backend.emit_hub(_terminal_event())
 
-    assert _attest(observer) is TurnActivityAttestation.UNATTESTED
+    assert _eligible_receipt(observer) is None
 
 
-def test_a_successor_registration_resets_the_attestation_epoch(
+def test_a_successor_registration_resets_the_operation_epoch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The attestation epoch binds to the exact outstanding receipt: a
+    # The operation epoch binds to the exact outstanding receipt: a
     # successor registration over the SAME reused subscription replaces the
-    # whole epoch, so turn A's start claim and qualifying activity can never
-    # attest turn B, and turn A's post-settlement cleanup cannot erase turn
-    # B's own evidence (issue #341 review).
+    # whole epoch, so turn A's start correlation can never qualify turn B,
+    # and turn A's post-settlement cleanup cannot erase turn B's own
+    # correlation (issue #341 review).
     conn = ScriptedConnection()
     backend = FakeClineSdkBackend()
     receipts = _ReceiptRow(rows={_SESSION_ID: _admitted_receipt_row()})
-    observer = _attestation_observer(monkeypatch, conn, backends=[backend], receipts=receipts)
+    observer = _eligibility_observer(monkeypatch, conn, backends=[backend], receipts=receipts)
     start = _StartRecorder()
     monkeypatch.setattr(observation_module, "check_turn_start_identity", start, raising=True)
 
     backend.emit_hub(_started_event())
     backend.emit(_activity_pulse())
-    assert _attest(observer) is TurnActivityAttestation.ACTIVE
-    epoch_a = observer._sessions[_SESSION_ID].attestation_epoch
+    assert _eligible_receipt(observer) is not None
+    epoch_a = observer._sessions[_SESSION_ID].operation_epoch
     assert epoch_a is not None and epoch_a.receipt_id == _RECEIPT_ID
 
     settle_calls: list[Any] = []
@@ -1690,7 +1689,7 @@ def test_a_successor_registration_resets_the_attestation_epoch(
             _register(observer)
             # Turn B is honestly UNATTESTED even though turn A was attested
             # moments earlier: the successor's epoch replaced A's wholesale.
-            assert _attest(observer) is TurnActivityAttestation.UNATTESTED
+            assert _eligible_receipt(observer) is None
             backend.emit_hub(_started_event(sequence=5, request_id=_RUN_B_ID))
             backend.emit(_activity_pulse())
         settle_calls.append((workspace_id, connection_id, evidence))
@@ -1701,57 +1700,57 @@ def test_a_successor_registration_resets_the_attestation_epoch(
     backend.emit_hub(_terminal_event())
 
     assert registered_successor is True
-    epoch_b = observer._sessions[_SESSION_ID].attestation_epoch
+    epoch_b = observer._sessions[_SESSION_ID].operation_epoch
     assert epoch_b is not epoch_a
     assert epoch_b is not None and epoch_b.receipt_id == _RECEIPT_B_ID
     # A's cleanup ran against its delivery-time lease: the renewal deferred
     # it, and B's own evidence survived.
-    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+    assert _eligible_receipt(observer) is not None
 
 
-def test_the_attestation_scoping_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The attestation resolves only the exact identity tuple this host
-    # actively observes; any foreign scope, unknown session, malformed
-    # command, or disposed host is honestly unattested or fails closed.
+def test_the_eligibility_scoping_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Eligibility resolves only the exact identity tuple this host actively
+    # observes; any foreign scope, unknown session, malformed command, or
+    # disposed host is honestly ineligible or fails closed.
     conn = ScriptedConnection()
     backend = FakeClineSdkBackend()
-    observer = _attestation_observer(monkeypatch, conn, backends=[backend])
+    observer = _eligibility_observer(monkeypatch, conn, backends=[backend])
     backend.emit_hub(_started_event())
     backend.emit(_activity_pulse())
-    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+    assert _eligible_receipt(observer) is not None
 
     assert (
-        observer.attest_session_activity(
+        observer.eligible_operation_receipt_id(
             workspace_id=uuid4(),
             task_id=_TASK_ID,
             task_agent_session_id=_SESSION_ID,
             connection_id=_CONNECTION_ID,
             external_session_id=_EXTERNAL_SESSION,
         )
-        is TurnActivityAttestation.UNATTESTED
+        is None
     )
     assert (
-        observer.attest_session_activity(
+        observer.eligible_operation_receipt_id(
             workspace_id=_WORKSPACE_ID,
             task_id=_TASK_ID,
             task_agent_session_id=_SESSION_ID,
             connection_id=_CONNECTION_ID,
             external_session_id="another-session",
         )
-        is TurnActivityAttestation.UNATTESTED
+        is None
     )
     assert (
-        observer.attest_session_activity(
+        observer.eligible_operation_receipt_id(
             workspace_id=_WORKSPACE_ID,
             task_id=_TASK_ID,
             task_agent_session_id=uuid4(),
             connection_id=_CONNECTION_ID,
             external_session_id=_EXTERNAL_SESSION,
         )
-        is TurnActivityAttestation.UNATTESTED
+        is None
     )
     with pytest.raises(InvalidCommandError):
-        observer.attest_session_activity(
+        observer.eligible_operation_receipt_id(
             workspace_id="not-a-uuid",  # type: ignore[arg-type]
             task_id=_TASK_ID,
             task_agent_session_id=_SESSION_ID,
@@ -1759,7 +1758,7 @@ def test_the_attestation_scoping_fails_closed(monkeypatch: pytest.MonkeyPatch) -
             external_session_id=_EXTERNAL_SESSION,
         )
     observer.dispose()
-    assert _attest(observer) is TurnActivityAttestation.UNATTESTED
+    assert _eligible_receipt(observer) is None
 
 
 def test_a_failed_usage_consultation_is_contained_best_effort(
@@ -1771,7 +1770,7 @@ def test_a_failed_usage_consultation_is_contained_best_effort(
     conn = ScriptedConnection()
     backend = FakeClineSdkBackend()
     dispatches: list[Any] = []
-    observer = _attestation_observer(
+    observer = _eligibility_observer(
         monkeypatch,
         conn,
         backends=[backend],
@@ -1792,7 +1791,7 @@ def test_a_failed_usage_consultation_is_contained_best_effort(
 
     # The pulse itself still landed as activity evidence, but without the
     # attributed start the epoch stays honestly unattested.
-    assert _attest(observer) is TurnActivityAttestation.UNATTESTED
+    assert _eligible_receipt(observer) is None
     assert observations == []
     assert dispatches == []
 
@@ -1828,45 +1827,41 @@ def _ingest_foreign_terminal(observer: DetachedTurnObservationHost) -> None:
     )
 
 
-def test_foreign_session_evidence_never_touches_the_attestation(
+def test_foreign_session_evidence_never_touches_the_operation_epoch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Exact-session isolation (issue #341 review): a foreign identity
     # envelope delivered to a registered session's listener is never routed
-    # and never mutates the session's attestation epoch — foreign activity
-    # can never attest, and a foreign terminal can never erase valid
-    # attestation.
+    # and never mutates the session's operation epoch — foreign evidence can
+    # never qualify an operation, and a foreign terminal can never erase
+    # valid correlation.
     conn = ScriptedConnection()
     backend = FakeClineSdkBackend()
-    observer = _attestation_observer(monkeypatch, conn, backends=[backend])
+    observer = _eligibility_observer(monkeypatch, conn, backends=[backend])
     settle = _SettleRecorder(outcome_kind=TurnSettlementKind.SETTLED_VALIDATED_RESULT)
     monkeypatch.setattr(observation_module, "settle_observed_turn_completion", settle, raising=True)
 
-    _ingest_foreign_pulse(observer, TurnEvidenceFamily.TURN_ACTIVITY)
     _ingest_foreign_pulse(observer, TurnEvidenceFamily.TURN_USAGE)
-    assert _attest(observer) is TurnActivityAttestation.UNATTESTED
+    assert _eligible_receipt(observer) is None
 
     backend.emit_hub(_started_event())
-    backend.emit(_activity_pulse())
-    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+    assert _eligible_receipt(observer) is not None
 
-    _ingest_foreign_pulse(observer, TurnEvidenceFamily.TURN_ACTIVITY)
     _ingest_foreign_pulse(observer, TurnEvidenceFamily.TURN_USAGE)
-    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+    assert _eligible_receipt(observer) is not None
 
     _ingest_foreign_terminal(observer)
-    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+    assert _eligible_receipt(observer) is not None
     assert settle.calls == []  # the foreign terminal was never routed to the seam
 
 
-def test_observation_loss_invalidates_attestation_until_fresh_evidence(
+def test_observation_loss_invalidates_eligibility_until_fresh_start_attribution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # An explicitly lost observation attests nothing (issue #341 review):
-    # the attestation is UNATTESTED the moment the attachment is dropped,
-    # reconnection alone never regains it, and only fresh corroborated
-    # start + qualifying activity on the re-established observation attests
-    # again.
+    # An explicitly lost observation qualifies nothing (issue #341 review):
+    # eligibility is dropped the moment the attachment is dropped,
+    # reconnection alone never regains it, and only a fresh corroborated
+    # start attribution on the re-established observation qualifies again.
     conn = ScriptedConnection()
     _script_bindings(conn, _BindingRow(rows={_EXTERNAL_SESSION: _binding_row()}))
     _script_outstanding_receipts(conn, _ReceiptRow(rows={_SESSION_ID: _admitted_receipt_row()}))
@@ -1882,11 +1877,11 @@ def test_observation_loss_invalidates_attestation_until_fresh_evidence(
 
     dead_backend.emit_hub(_started_event())
     dead_backend.emit(_activity_pulse())
-    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+    assert _eligible_receipt(observer) is not None
 
     # The dead attachment is explicitly dropped: the observation is lost.
     observer._drop_attachment(_CONNECTION_ID)
-    assert _attest(observer) is TurnActivityAttestation.UNATTESTED
+    assert _eligible_receipt(observer) is None
 
     # Re-registration re-attaches through the fresh backend; the reconnect
     # reconciliation re-observes the session and consults its status-only
@@ -1895,11 +1890,10 @@ def test_observation_loss_invalidates_attestation_until_fresh_evidence(
     # alone never manufactures current activity.
     fresh_backend.queue_list_runs(_EXTERNAL_SESSION, [{"runId": _RUN_ID, "state": "completed"}])
     _register(observer)
-    assert _attest(observer) is TurnActivityAttestation.UNATTESTED
+    assert _eligible_receipt(observer) is None
 
     fresh_backend.emit_hub(_started_event(sequence=7, request_id=_RUN_ID))
-    fresh_backend.emit(_activity_pulse())
-    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+    assert _eligible_receipt(observer) is not None
     assert dispatches == []  # no evaluation ran: no usage signal arrived
 
 
@@ -1915,7 +1909,7 @@ def test_registration_over_a_dead_presentation_observation_does_not_drop_the_con
     # Presentation-loss remediation seam: a stale optional presentation
     # observation with a known subscription loss is replaced by the mandatory
     # registration without dropping the Connection attachment — an unrelated
-    # session's settlement/cost attestation on the same connection survives.
+    # session's settlement/cost eligibility on the same connection survives.
     # (A genuine fresh-subscription failure still drops and refuses: that
     # established path is proven by the existing registration-failure tests.)
     other_session = uuid4()
@@ -1943,7 +1937,7 @@ def test_registration_over_a_dead_presentation_observation_does_not_drop_the_con
     observer = _make_observer(conn, backends=[backend])
     source = cast(ClineHubTurnObservationSource, observer._source)
     _register(observer, task_agent_session_id=other_session, external_session_id=other_external)
-    # The unrelated session's attestation is established on the shared
+    # The unrelated session's eligibility is established on the shared
     # connection before the presentation-loss case.
     backend.emit_hub(
         ClineHubEvent(
@@ -1961,8 +1955,10 @@ def test_registration_over_a_dead_presentation_observation_does_not_drop_the_con
         )
     )
     assert (
-        _attest(observer, task_agent_session_id=other_session, external_session_id=other_external)
-        is TurnActivityAttestation.ACTIVE
+        _eligible_receipt(
+            observer, task_agent_session_id=other_session, external_session_id=other_external
+        )
+        is not None
     )
 
     # The optional presentation-only observation for the primary session goes
@@ -1979,10 +1975,12 @@ def test_registration_over_a_dead_presentation_observation_does_not_drop_the_con
     assert source.connection_attached(_CONNECTION_ID)
     assert len(_subscribe_calls(backend)) == 3  # other session + stale + fresh
     assert [event.kind for event in stale.drain()] == [TelemetryEventKind.INVALIDATED]
-    # The unrelated session's attestation evidence was never invalidated.
+    # The unrelated session's operation correlation was never invalidated.
     assert (
-        _attest(observer, task_agent_session_id=other_session, external_session_id=other_external)
-        is TurnActivityAttestation.ACTIVE
+        _eligible_receipt(
+            observer, task_agent_session_id=other_session, external_session_id=other_external
+        )
+        is not None
     )
 
 
@@ -2002,7 +2000,7 @@ def test_status_only_settlement_clears_only_the_matching_epoch(
     _register(observer)
     backend.emit_hub(_started_event())
     backend.emit(_activity_pulse())
-    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+    assert _eligible_receipt(observer) is not None
     entry = observer._sessions[_SESSION_ID]
 
     # A reconciliation classified for a DIFFERENT receipt never touches
@@ -2012,7 +2010,7 @@ def test_status_only_settlement_clears_only_the_matching_epoch(
         uuid4(),
         source_module._ClineStatusRecordsEvidence([]),
     )
-    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+    assert _eligible_receipt(observer) is not None
 
     # The positive failure classification of THIS receipt clears it.
     classify = _ClassifyRecorder()
@@ -2025,7 +2023,7 @@ def test_status_only_settlement_clears_only_the_matching_epoch(
     observer._reconcile_session_receipt(entry)
 
     assert len(classify.calls) == 1
-    assert _attest(observer) is TurnActivityAttestation.UNATTESTED
+    assert _eligible_receipt(observer) is None
 
 
 # --- the bounded durable restart reconciliation (issue #346) ----------------------
@@ -2543,7 +2541,7 @@ def test_the_shared_lifecycle_promotes_and_preserves_each_interest(
 
     backend.emit_hub(_started_event())
     backend.emit(_activity_pulse())
-    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+    assert _eligible_receipt(observer) is not None
     assert len(interest.drain()) >= 1  # the presentation consumer sees activity too
 
     backend.emit_hub(_terminal_event())
@@ -2555,13 +2553,13 @@ def test_the_shared_lifecycle_promotes_and_preserves_each_interest(
     _register(observer)  # a successor operational registration
     backend.emit_hub(_started_event(sequence=9, request_id=_RUN_ID))
     backend.emit(_activity_pulse())
-    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+    assert _eligible_receipt(observer) is not None
 
     interest.release()
     assert source.connection_attached(_CONNECTION_ID)  # the successor keeps it
     backend.emit_hub(_started_event(sequence=11, request_id=_RUN_ID))
     backend.emit(_activity_pulse())
-    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+    assert _eligible_receipt(observer) is not None
 
     backend.emit_hub(_terminal_event(sequence=13))
     assert len(settle.calls) == 2
@@ -2627,7 +2625,7 @@ def test_lost_presentation_interest_is_invalidated_and_cannot_publish(
     assert not source_connection_attached(observer)
 
 
-def test_presentation_interest_never_touches_attestation_or_cost_state(
+def test_presentation_interest_never_touches_the_operation_epoch_or_cost_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     conn = ScriptedConnection()
@@ -2643,10 +2641,10 @@ def test_presentation_interest_never_touches_attestation_or_cost_state(
     _register(observer)
     backend.emit_hub(_started_event())
     backend.emit(_activity_pulse())
-    assert _attest(observer) is TurnActivityAttestation.ACTIVE
+    assert _eligible_receipt(observer) is not None
     entry = observer._sessions[_SESSION_ID]
-    epoch = entry.attestation_epoch
-    assert epoch is not None and epoch.start_claimed and epoch.activity_observed
+    epoch = entry.operation_epoch
+    assert epoch is not None and epoch.start_claimed
 
     _wire_presentation(
         monkeypatch,
@@ -2658,27 +2656,27 @@ def test_presentation_interest_never_touches_attestation_or_cost_state(
     handles = _acquire_presentation(observer).registered()
     handles[0].release()
 
-    # The operational epoch, its evidence, and the cost driver are untouched;
+    # The operational epoch, its correlation, and the cost driver are untouched;
     # no workflow consequence and no evaluation ran.
-    assert _attest(observer) is TurnActivityAttestation.ACTIVE
-    assert entry.attestation_epoch is epoch
-    retained_epoch = entry.attestation_epoch
+    assert _eligible_receipt(observer) is not None
+    assert entry.operation_epoch is epoch
+    retained_epoch = entry.operation_epoch
     assert retained_epoch is not None
-    assert retained_epoch.start_claimed and retained_epoch.activity_observed
+    assert retained_epoch.start_claimed
     assert entry.cost_evaluation is not None
     assert dispatches == []
     # An idle session's presentation interest creates no operational
     # registry entry and attests nothing.
     assert _SESSION_ID_2 not in observer._sessions
     assert (
-        observer.attest_session_activity(
+        observer.eligible_operation_receipt_id(
             workspace_id=_WORKSPACE_ID,
             task_id=_TASK_ID,
             task_agent_session_id=_SESSION_ID_2,
             connection_id=_CONNECTION_ID,
             external_session_id="ext-session-2",
         )
-        is TurnActivityAttestation.UNATTESTED
+        is None
     )
 
 

@@ -8,13 +8,17 @@ threads, and no per-event database writes.
 - One evaluation engine (:class:`SessionCostEvaluationDriver`) owns the
   per-session single-flight evaluation mechanics for one exact bound
   Task/role/Connection session identity, parameterized by three trusted
-  caller seams: the cumulative aggregate usage reading, the autonomous-turn
-  attestation sampled per evaluation, and the post-commit Interrupt
-  dispatch. The lease-attached observer (:class:`SessionUsageCostObserver`)
-  and the detached-turn observation host (issue #341) compose the same
-  engine with their own seams — the evaluation order, coalescing, and
-  best-effort containment are identical everywhere, and every cost/budget
-  decision stays in ``task_cost_accounting`` and the shared E10b machinery.
+  caller seams: the cumulative aggregate usage reading, the eligible
+  autonomous operation's durable detached-turn receipt identity sampled
+  per evaluation, and the post-commit Interrupt dispatch. The lease-attached
+  observer (:class:`SessionUsageCostObserver`) and the detached-turn
+  observation host (issue #341) compose the same engine with their own
+  seams — the evaluation order, coalescing, and best-effort containment
+  are identical everywhere, and every cost/budget decision stays in
+  ``task_cost_accounting`` and the shared E10b machinery. The synchronous
+  attachment observer supplies no eligibility seam (issue #444): its
+  evaluations checkpoint accounting coverage only, and enforcement waits
+  for the consolidated seam (issue #446).
 - Live usage signals only REQUEST a cumulative re-read: the driver coalesces
   bursts through per-session single-flight evaluation — at most one
   evaluation runs at a time, arrivals during an evaluation collapse into one
@@ -25,12 +29,12 @@ threads, and no per-event database writes.
 - The cumulative usage read is SDK I/O and happens with NO database
   transaction open; only its typed aggregate value is handed to
   ``openorc.services.task_cost_accounting.observe_session_usage``, which
-  opens its own fresh short transaction. The attestation is sampled AFTER
-  the reading and immediately before the service call. Only the runtime's
-  session-wide ``aggregate_usage`` scope is a cost source: the root/
-  lead-agent ``usage`` scope is never added to it and never substituted for
-  a missing aggregate — a root-only reading is unknown, never the
-  Task-session aggregate.
+  opens its own fresh short transaction. The eligible operation's durable
+  receipt identity is sampled AFTER the reading and immediately before the
+  service call. Only the runtime's session-wide ``aggregate_usage`` scope
+  is a cost source: the root/lead-agent ``usage`` scope is never added to
+  it and never substituted for a missing aggregate — a root-only reading is
+  unknown, never the Task-session aggregate.
 - Every evaluation is best-effort: an unavailable reading, a failed
   attestation, or a foreign/stale observation never fails the workflow
   interaction, never retries, and never fabricates a decision. A composed
@@ -101,18 +105,20 @@ class SessionCostEvaluationDriver:
     observation host (issue #341) drives the identical evaluation from the
     process-resident observation lifetime while the dispatch worker is gone.
     The driver owns ONLY the evaluation mechanics — the single-flight
-    coalescing, the sampling order (cumulative reading, then the
-    autonomous-turn attestation immediately before the service call), and
-    the best-effort containment. It decides nothing about workflow meaning:
-    the cost rule lives in ``task_cost_accounting`` and the block
-    composition in the shared E10b machinery.
+    coalescing, the sampling order (cumulative reading, then the eligible
+    observing operation's durable receipt identity immediately before the
+    service call), and the best-effort containment. It decides nothing
+    about workflow meaning: the cost rule lives in ``task_cost_accounting``
+    and the block composition in the shared E10b machinery.
 
     ``read_cumulative_usage`` returns the sanitized cumulative aggregate
     value (``None`` is unknown truth) and may raise — the evaluation is
-    contained best-effort. ``attest_autonomous_turn`` returns whether the
-    session's own autonomous model-backed turn is attested in flight right
-    now; any failure degrades to ``False`` — enforcement is never attempted
-    on unavailable evidence. ``dispatch_interrupt`` handles one composed
+    contained best-effort. ``eligible_operation_receipt_id`` returns the
+    observing session's exact current, admitted and positively
+    start-correlated autonomous operation's durable detached-turn receipt
+    identity (``None`` when no such operation is proven); any failure
+    degrades to ``None`` — enforcement is never attempted on unavailable
+    evidence (issue #444). ``dispatch_interrupt`` handles one composed
     block's post-commit Interrupt dispatches.
     """
 
@@ -125,8 +131,8 @@ class SessionCostEvaluationDriver:
         task_agent_session_id: UUID,
         connection_id: UUID,
         read_cumulative_usage: Callable[[], Decimal | None],
-        attest_autonomous_turn: Callable[[], bool],
         dispatch_interrupt: InterruptDispatch,
+        eligible_operation_receipt_id: Callable[[], UUID | None] | None = None,
     ) -> None:
         if not isinstance(workspace_id, UUID):
             raise ValueError("workspace_id must be a UUID")
@@ -138,17 +144,19 @@ class SessionCostEvaluationDriver:
             raise ValueError("connection_id must be a UUID")
         if not callable(read_cumulative_usage):
             raise ValueError("read_cumulative_usage must be callable")
-        if not callable(attest_autonomous_turn):
-            raise ValueError("attest_autonomous_turn must be callable")
         if not callable(dispatch_interrupt):
             raise ValueError("dispatch_interrupt must be callable")
+        if eligible_operation_receipt_id is not None and not callable(
+            eligible_operation_receipt_id
+        ):
+            raise ValueError("eligible_operation_receipt_id must be callable or None")
         self._pool = pool
         self._workspace_id = workspace_id
         self._task_id = task_id
         self._task_agent_session_id = task_agent_session_id
         self._connection_id = connection_id
         self._read_cumulative_usage = read_cumulative_usage
-        self._attest_autonomous_turn = attest_autonomous_turn
+        self._eligible_operation_receipt_id = eligible_operation_receipt_id
         self._dispatch_interrupt = dispatch_interrupt
         # Per-session single-flight coalescing state. The lock guards the
         # flags only — never a database transaction and never an SDK call.
@@ -207,23 +215,27 @@ class SessionCostEvaluationDriver:
                 self._task_agent_session_id,
             )
             return
-        # The autonomous-turn attestation (issue #291, F8f; issue #341):
-        # sampled AFTER the usage read and immediately before the service
-        # call, from the caller's trusted attestation seam. A turn that
-        # completed between the usage signal and this moment reads
-        # unattested — the idle crossing then checkpoints without blocking,
-        # deferring enforcement to the next active autonomous turn. An
-        # attestation failure degrades to unattested: enforcement is never
-        # attempted on unavailable evidence.
-        try:
-            send_in_flight = bool(self._attest_autonomous_turn())
-        except Exception as error:  # noqa: BLE001 - best-effort attestation
-            logger.warning(
-                "the autonomous-turn attestation read failed (%s) for task session %s",
-                type(error).__name__,
-                self._task_agent_session_id,
-            )
-            send_in_flight = False
+        # The eligible observing operation's durable receipt identity
+        # (issue #291, as amended by issue #444): sampled AFTER the usage
+        # read and immediately before the service call, from the caller's
+        # trusted eligibility seam. A turn that completed between the usage
+        # signal and this moment reads ineligible — the crossing then
+        # checkpoints without blocking, deferring enforcement to the next
+        # active autonomous turn. A seam failure or an absent seam degrades
+        # to None: enforcement is never attempted on unavailable or
+        # unproven evidence.
+        if self._eligible_operation_receipt_id is None:
+            eligible_operation_receipt_id: UUID | None = None
+        else:
+            try:
+                eligible_operation_receipt_id = self._eligible_operation_receipt_id()
+            except Exception as error:  # noqa: BLE001 - best-effort eligibility
+                logger.warning(
+                    "the observing-operation eligibility read failed (%s) for task session %s",
+                    type(error).__name__,
+                    self._task_agent_session_id,
+                )
+                eligible_operation_receipt_id = None
         try:
             observation = task_cost_accounting.observe_session_usage(
                 self._pool,
@@ -232,7 +244,7 @@ class SessionCostEvaluationDriver:
                 task_agent_session_id=self._task_agent_session_id,
                 connection_id=self._connection_id,
                 aggregate_total_cost=aggregate_total_cost,
-                send_in_flight=send_in_flight,
+                eligible_operation_receipt_id=eligible_operation_receipt_id,
             )
         except Exception as error:  # noqa: BLE001 - best-effort boundary
             # A transient persistence failure, an account-operational
@@ -276,10 +288,14 @@ class SessionUsageCostObserver:
     or an established session workflow) and owns the observer's lifecycle:
     ``start`` subscribes, ``dispose`` unsubscribes. Every evaluation goes
     through the shared :class:`SessionCostEvaluationDriver` — composed here
-    over this attachment's snapshot read, its own synchronous-call marker
-    (issue #291, F8f), and the shared E10b dispatch machinery — and the
-    cost-accounting service; the observer itself decides nothing about
-    workflow meaning.
+    over this attachment's snapshot read and the shared E10b dispatch
+    machinery — and the cost-accounting service; the observer itself decides
+    nothing about workflow meaning. The observer supplies no
+    observing-operation eligibility seam (issue #444): its evaluations
+    checkpoint accounting coverage only and never attempt enforcement — the
+    synchronous attachment seam has no durable observing-operation evidence
+    of its own, and enforcement waits for the consolidated seam (issue
+    #446).
     """
 
     def __init__(
@@ -307,9 +323,10 @@ class SessionUsageCostObserver:
         self._cline_adapter = cline_adapter
         self._external_session_id = external_session_id
         # The shared evaluation engine over this attachment's trusted seams:
-        # the snapshot read (SDK I/O, no transaction open), this adapter's
-        # own per-session autonomous-turn marker, and the shared E10b
-        # dispatch machinery bound to the same adapter.
+        # the snapshot read (SDK I/O, no transaction open) and the shared
+        # E10b dispatch machinery bound to the same adapter. No
+        # observing-operation eligibility seam: this synchronous attachment
+        # evaluation is checkpoint-only (issue #444).
         self._driver = SessionCostEvaluationDriver(
             pool,
             workspace_id=workspace_id,
@@ -317,9 +334,6 @@ class SessionUsageCostObserver:
             task_agent_session_id=task_agent_session_id,
             connection_id=connection_id,
             read_cumulative_usage=self._read_snapshot_cost,
-            attest_autonomous_turn=lambda: self._cline_adapter.has_send_in_flight(
-                self._external_session_id
-            ),
             dispatch_interrupt=self._dispatch_interrupt,
         )
         # The subscription guard. The lock guards the subscription handle

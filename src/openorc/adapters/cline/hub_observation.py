@@ -13,18 +13,17 @@ Shared application code consumes only the neutral evidence envelopes and
 verdicts; no Hub payload, event name, status token, or identity comparison
 crosses this boundary upward.
 
-The exact-session observation (issue #341) also subscribes the session's
-live event stream beside its Hub run stream: projected through the same D6c
-mapping and the E6 qualifying classification the adapter's activity surface
-uses, only two content-free neutral envelopes are delivered — that
-qualified model-backed activity was observed for the exact session
-(``TURN_ACTIVITY``), or that a usage signal arrived (``TURN_USAGE``), the
-latter being the cost path's cumulative re-read trigger. Every kind, tool
-name, commentary, and payload detail stays inside this integration. The
-bounded cumulative usage consultation (``consult_session_usage``) reads the
-runtime's session-wide aggregate through the already-attached backend and
-exposes only the sanitized neutral reading — the same aggregate-only cost
-rule the adapter's snapshot read applies.
+The exact-session observation (issue #341, as amended by issue #444) also
+subscribes the session's live event stream beside its Hub run stream:
+projected through the same D6c mapping the adapter's activity surface uses,
+only one content-free neutral envelope is delivered — that a usage signal
+arrived (``TURN_USAGE``), the cost path's cumulative re-read trigger. Every
+kind, tool name, commentary, and payload detail stays inside this
+integration. The bounded cumulative usage consultation
+(``consult_session_usage``) reads the runtime's session-wide aggregate
+through the already-attached backend and exposes only the sanitized neutral
+reading — the same aggregate-only cost rule the adapter's snapshot read
+applies.
 
 Failures of the source's own bounded transport mechanics surface as the
 neutral :class:`DetachedTurnObservationSourceError` with a safe reason;
@@ -44,7 +43,6 @@ from openorc.adapters.agent_runtime.telemetry import BufferedPresentationObserva
 from openorc.adapters.cline.activity import (
     ClineActivityKind,
     aggregate_usage_cost_usd,
-    project_qualifying_pulse,
     project_session_event,
     project_usage_summary,
 )
@@ -950,22 +948,19 @@ class ClineHubTurnObservationSource:
     def _wrap_session_activity(
         self, event: ClineSessionEvent, *, expected_session_id: str
     ) -> list[ObservedTurnEvidence]:
-        """Wrap one live session event into its neutral activity/usage pulses.
+        """Wrap one live session event into its neutral usage pulse.
 
         The event is projected through the same D6c mapping the adapter's
-        activity surface applies, and only two content-free families are
+        activity surface applies, and only one content-free family is
         recognized: a usage observation is a ``TURN_USAGE`` pulse (the cost
-        path's cumulative re-read trigger), and an observation satisfying
-        the E6 qualifying classification is a ``TURN_ACTIVITY`` pulse. Every
-        other projected kind, and every unprojected or malformed event, is
-        not delivered — nothing is invented from absence.
+        path's cumulative re-read trigger). Every other projected kind, and
+        every unprojected or malformed event, is not delivered — nothing is
+        invented from absence (issue #444: no model-activity pulse exists).
         """
         pulses: list[ObservedTurnEvidence] = []
         for observation in project_session_event(event, expected_session_id=expected_session_id):
             if observation.kind is ClineActivityKind.USAGE_OBSERVED:
                 family = TurnEvidenceFamily.TURN_USAGE
-            elif project_qualifying_pulse(observation):
-                family = TurnEvidenceFamily.TURN_ACTIVITY
             else:
                 continue
             pulses.append(

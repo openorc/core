@@ -6,9 +6,11 @@ The targeted real-Postgres checks the Pre-F cost-accounting seam owns:
   nullable-positive Workspace default and Task authorized budgets, the
   coherent nonnegative session cost checkpoint pair, and the additive
   ``cost_limit`` TaskBlock reason;
-- the exact-scope high-water session checkpoint accepts only a strictly
-  greater amount for the exact binding tuple and is a truthful no-op for
-  lower, equal, and foreign observations;
+- the exact-scope high-water session checkpoint advances only on a
+  strictly greater amount for the exact binding tuple, classifies a valid
+  matched-but-not-advanced observation (equal or lower) apart from a
+  stale/foreign one that matches no row (issue #444), and never reduces
+  the retained amount;
 - the retained-cost aggregate is role-agnostic and sums every
   TaskAgentSession matching the Task by ownership only;
 - the Owner-authorized ``COST_LIMIT`` block composes atomically through
@@ -31,6 +33,12 @@ import pytest
 from psycopg import Connection
 
 from openorc.domain.blocks import TaskBlockReason
+from openorc.domain.detached_turns import TaskDetachedTurnReceiptStatus
+from openorc.domain.operational_failures import OriginalAttemptKind
+from openorc.domain.pending_interactions import PendingTaskRuntimeInteractionOperation
+from openorc.persistence import (
+    detached_turns as receipt_repositories,
+)
 from openorc.persistence import (
     sessions as session_repositories,
 )
@@ -38,8 +46,13 @@ from openorc.persistence.pool import DatabasePool
 from openorc.services import event_coordination
 from openorc.services.task_abort import (
     CostLimitBlockOutcomeKind,
-    establish_owner_authorized_cost_limit_block,
+    apply_owner_authorized_cost_limit_block,
 )
+from openorc.services.task_cost_accounting import (
+    SessionCostObservationKind,
+    observe_session_usage,
+)
+from openorc.services.transaction_composition import composed_transaction
 from tests.integration.persistence_fixtures import (
     _insert_connection,
     _insert_installation,
@@ -132,6 +145,76 @@ def _seed_budgeted_task(
         external_session_id="external-producer-session",
     )
     return workspace_id, task_id, connection_id, producer_session_id
+
+
+def _admitted_receipt(
+    conn: Connection[Any],
+    *,
+    workspace_id: uuid.UUID,
+    task_id: uuid.UUID,
+    session_id: uuid.UUID,
+) -> uuid.UUID:
+    """Seed one durable admitted detached-turn receipt for the exact session."""
+    pool = cast(DatabasePool, _SingleConnectionPool(conn))
+    receipt = receipt_repositories.create_task_detached_turn_receipt(
+        pool,
+        workspace_id=workspace_id,
+        task_id=task_id,
+        task_agent_session_id=session_id,
+        operation=PendingTaskRuntimeInteractionOperation.IMPLEMENTATION_EXECUTION,
+        original_attempt_kind=OriginalAttemptKind.EXECUTION,
+        original_attempt_id=uuid.uuid4(),
+        expected_formal_family="implementation_result",
+    )
+    attached = receipt_repositories.attach_task_detached_turn_acknowledgement(
+        pool,
+        receipt_id=receipt.id,
+        task_id=task_id,
+        workspace_id=workspace_id,
+        admitted_turn_reference="hub-run-cost-1",
+    )
+    assert attached is not None
+    assert attached.status is TaskDetachedTurnReceiptStatus.ADMITTED
+    return receipt.id
+
+
+def _observe_crossing(
+    pool: DatabasePool,
+    *,
+    workspace_id: uuid.UUID,
+    task_id: uuid.UUID,
+    session_id: uuid.UUID,
+    connection_id: uuid.UUID,
+    receipt_id: uuid.UUID | None,
+) -> Any:
+    """One live crossing observation of the effective threshold."""
+    return observe_session_usage(
+        pool,
+        workspace_id=workspace_id,
+        task_id=task_id,
+        task_agent_session_id=session_id,
+        connection_id=connection_id,
+        aggregate_total_cost=Decimal("26.00"),
+        eligible_operation_receipt_id=receipt_id,
+    )
+
+
+def _apply_cost_block(
+    pool: DatabasePool,
+    *,
+    workspace_id: uuid.UUID,
+    task_id: uuid.UUID,
+    receipt_id: uuid.UUID,
+) -> Any:
+    """The trusted internal blocking admission inside one composed transaction."""
+    with composed_transaction(pool) as transaction_pool:
+        return apply_owner_authorized_cost_limit_block(
+            transaction_pool,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            observing_task_agent_session_id=uuid.uuid4(),
+            eligible_operation_receipt_id=receipt_id,
+        )
 
 
 class TestMigrationConstraints:
@@ -260,23 +343,24 @@ class TestSessionCostCheckpoint:
             connection_id=connection_id,
             retained_cost_usd=Decimal("1.50"),
         )
-        assert first is not None and first.retained_cost_usd == Decimal("1.50")
-        assert first.cost_observed_at is not None
+        assert first.matched and first.updated
+        assert first.session is not None
+        assert first.session.retained_cost_usd == Decimal("1.50")
+        assert first.session.cost_observed_at is not None
 
-        # A lower (Hub-reset) or equal reading never rewrites the high
-        # water and never restamps the observation instant.
+        # A lower (Hub-reset) or equal reading is still a valid observation
+        # of the exact row, but it never rewrites the high water and never
+        # restamps the observation instant (issue #444).
         for not_higher in (Decimal("1.50"), Decimal("0.50")):
-            assert (
-                session_repositories.checkpoint_task_agent_session_cost(
-                    pool,
-                    workspace_id=workspace_id,
-                    task_id=task_id,
-                    task_agent_session_id=session_id,
-                    connection_id=connection_id,
-                    retained_cost_usd=not_higher,
-                )
-                is None
+            outcome = session_repositories.checkpoint_task_agent_session_cost(
+                pool,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                task_agent_session_id=session_id,
+                connection_id=connection_id,
+                retained_cost_usd=not_higher,
             )
+            assert outcome.matched and not outcome.updated
         reloaded = conn.execute(
             "select retained_cost_usd, cost_observed_at from openorc.task_agent_sessions "
             "where id = %s",
@@ -295,7 +379,9 @@ class TestSessionCostCheckpoint:
             connection_id=connection_id,
             retained_cost_usd=Decimal("2.00"),
         )
-        assert higher is not None and higher.retained_cost_usd == Decimal("2.00")
+        assert higher.matched and higher.updated
+        assert higher.session is not None
+        assert higher.session.retained_cost_usd == Decimal("2.00")
 
         # Foreign observations (cross-Task) match no row and write nothing.
         other_task = _insert_extra_task(
@@ -309,7 +395,9 @@ class TestSessionCostCheckpoint:
             connection_id=connection_id,
             retained_cost_usd=Decimal("99.00"),
         )
-        assert foreign is None
+        assert not foreign.matched
+        assert foreign.session is None
+        assert not foreign.updated
 
 
 class TestRoleAgnosticAggregation:
@@ -353,8 +441,8 @@ class TestRoleAgnosticAggregation:
                     task_agent_session_id=session_id,
                     connection_id=connection_id,
                     retained_cost_usd=amount,
-                )
-                is not None
+                ).matched
+                is True
             )
         # A third binding row on a foreign Task is never added: ownership is
         # the Task, not a role list. (The v1 durable schema admits exactly
@@ -380,8 +468,8 @@ class TestRoleAgnosticAggregation:
                 task_agent_session_id=foreign_session,
                 connection_id=connection_id,
                 retained_cost_usd=Decimal("99.00"),
-            )
-            is not None
+            ).matched
+            is True
         )
 
         costs = session_repositories.sum_task_retained_session_costs(pool, task_id=task_id)
@@ -422,8 +510,8 @@ class TestRoleAgnosticAggregation:
                 task_agent_session_id=producer_session_id,
                 connection_id=connection_id,
                 retained_cost_usd=Decimal("3.00"),
-            )
-            is not None
+            ).matched
+            is True
         )
 
         costs = session_repositories.sum_task_retained_session_costs(pool, task_id=task_id)
@@ -444,11 +532,8 @@ class TestAtomicCostLimitBlock:
             (workspace_id,),
         )
         producer_external = "external-producer-session"
-        _insert_open_execution(
-            conn,
-            workspace_id=workspace_id,
-            task_id=task_id,
-            producer_session_id=producer_session_id,
+        receipt_id = _admitted_receipt(
+            conn, workspace_id=workspace_id, task_id=task_id, session_id=producer_session_id
         )
         pool = cast(DatabasePool, _SingleConnectionPool(conn))
         assert (
@@ -459,18 +544,23 @@ class TestAtomicCostLimitBlock:
                 task_agent_session_id=producer_session_id,
                 connection_id=connection_id,
                 retained_cost_usd=Decimal("25.00"),
-            )
-            is not None
+            ).matched
+            is True
         )
         token_before = _scalar(
             conn, "select state_token from openorc.tasks where id = %s", (task_id,)
         )
 
-        result = establish_owner_authorized_cost_limit_block(
-            pool, workspace_id=workspace_id, task_id=task_id
+        result = _observe_crossing(
+            pool,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            session_id=producer_session_id,
+            connection_id=connection_id,
+            receipt_id=receipt_id,
         )
 
-        assert result.kind is CostLimitBlockOutcomeKind.BLOCKED_WITH_INTERRUPTS
+        assert result.kind is SessionCostObservationKind.BLOCKED
         assert result.task is not None and result.task.status.value == "blocked"
         assert result.task_block is not None
         assert result.task_block.reason is TaskBlockReason.COST_LIMIT
@@ -538,10 +628,15 @@ class TestAtomicCostLimitBlock:
 
         # A replay (concurrent worker, restarted callback) never duplicates
         # the block, the gate, the intent, or the audit.
-        replay = establish_owner_authorized_cost_limit_block(
-            pool, workspace_id=workspace_id, task_id=task_id
+        replay = _observe_crossing(
+            pool,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            session_id=producer_session_id,
+            connection_id=connection_id,
+            receipt_id=receipt_id,
         )
-        assert replay.kind is CostLimitBlockOutcomeKind.ALREADY_BLOCKED
+        assert replay.kind is SessionCostObservationKind.ALREADY_BLOCKED
         assert replay.interrupt_dispatches == ()
         assert (
             _scalar(conn, "select count(*) from openorc.task_blocks where task_id = %s", (task_id,))
@@ -581,10 +676,11 @@ class TestAtomicCostLimitBlock:
     def test_an_idle_task_crossing_is_not_blocked(self, conn: Connection[Any]) -> None:
         workspace_id, task_id, connection_id, producer_session_id = _seed_budgeted_task(conn)
         # The idle-at-a-pending-Owner-gate scenario: the Task waits for its
-        # Owner with no demonstrated in-flight runtime activity. Under the
-        # Owner-approved amendment (issue #291) a threshold crossing with no
-        # in-flight autonomous turn composes NO block at all — the truthful
-        # checkpoint stands and enforcement defers to the next active turn.
+        # Owner with no proven observing-operation eligibility. Under the
+        # amended contract (issues #291/#444) a crossing without proven
+        # observing-operation eligibility composes NO block at all — the
+        # truthful checkpoint stands and enforcement defers to the next
+        # active turn.
         conn.execute(
             "update openorc.tasks set status = 'waiting_for_owner' where id = %s",
             (task_id,),
@@ -598,18 +694,23 @@ class TestAtomicCostLimitBlock:
                 task_agent_session_id=producer_session_id,
                 connection_id=connection_id,
                 retained_cost_usd=Decimal("25.00"),
-            )
-            is not None
+            ).matched
+            is True
         )
 
-        result = establish_owner_authorized_cost_limit_block(
-            pool, workspace_id=workspace_id, task_id=task_id
+        result = _observe_crossing(
+            pool,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            session_id=producer_session_id,
+            connection_id=connection_id,
+            receipt_id=None,
         )
 
-        # No interruptible target: no block is composed, no interrupt
-        # exists, and the Task stays exactly where it was.
-        assert result.kind is CostLimitBlockOutcomeKind.NOT_APPLICABLE
-        assert result.task is None
+        # No proven observing-operation eligibility: no block is composed,
+        # no interrupt exists, and the Task stays exactly where it was.
+        assert result.kind is SessionCostObservationKind.TASK_NOT_CURRENT
+        assert result.task is not None
         assert result.task_block is None
         assert result.interrupt_dispatches == ()
         assert (
@@ -663,8 +764,8 @@ class TestAtomicCostLimitBlock:
                 task_agent_session_id=producer_session_id,
                 connection_id=connection_id,
                 retained_cost_usd=Decimal("25.00"),
-            )
-            is not None
+            ).matched
+            is True
         )
         token_before = _scalar(
             conn, "select state_token from openorc.tasks where id = %s", (task_id,)
@@ -674,9 +775,17 @@ class TestAtomicCostLimitBlock:
             raise RuntimeError("forced audit failure")
 
         monkeypatch.setattr(event_coordination, "record_task_blocked_event", _explode)
+        receipt_id = _admitted_receipt(
+            conn, workspace_id=workspace_id, task_id=task_id, session_id=producer_session_id
+        )
         with pytest.raises(RuntimeError, match="forced audit failure"):
-            establish_owner_authorized_cost_limit_block(
-                pool, workspace_id=workspace_id, task_id=task_id
+            _observe_crossing(
+                pool,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                session_id=producer_session_id,
+                connection_id=connection_id,
+                receipt_id=receipt_id,
             )
 
         # The whole composition rolled back: no block, no status rotation,
@@ -725,8 +834,11 @@ class TestAtomicCostLimitBlock:
             conn, workspace_id=workspace_id, repository_id=repository_id
         )
         assert (
-            establish_owner_authorized_cost_limit_block(
-                pool, workspace_id=workspace_id, task_id=unauthorized_task
+            _apply_cost_block(
+                pool,
+                workspace_id=workspace_id,
+                task_id=unauthorized_task,
+                receipt_id=uuid.uuid4(),
             ).kind
             is CostLimitBlockOutcomeKind.NOT_APPLICABLE
         )
@@ -736,8 +848,11 @@ class TestAtomicCostLimitBlock:
         _budget_task(conn, task_id=unauthorized_task, budget=_BUDGET)
         foreign_workspace = _insert_workspace(conn, profile_id)
         assert (
-            establish_owner_authorized_cost_limit_block(
-                pool, workspace_id=foreign_workspace, task_id=unauthorized_task
+            _apply_cost_block(
+                pool,
+                workspace_id=foreign_workspace,
+                task_id=unauthorized_task,
+                receipt_id=uuid.uuid4(),
             ).kind
             is CostLimitBlockOutcomeKind.NOT_APPLICABLE
         )
@@ -749,8 +864,11 @@ class TestAtomicCostLimitBlock:
         )
         _budget_task(conn, task_id=budgeted_task, budget=_BUDGET)
         assert (
-            establish_owner_authorized_cost_limit_block(
-                pool, workspace_id=workspace_id, task_id=budgeted_task
+            _apply_cost_block(
+                pool,
+                workspace_id=workspace_id,
+                task_id=budgeted_task,
+                receipt_id=uuid.uuid4(),
             ).kind
             is CostLimitBlockOutcomeKind.NOT_APPLICABLE
         )

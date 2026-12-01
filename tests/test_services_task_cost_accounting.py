@@ -22,16 +22,22 @@ from uuid import uuid4
 import pytest
 
 from openorc.domain.blocks import TaskBlockReason
+from openorc.domain.connections import WorkflowRole
+from openorc.domain.detached_turns import (
+    OWNER_REVIEWER_DISCUSSION_FAMILY,
+    TaskDetachedTurnReceiptStatus,
+)
 from openorc.domain.executions import ExecutionStatus
+from openorc.domain.sessions import TaskSessionLifecycleStatus
+from openorc.domain.tasks import TaskStatus, TaskTerminalizationOrigin
 from openorc.persistence import executions as execution_records
 from openorc.persistence import reviews as review_records
+from openorc.persistence import sessions as session_records
 from openorc.persistence.pool import DatabasePool
 from openorc.services import task_abort
 from openorc.services.errors import InvalidCommandError
 from openorc.services.task_cost_accounting import (
-    BudgetGateDecisionKind,
     SessionCostObservationKind,
-    check_task_budget_before_dispatch,
     observe_session_usage,
 )
 from tests.test_services_task_pr_review_decision import (
@@ -57,17 +63,15 @@ from tests.test_services_task_pr_review_dispatch import (
     _ws_row,
 )
 
-_OBSERVED = datetime(2026, 10, 26, 12, 0, 0, tzinfo=UTC)
-_SESSION_ID = uuid4()
-_EXTERNAL_SESSION_ID = "fake-session-1"
-_BUDGET = Decimal("25.00")
-_GATE_ID = uuid4()
-_PRIOR_GATE_ID = uuid4()
-_BLOCK_ID = uuid4()
-_ROTATED_TOKEN = uuid4()
-
 _CHECKPOINT = _sql_has(
     "update openorc.task_agent_sessions", "retained_cost_usd = %s", "cost_observed_at = now()"
+)
+# The not-higher classification read: the follow-up SELECT that distinguishes
+# a valid matched-but-not-advanced observation from an unmatched stale/foreign
+# one (issue #444).
+_CHECKPOINT_MATCH = _sql_has(
+    "from openorc.task_agent_sessions",
+    "where id = %s and task_id = %s and workspace_id = %s and connection_id = %s",
 )
 _COST_SUM = _sql_has("select sum(retained_cost_usd)", "from openorc.task_agent_sessions")
 _LIST_SESSIONS = _sql_has(
@@ -79,6 +83,16 @@ _GATE_READ = _sql_has("from openorc.owner_gates where id")
 _GATE_INSERT = _sql_has("insert into openorc.owner_gates")
 _EVENT_INSERT = _sql_has("insert into openorc.workflow_events")
 _INTENT_INSERT = _sql_has("insert into openorc.task_interrupt_intents")
+
+_OBSERVED = datetime(2026, 10, 26, 12, 0, 0, tzinfo=UTC)
+_SESSION_ID = uuid4()
+_EXTERNAL_SESSION_ID = "fake-session-1"
+_BUDGET = Decimal("25.00")
+_GATE_ID = uuid4()
+_PRIOR_GATE_ID = uuid4()
+_BLOCK_ID = uuid4()
+_ROTATED_TOKEN = uuid4()
+_RECEIPT_ID = uuid4()
 
 
 def _budgeted_task_row(status: str = "implementing") -> tuple[Any, ...]:
@@ -145,6 +159,52 @@ def _exceptional_gate_row() -> tuple[Any, ...]:
     return tuple(row)
 
 
+def _receipt(
+    *,
+    receipt_id: Any = _RECEIPT_ID,
+    workspace_id: Any = _WORKSPACE_ID,
+    task_id: Any = _TASK_ID,
+    task_agent_session_id: Any = _SESSION_ID,
+    status: Any = TaskDetachedTurnReceiptStatus.ADMITTED,
+    turn_reference: str | None = "hub-run-1",
+    contradicted: bool = False,
+    family: str = "implementation_result",
+) -> SimpleNamespace:
+    """A durable detached-turn receipt carrying the guard's re-proof facts."""
+    return SimpleNamespace(
+        id=receipt_id,
+        workspace_id=workspace_id,
+        task_id=task_id,
+        task_agent_session_id=task_agent_session_id,
+        status=status,
+        admitted_turn_reference=turn_reference,
+        contradicted_at=_OBSERVED if contradicted else None,
+        expected_formal_family=family,
+    )
+
+
+def _ready_binding_for(
+    session_id: Any = _SESSION_ID,
+    *,
+    role: Any = WorkflowRole.PRODUCER,
+    external: str = _EXTERNAL_SESSION_ID,
+) -> SimpleNamespace:
+    """One READY binding with its immutable external identity."""
+    return SimpleNamespace(
+        id=session_id,
+        task_id=_TASK_ID,
+        workspace_id=_WORKSPACE_ID,
+        lifecycle_status=TaskSessionLifecycleStatus.READY,
+        external_session_id=external,
+        role=role,
+    )
+
+
+def _ready_binding() -> SimpleNamespace:
+    """The observing session's READY binding with its immutable identity."""
+    return _ready_binding_for(_SESSION_ID)
+
+
 def _wire_budgeted_task(
     conn: ScriptedConnection,
     monkeypatch: pytest.MonkeyPatch,
@@ -158,16 +218,21 @@ def _wire_budgeted_task(
     sessions: list[tuple[Any, ...]] | None = None,
     executions: list[Any] | None = None,
     prior_gate_id: Any | None = None,
+    receipt: Any = "wire-default",
 ) -> None:
     """Script the locked budgeted Task, its checkpoint target, and the aggregate.
 
     ``no_task`` scripts the locked read returning None (a foreign/absent
-    subject); ``checkpoint`` overrides the checkpoint write result (``None``
-    means the conditional update matched no row). ``prior_gate_id`` scripts a
-    current pending ordinary gate on the Task for the idle supersession case.
-    The durable in-flight activity readers are patched at their module seams,
-    exactly like the E10b tests: no canned execution/review rows flow through
-    SQL mapping.
+    subject). ``checkpoint`` scripts the high-water write: ``"session"`` an
+    advanced write returning the binding row, ``"equal"`` a matched-but-not-
+    advanced observation (the write matches no row, the follow-up ownership
+    SELECT does), ``None`` a reading that matches no row at all. ``receipt``
+    scripts the mandatory observing-operation guard's durable re-proof
+    (issue #444): ``None`` wires no eligible receipt identity at all — the
+    default ``"wire-default"`` wires the proven admitted receipt bound to the
+    READY observing session; any other value is the canned receipt the guard
+    reads. The legacy in-flight activity readers stay patched at their module
+    seams so bypass regressions can prove they never authorize anything.
     """
     row = task_row if task_row is not None else _budgeted_task_row(status=status)
     conn.on_repeat(_TASK_READ_LOCKED, None if no_task else row)
@@ -176,8 +241,15 @@ def _wire_budgeted_task(
             _CHECKPOINT,
             _session_row("producer", _SESSION_ID, _EXTERNAL_SESSION_ID),
         )
-    else:
-        conn.on_repeat(_CHECKPOINT, checkpoint)
+    elif checkpoint == "equal":
+        conn.on_repeat(_CHECKPOINT, None)
+        conn.on_repeat(
+            _CHECKPOINT_MATCH,
+            _session_row("producer", _SESSION_ID, _EXTERNAL_SESSION_ID),
+        )
+    elif checkpoint is None:
+        conn.on_repeat(_CHECKPOINT, None)
+        conn.on_repeat(_CHECKPOINT_MATCH, None)
     conn.on_repeat(_COST_SUM, (known_total, has_unobserved))
     conn.on_repeat(_LIST_SESSIONS, sessions if sessions is not None else [_ready_session_row()])
     monkeypatch.setattr(
@@ -189,6 +261,27 @@ def _wire_budgeted_task(
         review_records,
         "list_task_review_loops",
         lambda pool, *, task_id, status: [],
+    )
+    # The mandatory observing-operation guard's durable re-proof (issue
+    # #444), patched at the task_abort module seam: the locked receipt read
+    # answers exactly the wired receipt, and the observing session resolves
+    # to the READY binding.
+    if receipt == "wire-default":
+        receipt = _receipt()
+    wired_receipt = receipt
+
+    def _locked_receipt(pool, *, receipt_id):  # noqa: ANN001, ANN202 - test fake
+        if wired_receipt is not None and receipt_id == wired_receipt.id:
+            return wired_receipt
+        return None
+
+    monkeypatch.setattr(task_abort, "get_task_detached_turn_receipt_for_update", _locked_receipt)
+    monkeypatch.setattr(
+        session_records,
+        "get_task_agent_session_by_id",
+        lambda pool, *, task_agent_session_id: (
+            _ready_binding() if task_agent_session_id == _SESSION_ID else None
+        ),
     )
     # The F3 exceptional blocking composition (when reached): the installer's
     # own locked/plain Task reads re-match the same row, a caller-observed
@@ -234,7 +327,7 @@ def _observe(
     conn: ScriptedConnection,
     *,
     cost: Decimal | None = Decimal("26.00"),
-    send_in_flight: bool = False,
+    receipt: SimpleNamespace | None = None,
 ) -> Any:
     return observe_session_usage(
         cast(DatabasePool, _pool(conn)),
@@ -243,7 +336,7 @@ def _observe(
         task_agent_session_id=_SESSION_ID,
         connection_id=_CONNECTION_ID,
         aggregate_total_cost=cost,
-        send_in_flight=send_in_flight,
+        eligible_operation_receipt_id=None if receipt is None else receipt.id,
     )
 
 
@@ -292,13 +385,9 @@ def test_threshold_reached_blocks_with_owner_attribution_and_exact_intent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     conn = ScriptedConnection()
-    _wire_budgeted_task(
-        conn,
-        monkeypatch,
-        executions=[_open_execution()],
-    )
+    _wire_budgeted_task(conn, monkeypatch, receipt=_receipt())
 
-    observation = _observe(conn, cost=Decimal("26.00"), send_in_flight=True)
+    observation = _observe(conn, receipt=_receipt())
 
     assert observation.kind is SessionCostObservationKind.BLOCKED
     assert observation.task is not None
@@ -360,7 +449,7 @@ def test_idle_crossing_checkpoints_without_blocking(monkeypatch: pytest.MonkeyPa
         executions=[],
     )
 
-    observation = _observe(conn, send_in_flight=False)
+    observation = _observe(conn)
 
     assert observation.kind is SessionCostObservationKind.TASK_NOT_CURRENT
     assert observation.task_block is None
@@ -387,19 +476,42 @@ def test_unknown_reading_is_unknown_and_nonblocking(monkeypatch: pytest.MonkeyPa
     assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_blocks" in sql)
 
 
-def test_foreign_or_not_higher_observation_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A stale, foreign (cross-Task/Workspace/Connection), or not-higher
-    # reading matches no checkpointable row: truthful no-op, never another
-    # Task's accounting, and never a blocking decision.
+def test_a_foreign_observation_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A stale or foreign (cross-Task/Workspace/Connection) reading matches no
+    # row under the exact ownership tuple: truthful no-op, never another
+    # Task's accounting, never a valid observation, and never a blocking
+    # decision (issue #444).
     conn = ScriptedConnection()
-    _wire_budgeted_task(conn, monkeypatch, checkpoint=None)
+    _wire_budgeted_task(conn, monkeypatch, checkpoint=None, receipt=_receipt())
 
-    observation = _observe(conn)
+    observation = _observe(conn, receipt=_receipt())
 
     assert observation.kind is SessionCostObservationKind.IGNORED_FOREIGN
     assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_blocks" in sql)
     assert not _sql_of_kind(conn, lambda sql: _TASK_BLOCK_UPDATE(sql, None))
     assert not _sql_of_kind(conn, lambda sql: _GATE_INSERT(sql, None))
+
+
+def test_a_valid_equal_reading_still_evaluates_the_budget_when_eligible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Issue #444 separates the valid-observation fact from the high-water
+    # update result: a valid equal cumulative reading (the write matches no
+    # row because the retained high-water stands, but the ownership SELECT
+    # resolves the exact binding) still evaluates the budget when the
+    # observing session's exact operation is proven — and a crossed threshold
+    # blocks exactly like an advanced reading.
+    conn = ScriptedConnection()
+    _wire_budgeted_task(
+        conn, monkeypatch, checkpoint="equal", known_total=_BUDGET, receipt=_receipt()
+    )
+
+    observation = _observe(conn, receipt=_receipt())
+
+    assert observation.kind is SessionCostObservationKind.BLOCKED
+    assert observation.task_block is not None
+    assert observation.task_block.reason is TaskBlockReason.COST_LIMIT
+    assert len(observation.interrupt_dispatches) == 1
 
 
 def test_budget_disabled_task_checkpoints_without_enforcement(
@@ -464,13 +576,15 @@ def test_foreign_task_observation_is_refused_before_any_write(
 def test_active_planning_interaction_is_interrupted_on_exhaustion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A planning-phase Producer interaction runs as an admitted model-backed
-    # interaction OUTSIDE any Execution (plan production, the planning
-    # bootstrap): the durable facts alone never prove an active turn there,
-    # so the unattested crossing checkpoints without blocking (issue #291,
-    # F8f, Owner-approved amendment), while the LIVE observation's attested
-    # in-flight turn makes the bound READY Producer session an interrupt
-    # target and the crossing interrupts it.
+    # A planning-phase Producer interaction runs as an admitted detached
+    # model-backed interaction OUTSIDE any Execution (plan production, the
+    # planning bootstrap): the durable work facts alone never prove an
+    # eligible operation there, so the crossing without proven observing-
+    # operation eligibility checkpoints without blocking (issue #291, as
+    # amended by issue #444), while the LIVE observation's proven eligible
+    # receipt — admitted, start-correlated, bound to the READY Producer
+    # session — makes that exact session the sole interrupt target and the
+    # crossing interrupts it.
     conn = ScriptedConnection()
     _wire_budgeted_task(conn, monkeypatch, status="planning", sessions=[_ready_session_row()])
 
@@ -483,7 +597,7 @@ def test_active_planning_interaction_is_interrupted_on_exhaustion(
     live_conn = ScriptedConnection()
     _wire_budgeted_task(live_conn, monkeypatch, status="planning", sessions=[_ready_session_row()])
 
-    observation = _observe(live_conn, send_in_flight=True)
+    observation = _observe(live_conn, receipt=_receipt())
 
     assert observation.kind is SessionCostObservationKind.BLOCKED
     assert observation.task_block is not None
@@ -502,11 +616,11 @@ def test_a_late_cost_enforcement_never_supersedes_an_ordinary_owner_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The representative late-enforcement race (issue #291, F8f): the
-    # in-flight marker was sampled during the autonomous turn, but the turn
+    # observing operation was proven during the autonomous turn, but the turn
     # finished and installed an ordinary Owner approval gate BEFORE the cost
     # path acquired the Task lock. Under the lock the Task waits at that
     # gate, so the cost-specific eligibility excludes waiting_for_owner: the
-    # attested session can no longer make COST_LIMIT replace the approval
+    # proven operation can no longer make COST_LIMIT replace the approval
     # boundary. The truthful checkpoint stands, no block or interrupt
     # exists, and the pending ordinary gate stays exactly where it was.
     conn = ScriptedConnection()
@@ -522,7 +636,7 @@ def test_a_late_cost_enforcement_never_supersedes_an_ordinary_owner_gate(
         executions=[],
     )
 
-    observation = _observe(conn, send_in_flight=True)
+    observation = _observe(conn, receipt=_receipt())
 
     assert observation.kind is SessionCostObservationKind.TASK_NOT_CURRENT
     assert observation.task_block is None
@@ -568,117 +682,14 @@ def test_the_observation_path_barriers_before_the_task_lock(
     _assert_barrier_precedes_task_lock(conn)
 
 
-def test_the_pre_dispatch_gate_barriers_before_the_task_lock(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    conn = ScriptedConnection()
-    _wire_budgeted_task(conn, monkeypatch, known_total=Decimal("20.00"))
-
-    decision = _gate(conn)
-
-    assert decision.kind is BudgetGateDecisionKind.ALLOW
-    _assert_barrier_precedes_task_lock(conn)
-
-
-def test_the_establish_seam_barriers_before_the_task_lock(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The shared blocking composition is also safe when driven directly
-    # through its own short transaction (the #88 F3a pre-dispatch seam): it
-    # resolves the accountable Owner from durable Workspace state and
-    # composes the barrier before its own Task lock.
-    conn = ScriptedConnection()
-    _wire_budgeted_task(conn, monkeypatch, executions=[_open_execution()])
-
-    result = task_abort.establish_owner_authorized_cost_limit_block(
-        cast(DatabasePool, _pool(conn)), workspace_id=_WORKSPACE_ID, task_id=_TASK_ID
-    )
-
-    assert result.kind is task_abort.CostLimitBlockOutcomeKind.BLOCKED_WITH_INTERRUPTS
-    _assert_barrier_precedes_task_lock(conn)
-    intent_params = next(
-        params
-        for sql, params in conn.executed
-        if "insert into openorc.task_interrupt_intents" in sql
-    )
-    assert intent_params is not None and intent_params[3] == _BLOCK_ID
-    assert intent_params[6] == _OWNER_PROFILE_ID
-
-
-def _gate(
-    conn: ScriptedConnection,
-) -> Any:
-    return check_task_budget_before_dispatch(
-        cast(DatabasePool, _pool(conn)), workspace_id=_WORKSPACE_ID, task_id=_TASK_ID
-    )
-
-
-def test_pre_dispatch_gate_allows_below_the_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
-    conn = ScriptedConnection()
-    _wire_budgeted_task(conn, monkeypatch, known_total=Decimal("20.00"))
-
-    decision = _gate(conn)
-
-    assert decision.kind is BudgetGateDecisionKind.ALLOW
-    assert decision.observed_known_total_usd == Decimal("20.00")
-    assert decision.has_unobserved_sessions is True
-    assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_blocks" in sql)
-
-
-def test_pre_dispatch_gate_blocks_at_the_threshold_atomically(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    conn = ScriptedConnection()
-    _wire_budgeted_task(conn, monkeypatch, executions=[_open_execution()])
-
-    decision = _gate(conn)
-
-    assert decision.kind is BudgetGateDecisionKind.BLOCKED
-    assert decision.task_block is not None
-    assert decision.task_block.reason is TaskBlockReason.COST_LIMIT
-    assert decision.interrupt_dispatches != ()
-    # The F3 composition: the guarded blocked transition, the pending
-    # Level 3-selected COST_LIMIT gate (F8b, issue #287), and the two
-    # OWNER audits.
-    status_params = next(params for sql, params in conn.executed if _TASK_BLOCK_UPDATE(sql, None))
-    assert status_params is not None and status_params[5] == _GATE_ID
-    (gate_insert,) = [params for sql, params in conn.executed if _GATE_INSERT(sql, None)]
-    assert gate_insert is not None and gate_insert[2] == "cost_limit"
-    assert _event_types(conn) == ["task_blocked", "owner_gate_created"]
-
-
-def test_pre_dispatch_gate_classifies_disabled_already_blocked_and_stale(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    disabled = ScriptedConnection()
-    _wire_budgeted_task(
-        disabled, monkeypatch, task_row=_task_row(status="implementing", state_token=uuid4())
-    )
-    assert _gate(disabled).kind is BudgetGateDecisionKind.BUDGET_DISABLED
-
-    already = ScriptedConnection()
-    _wire_budgeted_task(already, monkeypatch, task_row=_blocked_task_row())
-    assert _gate(already).kind is BudgetGateDecisionKind.ALREADY_BLOCKED
-
-    stale = ScriptedConnection()
-    _wire_budgeted_task(stale, monkeypatch, task_row=_queued_budgeted_task_row())
-    assert _gate(stale).kind is BudgetGateDecisionKind.NOT_CURRENT
-
-    foreign = ScriptedConnection()
-    _wire_budgeted_task(foreign, monkeypatch, no_task=True)
-    assert _gate(foreign).kind is BudgetGateDecisionKind.NOT_CURRENT
-
-    for conn in (disabled, already, stale, foreign):
-        assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_blocks" in sql)
-
-
-def test_malformed_observations_and_gates_fail_closed_before_any_state() -> None:
+def test_malformed_observations_fail_closed_before_any_state() -> None:
     pool = cast(DatabasePool, _pool(ScriptedConnection()))
     bad_ids = [
         dict(workspace_id="not-a-uuid"),
         dict(task_id=42),
         dict(task_agent_session_id=None),
         dict(connection_id="x"),
+        dict(eligible_operation_receipt_id="not-a-uuid"),
     ]
     for override in bad_ids:
         kwargs = dict(
@@ -703,12 +714,211 @@ def test_malformed_observations_and_gates_fail_closed_before_any_state() -> None
                 connection_id=_CONNECTION_ID,
                 aggregate_total_cost=bad_amount,  # type: ignore[arg-type]
             )
-    with pytest.raises(InvalidCommandError):
-        check_task_budget_before_dispatch(
-            pool,
-            workspace_id="x",  # type: ignore[arg-type]
-            task_id=_TASK_ID,
-        )
+
+
+# --- the mandatory observing-operation eligibility guard (issue #444) ---
+
+
+def test_open_execution_facts_cannot_bypass_the_operation_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Legacy in-flight activity facts never authorize a cost block: a
+    # durably OPEN Execution anchored to the observing session proves no
+    # admitted, positively start-correlated autonomous operation, so a
+    # crossing with no proven receipt checkpoints only.
+    conn = ScriptedConnection()
+    _wire_budgeted_task(conn, monkeypatch, receipt=None, executions=[_open_execution()])
+
+    observation = _observe(conn)
+
+    assert observation.kind is SessionCostObservationKind.CHECKPOINTED
+    assert observation.task_block is None
+    assert observation.interrupt_dispatches == ()
+    assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_blocks" in sql)
+    assert not _sql_of_kind(conn, lambda sql: _TASK_BLOCK_UPDATE(sql, None))
+    assert not _sql_of_kind(conn, lambda sql: _GATE_INSERT(sql, None))
+    assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_interrupt_intents" in sql)
+    assert not _event_types(conn)
+
+
+def test_open_review_iteration_facts_cannot_bypass_the_operation_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An OPEN ReviewLoop carrying an unfinalized ReviewIteration is the
+    # Owner Abort's demonstrated-activity fact, never a cost-path
+    # authorization: without a proven observing-operation receipt the
+    # crossing checkpoints only.
+    conn = ScriptedConnection()
+    _wire_budgeted_task(conn, monkeypatch, receipt=None)
+    loop = SimpleNamespace(id=uuid4())
+    iteration = SimpleNamespace(outcome=None)
+    monkeypatch.setattr(
+        review_records, "list_task_review_loops", lambda pool, *, task_id, status: [loop]
+    )
+    monkeypatch.setattr(
+        review_records,
+        "list_review_loop_iterations",
+        lambda pool, *, review_loop_id: [iteration],
+    )
+
+    observation = _observe(conn)
+
+    assert observation.kind is SessionCostObservationKind.CHECKPOINTED
+    assert observation.task_block is None
+    assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_blocks" in sql)
+    assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_interrupt_intents" in sql)
+
+
+@pytest.mark.parametrize(
+    ("receipt", "label"),
+    [
+        (None, "no receipt identity supplied"),
+        ("reader-returns-none", "receipt no longer outstanding (settled/gone)"),
+        (dict(status=TaskDetachedTurnReceiptStatus.CLAIMED), "merely claimed"),
+        (dict(status=TaskDetachedTurnReceiptStatus.SETTLED), "settled"),
+        (dict(status=TaskDetachedTurnReceiptStatus.REFUSED), "refused"),
+        (dict(turn_reference=None), "never start-attributed (queued/not-started)"),
+        (dict(family=OWNER_REVIEWER_DISCUSSION_FAMILY), "discussion receipt"),
+        (dict(contradicted=True), "contradicted turn identity"),
+        (dict(task_id=uuid4()), "foreign Task receipt"),
+        (dict(workspace_id=uuid4()), "foreign Workspace receipt"),
+        (dict(task_agent_session_id=uuid4()), "receipt bound to another session"),
+    ],
+)
+def test_ineligible_operation_evidence_never_authorizes_the_block(
+    monkeypatch: pytest.MonkeyPatch, receipt: Any, label: str
+) -> None:
+    # The mandatory guard is checkpoint-only on every ineligible shape:
+    # missing, stale, superseded, settled, refused, merely claimed,
+    # not-started, discussion, contradicted, or foreign-scoped receipt
+    # evidence can never compose a COST_LIMIT block or interrupt.
+    conn = ScriptedConnection()
+    if receipt == "reader-returns-none":
+        # The service supplies a receipt id, but the locked durable read
+        # finds no outstanding receipt: stale/superseded evidence.
+        _wire_budgeted_task(conn, monkeypatch, receipt=None)
+        observation = _observe(conn, receipt=_receipt())
+    else:
+        canned = None if receipt is None else _receipt(**receipt)
+        _wire_budgeted_task(conn, monkeypatch, receipt=canned)
+        observation = _observe(conn, receipt=canned)
+
+    assert observation.kind is SessionCostObservationKind.CHECKPOINTED, label
+    assert observation.task_block is None
+    assert observation.interrupt_dispatches == ()
+    assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_blocks" in sql)
+    assert not _sql_of_kind(conn, lambda sql: _TASK_BLOCK_UPDATE(sql, None))
+    assert not _sql_of_kind(conn, lambda sql: _GATE_INSERT(sql, None))
+    assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_interrupt_intents" in sql)
+    assert not _event_types(conn)
+    # The truthful checkpoint stands on every ineligible shape.
+    assert _count(conn, _sql_has("update openorc.task_agent_sessions")) == 1
+
+
+def test_a_valid_receipt_for_another_session_of_the_same_task_cannot_authorize_the_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The eligible receipt must belong to exactly the session whose usage was
+    # checkpointed (issue #444): a valid admitted, start-correlated receipt
+    # bound to another READY session of the SAME Task — its own binding
+    # resolves perfectly — never authorizes the observing session's crossing,
+    # and the composition interrupts only the proven observing target.
+    other_session = uuid4()
+    conn = ScriptedConnection()
+    reviewer_receipt = _receipt(
+        task_agent_session_id=other_session, turn_reference="hub-run-reviewer-1"
+    )
+    _wire_budgeted_task(conn, monkeypatch, receipt=reviewer_receipt)
+    monkeypatch.setattr(
+        session_records,
+        "get_task_agent_session_by_id",
+        lambda pool, *, task_agent_session_id: (
+            _ready_binding_for(
+                other_session, role=WorkflowRole.REVIEWER, external="fake-reviewer-1"
+            )
+            if task_agent_session_id == other_session
+            else _ready_binding_for(task_agent_session_id)
+        ),
+    )
+
+    observation = _observe(conn, receipt=reviewer_receipt)
+
+    assert observation.kind is SessionCostObservationKind.CHECKPOINTED
+    assert observation.task_block is None
+    assert observation.interrupt_dispatches == ()
+    assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_blocks" in sql)
+    assert not _sql_of_kind(conn, lambda sql: _TASK_BLOCK_UPDATE(sql, None))
+    assert not _sql_of_kind(conn, lambda sql: _GATE_INSERT(sql, None))
+    assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_interrupt_intents" in sql)
+    assert not _event_types(conn)
+    # The truthful checkpoint stands for the observing session.
+    assert _count(conn, _sql_has("update openorc.task_agent_sessions")) == 1
+
+
+def test_a_committed_terminalization_is_checkpoint_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A Task with a committed terminalization can still sit in an otherwise
+    # eligible primary status while its authorized pre-archive cleanup turn
+    # runs — and that turn can carry an admitted, start-correlated formal
+    # receipt. Cost enforcement never interrupts the committed
+    # terminalization into a fresh block: the crossing checkpoints its
+    # truthful spend and the finalization the commitment authorizes proceeds
+    # (issue #444).
+    conn = ScriptedConnection()
+    terminalized_row = _task_row(
+        status="implementing",
+        state_token=uuid4(),
+        terminalization_outcome=TaskStatus.CANCELLED,
+        terminalization_origin=TaskTerminalizationOrigin.OWNER_CANCELLED,
+        terminalization_established_at=_OBSERVED,
+    )
+    # The committed terminalization sits on an otherwise eligible, budgeted
+    # Task: the budget splice matches `_budgeted_task_row`'s column layout.
+    terminalized_row = (*terminalized_row[:16], _BUDGET, *terminalized_row[17:])
+    _wire_budgeted_task(conn, monkeypatch, task_row=terminalized_row, receipt=_receipt())
+
+    observation = _observe(conn, receipt=_receipt())
+
+    assert observation.kind is SessionCostObservationKind.CHECKPOINTED
+    assert observation.task_block is None
+    assert observation.interrupt_dispatches == ()
+    assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_blocks" in sql)
+    assert not _sql_of_kind(conn, lambda sql: _TASK_BLOCK_UPDATE(sql, None))
+    assert not _sql_of_kind(conn, lambda sql: _GATE_INSERT(sql, None))
+    assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_interrupt_intents" in sql)
+    assert not _event_types(conn)
+    # The truthful checkpoint stands; no gate was installed.
+    assert _count(conn, _sql_has("update openorc.task_agent_sessions")) == 1
+
+
+def test_a_proven_operation_interrupts_only_the_observing_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The block's interrupt set is exactly the observing session's READY
+    # binding: no other session of the Task is ever swept into the
+    # cost-path interrupt set by any durable work fact (issue #444).
+    conn = ScriptedConnection()
+    reviewer_row = _session_row("reviewer", uuid4(), "fake-reviewer-1")
+    _wire_budgeted_task(
+        conn,
+        monkeypatch,
+        receipt=_receipt(),
+        sessions=[_ready_session_row(), reviewer_row],
+    )
+
+    observation = _observe(conn, receipt=_receipt())
+
+    assert observation.kind is SessionCostObservationKind.BLOCKED
+    assert len(observation.interrupt_dispatches) == 1
+    assert observation.interrupt_dispatches[0][1] == _EXTERNAL_SESSION_ID
+    intent_params = next(
+        params
+        for sql, params in conn.executed
+        if "insert into openorc.task_interrupt_intents" in sql
+    )
+    assert intent_params is not None
+    assert intent_params[2] == _SESSION_ID and intent_params[5] == _EXTERNAL_SESSION_ID
 
 
 # --- F8f: the effective cumulative threshold and the fail-closed race (issue #291) ---
@@ -734,7 +944,7 @@ def test_a_refreshed_threshold_is_the_enforced_allowance(
         known_total=Decimal("21.50"),
     )
 
-    below = _observe(conn, cost=Decimal("21.50"), send_in_flight=True)
+    below = _observe(conn, cost=Decimal("21.50"), receipt=_receipt())
 
     assert below.kind is SessionCostObservationKind.CHECKPOINTED
     assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_blocks" in sql)
@@ -747,35 +957,17 @@ def test_a_refreshed_threshold_is_the_enforced_allowance(
         monkeypatch,
         task_row=_refreshed_task_row(Decimal("22.00")),
         known_total=Decimal("22.50"),
-        executions=[_open_execution()],
+        receipt=_receipt(),
     )
 
-    crossed = _observe(crossed_conn, cost=Decimal("22.50"), send_in_flight=True)
+    crossed = _observe(crossed_conn, cost=Decimal("22.50"), receipt=_receipt())
 
     assert crossed.kind is SessionCostObservationKind.BLOCKED
     assert crossed.task_block is not None
     assert crossed.task_block.reason is TaskBlockReason.COST_LIMIT
 
 
-def test_the_pre_dispatch_gate_honors_the_refreshed_threshold(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The delivered-but-unwired pre-dispatch gate stays coherent with the
-    # effective threshold: below the refreshed allowance it permits.
-    conn = ScriptedConnection()
-    _wire_budgeted_task(
-        conn,
-        monkeypatch,
-        task_row=_refreshed_task_row(Decimal("22.00")),
-        known_total=Decimal("21.50"),
-    )
-
-    decision = _gate(conn)
-
-    assert decision.kind is BudgetGateDecisionKind.ALLOW
-
-
-def test_an_attested_mid_turn_crossing_registers_an_unsettled_interrupt_intent(
+def test_an_eligible_mid_turn_crossing_registers_an_unsettled_interrupt_intent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The representative turn-completion race shape: the mid-turn crossing
@@ -790,10 +982,10 @@ def test_an_attested_mid_turn_crossing_registers_an_unsettled_interrupt_intent(
         conn,
         monkeypatch,
         known_total=Decimal("26.00"),
-        executions=[_open_execution()],
+        receipt=_receipt(),
     )
 
-    observation = _observe(conn, cost=Decimal("26.00"), send_in_flight=True)
+    observation = _observe(conn, cost=Decimal("26.00"), receipt=_receipt())
 
     assert observation.kind is SessionCostObservationKind.BLOCKED
     assert observation.interrupt_dispatches != ()

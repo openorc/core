@@ -82,10 +82,9 @@ results can never advance it. Terminal session identities are preserved:
 the command never calls ``stop``/``start``/``send``, never allocates a
 replacement session, and never sends an agent prompt.
 
-**Trusted internal admission (issue #240).** The same blocking machinery is
-the one Owner-authorized cost-limit control:
-:func:`apply_owner_authorized_cost_limit_block` /
-:func:`establish_owner_authorized_cost_limit_block` compose the identical
+**Trusted internal admission (issue #240, as amended by issues #291/#444).**
+The same blocking machinery is the one Owner-authorized cost-limit control:
+:func:`apply_owner_authorized_cost_limit_block` composes the identical
 atomic blocking composition — one ``COST_LIMIT`` TaskBlock with the safe
 ``owner_abort`` control context, its pending ``COST_LIMIT`` OwnerGate
 selected by the Level 3 blocking-case catalog (F8b, issue #287), the
@@ -94,14 +93,16 @@ guarded ``blocked`` transition, the OWNER ``task_blocked``
 driven by the Task's persisted standing budget decision instead of a live
 Owner command. The accountable Owner Profile is derived from the durable
 Workspace row (never from a telemetry event), the threshold is re-verified
-under the Task row lock, the exact in-flight targets are derived from
-durable Task/session/work facts (open Executions anchored to the bound
-session; OPEN ReviewLoops carrying an unfinalized iteration), and a Task
-idle at a pending Owner gate enters ``BLOCKED`` with no gratuitous
-Interrupt. There is deliberately no second abort implementation: settlement,
-dispatch, and outcome recording are exactly E10b's, and the interactive
-Owner Abort command's contract is unchanged. F4b (issue #230) owns
-``COST_LIMIT`` resolution; nothing here resumes or retries the blocked Task.
+under the Task row lock, and — issue #444's mandatory eligibility guard —
+the observing session's exact current, admitted and positively
+start-correlated autonomous operation is re-proven from durable detached-
+turn receipt state before any block composes: a valid crossing without
+that proof checkpoints only, and legacy in-flight activity facts never
+authorize or substitute for it. There is deliberately no second abort
+implementation: settlement, dispatch, and outcome recording are exactly
+E10b's, and the interactive Owner Abort command's contract is unchanged.
+F4b (issue #230) owns ``COST_LIMIT`` resolution; nothing here resumes or
+retries the blocked Task.
 """
 
 from __future__ import annotations
@@ -125,6 +126,10 @@ from openorc.adapters.cline import ClineAdapter
 from openorc.domain.blocking_cases import Level3BlockingCondition
 from openorc.domain.blocks import TaskBlock, TaskBlockReason
 from openorc.domain.connections import WorkflowRole
+from openorc.domain.detached_turns import (
+    OWNER_REVIEWER_DISCUSSION_FAMILY,
+    TaskDetachedTurnReceiptStatus,
+)
 from openorc.domain.executions import ExecutionStatus
 from openorc.domain.intents import TaskInterruptIntent, TaskInterruptIntentStatus
 from openorc.domain.reviews import ReviewLoopStatus
@@ -137,6 +142,7 @@ from openorc.persistence import ownership as ownership_records
 from openorc.persistence import reviews as review_records
 from openorc.persistence import sessions as session_records
 from openorc.persistence import tasks as task_records
+from openorc.persistence.detached_turns import get_task_detached_turn_receipt_for_update
 from openorc.persistence.pool import DatabasePool
 from openorc.services import event_coordination
 from openorc.services.errors import (
@@ -165,7 +171,6 @@ __all__ = [
     "apply_owner_authorized_cost_limit_block",
     "dispatch_registered_task_interrupt",
     "record_interrupt_dispatch_attachment_failure",
-    "establish_owner_authorized_cost_limit_block",
     "find_annotated_task_interrupt_observation",
     "settle_annotated_task_interrupt",
     "settle_observed_task_interrupt",
@@ -226,8 +231,8 @@ _DISPATCH_ELIGIBLE_STATUSES: frozenset[TaskStatus] = frozenset(
     }
 )
 
-# The cost-limit control's own enforcement eligibility (issue #291, F8f,
-# Owner-approved amendment): ``waiting_for_owner`` is deliberately excluded,
+# The cost-limit control's own enforcement eligibility (issue #291, as
+# amended by issue #444): ``waiting_for_owner`` is deliberately excluded,
 # cost-specifically and without touching the Owner Abort's dispatch rule. A
 # late live observation sampled in-flight can reach the blocking composition
 # under the Task lock after the finished turn already installed an ordinary
@@ -445,28 +450,6 @@ def abort_durably_offered(transaction_pool: DatabasePool, *, task: Task) -> bool
         if any(iteration.outcome is None for iteration in iterations):
             return True
     return False
-
-
-def _has_cost_limit_eligible_activity(
-    transaction_pool: DatabasePool, *, task: Task, target: _InterruptTarget
-) -> bool:
-    """Whether the admitted session holds activity the standing budget decision
-    may interrupt (issue #240, as amended by issue #291).
-
-    Only the demonstrated in-flight facts apply in every phase: a
-    Producer-bound open Execution anchored to that exact session, a
-    Reviewer-owned OPEN ReviewLoop carrying an unfinalized iteration. The
-    autonomous ``planning`` phase no longer admits its bound Producer session
-    by status alone — PLANNING is never proof of an active turn (issue #291,
-    Owner-approved amendment); a live planning-turn crossing reaches the
-    blocking composition through the caller's attested in-flight session
-    instead, which the composition cross-checks against the durable READY
-    binding exactly like every other target. A genuinely idle pending Owner
-    gate (``waiting_for_owner``) gains nothing from any phase: only
-    demonstrated in-flight activity is interruptible there, preserving the
-    no-gratuitous-Interrupt behavior.
-    """
-    return _has_admitted_in_flight_activity(transaction_pool, task=task, target=target)
 
 
 def _require_admitted_in_flight_activity(
@@ -722,14 +705,16 @@ def _apply_owner_authorized_block(
 class CostLimitBlockOutcomeKind(StrEnum):
     """The classified outcome of one persisted standing cost-limit blocking.
 
-    ``blocked_with_interrupts`` composed the block and registered exact
-    Interrupt intents for the durably in-flight sessions plus the caller's
-    attested in-flight session (issue #291); ``already_blocked`` found the
-    Task already blocked (one durable block stands, never a duplicate);
-    ``not_applicable`` found no current budget-controlled blocking decision
-    under the lock (stale, foreign, archived, unauthorized, the threshold no
-    longer true, or a crossing with no interruptible target — the
-    Owner-approved amendment never stops idle work).
+    ``blocked_with_interrupts`` composed the block and registered the exact
+    one-shot Interrupt intent for the observing session's proven eligible
+    operation (issue #444); ``already_blocked`` found the Task already
+    blocked (one durable block stands, never a duplicate); ``not_applicable``
+    found no current budget-controlled blocking decision under the lock —
+    stale, foreign, archived, unauthorized, the threshold no longer true, or
+    a crossing whose mandatory observing-operation eligibility guard did not
+    pass (missing, stale, settled, refused, superseded, or contradictory
+    evidence). The Owner-approved no-idle-blocking amendment never stops
+    idle work.
     """
 
     BLOCKED_WITH_INTERRUPTS = "blocked_with_interrupts"
@@ -752,49 +737,6 @@ class OwnerAuthorizedCostLimitBlock:
     task: Task | None = None
     task_block: TaskBlock | None = None
     interrupt_dispatches: tuple[tuple[TaskInterruptIntent, str], ...] = ()
-
-
-def _resolve_cost_limit_interrupt_targets(
-    transaction_pool: DatabasePool,
-    *,
-    task: Task,
-    attested_in_flight_task_agent_session_id: UUID | None = None,
-) -> tuple[_InterruptTarget, ...]:
-    """Derive the exact in-flight interrupt targets from durable facts plus the
-    caller's attested in-flight session (issue #291).
-
-    The cost-policy control never trusts Cline's transient status and never
-    hardcodes a role list: every READY bound session of the Task — the
-    role-agnostic binding read — is examined against the cost-path
-    eligibility facts (:func:`_has_cost_limit_eligible_activity`). The live
-    observation path additionally attests the one session whose autonomous
-    model-backed turn is executing right now; that session is an interrupt
-    target exactly when the durable READY binding with that identity exists
-    (the same caller-attested-targets cross-check the Owner Abort command
-    performs) — a planning-phase turn carries no durable in-flight activity
-    fact, so the attestation is its only target proof. Sessions without
-    eligible activity or a cross-checked attestation are never gratuitously
-    interrupted: a threshold crossing with zero targets composes no block at
-    all (the caller classifies it ``not_applicable``), per the Owner-approved
-    no-idle-blocking amendment.
-    """
-    targets: list[_InterruptTarget] = []
-    for session in session_records.list_task_agent_sessions(transaction_pool, task_id=task.id):
-        if session.lifecycle_status is not TaskSessionLifecycleStatus.READY:
-            continue
-        if session.external_session_id is None or not session.external_session_id.strip():
-            continue
-        target = _InterruptTarget(
-            task_agent_session_id=session.id,
-            workflow_role=session.role,
-            external_session_id=session.external_session_id,
-        )
-        if _has_cost_limit_eligible_activity(transaction_pool, task=task, target=target) or (
-            attested_in_flight_task_agent_session_id is not None
-            and session.id == attested_in_flight_task_agent_session_id
-        ):
-            targets.append(target)
-    return tuple(targets)
 
 
 def _cost_limit_block_context(
@@ -828,40 +770,110 @@ def _cost_limit_block_context(
     }
 
 
+def _reprove_observing_operation(
+    transaction_pool: DatabasePool,
+    *,
+    workspace_id: UUID,
+    task: Task,
+    observing_task_agent_session_id: UUID,
+    eligible_operation_receipt_id: UUID,
+) -> _InterruptTarget | None:
+    """Re-prove the observing session's exact eligible operation under the lock.
+
+    The mandatory enforcement prerequisite (issue #444): the caller's
+    detached-turn receipt identity is re-proven from durable state under the
+    Task row lock — the receipt exists in this exact Workspace/Task scope and
+    belongs to exactly the observing session whose usage was checkpointed
+    (never another session's operation), is still ``admitted`` (never merely
+    claimed, never settled, refused, or contradicted), carries its positively
+    acknowledged opaque turn reference (the start-correlated turn identity —
+    a queued, not-started, or unattributed turn never qualifies), and expects
+    a formal family (never the Owner–Reviewer discussion family). The
+    receipt's session binding is then resolved by its exact durable identity
+    and must be the Task's READY binding carrying its immutable external
+    session identity. Any missing, stale, settled, refused, superseded,
+    mismatched, or contradictory piece fails the guard (``None``) —
+    checkpoint-only behavior, never an error and never a substitute
+    authorization from any other durable fact.
+    """
+    receipt = get_task_detached_turn_receipt_for_update(
+        transaction_pool, receipt_id=eligible_operation_receipt_id
+    )
+    if (
+        receipt is None
+        or receipt.workspace_id != workspace_id
+        or receipt.task_id != task.id
+        or receipt.task_agent_session_id != observing_task_agent_session_id
+        or receipt.status is not TaskDetachedTurnReceiptStatus.ADMITTED
+        or receipt.admitted_turn_reference is None
+        or not receipt.admitted_turn_reference.strip()
+        or receipt.contradicted_at is not None
+        or receipt.expected_formal_family == OWNER_REVIEWER_DISCUSSION_FAMILY
+    ):
+        return None
+    session = session_records.get_task_agent_session_by_id(
+        transaction_pool, task_agent_session_id=receipt.task_agent_session_id
+    )
+    if (
+        session is None
+        or session.task_id != task.id
+        or session.workspace_id != workspace_id
+        or session.lifecycle_status is not TaskSessionLifecycleStatus.READY
+        or session.external_session_id is None
+        or not session.external_session_id.strip()
+    ):
+        return None
+    return _InterruptTarget(
+        task_agent_session_id=session.id,
+        workflow_role=session.role,
+        external_session_id=session.external_session_id,
+    )
+
+
 def apply_owner_authorized_cost_limit_block(
     transaction_pool: DatabasePool,
     *,
     workspace_id: UUID,
     task_id: UUID,
-    attested_in_flight_task_agent_session_id: UUID | None = None,
+    observing_task_agent_session_id: UUID,
+    eligible_operation_receipt_id: UUID,
 ) -> OwnerAuthorizedCostLimitBlock:
     """Compose the Owner-authorized cost-limit block inside an open transaction.
 
     The trusted internal admission of the persisted standing budget decision
-    (issue #240, as amended by issue #291) — services only, never an API/RQ
-    surface. Requires an open composed transaction. The account-operational
-    barrier is the FIRST lock acquisition — the accountable Workspace Owner
-    Profile is resolved from durable Workspace state and its FOR KEY SHARE
-    guard composes BEFORE the Task row lock, preserving the
-    profile_lifecycle_guard ordering contract with account deletion — and
-    Task scope, budget, and threshold are then revalidated under that lock.
-    Everything is verified against the locked durable state: the current
-    non-archived Task in the exact Workspace, its non-NULL authorized
-    budget, and the effective cumulative threshold re-checked against the
-    role-agnostic retained-cost aggregate. An already-blocked Task never
-    receives a duplicate block, duplicate intent, or new interrupt; an
-    archived/terminal, foreign, or unauthorized Task, a missing Workspace,
-    and a threshold no longer true under the lock are classified no-ops,
-    never errors. A detected cost-limit policy never silently settles or
-    cancels existing work.
+    (issue #240, as amended by issues #291/#444) — services only, never an
+    API/RQ surface. Requires an open composed transaction. The
+    account-operational barrier is the FIRST lock acquisition — the
+    accountable Workspace Owner Profile is resolved from durable Workspace
+    state and its FOR KEY SHARE guard composes BEFORE the Task row lock,
+    preserving the profile_lifecycle_guard ordering contract with account
+    deletion — and Task scope, budget, and threshold are then revalidated
+    under that lock. Everything is verified against the locked durable
+    state: the current non-archived Task in the exact Workspace, its
+    non-NULL authorized budget, and the effective cumulative threshold
+    re-checked against the role-agnostic retained-cost aggregate. An
+    already-blocked Task never receives a duplicate block, duplicate intent,
+    or new interrupt; an archived/terminal, foreign, or unauthorized Task, a
+    missing Workspace, a Task with a committed terminalization (its
+    authorized pre-archive work must never be interrupted into a fresh
+    block), and a threshold no longer true under the lock are classified
+    no-ops, never errors. A detected cost-limit policy never silently
+    settles or cancels existing work.
 
-    The optional ``attested_in_flight_task_agent_session_id`` is the live
-    observation path's attested in-flight session (issue #291): it is an
-    interrupt target exactly when the durable READY binding with that
-    identity exists. A threshold crossing whose resolved target set is empty
-    composes NO block and classifies ``not_applicable`` — the
-    Owner-approved amendment never stops idle work, and the next active
-    autonomous turn's live observation enforces instead.
+    The mandatory ``observing_task_agent_session_id`` and
+    ``eligible_operation_receipt_id`` (issue #444) are the live observation
+    path's proven eligible operation — the observing session's exact
+    current, admitted and positively start-correlated autonomous detached
+    turn, supplied only after the observation host's receipt/operation/start
+    correlation passed. Both are re-proven under the Task row lock from
+    durable state before any block composes: the receipt must belong to
+    exactly the observing session whose usage was checkpointed, and a failed
+    re-proof classifies ``not_applicable`` (the checkpoint stands) — no
+    other durable fact — an open Execution, an unfinalized ReviewIteration,
+    or any legacy in-flight activity predicate — can authorize or substitute
+    for it. A threshold crossing without a proven observing operation
+    composes NO block: the no-idle-blocking amendment never stops idle work,
+    and the next active autonomous turn's live observation enforces instead.
     """
     # The accountable Owner is resolved from durable Workspace state before
     # any lock: the account-operational barrier below is therefore the first
@@ -874,6 +886,12 @@ def apply_owner_authorized_cost_limit_block(
     require_account_operational(transaction_pool, profile_id=workspace.owner_profile_id)
     locked = task_records.get_task_for_update(transaction_pool, task_id)
     if locked is None or locked.workspace_id != workspace_id or locked.archived_at is not None:
+        return OwnerAuthorizedCostLimitBlock(kind=CostLimitBlockOutcomeKind.NOT_APPLICABLE)
+    if locked.terminalization_outcome is not None:
+        # A committed terminalization means the Task's authorized pre-archive
+        # work is already decided: enforcing a fresh COST_LIMIT block over it
+        # would only stall the finalization the commitment authorizes. The
+        # truthful checkpoint stands (issue #444).
         return OwnerAuthorizedCostLimitBlock(kind=CostLimitBlockOutcomeKind.NOT_APPLICABLE)
     if locked.status is TaskStatus.BLOCKED:
         return OwnerAuthorizedCostLimitBlock(kind=CostLimitBlockOutcomeKind.ALREADY_BLOCKED)
@@ -898,16 +916,18 @@ def apply_owner_authorized_cost_limit_block(
         # The threshold is not true under the lock: refuse to manufacture a
         # blocking decision from earlier, weaker observations.
         return OwnerAuthorizedCostLimitBlock(kind=CostLimitBlockOutcomeKind.NOT_APPLICABLE)
-    targets = _resolve_cost_limit_interrupt_targets(
+    # The mandatory observing-operation eligibility guard (issue #444): the
+    # exact admitted, start-correlated receipt is re-proven under this lock
+    # before any target or block exists. Failure is checkpoint-only,
+    # irrespective of any other candidate fact on the Task.
+    target = _reprove_observing_operation(
         transaction_pool,
+        workspace_id=workspace_id,
         task=locked,
-        attested_in_flight_task_agent_session_id=attested_in_flight_task_agent_session_id,
+        observing_task_agent_session_id=observing_task_agent_session_id,
+        eligible_operation_receipt_id=eligible_operation_receipt_id,
     )
-    if not targets:
-        # The Owner-approved amendment (issue #291) never stops idle work: a
-        # crossing with no interruptible target composes no block. The
-        # checkpoint stands and the next active autonomous turn's live
-        # observation enforces instead.
+    if target is None:
         return OwnerAuthorizedCostLimitBlock(kind=CostLimitBlockOutcomeKind.NOT_APPLICABLE)
     plan = _apply_owner_authorized_block(
         transaction_pool,
@@ -916,13 +936,13 @@ def apply_owner_authorized_cost_limit_block(
         condition=Level3BlockingCondition.TASK_COST_LIMIT_REACHED,
         reason=TaskBlockReason.COST_LIMIT,
         context=_cost_limit_block_context(
-            targets=targets,
+            targets=(target,),
             observed_cost_usd=costs.known_total_usd,
             effective_threshold_usd=effective_threshold,
             authorized_budget_usd=budget,
             has_unobserved_sessions=costs.has_unobserved_sessions,
         ),
-        targets=targets,
+        targets=(target,),
     )
     return OwnerAuthorizedCostLimitBlock(
         kind=CostLimitBlockOutcomeKind.BLOCKED_WITH_INTERRUPTS,
@@ -932,37 +952,6 @@ def apply_owner_authorized_cost_limit_block(
             (intent, target.external_session_id) for intent, target in plan.targets
         ),
     )
-
-
-def establish_owner_authorized_cost_limit_block(
-    pool: DatabasePool, *, workspace_id: UUID, task_id: UUID
-) -> OwnerAuthorizedCostLimitBlock:
-    """Compose the Owner-authorized cost-limit block in one short transaction.
-
-    The pre-dispatch seam for #88 F3a: one short composed transaction
-    verifies the current Task/budget/threshold under the Task row lock and,
-    exactly when the persisted standing decision applies, commits the
-    ``COST_LIMIT`` block with its pending Level 3-selected ``COST_LIMIT``
-    OwnerGate (F8b, issue #287), the guarded ``blocked`` transition, the
-    OWNER ``task_blocked`` /
-    ``owner_gate_created`` audits, and the exact one-shot Interrupt intents
-    together. Returns the typed outcome; dispatch obligations are handled
-    strictly after the commit through :func:`dispatch_registered_task_interrupt`
-    — never inside any transaction.
-    """
-    with application_span(
-        _SERVICE_TRACER_SCOPE, "task_abort.establish_owner_authorized_cost_limit_block"
-    ) as span:
-        annotate_span(
-            span,
-            operation="task_abort.establish_owner_authorized_cost_limit_block",
-            workspace_id=str(workspace_id),
-            task_id=str(task_id),
-        )
-        with composed_transaction(pool) as transaction_pool:
-            return apply_owner_authorized_cost_limit_block(
-                transaction_pool, workspace_id=workspace_id, task_id=task_id
-            )
 
 
 def dispatch_registered_task_interrupt(
