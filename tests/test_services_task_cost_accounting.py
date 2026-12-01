@@ -29,6 +29,7 @@ from openorc.domain.detached_turns import (
 )
 from openorc.domain.executions import ExecutionStatus
 from openorc.domain.sessions import TaskSessionLifecycleStatus
+from openorc.domain.tasks import TaskStatus, TaskTerminalizationOrigin
 from openorc.persistence import executions as execution_records
 from openorc.persistence import reviews as review_records
 from openorc.persistence import sessions as session_records
@@ -182,16 +183,26 @@ def _receipt(
     )
 
 
-def _ready_binding() -> SimpleNamespace:
-    """The observing session's READY binding with its immutable identity."""
+def _ready_binding_for(
+    session_id: Any = _SESSION_ID,
+    *,
+    role: Any = WorkflowRole.PRODUCER,
+    external: str = _EXTERNAL_SESSION_ID,
+) -> SimpleNamespace:
+    """One READY binding with its immutable external identity."""
     return SimpleNamespace(
-        id=_SESSION_ID,
+        id=session_id,
         task_id=_TASK_ID,
         workspace_id=_WORKSPACE_ID,
         lifecycle_status=TaskSessionLifecycleStatus.READY,
-        external_session_id=_EXTERNAL_SESSION_ID,
-        role=WorkflowRole.PRODUCER,
+        external_session_id=external,
+        role=role,
     )
+
+
+def _ready_binding() -> SimpleNamespace:
+    """The observing session's READY binding with its immutable identity."""
+    return _ready_binding_for(_SESSION_ID)
 
 
 def _wire_budgeted_task(
@@ -801,6 +812,83 @@ def test_ineligible_operation_evidence_never_authorizes_the_block(
     assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_interrupt_intents" in sql)
     assert not _event_types(conn)
     # The truthful checkpoint stands on every ineligible shape.
+    assert _count(conn, _sql_has("update openorc.task_agent_sessions")) == 1
+
+
+def test_a_valid_receipt_for_another_session_of_the_same_task_cannot_authorize_the_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The eligible receipt must belong to exactly the session whose usage was
+    # checkpointed (issue #444): a valid admitted, start-correlated receipt
+    # bound to another READY session of the SAME Task — its own binding
+    # resolves perfectly — never authorizes the observing session's crossing,
+    # and the composition interrupts only the proven observing target.
+    other_session = uuid4()
+    conn = ScriptedConnection()
+    reviewer_receipt = _receipt(
+        task_agent_session_id=other_session, turn_reference="hub-run-reviewer-1"
+    )
+    _wire_budgeted_task(conn, monkeypatch, receipt=reviewer_receipt)
+    monkeypatch.setattr(
+        session_records,
+        "get_task_agent_session_by_id",
+        lambda pool, *, task_agent_session_id: (
+            _ready_binding_for(
+                other_session, role=WorkflowRole.REVIEWER, external="fake-reviewer-1"
+            )
+            if task_agent_session_id == other_session
+            else _ready_binding_for(task_agent_session_id)
+        ),
+    )
+
+    observation = _observe(conn, receipt=reviewer_receipt)
+
+    assert observation.kind is SessionCostObservationKind.CHECKPOINTED
+    assert observation.task_block is None
+    assert observation.interrupt_dispatches == ()
+    assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_blocks" in sql)
+    assert not _sql_of_kind(conn, lambda sql: _TASK_BLOCK_UPDATE(sql, None))
+    assert not _sql_of_kind(conn, lambda sql: _GATE_INSERT(sql, None))
+    assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_interrupt_intents" in sql)
+    assert not _event_types(conn)
+    # The truthful checkpoint stands for the observing session.
+    assert _count(conn, _sql_has("update openorc.task_agent_sessions")) == 1
+
+
+def test_a_committed_terminalization_is_checkpoint_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A Task with a committed terminalization can still sit in an otherwise
+    # eligible primary status while its authorized pre-archive cleanup turn
+    # runs — and that turn can carry an admitted, start-correlated formal
+    # receipt. Cost enforcement never interrupts the committed
+    # terminalization into a fresh block: the crossing checkpoints its
+    # truthful spend and the finalization the commitment authorizes proceeds
+    # (issue #444).
+    conn = ScriptedConnection()
+    terminalized_row = _task_row(
+        status="implementing",
+        state_token=uuid4(),
+        terminalization_outcome=TaskStatus.CANCELLED,
+        terminalization_origin=TaskTerminalizationOrigin.OWNER_CANCELLED,
+        terminalization_established_at=_OBSERVED,
+    )
+    # The committed terminalization sits on an otherwise eligible, budgeted
+    # Task: the budget splice matches `_budgeted_task_row`'s column layout.
+    terminalized_row = (*terminalized_row[:16], _BUDGET, *terminalized_row[17:])
+    _wire_budgeted_task(conn, monkeypatch, task_row=terminalized_row, receipt=_receipt())
+
+    observation = _observe(conn, receipt=_receipt())
+
+    assert observation.kind is SessionCostObservationKind.CHECKPOINTED
+    assert observation.task_block is None
+    assert observation.interrupt_dispatches == ()
+    assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_blocks" in sql)
+    assert not _sql_of_kind(conn, lambda sql: _TASK_BLOCK_UPDATE(sql, None))
+    assert not _sql_of_kind(conn, lambda sql: _GATE_INSERT(sql, None))
+    assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_interrupt_intents" in sql)
+    assert not _event_types(conn)
+    # The truthful checkpoint stands; no gate was installed.
     assert _count(conn, _sql_has("update openorc.task_agent_sessions")) == 1
 
 

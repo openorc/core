@@ -212,6 +212,7 @@ def _apply_cost_block(
             transaction_pool,
             workspace_id=workspace_id,
             task_id=task_id,
+            observing_task_agent_session_id=uuid.uuid4(),
             eligible_operation_receipt_id=receipt_id,
         )
 

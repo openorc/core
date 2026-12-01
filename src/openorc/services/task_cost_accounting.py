@@ -344,6 +344,7 @@ def observe_session_usage(
                     transaction_pool,
                     workspace_id=workspace_id,
                     task_id=task_id,
+                    observing_task_agent_session_id=task_agent_session_id,
                     eligible_operation_receipt_id=eligible_operation_receipt_id,
                 ),
                 fallback_task=locked,

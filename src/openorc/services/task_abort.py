@@ -775,23 +775,26 @@ def _reprove_observing_operation(
     *,
     workspace_id: UUID,
     task: Task,
+    observing_task_agent_session_id: UUID,
     eligible_operation_receipt_id: UUID,
 ) -> _InterruptTarget | None:
     """Re-prove the observing session's exact eligible operation under the lock.
 
     The mandatory enforcement prerequisite (issue #444): the caller's
     detached-turn receipt identity is re-proven from durable state under the
-    Task row lock — the receipt exists in this exact Workspace/Task scope,
-    is still ``admitted`` (never merely claimed, never settled, refused, or
-    contradicted), carries its positively acknowledged opaque turn reference
-    (the start-correlated turn identity — a queued, not-started, or
-    unattributed turn never qualifies), and expects a formal family (never
-    the Owner–Reviewer discussion family). The receipt's session binding is
-    then resolved by its exact durable identity and must be the Task's READY
-    binding carrying its immutable external session identity. Any missing,
-    stale, settled, refused, superseded, or contradictory piece fails the
-    guard (``None``) — checkpoint-only behavior, never an error and never a
-    substitute authorization from any other durable fact.
+    Task row lock — the receipt exists in this exact Workspace/Task scope and
+    belongs to exactly the observing session whose usage was checkpointed
+    (never another session's operation), is still ``admitted`` (never merely
+    claimed, never settled, refused, or contradicted), carries its positively
+    acknowledged opaque turn reference (the start-correlated turn identity —
+    a queued, not-started, or unattributed turn never qualifies), and expects
+    a formal family (never the Owner–Reviewer discussion family). The
+    receipt's session binding is then resolved by its exact durable identity
+    and must be the Task's READY binding carrying its immutable external
+    session identity. Any missing, stale, settled, refused, superseded,
+    mismatched, or contradictory piece fails the guard (``None``) —
+    checkpoint-only behavior, never an error and never a substitute
+    authorization from any other durable fact.
     """
     receipt = get_task_detached_turn_receipt_for_update(
         transaction_pool, receipt_id=eligible_operation_receipt_id
@@ -800,6 +803,7 @@ def _reprove_observing_operation(
         receipt is None
         or receipt.workspace_id != workspace_id
         or receipt.task_id != task.id
+        or receipt.task_agent_session_id != observing_task_agent_session_id
         or receipt.status is not TaskDetachedTurnReceiptStatus.ADMITTED
         or receipt.admitted_turn_reference is None
         or not receipt.admitted_turn_reference.strip()
@@ -831,6 +835,7 @@ def apply_owner_authorized_cost_limit_block(
     *,
     workspace_id: UUID,
     task_id: UUID,
+    observing_task_agent_session_id: UUID,
     eligible_operation_receipt_id: UUID,
 ) -> OwnerAuthorizedCostLimitBlock:
     """Compose the Owner-authorized cost-limit block inside an open transaction.
@@ -849,23 +854,26 @@ def apply_owner_authorized_cost_limit_block(
     re-checked against the role-agnostic retained-cost aggregate. An
     already-blocked Task never receives a duplicate block, duplicate intent,
     or new interrupt; an archived/terminal, foreign, or unauthorized Task, a
-    missing Workspace, and a threshold no longer true under the lock are
-    classified no-ops, never errors. A detected cost-limit policy never
-    silently settles or cancels existing work.
+    missing Workspace, a Task with a committed terminalization (its
+    authorized pre-archive work must never be interrupted into a fresh
+    block), and a threshold no longer true under the lock are classified
+    no-ops, never errors. A detected cost-limit policy never silently
+    settles or cancels existing work.
 
-    The mandatory ``eligible_operation_receipt_id`` (issue #444) is the live
-    observation path's proven eligible operation — the observing session's
-    exact current, admitted and positively start-correlated autonomous
-    detached turn, supplied only after the observation host's
-    receipt/operation/start correlation passed. It is re-proven under the
-    Task row lock from durable detached-turn receipt state before any block
-    composes; a failed re-proof classifies ``not_applicable`` (the checkpoint
-    stands) and no other durable fact — an open Execution, an unfinalized
-    ReviewIteration, or any legacy in-flight activity predicate — can
-    authorize or substitute for it. A threshold crossing without a proven
-    observing operation composes NO block: the no-idle-blocking amendment
-    never stops idle work, and the next active autonomous turn's live
-    observation enforces instead.
+    The mandatory ``observing_task_agent_session_id`` and
+    ``eligible_operation_receipt_id`` (issue #444) are the live observation
+    path's proven eligible operation — the observing session's exact
+    current, admitted and positively start-correlated autonomous detached
+    turn, supplied only after the observation host's receipt/operation/start
+    correlation passed. Both are re-proven under the Task row lock from
+    durable state before any block composes: the receipt must belong to
+    exactly the observing session whose usage was checkpointed, and a failed
+    re-proof classifies ``not_applicable`` (the checkpoint stands) — no
+    other durable fact — an open Execution, an unfinalized ReviewIteration,
+    or any legacy in-flight activity predicate — can authorize or substitute
+    for it. A threshold crossing without a proven observing operation
+    composes NO block: the no-idle-blocking amendment never stops idle work,
+    and the next active autonomous turn's live observation enforces instead.
     """
     # The accountable Owner is resolved from durable Workspace state before
     # any lock: the account-operational barrier below is therefore the first
@@ -878,6 +886,12 @@ def apply_owner_authorized_cost_limit_block(
     require_account_operational(transaction_pool, profile_id=workspace.owner_profile_id)
     locked = task_records.get_task_for_update(transaction_pool, task_id)
     if locked is None or locked.workspace_id != workspace_id or locked.archived_at is not None:
+        return OwnerAuthorizedCostLimitBlock(kind=CostLimitBlockOutcomeKind.NOT_APPLICABLE)
+    if locked.terminalization_outcome is not None:
+        # A committed terminalization means the Task's authorized pre-archive
+        # work is already decided: enforcing a fresh COST_LIMIT block over it
+        # would only stall the finalization the commitment authorizes. The
+        # truthful checkpoint stands (issue #444).
         return OwnerAuthorizedCostLimitBlock(kind=CostLimitBlockOutcomeKind.NOT_APPLICABLE)
     if locked.status is TaskStatus.BLOCKED:
         return OwnerAuthorizedCostLimitBlock(kind=CostLimitBlockOutcomeKind.ALREADY_BLOCKED)
@@ -910,6 +924,7 @@ def apply_owner_authorized_cost_limit_block(
         transaction_pool,
         workspace_id=workspace_id,
         task=locked,
+        observing_task_agent_session_id=observing_task_agent_session_id,
         eligible_operation_receipt_id=eligible_operation_receipt_id,
     )
     if target is None:
