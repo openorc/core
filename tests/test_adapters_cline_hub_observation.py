@@ -45,6 +45,16 @@ from openorc.domain.detached_turns import (
     TurnEvidenceFamily,
 )
 from tests.fakes.cline_sdk_backend import FakeClineSdkBackend
+from tests.fakes.native_cline_fixtures import native_send_result
+
+
+def _native_completed_result(text: str) -> dict[str, object]:
+    """The verified pinned ``AgentResult`` fixture (issue #443) with the reply
+    text varied for the assertion under construction."""
+    result = native_send_result()
+    result["text"] = text
+    return result
+
 
 _CONNECTION_ID = uuid4()
 _ENDPOINT = "ws://hub.example.test:9/hub"
@@ -82,11 +92,13 @@ def _terminal_event(
     session_id: str | None = _EXTERNAL_SESSION,
     sequence: int | None = 41,
 ) -> ClineHubEvent:
+    # The verified pinned AgentResult fixture (issue #443) with the reply text
+    # varied: a normal native run.completed terminal result.
     return ClineHubEvent(
         session_id=session_id,
         kind="run.completed",
         sequence=sequence,
-        payload={"reason": "finished", "result": {"text": _RESULT_TEXT}},
+        payload={"reason": "finished", "result": _native_completed_result(_RESULT_TEXT)},
     )
 
 

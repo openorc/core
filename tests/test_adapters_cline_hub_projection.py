@@ -33,6 +33,36 @@ from openorc.domain.detached_turns import (
     TurnFreshness,
     TurnStatusEvidenceVerdict,
 )
+from tests.fakes.native_cline_fixtures import (
+    native_aborted_send_result,
+    native_send_result,
+)
+
+
+def _native_completed_result(text: str) -> dict[str, object]:
+    """The verified pinned ``AgentResult`` fixture (issue #443) with the reply
+    text varied for the assertion under construction."""
+    result = native_send_result()
+    result["text"] = text
+    return result
+
+
+def _native_aborted_result(text: str) -> dict[str, object]:
+    """The verified pinned non-success ``AgentResult`` fixture (issue #443)
+    carrying the declared ``aborted`` interruption marker, with the reply text
+    varied."""
+    result = native_aborted_send_result()
+    result["text"] = text
+    return result
+
+
+def _native_failed_result(text: str) -> dict[str, object]:
+    """The verified pinned ``AgentResult`` fixture (issue #443) with the
+    declared ``error`` finish reason and the reply text varied."""
+    result = native_aborted_send_result()
+    result["text"] = text
+    result["finishReason"] = "error"
+    return result
 
 
 def test_a_terminal_envelope_recognizes_the_terminal_family_with_its_own_identity() -> None:
@@ -40,7 +70,7 @@ def test_a_terminal_envelope_recognizes_the_terminal_family_with_its_own_identit
         session_id="sess-1",
         kind="run.completed",
         sequence=9,
-        payload={"reason": "finished", "result": {"text": '{"ok": true}'}},
+        payload={"reason": "finished", "result": _native_completed_result('{"ok": true}')},
     )
     failed = ClineHubEvent(
         session_id="sess-1", kind="run.failed", sequence=10, payload={"reason": "error"}
@@ -49,7 +79,7 @@ def test_a_terminal_envelope_recognizes_the_terminal_family_with_its_own_identit
         session_id="sess-1",
         kind="run.aborted",
         sequence=11,
-        payload={"reason": "aborted", "result": {"finishReason": "aborted"}},
+        payload={"reason": "aborted", "result": native_aborted_send_result()},
     )
 
     assert hub_evidence_family(completed) is TurnEvidenceFamily.TURN_TERMINAL
@@ -83,13 +113,13 @@ def test_a_terminal_classification_maps_the_kind_and_candidate_verbatim() -> Non
         session_id="sess-1",
         kind="run.completed",
         sequence=9,
-        payload={"reason": "finished", "result": {"text": '{"ok": true}'}},
+        payload={"reason": "finished", "result": _native_completed_result('{"ok": true}')},
     )
     failed = ClineHubEvent(
         session_id="sess-1",
         kind="run.failed",
         sequence=11,
-        payload={"reason": "error", "result": {"text": "partial"}, "snapshot": {}},
+        payload={"reason": "error", "result": _native_failed_result("partial"), "snapshot": {}},
     )
 
     completed_classification = classify_terminal_hub_run(completed, consumed_ordering_markers=())
@@ -118,7 +148,7 @@ def test_an_aborted_run_envelope_classifies_the_pinned_interruption_marker() -> 
         session_id="sess-1",
         kind="run.aborted",
         sequence=13,
-        payload={"reason": "aborted", "result": {"finishReason": "aborted", "text": "partial"}},
+        payload={"reason": "aborted", "result": _native_aborted_result("partial")},
     )
 
     classification = classify_terminal_hub_run(event, consumed_ordering_markers=())
@@ -272,7 +302,10 @@ def test_an_uninterpretable_status_record_fails_closed_instead_of_being_dropped(
 def test_a_terminal_interruption_marker_is_the_only_positive_interrupted_verdict() -> None:
     """The R2b-qualified native finish reason — read kind-agnostically from
     either terminal event — is the only positive interrupted verdict; every
-    other shape is never invented into interruption evidence (issue #342)."""
+    other shape is never invented into interruption evidence (issue #342).
+    The deliberately minimal result shapes here isolate the finish-reason
+    verdict and the None-candidate extraction; they are deliberate partials,
+    not representative normal results (issue #443)."""
     completed_interrupted = ClineHubEvent(
         session_id="sess-1",
         kind="run.completed",
@@ -289,7 +322,7 @@ def test_a_terminal_interruption_marker_is_the_only_positive_interrupted_verdict
         session_id="sess-1",
         kind="run.completed",
         sequence=11,
-        payload={"reason": "finished", "result": {"finishReason": "completed", "text": "x"}},
+        payload={"reason": "finished", "result": _native_completed_result("x")},
     )
     failed_other = ClineHubEvent(
         session_id="sess-1",
