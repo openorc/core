@@ -509,6 +509,44 @@ def list_task_agent_sessions(pool: DatabasePool, *, task_id: UUID) -> list[TaskA
     return [_session_from_row(row) for row in rows]
 
 
+@dataclass(frozen=True, slots=True)
+class SessionCostCheckpoint:
+    """The classified result of one high-water cost checkpoint write (issue #444).
+
+    ``matched`` records whether the observation addressed the exact binding
+    row (its id AND its full Task/Workspace/Connection ownership tuple) —
+    the valid-observation fact, independent of whether the retained
+    high-water advanced. ``updated`` records that the conditional write
+    advanced the retained amount; a valid equal or lower reading (for
+    example after a Hub restart's counter reset) matches the row without
+    changing it. ``session`` carries the binding row as observed and is
+    present exactly when ``matched`` is true.
+
+    A reading that matches no row — stale, foreign (cross-Task/Workspace/
+    Connection) — is ``matched=False`` and never becomes a valid
+    observation; classification into application outcomes is a
+    service-layer concern.
+    """
+
+    matched: bool
+    updated: bool
+    session: TaskAgentSession | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.matched, bool) or not isinstance(self.updated, bool):
+            raise TaskAgentSessionDomainError(
+                "SessionCostCheckpoint matched/updated must be booleans"
+            )
+        if self.matched != (self.session is not None):
+            raise TaskAgentSessionDomainError(
+                "SessionCostCheckpoint.session is present exactly when matched"
+            )
+        if self.updated and not self.matched:
+            raise TaskAgentSessionDomainError(
+                "SessionCostCheckpoint.updated requires a matched row"
+            )
+
+
 def checkpoint_task_agent_session_cost(
     pool: DatabasePool,
     *,
@@ -517,7 +555,7 @@ def checkpoint_task_agent_session_cost(
     task_agent_session_id: UUID,
     connection_id: UUID,
     retained_cost_usd: Decimal,
-) -> TaskAgentSession | None:
+) -> SessionCostCheckpoint:
     """Retain one binding's aggregate reported cost as its high-water checkpoint.
 
     The narrow conditional checkpoint update (issue #240): the write applies
@@ -529,15 +567,16 @@ def checkpoint_task_agent_session_cost(
     and a Hub restart's counter reset can never decrease the retained
     amount or double count — the resulting undercount after a reset is
     accepted (no Hub epoch identity and no retrospective reconstruction
-    exist). The observation instant is stamped by the database clock in the
-    same statement, never substituted by ``updated_at``.
+    exist). The observation instant is stamped by the database clock in
+    the same statement, never substituted by ``updated_at``.
 
     The amount must be a nonnegative finite exact decimal (the domain and
-    the durable CHECK enforce it). Returns the updated binding, or ``None``
-    when the observation does not apply: a stale, foreign (cross-Task/
-    Workspace/Connection), or not-higher reading matches no row and is a
-    no-op that must not be retried blindly — classification is a
-    service-layer concern.
+    the durable CHECK enforce it). Returns the classified
+    :class:`SessionCostCheckpoint` outcome (issue #444): a reading that
+    addresses the exact row — advanced, equal, or lower — is a valid
+    observation (``matched=True``), while a stale or foreign reading
+    matches no row and is a no-op that must not be retried blindly —
+    classification is a service-layer concern.
     """
     if (
         isinstance(retained_cost_usd, bool)
@@ -566,7 +605,22 @@ def checkpoint_task_agent_session_cost(
                 retained_cost_usd,
             ),
         ).fetchone()
-    return None if row is None else _session_from_row(row)
+        if row is not None:
+            return SessionCostCheckpoint(matched=True, updated=True, session=_session_from_row(row))
+        # The conditional write matched no row. Distinguish a stale/foreign
+        # observation (no row under the exact ownership tuple) from a valid
+        # not-higher reading (the row exists but the high-water stands) —
+        # issue #444 separates the valid-observation fact from the update
+        # result without ever reducing the retained amount.
+        observed = conn.execute(
+            f"select {_SESSION_COLUMNS} from openorc.task_agent_sessions "
+            "where id = %s and task_id = %s and workspace_id = %s "
+            "and connection_id = %s",
+            (task_agent_session_id, task_id, workspace_id, connection_id),
+        ).fetchone()
+    if observed is None:
+        return SessionCostCheckpoint(matched=False, updated=False, session=None)
+    return SessionCostCheckpoint(matched=True, updated=False, session=_session_from_row(observed))
 
 
 @dataclass(frozen=True, slots=True)

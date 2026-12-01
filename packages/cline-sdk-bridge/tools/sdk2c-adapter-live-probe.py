@@ -249,13 +249,9 @@ class EvidenceCollector:
     def __init__(self) -> None:
         self._queue: queue.Queue[Any] = queue.Queue()
         self.usage_pulses = 0
-        self.activity_pulses = 0
         self._lock = threading.Lock()
 
     def deliver(self, evidence: Any) -> None:
-        if getattr(evidence, "family", None) is TurnEvidenceFamily.TURN_ACTIVITY:
-            with self._lock:
-                self.activity_pulses += 1
         self._queue.put(evidence)
 
     def wait_for(self, families: tuple[Any, ...], deadline_s: float) -> list[Any] | None:
@@ -816,19 +812,12 @@ def _continue_with_producer(
                     if snapshot.aggregate_usage is not None
                     else None
                 ),
-                "turn_activity_pulses": producer_collector.activity_pulses,
                 "usage_pulses": producer_collector.usage_pulses,
             },
         )
     except Exception as error:  # noqa: BLE001
         fail_and_cleanup("usage_attestation", error, cleanup)
         return 3
-    if producer_collector.activity_pulses <= 0:
-        return fail(
-            "usage_attestation",
-            "no live qualifying activity evidence was observed for the exact session",
-            cleanup,
-        )
     return _continue_with_reconstruction(
         adapter=adapter,
         backend=backend,

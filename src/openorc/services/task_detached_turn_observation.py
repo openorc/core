@@ -67,19 +67,19 @@ interprets native evidence.
   admitted receipts get the same bounded status-only consultation, where a
   completed status alone still never fabricates a result and an unprovable
   candidate is skipped without recreating or redispatching anything.
-- Each observation carries the receipt-epoch attestation of its exact
-  outstanding turn (issue #341): the epoch binds to the outstanding
-  receipt's identity and advances — resetting its evidence — whenever a
-  registration resolves a different outstanding receipt, including on the
-  successor-guard path that reuses a live subscription. The epoch attests
-  ``ACTIVE`` only when its receipt is autonomous (a formal family, never
-  the discussion family), its start was positively attributed, and
-  qualified model-backed activity or a usage signal was observed since
-  that start; every other state is honestly ``UNATTESTED``. A usage
-  signal additionally drives the shared best-effort cost-evaluation engine
+- Each observation carries the receipt-bound operation epoch of its exact
+  outstanding turn (issue #341, as amended by issue #444): the epoch binds
+  to the outstanding receipt's identity and advances — resetting its
+  start correlation — whenever a registration resolves a different
+  outstanding receipt, including on the successor-guard path that reuses a
+  live subscription. The epoch proves its operation eligible only when its
+  receipt is autonomous (a formal family, never the discussion family) and
+  its admitted turn's start was positively attributed; no model-activity
+  proof exists or is required. A usage signal additionally drives the
+  shared best-effort cost-evaluation engine
   (:class:`openorc.services.cline_usage_observation.SessionCostEvaluationDriver`)
-  over the neutral usage consultation and this attestation, so the
-  existing cost policy enforces while the dispatch worker is gone — the
+  over the neutral usage consultation and this operation eligibility, so
+  the existing cost policy enforces while the dispatch worker is gone — the
 - The Task-scoped presentation-interest lifecycle (issue #425): beside the
   operational registration seam, the host acquires and releases bounded,
   demand-driven presentation interest for authorized Task sessions through
@@ -103,7 +103,7 @@ interprets native evidence.
   disconnected connection with operational registry entries defers to the
   mandatory operational attach, and presentation acquisition never invokes
   the operational reconnect reconciliation. Presentation interest never
-  creates or renews a receipt attestation epoch, never drives a cost
+  creates or renews a receipt operation epoch, never drives a cost
   evaluation, and carries no workflow authority; at any bound it reports a
   typed availability outcome and always yields to mandatory operational
   observation.
@@ -135,7 +135,6 @@ from openorc.domain.detached_turns import (
     OutstandingTurnObservationCandidate,
     SessionUsageReading,
     TaskDetachedTurnReceiptStatus,
-    TurnActivityAttestation,
     TurnEvidenceFamily,
 )
 from openorc.domain.pending_interactions import PendingTaskRuntimeInteractionOperation
@@ -696,36 +695,36 @@ class DetachedTurnObservationRegistrar(Protocol):
         ...
 
 
-class _TurnAttestationEpoch:
-    """The receipt-bound attestation epoch of one exact outstanding turn (issue #341).
+class _TurnOperationEpoch:
+    """The receipt-bound operation epoch of one exact outstanding turn (issue #341,
+    as amended by issue #444).
 
     The epoch binds to the exact outstanding receipt's identity and carries
-    only that turn's own evidence: whether the receipt is autonomous (a
-    formal family — never the discussion family), whether its admitted
-    turn's start was positively attributed, and whether qualified
-    model-backed activity or a usage signal was observed for the exact
-    session since that start. The flags live on the epoch, so a successor
-    registration's epoch replacement — atomically swapping the whole object
-    under the registry lock — can never inherit, erase, or mix predecessor
-    evidence: turn A's activity can never attest turn B, and predecessor
-    cleanup acts only on the epoch it captured. The epoch holds no content
-    and is never persisted: absent evidence stays honestly unattested.
+    only that turn's own correlation facts: whether the receipt is
+    autonomous (a formal family — never the discussion family) and whether
+    its admitted turn's start was positively attributed. No model-activity
+    proof exists on the epoch — current authorized operation eligibility is
+    receipt/operation/start correlation, never telemetry. The flags live on
+    the epoch, so a successor registration's epoch replacement — atomically
+    swapping the whole object under the registry lock — can never inherit,
+    erase, or mix predecessor correlation: turn A's attribution can never
+    qualify turn B, and predecessor cleanup acts only on the epoch it
+    captured. The epoch holds no content and is never persisted: absent
+    correlation stays honestly ineligible.
     """
 
-    __slots__ = ("activity_observed", "autonomous_turn", "receipt_id", "start_claimed")
+    __slots__ = ("autonomous_turn", "receipt_id", "start_claimed")
 
     def __init__(self, *, receipt_id: UUID | None, autonomous_turn: bool) -> None:
         self.receipt_id = receipt_id
         self.autonomous_turn = autonomous_turn
         self.start_claimed = False
-        self.activity_observed = False
 
     def __repr__(self) -> str:
         return (
-            f"_TurnAttestationEpoch(receipt_id={self.receipt_id!r}, "
+            f"_TurnOperationEpoch(receipt_id={self.receipt_id!r}, "
             f"autonomous_turn={self.autonomous_turn!r}, "
-            f"start_claimed={self.start_claimed!r}, "
-            f"activity_observed={self.activity_observed!r})"
+            f"start_claimed={self.start_claimed!r})"
         )
 
 
@@ -735,13 +734,13 @@ class _SessionObservation:
     ``lifecycle_token`` is the small successor guard: every registration
     that reuses the session's live observation renews it, and a cleanup
     whose lease has since been renewed leaves the observation in place.
-    ``attestation_epoch`` is the exact outstanding turn's receipt-bound
-    evidence epoch (issue #341), replaced whenever a registration advances
-    to a different outstanding receipt.
+    ``operation_epoch`` is the exact outstanding turn's receipt-bound
+    operation epoch (issue #341, as amended by issue #444), replaced
+    whenever a registration advances to a different outstanding receipt.
     """
 
     __slots__ = (
-        "attestation_epoch",
+        "operation_epoch",
         "connection_id",
         "cost_evaluation",
         "external_session_id",
@@ -770,7 +769,7 @@ class _SessionObservation:
         self.observed = False
         self.observation_lease: ObservationLease | None = None
         self.lifecycle_token = 0
-        self.attestation_epoch: _TurnAttestationEpoch | None = None
+        self.operation_epoch: _TurnOperationEpoch | None = None
         self.cost_evaluation: SessionCostEvaluationDriver | None = None
 
 
@@ -815,9 +814,9 @@ class DetachedTurnObservationHost:
         # only when BOTH trusted seams exist — the source's neutral usage
         # consultation capability and this dispatcher. A source without the
         # consultation capability, or a composition without the dispatcher,
-        # keeps every usage signal as attestation evidence but never
-        # triggers a cost evaluation: a cost-limit block is never composed
-        # without a dispatch path for its registered Interrupts.
+        # still observes every usage signal but never triggers a cost
+        # evaluation: a cost-limit block is never composed without a
+        # dispatch path for its registered Interrupts.
         self._cost_limit_interrupt_dispatch = cost_limit_interrupt_dispatch
         self._usage_consultation = getattr(observation_source, "consult_session_usage", None)
         self._cost_evaluation_supported = (
@@ -957,7 +956,7 @@ class DetachedTurnObservationHost:
             # dispatch flow commits the receipt companion strictly before
             # the registration gate, so the outstanding receipt exists here
             # under the single-outstanding invariant; a transiently missing
-            # one binds a non-attesting epoch instead of guessing.
+            # one binds a non-corroborating epoch instead of guessing.
             try:
                 receipt = get_outstanding_task_detached_turn_receipt(
                     self._pool_provider(), task_agent_session_id=task_agent_session_id
@@ -1181,7 +1180,7 @@ class DetachedTurnObservationHost:
         exact unchanged binding identity; a changed subject releases every
         handle this acquisition created and fails closed. Presentation
         interest carries no workflow authority: it never creates or renews
-        a receipt attestation epoch, never drives a cost evaluation, and
+        a receipt operation epoch, never drives a cost evaluation, and
         never changes settlement, Task state, or retry/interrupt policy.
         """
         for name, value in (
@@ -1591,7 +1590,7 @@ class DetachedTurnObservationHost:
                 # observation; a settlement cleanup whose lease this renewal
                 # supersedes leaves the observation in place.
                 existing.lifecycle_token += 1
-                self._advance_attestation_epoch_locked(
+                self._advance_operation_epoch_locked(
                     existing, receipt_id=receipt_id, autonomous_turn=autonomous_turn
                 )
                 return
@@ -1610,7 +1609,7 @@ class DetachedTurnObservationHost:
                     # A concurrent registration established the observation:
                     # renew and advance this registration's own receipt epoch.
                     winner.lifecycle_token += 1
-                    self._advance_attestation_epoch_locked(
+                    self._advance_operation_epoch_locked(
                         winner, receipt_id=receipt_id, autonomous_turn=autonomous_turn
                     )
                     return
@@ -1646,21 +1645,21 @@ class DetachedTurnObservationHost:
                 autonomous_turn=autonomous_turn,
             )
 
-    def _advance_attestation_epoch_locked(
+    def _advance_operation_epoch_locked(
         self, entry: _SessionObservation, *, receipt_id: UUID | None, autonomous_turn: bool
     ) -> None:
         """Advance the entry's receipt-epoch when registration resolves another receipt.
 
         Called under the registry lock. The same outstanding receipt keeps
-        its in-progress evidence (a renewal of the same turn); a different
-        receipt — including a first registration over reused evidence and a
-        successor turn — replaces the whole epoch object, so predecessor
-        evidence can never attest the successor's turn.
+        its in-progress correlation (a renewal of the same turn); a different
+        receipt — including a first registration over reused correlation and
+        a successor turn — replaces the whole epoch object, so predecessor
+        correlation can never qualify the successor's turn.
         """
-        current = entry.attestation_epoch
+        current = entry.operation_epoch
         if current is not None and current.receipt_id == receipt_id:
             return
-        entry.attestation_epoch = _TurnAttestationEpoch(
+        entry.operation_epoch = _TurnOperationEpoch(
             receipt_id=receipt_id, autonomous_turn=autonomous_turn
         )
 
@@ -1775,19 +1774,18 @@ class DetachedTurnObservationHost:
         The next registration for this connection re-attaches through a
         fresh credential read and the bounded reconnect reconciliation
         re-establishes the still-outstanding sessions. Each dropped
-        observation's attestation evidence is invalidated (issue #341): an
-        explicitly lost observation attests nothing, and a live turn is
-        re-corroborated only by fresh qualifying activity on the
-        re-established, actively observed session.
+        observation's operation correlation is invalidated (issue #341, as
+        amended by issue #444): an explicitly lost observation proves
+        nothing, and a live turn is re-corroborated only by fresh positive
+        start attribution on the re-established, actively observed session.
         """
         with self._lock:
             for entry in self._sessions.values():
                 if entry.connection_id == connection_id:
                     entry.observed = False
-                    epoch = entry.attestation_epoch
+                    epoch = entry.operation_epoch
                     if epoch is not None:
                         epoch.start_claimed = False
-                        epoch.activity_observed = False
             # The attachment no longer exists; a stale presentation-created
             # ownership marker must never release a later, different
             # attachment on this connection.
@@ -1848,7 +1846,7 @@ class DetachedTurnObservationHost:
                     # this registration resolved, and — when the trusted
                     # composition provided both cost seams — the per-session
                     # evaluation driver the usage pulses request.
-                    current.attestation_epoch = _TurnAttestationEpoch(
+                    current.operation_epoch = _TurnOperationEpoch(
                         receipt_id=receipt_id, autonomous_turn=autonomous_turn
                     )
                     if self._cost_evaluation_supported:
@@ -1868,12 +1866,13 @@ class DetachedTurnObservationHost:
     def _make_cost_evaluation_driver(
         self, entry: _SessionObservation
     ) -> SessionCostEvaluationDriver:
-        """Compose the session's best-effort cost-evaluation driver (issue #341).
+        """Compose the session's best-effort cost-evaluation driver (issue #341,
+        as amended by issue #444).
 
         The shared engine behind the lease-attached observer, parameterized
         by this process's trusted seams: the source's neutral cumulative
-        usage consultation for the exact session, this host's receipt-epoch
-        attestation sampled per evaluation, and the composition-rooted
+        usage consultation for the exact session, this host's receipt/operation/
+        start eligibility sampled per evaluation, and the composition-rooted
         post-commit Interrupt dispatcher. Called only when both seams exist.
         """
         assert self._usage_consultation is not None  # guarded by _cost_evaluation_supported
@@ -1892,15 +1891,12 @@ class DetachedTurnObservationHost:
                     external_session_id=entry.external_session_id,
                 ).aggregate_total_usd
             ),
-            attest_autonomous_turn=lambda: (
-                self.attest_session_activity(
-                    workspace_id=entry.workspace_id,
-                    task_id=entry.task_id,
-                    task_agent_session_id=entry.task_agent_session_id,
-                    connection_id=entry.connection_id,
-                    external_session_id=entry.external_session_id,
-                )
-                is TurnActivityAttestation.ACTIVE
+            eligible_operation_receipt_id=lambda: self.eligible_operation_receipt_id(
+                workspace_id=entry.workspace_id,
+                task_id=entry.task_id,
+                task_agent_session_id=entry.task_agent_session_id,
+                connection_id=entry.connection_id,
+                external_session_id=entry.external_session_id,
             ),
             dispatch_interrupt=dispatch,
         )
@@ -1936,7 +1932,7 @@ class DetachedTurnObservationHost:
         The envelope's own session identity is authoritative: a session-
         scoped observation must only deliver the exact session's evidence,
         and a mismatched identity is never routed or attributed. The
-        delivery-time lifecycle lease and attestation epoch are captured
+        delivery-time lifecycle lease and operation epoch are captured
         under the registry lock so the post-settlement cleanup and a
         successor registration can detect what this delivery belongs to.
         """
@@ -1947,34 +1943,28 @@ class DetachedTurnObservationHost:
             if evidence.external_session_id != entry.external_session_id:
                 # The exact-session isolation guard (issue #341): a foreign
                 # identity envelope is never routed and never mutates this
-                # session's attestation epoch — this check precedes every
+                # session's operation epoch — this check precedes every
                 # epoch mutation and evaluation trigger below, so foreign
-                # activity can never attest and a foreign terminal can never
-                # erase valid attestation.
+                # evidence can never qualify an operation and a foreign
+                # terminal can never erase valid correlation.
                 foreign = True
                 epoch = None
                 driver = None
             else:
                 foreign = False
                 lease = entry.lifecycle_token
-                epoch = entry.attestation_epoch
-                if evidence.family in (
-                    TurnEvidenceFamily.TURN_ACTIVITY,
-                    TurnEvidenceFamily.TURN_USAGE,
-                ):
-                    # The qualified activity/usage pulse (issue #341): the bare
-                    # fact lands on the exact epoch captured here — a successor
-                    # registration that replaced the epoch between the delivery
-                    # and this ingest cannot inherit predecessor evidence.
-                    if epoch is not None:
-                        epoch.activity_observed = True
+                epoch = entry.operation_epoch
+                if evidence.family is TurnEvidenceFamily.TURN_USAGE:
+                    # The usage pulse (issue #341): it requests the session's
+                    # coalesced cumulative cost evaluation. It carries no
+                    # eligibility meaning of its own (issue #444).
                     driver = entry.cost_evaluation
                 elif evidence.family is TurnEvidenceFamily.TURN_TERMINAL and epoch is not None:
-                    # The observed run ended: its epoch's in-progress evidence
-                    # is cleared immediately, so even a settlement still in
-                    # flight can never leave a finished turn attested.
+                    # The observed run ended: its epoch's in-progress
+                    # correlation is cleared immediately, so even a
+                    # settlement still in flight can never leave a finished
+                    # turn eligible.
                     epoch.start_claimed = False
-                    epoch.activity_observed = False
                     driver = None
                 else:
                     driver = None
@@ -1994,14 +1984,11 @@ class DetachedTurnObservationHost:
         if evidence.family is TurnEvidenceFamily.TURN_TERMINAL:
             self._route_terminal_observation(entry, lease, evidence)
             return
-        if evidence.family in (
-            TurnEvidenceFamily.TURN_ACTIVITY,
-            TurnEvidenceFamily.TURN_USAGE,
-        ):
+        if evidence.family is TurnEvidenceFamily.TURN_USAGE:
             return  # the pulse is recorded; nothing else routes
         self._route_start_observation(entry, epoch, evidence)
 
-    def attest_session_activity(
+    def eligible_operation_receipt_id(
         self,
         *,
         workspace_id: UUID,
@@ -2009,21 +1996,22 @@ class DetachedTurnObservationHost:
         task_agent_session_id: UUID,
         connection_id: UUID,
         external_session_id: str,
-    ) -> TurnActivityAttestation:
-        """Return the exact session's autonomous-turn activity attestation (issue #341).
+    ) -> UUID | None:
+        """Return the observing session's eligible operation's receipt identity
+        (issue #341, as amended by issue #444).
 
         The trusted read-only query behind the detached-turn cost path: the
-        attestation is ``ACTIVE`` only when this host actively observes the
-        exact identity tuple, the observation's receipt-bound epoch belongs
-        to an outstanding AUTONOMOUS (formal-family) admitted turn, that
-        turn's start was positively attributed to it, and qualified
-        model-backed activity or a usage signal was observed for the exact
-        session since that start. Every other state — an unobserved
-        session, a discussion receipt, a start without activity, a turn
-        whose terminal was delivered, a foreign identity tuple — is
-        honestly ``UNATTESTED``, never ``ACTIVE``. The value is advisory
-        attestation evidence for the application cost policy and is never a
-        workflow decision.
+        value is the receipt identity only when this host actively observes
+        the exact identity tuple, the observation's receipt-bound epoch
+        belongs to an outstanding AUTONOMOUS (formal-family) admitted turn,
+        and that turn's start was positively attributed to it. Every other
+        state — an unobserved session, a discussion receipt, a turn whose
+        start was never attributed, a turn whose terminal was delivered, a
+        foreign identity tuple — is honestly ``None``, never eligible. No
+        model-activity proof exists or is required: current authorized
+        operation eligibility is receipt/operation/start correlation, and
+        the shared blocking composition re-proves the durable receipt under
+        the Task row lock before composing anything.
         """
         for name, value in (
             ("workspace_id", workspace_id),
@@ -2046,19 +2034,16 @@ class DetachedTurnObservationHost:
                 or entry.external_session_id != external_session_id
             ):
                 # A lost observation (a dropped attachment, a disposed host,
-                # an unregistered or foreign session) attests nothing
-                # (issue #341): unavailable evidence is ``UNATTESTED``, and
-                # reconnection must re-corroborate with fresh evidence.
-                return TurnActivityAttestation.UNATTESTED
-            epoch = entry.attestation_epoch
-            if (
-                epoch is None
-                or not epoch.autonomous_turn
-                or not epoch.start_claimed
-                or not epoch.activity_observed
-            ):
-                return TurnActivityAttestation.UNATTESTED
-            return TurnActivityAttestation.ACTIVE
+                # an unregistered or foreign session) qualifies nothing
+                # (issue #341): unavailable evidence is ineligible, and
+                # reconnection must re-corroborate with fresh correlation.
+                return None
+            epoch = entry.operation_epoch
+            if epoch is None or not epoch.autonomous_turn or not epoch.start_claimed:
+                return None
+            if epoch.receipt_id is None:
+                return None
+            return epoch.receipt_id
 
     def _route_terminal_observation(
         self,
@@ -2183,7 +2168,7 @@ class DetachedTurnObservationHost:
     def _route_start_observation(
         self,
         entry: _SessionObservation,
-        epoch: _TurnAttestationEpoch | None,
+        epoch: _TurnOperationEpoch | None,
         evidence: ObservedTurnEvidence,
     ) -> None:
         """Corroborate one delivered turn-start observation through the seam.
@@ -2217,18 +2202,15 @@ class DetachedTurnObservationHost:
         with self._lock:
             if (
                 self._sessions.get(entry.task_agent_session_id) is entry
-                and entry.attestation_epoch is epoch
+                and entry.operation_epoch is epoch
                 and epoch is not None
             ):
-                # The attributed start opens this epoch's own evidence
-                # window (issue #341): any qualifying activity observed
-                # before it belonged to a predecessor turn or to the
-                # queue-wait window and never attests this turn. The claim
-                # resets the activity fact so only activity observed since
-                # this start attests; a pulse racing the claim's write is
-                # re-corroborated by the turn's next qualifying event.
+                # The attributed start opens this epoch's own correlation
+                # window (issue #341, as amended by issue #444): a turn's
+                # eligibility begins at its positively attributed start —
+                # the start claim is the correlation fact, and no activity
+                # or usage telemetry ever contributes to it.
                 epoch.start_claimed = True
-                epoch.activity_observed = False
 
     def _cleanup_after_settlement(self, entry: _SessionObservation, lease: int) -> None:
         """Release the session's observation unless a successor renewed it.
@@ -2380,17 +2362,16 @@ class DetachedTurnObservationHost:
             )
             # The status-only reconciliation positively settled THIS
             # receipt's turn (issue #341): the matching epoch's stale
-            # attestation evidence is invalidated — only the epoch bound to
+            # operation correlation is invalidated — only the epoch bound to
             # the settled receipt id, never a successor's epoch.
             with self._lock:
-                epoch = entry.attestation_epoch
+                epoch = entry.operation_epoch
                 if (
                     self._sessions.get(entry.task_agent_session_id) is entry
                     and epoch is not None
                     and epoch.receipt_id == receipt_id
                 ):
                     epoch.start_claimed = False
-                    epoch.activity_observed = False
 
     def _detach_entry(self, entry: _SessionObservation) -> ObservationLease | None:
         """Detach one entry atomically under the registry lock."""
