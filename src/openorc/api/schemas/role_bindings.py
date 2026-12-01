@@ -12,10 +12,9 @@ layer share one definition instead of reimplementing field rules.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, field_serializer
+from pydantic import BaseModel
 
 from openorc.adapters.cline.runtime_config import RoleRuntimeConfiguration
 from openorc.domain.connections import WorkflowRole
@@ -47,7 +46,14 @@ class RoleBindingConfigurationUpdate(BaseModel):
 
 
 class RoleBindingConfigurationRead(BaseModel):
-    """One role binding's durable configuration state."""
+    """One role binding's durable configuration state.
+
+    The ``runtime_config`` field keeps the authoritative typed
+    ``RoleRuntimeConfiguration`` schema in the published OpenAPI surface; an
+    unset reasoning effort is omitted from serialized responses by the nested
+    model's own canonical serializer (issue #435), never by a response-level
+    override that would degrade the typed schema.
+    """
 
     id: UUID
     workspace_id: UUID
@@ -57,13 +63,3 @@ class RoleBindingConfigurationRead(BaseModel):
     role_prompt_override: str | None
     created_at: datetime
     updated_at: datetime
-
-    @field_serializer("runtime_config", when_used="json")
-    def _serialize_runtime_config(
-        self, value: RoleRuntimeConfiguration | None
-    ) -> dict[str, Any] | None:
-        # Canonical wire form (issue #435): an unset reasoning effort is
-        # omitted, so a pair-only configuration reads back exactly as stored
-        # — never with an explicit null effort — and API/service
-        # canonicalization agrees.
-        return None if value is None else value.model_dump(exclude_none=True)

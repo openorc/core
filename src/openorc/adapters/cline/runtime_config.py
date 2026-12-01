@@ -45,7 +45,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, ValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, ValidationError, model_serializer
 
 __all__ = [
     "REASONING_EFFORT_LEVELS",
@@ -86,7 +86,10 @@ class ClineRuntimeConfiguration(BaseModel):
     ``reasoning_effort`` accepts only the neutral preference vocabulary.
     A complete provider/model pair is the only representable construction
     requirement; the effort preference is always optional and absent/null
-    canonicalize to omission.
+    canonicalize to omission. The model's wrap serializer IS the canonical
+    form: an unset effort is omitted from every serialized mapping
+    (persistence, wire, and snapshots) while the typed OpenAPI schema keeps
+    the full vocabulary exposed.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
@@ -94,6 +97,19 @@ class ClineRuntimeConfiguration(BaseModel):
     provider: OpaqueIdentifier
     model: OpaqueIdentifier
     reasoning_effort: ReasoningEffortPreference | None = None
+
+    @model_serializer(mode="wrap")
+    def _canonical_form(self, handler):
+        # Canonical form (issue #435): an unset (absent or null) reasoning
+        # effort serializes to omission, so pair-only mappings, historical
+        # snapshots, and same-value writes stay byte-identical. The wrap
+        # handler keeps the typed serialization schema intact — never a
+        # degraded generic object in the published OpenAPI surface (an
+        # annotated return type here would replace it).
+        dump = handler(self)
+        if dump.get("reasoning_effort") is None:
+            dump.pop("reasoning_effort", None)
+        return dump
 
 
 class RoleRuntimeConfiguration(BaseModel):
@@ -136,7 +152,7 @@ def validate_role_runtime_config(value: object) -> Mapping[str, object] | None:
             "pair under the 'cline' key with an optional supported "
             "reasoning_effort level and no unknown fields)"
         ) from error
-    return parsed.model_dump(exclude_none=True)
+    return parsed.model_dump()
 
 
 def parse_cline_runtime_config(value: object) -> ClineRuntimeConfiguration | None:
