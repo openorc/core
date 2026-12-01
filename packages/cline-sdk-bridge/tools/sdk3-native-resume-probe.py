@@ -106,6 +106,7 @@ from openorc.adapters.cline import (  # noqa: E402
     ClineRemoteConfig,
     ClineSdkOperationRejectedError,
     ClineSessionIdentity,
+    project_usage_summary,
 )
 from openorc.adapters.cline.bridge_process import ClineBridgeProcessBackend  # noqa: E402
 from openorc.adapters.cline.hub_observation import ClineHubTurnObservationSource  # noqa: E402
@@ -383,16 +384,21 @@ def _is_zero_cost(cost: Any) -> bool:
     return isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost == 0
 
 
-def usage_scopes(snapshot: Any) -> dict[str, str]:
+def usage_scopes(summary: Any) -> dict[str, str]:
     """Honest per-scope rendering: aggregate absence is distinct from a root
-    reading; a genuinely observed zero stays zero; unknown stays unknown."""
+    reading; a genuinely observed zero stays zero; unknown stays unknown.
+
+    The adapter no longer carries a usage-snapshot read (issue #446): the
+    probe reads the backend's native usage summary directly and projects it
+    through the integration's shared pinned-usage mapping.
+    """
+    root, aggregate = project_usage_summary(summary)
     states: dict[str, str] = {}
-    for name in ("usage", "aggregate_usage"):
-        scope = getattr(snapshot, name, None)
+    for name, scope in (("usage", root), ("aggregate_usage", aggregate)):
         if scope is None:
             states[name] = "absent"
             continue
-        cost = getattr(scope, "total_cost", None)
+        cost = scope.total_cost
         if cost is None:
             states[name] = "cost_unknown"
         elif _is_zero_cost(cost):
@@ -687,13 +693,13 @@ def _qualification(
     if outcome is None:
         return 3
     _terminal, consumed = outcome
-    usage_before = adapter.read_activity_snapshot(producer_id)
+    usage_before = usage_scopes(backend.get_accumulated_usage(producer_id))
     history_base = backend.read_messages(producer_id)
     if not history_base:
         return fail("baseline_turn", "no saved history after the baseline turn", cleanup)
     emit(
         "usage_before_reconstruction",
-        {"ok": True, **usage_scopes(usage_before), "history_entries": len(history_base)},
+        {"ok": True, **usage_before, "history_entries": len(history_base)},
     )
 
     # Ordinary native reconstruction: ACT/base -> PLAN/checkout (issue #408).
@@ -719,7 +725,7 @@ def _qualification(
         return 3
     emit(
         "usage_after_reconstruction",
-        {"ok": True, **usage_scopes(adapter.read_activity_snapshot(producer_id))},
+        {"ok": True, **usage_scopes(backend.get_accumulated_usage(producer_id))},
     )
 
     # EFFECTIVE PLAN construction: the write must NOT land on the Box.
@@ -899,7 +905,7 @@ def _qualification(
         )
     emit(
         "usage_after_recovery",
-        {"ok": True, **usage_scopes(adapter.read_activity_snapshot(producer_id))},
+        {"ok": True, **usage_scopes(backend.get_accumulated_usage(producer_id))},
     )
 
     # Usable continuation on the restored incarnation.

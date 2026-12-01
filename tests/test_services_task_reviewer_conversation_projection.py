@@ -163,3 +163,9 @@ def test_real_adapter_and_service_project_the_reviewer_conversation() -> None:
     # The composition is observational: no send beyond the construction-time
     # readiness handshake.
     assert [call.operation for call in backend.calls()].count("send") == 1
+    # The read is a pure observational read-and-discard (issue #419, as
+    # consolidated by issue #446): no live session subscription, no usage
+    # read, and no durable cost-accounting side effect ever rides the
+    # read-only lease.
+    assert [call for call in backend.calls() if call.operation == "subscribe"] == []
+    assert [call for call in backend.calls() if call.operation == "get_accumulated_usage"] == []

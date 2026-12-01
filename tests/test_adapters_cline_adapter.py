@@ -59,12 +59,10 @@ from openorc.adapters.cline import (
     ClineSettlementRefusal,
 )
 from openorc.adapters.cline.activity import (
-    ClineAccumulatedUsage,
     ClineActivityKind,
     ClineActivityObservation,
     ClineCommentaryActivity,
     ClineFinishActivity,
-    ClineIterationActivity,
     ClineNoticeActivity,
     ClineNoticeCategory,
     ClineRuntimeEndedActivity,
@@ -2856,84 +2854,18 @@ def _assert_sentinels_absent(observations: list[ClineActivityObservation]) -> No
             assert sentinel not in str(observation)
 
 
-def test_subscribe_activity_resolves_the_durable_binding_without_construction_effects() -> None:
-    adapter, backend, resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
+def _projected(session_id: str, *events: ClineSessionEvent) -> list[ClineActivityObservation]:
+    """Project events directly through the shared pure projection (issue #446).
 
-    subscription = adapter.subscribe_activity(session_id, listener)
-    backend.emit(
-        _agent_event(session_id, {"type": "iteration_start", "iteration": 1}),
-    )
-
-    assert subscription.active is True
-    assert resolver.bound_queries == [session_id]
-    assert [call.operation for call in backend.calls()] == ["subscribe"]
-    assert backend.calls()[0].session_id == session_id
-    assert _kinds(observations) == [ClineActivityKind.ITERATION_STARTED]
-    assert observations[0].session_id == session_id
-    assert isinstance(observations[0].detail, ClineIterationActivity)
-    assert observations[0].detail.iteration == 1
-
-
-def test_read_activity_snapshot_reads_public_usage_without_construction_effects() -> None:
-    adapter, backend, resolver, session_id = _bound_adapter()
-    resolver.bound_queries.clear()
-
-    backend.queue_get_accumulated_usage(
-        session_id,
-        {
-            "usage": {"inputTokens": 10, "outputTokens": 20, "totalCost": 0.1},
-            "aggregateUsage": {"inputTokens": 15, "outputTokens": 25, "totalCost": 0.2},
-        },
-    )
-    snapshot = adapter.read_activity_snapshot(session_id)
-
-    assert resolver.bound_queries == [session_id]
-    assert [call.operation for call in backend.calls()] == ["get_accumulated_usage"]
-    assert backend.calls()[0].session_id == session_id
-    assert snapshot.session_id == session_id
-    assert snapshot.usage is not None
-    assert snapshot.usage.input_tokens == 10
-    assert snapshot.aggregate_usage is not None
-    assert snapshot.aggregate_usage.input_tokens == 15
-
-
-def test_subscribe_activity_refuses_an_unbound_session_before_backend_effects() -> None:
-    adapter, backend, _resolver, _session_id = _bound_adapter()
-    observations, listener = _collector()
-
-    with pytest.raises(AgentRuntimeConfigurationRejectedError):
-        adapter.subscribe_activity("unbound-session", listener)
-
-    assert backend.calls() == ()
-    assert observations == []
-
-
-def test_read_activity_snapshot_refuses_an_unbound_session_before_backend_effects() -> None:
-    adapter, backend, _resolver, _session_id = _bound_adapter()
-
-    with pytest.raises(AgentRuntimeConfigurationRejectedError):
-        adapter.read_activity_snapshot("unbound-session")
-
-    assert backend.calls() == ()
-
-
-def test_activity_subscriptions_do_not_cross_feed_between_bound_sessions() -> None:
-    adapter, backend, resolver, session_id = _bound_adapter()
-    other_session = "cline-session-2"
-    resolver.set_bound(other_session, _context(_identity(task_id=_OTHER_TASK_ID)))
-    producer_observations, producer_listener = _collector()
-    reviewer_observations, reviewer_listener = _collector()
-    adapter.subscribe_activity(session_id, producer_listener)
-    adapter.subscribe_activity(other_session, reviewer_listener)
-
-    backend.emit(_agent_event(session_id, {"type": "iteration_start", "iteration": 1}))
-    backend.emit(_agent_event(other_session, {"type": "iteration_start", "iteration": 2}))
-
-    assert _kinds(producer_observations) == [ClineActivityKind.ITERATION_STARTED]
-    assert producer_observations[0].session_id == session_id
-    assert _kinds(reviewer_observations) == [ClineActivityKind.ITERATION_STARTED]
-    assert reviewer_observations[0].session_id == other_session
+    The adapter no longer carries a subscription or snapshot surface: the
+    detached-turn observation source and the presentation conversion both
+    consume this one projection, so the projection matrix is proven against
+    the shared function itself.
+    """
+    observations: list[ClineActivityObservation] = []
+    for event in events:
+        observations.extend(project_session_event(event, expected_session_id=session_id))
+    return observations
 
 
 def test_project_session_event_drops_events_addressed_to_another_session() -> None:
@@ -2943,11 +2875,9 @@ def test_project_session_event_drops_events_addressed_to_another_session() -> No
 
 
 def test_reasoning_content_projects_indicators_without_content() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
-    adapter.subscribe_activity(session_id, listener)
-
-    backend.emit(
+    session_id = "cline-session-1"
+    observations = _projected(
+        session_id,
         _agent_event(
             session_id,
             {
@@ -2958,9 +2888,7 @@ def test_reasoning_content_projects_indicators_without_content() -> None:
                 "accumulated": _REASONING_SENTINEL,
                 "redacted": False,
             },
-        )
-    )
-    backend.emit(
+        ),
         _agent_event(
             session_id,
             {
@@ -2969,7 +2897,7 @@ def test_reasoning_content_projects_indicators_without_content() -> None:
                 "reasoning": _REASONING_SENTINEL,
                 "text": _REASONING_SENTINEL,
             },
-        )
+        ),
     )
 
     assert _kinds(observations) == [
@@ -2981,21 +2909,17 @@ def test_reasoning_content_projects_indicators_without_content() -> None:
 
 
 def test_completed_assistant_text_reaches_only_its_typed_commentary_field() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
-    adapter.subscribe_activity(session_id, listener)
-
-    backend.emit(
+    session_id = "cline-session-1"
+    observations = _projected(
+        session_id,
         _agent_event(
             session_id,
             {"type": "content_start", "contentType": "text", "text": _COMMENTARY_TEXT},
-        )
-    )
-    backend.emit(
+        ),
         _agent_event(
             session_id,
             {"type": "content_end", "contentType": "text", "text": _COMMENTARY_TEXT},
-        )
+        ),
     )
 
     assert _kinds(observations) == [ClineActivityKind.COMMENTARY]
@@ -3006,10 +2930,8 @@ def test_completed_assistant_text_reaches_only_its_typed_commentary_field() -> N
 
 
 def test_formal_response_envelopes_are_not_relabelled_as_commentary() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
-    adapter.subscribe_activity(session_id, listener)
-
+    session_id = "cline-session-1"
+    events = []
     for family in (
         "session_ready",
         "plan_result",
@@ -3019,14 +2941,14 @@ def test_formal_response_envelopes_are_not_relabelled_as_commentary() -> None:
         "pr_result",
     ):
         payload = json.dumps({"type": family, "schema_version": 1, "status": "READY"})
-        backend.emit(
+        events.append(
             _agent_event(
                 session_id,
                 {"type": "content_end", "contentType": "text", "text": payload},
             )
         )
 
-    assert observations == []
+    assert _projected(session_id, *events) == []
 
 
 def test_telemetry_snapshot_reads_bound_session_and_preserves_partial_results() -> None:
@@ -3071,13 +2993,11 @@ def test_telemetry_snapshot_never_reads_usage_for_mismatched_native_session() ->
 
 
 def test_fenced_formal_responses_are_not_relabelled_as_commentary() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
-    adapter.subscribe_activity(session_id, listener)
-
+    session_id = "cline-session-1"
+    events = []
     for family in ("plan_result", "review_result", "implementation_result"):
         payload = json.dumps({"type": family, "schema_version": 1})
-        backend.emit(
+        events.append(
             _agent_event(
                 session_id,
                 {
@@ -3088,20 +3008,18 @@ def test_fenced_formal_responses_are_not_relabelled_as_commentary() -> None:
             )
         )
 
-    assert observations == []
+    assert _projected(session_id, *events) == []
 
 
 def test_fenced_ordinary_json_still_projects_as_commentary() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
-    adapter.subscribe_activity(session_id, listener)
-
+    session_id = "cline-session-1"
     fenced = f"```json\n{json.dumps({'type': 'unrelated_note', 'count': 2})}\n```"
-    backend.emit(
+    observations = _projected(
+        session_id,
         _agent_event(
             session_id,
             {"type": "content_end", "contentType": "text", "text": fenced},
-        )
+        ),
     )
 
     assert _kinds(observations) == [ClineActivityKind.COMMENTARY]
@@ -3112,11 +3030,9 @@ def test_fenced_ordinary_json_still_projects_as_commentary() -> None:
 
 
 def test_non_formal_json_and_prose_still_project_as_commentary() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
-    adapter.subscribe_activity(session_id, listener)
-
-    backend.emit(
+    session_id = "cline-session-1"
+    observations = _projected(
+        session_id,
         _agent_event(
             session_id,
             {
@@ -3124,13 +3040,11 @@ def test_non_formal_json_and_prose_still_project_as_commentary() -> None:
                 "contentType": "text",
                 "text": json.dumps({"type": "unrelated_note", "count": 2}),
             },
-        )
-    )
-    backend.emit(
+        ),
         _agent_event(
             session_id,
             {"type": "content_end", "contentType": "text", "text": _COMMENTARY_TEXT},
-        )
+        ),
     )
 
     assert _kinds(observations) == [ClineActivityKind.COMMENTARY, ClineActivityKind.COMMENTARY]
@@ -3139,15 +3053,13 @@ def test_non_formal_json_and_prose_still_project_as_commentary() -> None:
 
 
 def test_commentary_is_bounded_with_explicit_truncation() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
-    adapter.subscribe_activity(session_id, listener)
-
-    backend.emit(
+    session_id = "cline-session-1"
+    observations = _projected(
+        session_id,
         _agent_event(
             session_id,
             {"type": "content_end", "contentType": "text", "text": "x" * 2500},
-        )
+        ),
     )
 
     detail = observations[0].detail
@@ -3158,10 +3070,7 @@ def test_commentary_is_bounded_with_explicit_truncation() -> None:
 
 
 def test_unknown_and_malformed_events_project_nothing() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
-    adapter.subscribe_activity(session_id, listener)
-
+    session_id = "cline-session-1"
     events = [
         ClineSessionEvent(session_id, "agent_event", {"sessionId": session_id}),
         ClineSessionEvent(
@@ -3213,22 +3122,18 @@ def test_unknown_and_malformed_events_project_nothing() -> None:
         ),
         ClineSessionEvent(session_id, "made_up_kind", {"sessionId": session_id}),
     ]
-    for event in events:
-        backend.emit(event)
 
-    assert observations == []
+    assert _projected(session_id, *events) == []
 
 
 def test_runtime_status_and_ended_events_project_bounded_bookkeeping() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
-    adapter.subscribe_activity(session_id, listener)
-
-    backend.emit(_status_event(session_id, "running"))
-    backend.emit(_status_event(session_id, "not a machine identifier"))
-    backend.emit(_ended_event(session_id, "completed"))
-    backend.emit(_ended_event(session_id, "arbitrary runtime prose"))
-    backend.emit(
+    session_id = "cline-session-1"
+    observations = _projected(
+        session_id,
+        _status_event(session_id, "running"),
+        _status_event(session_id, "not a machine identifier"),
+        _ended_event(session_id, "completed"),
+        _ended_event(session_id, "arbitrary runtime prose"),
         _snapshot_event(
             session_id,
             {
@@ -3238,9 +3143,9 @@ def test_runtime_status_and_ended_events_project_bounded_bookkeeping() -> None:
                 "workspace": {"cwd": _SNAPSHOT_SENTINEL},
                 "metadata": {"nested": _SNAPSHOT_SENTINEL},
             },
-        )
+        ),
+        _snapshot_event(session_id, {"prompt": _PROMPT_SENTINEL}),
     )
-    backend.emit(_snapshot_event(session_id, {"prompt": _PROMPT_SENTINEL}))
 
     assert _kinds(observations) == [
         ClineActivityKind.RUNTIME_STATUS,
@@ -3259,11 +3164,9 @@ def test_runtime_status_and_ended_events_project_bounded_bookkeeping() -> None:
 
 
 def test_command_tool_lifecycle_projects_safe_details_without_content() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
-    adapter.subscribe_activity(session_id, listener)
-
-    backend.emit(
+    session_id = "cline-session-1"
+    observations = _projected(
+        session_id,
         _agent_event(
             session_id,
             {
@@ -3273,9 +3176,7 @@ def test_command_tool_lifecycle_projects_safe_details_without_content() -> None:
                 "toolCallId": "call-1",
                 "input": {"command": _TOOL_INPUT_SENTINEL},
             },
-        )
-    )
-    backend.emit(
+        ),
         _agent_event(
             session_id,
             {
@@ -3285,9 +3186,7 @@ def test_command_tool_lifecycle_projects_safe_details_without_content() -> None:
                 "toolCallId": "call-1",
                 "update": _TOOL_OUTPUT_SENTINEL,
             },
-        )
-    )
-    backend.emit(
+        ),
         _agent_event(
             session_id,
             {
@@ -3298,7 +3197,7 @@ def test_command_tool_lifecycle_projects_safe_details_without_content() -> None:
                 "durationMs": 120,
                 "output": _TOOL_OUTPUT_SENTINEL,
             },
-        )
+        ),
     )
 
     assert _kinds(observations) == [
@@ -3319,11 +3218,9 @@ def test_command_tool_lifecycle_projects_safe_details_without_content() -> None:
 
 
 def test_file_and_mcp_tool_names_classify_conservatively() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
-    adapter.subscribe_activity(session_id, listener)
-
-    backend.emit(
+    session_id = "cline-session-1"
+    observations = _projected(
+        session_id,
         _agent_event(
             session_id,
             {
@@ -3333,9 +3230,7 @@ def test_file_and_mcp_tool_names_classify_conservatively() -> None:
                 "toolCallId": "call-2",
                 "input": {"path": "src/app.py"},
             },
-        )
-    )
-    backend.emit(
+        ),
         _agent_event(
             session_id,
             {
@@ -3345,15 +3240,13 @@ def test_file_and_mcp_tool_names_classify_conservatively() -> None:
                 "toolCallId": "call-3",
                 "input": {"method": "get", "extras": _TOOL_INPUT_SENTINEL},
             },
-        )
-    )
-    backend.emit(
+        ),
         _agent_event(
             session_id,
             {"type": "content_start", "contentType": "tool", "toolName": "some_custom_tool"},
-        )
+        ),
+        _agent_event(session_id, {"type": "content_start", "contentType": "tool"}),
     )
-    backend.emit(_agent_event(session_id, {"type": "content_start", "contentType": "tool"}))
 
     assert _kinds(observations) == [ClineActivityKind.TOOL_STARTED] * 4
     first, second, third, fourth = (observation.detail for observation in observations)
@@ -3373,11 +3266,9 @@ def test_file_and_mcp_tool_names_classify_conservatively() -> None:
 
 
 def test_failed_tool_end_projects_failure_without_error_text() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
-    adapter.subscribe_activity(session_id, listener)
-
-    backend.emit(
+    session_id = "cline-session-1"
+    observations = _projected(
+        session_id,
         _agent_event(
             session_id,
             {
@@ -3386,9 +3277,7 @@ def test_failed_tool_end_projects_failure_without_error_text() -> None:
                 "toolName": "run_commands",
                 "toolCallId": "call-1",
             },
-        )
-    )
-    backend.emit(
+        ),
         _agent_event(
             session_id,
             {
@@ -3400,7 +3289,7 @@ def test_failed_tool_end_projects_failure_without_error_text() -> None:
                 "error": _TOOL_ERROR_SENTINEL,
                 "output": _TOOL_OUTPUT_SENTINEL,
             },
-        )
+        ),
     )
 
     assert _kinds(observations) == [ClineActivityKind.TOOL_STARTED, ClineActivityKind.TOOL_FAILED]
@@ -3408,11 +3297,9 @@ def test_failed_tool_end_projects_failure_without_error_text() -> None:
 
 
 def test_missing_tool_end_never_fabricates_a_completion() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
-    adapter.subscribe_activity(session_id, listener)
-
-    backend.emit(
+    session_id = "cline-session-1"
+    observations = _projected(
+        session_id,
         _agent_event(
             session_id,
             {
@@ -3421,18 +3308,16 @@ def test_missing_tool_end_never_fabricates_a_completion() -> None:
                 "toolName": "run_commands",
                 "toolCallId": "call-1",
             },
-        )
+        ),
     )
 
     assert _kinds(observations) == [ClineActivityKind.TOOL_STARTED]
 
 
 def test_notice_done_and_error_events_project_safe_classifications_only() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
-    adapter.subscribe_activity(session_id, listener)
-
-    backend.emit(
+    session_id = "cline-session-1"
+    observations = _projected(
+        session_id,
         _agent_event(
             session_id,
             {
@@ -3442,15 +3327,11 @@ def test_notice_done_and_error_events_project_safe_classifications_only() -> Non
                 "message": _NOTICE_SENTINEL,
                 "metadata": {"nested": _NOTICE_SENTINEL},
             },
-        )
-    )
-    backend.emit(
+        ),
         _agent_event(
             session_id,
             {"type": "notice", "noticeType": "mystery", "message": _NOTICE_SENTINEL},
-        )
-    )
-    backend.emit(
+        ),
         _agent_event(
             session_id,
             {
@@ -3459,9 +3340,7 @@ def test_notice_done_and_error_events_project_safe_classifications_only() -> Non
                 "text": _DONE_TEXT_SENTINEL,
                 "iterations": 3,
             },
-        )
-    )
-    backend.emit(
+        ),
         _agent_event(
             session_id,
             {
@@ -3470,9 +3349,7 @@ def test_notice_done_and_error_events_project_safe_classifications_only() -> Non
                 "text": _DONE_TEXT_SENTINEL,
                 "iterations": 1,
             },
-        )
-    )
-    backend.emit(
+        ),
         _agent_event(
             session_id,
             {
@@ -3482,7 +3359,7 @@ def test_notice_done_and_error_events_project_safe_classifications_only() -> Non
                 "recoverable": True,
                 "iteration": 2,
             },
-        )
+        ),
     )
 
     assert _kinds(observations) == [
@@ -3511,11 +3388,9 @@ def test_notice_done_and_error_events_project_safe_classifications_only() -> Non
 
 
 def test_live_usage_event_projects_per_turn_figures_and_totals() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
-    adapter.subscribe_activity(session_id, listener)
-
-    backend.emit(
+    session_id = "cline-session-1"
+    observations = _projected(
+        session_id,
         _agent_event(
             session_id,
             {
@@ -3531,7 +3406,7 @@ def test_live_usage_event_projects_per_turn_figures_and_totals() -> None:
                 "totalCacheWriteTokens": 60,
                 "totalCost": 0.5,
             },
-        )
+        ),
     )
 
     assert _kinds(observations) == [ClineActivityKind.USAGE_OBSERVED]
@@ -3550,11 +3425,9 @@ def test_live_usage_event_projects_per_turn_figures_and_totals() -> None:
 
 
 def test_live_usage_event_leaves_unusable_fields_unreported() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
-    adapter.subscribe_activity(session_id, listener)
-
-    backend.emit(
+    session_id = "cline-session-1"
+    observations = _projected(
+        session_id,
         _agent_event(
             session_id,
             {
@@ -3566,7 +3439,7 @@ def test_live_usage_event_leaves_unusable_fields_unreported() -> None:
                 "totalInputTokens": True,
                 "totalOutputTokens": 30,
             },
-        )
+        ),
     )
 
     detail = observations[0].detail
@@ -3577,189 +3450,6 @@ def test_live_usage_event_leaves_unusable_fields_unreported() -> None:
     assert detail.cost is None
     assert detail.total_input_tokens is None
     assert detail.total_output_tokens == 30
-
-
-def test_snapshot_usage_parses_both_aggregation_scopes() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-
-    backend.queue_get_accumulated_usage(
-        session_id,
-        {
-            "usage": {
-                "inputTokens": 10,
-                "outputTokens": 20,
-                "cacheReadTokens": 5,
-                "cacheWriteTokens": 6,
-                "totalCost": 0.1,
-            },
-            "aggregateUsage": {
-                "inputTokens": 15,
-                "outputTokens": 25,
-                "cacheReadTokens": 7,
-                "cacheWriteTokens": 8,
-                "totalCost": 0.2,
-            },
-        },
-    )
-    snapshot = adapter.read_activity_snapshot(session_id)
-
-    assert isinstance(snapshot.usage, ClineAccumulatedUsage)
-    assert isinstance(snapshot.aggregate_usage, ClineAccumulatedUsage)
-    assert snapshot.usage is not snapshot.aggregate_usage
-    assert snapshot.usage.input_tokens == 10
-    assert snapshot.usage.output_tokens == 20
-    assert snapshot.usage.total_cost == 0.1
-    assert snapshot.aggregate_usage.input_tokens == 15
-    assert snapshot.aggregate_usage.output_tokens == 25
-    assert snapshot.aggregate_usage.total_cost == 0.2
-
-
-def test_snapshot_usage_preserves_scope_absence_without_substitution() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    usage_scope = {"inputTokens": 10, "outputTokens": 20, "totalCost": 0.1}
-    aggregate_scope = {"inputTokens": 15, "outputTokens": 25, "totalCost": 0.2}
-
-    backend.queue_get_accumulated_usage(session_id, {"usage": usage_scope})
-    root_only = adapter.read_activity_snapshot(session_id)
-    backend.queue_get_accumulated_usage(session_id, {"aggregateUsage": aggregate_scope})
-    aggregate_only = adapter.read_activity_snapshot(session_id)
-    backend.queue_get_accumulated_usage(session_id, None)
-    undefined = adapter.read_activity_snapshot(session_id)
-    backend.queue_get_accumulated_usage(session_id, {})
-    empty = adapter.read_activity_snapshot(session_id)
-    backend.queue_get_accumulated_usage(session_id, {"usage": "not-an-object"})
-    unusable = adapter.read_activity_snapshot(session_id)
-
-    assert isinstance(root_only.usage, ClineAccumulatedUsage)
-    assert root_only.usage.input_tokens == 10
-    assert root_only.aggregate_usage is None
-    assert aggregate_only.usage is None
-    assert isinstance(aggregate_only.aggregate_usage, ClineAccumulatedUsage)
-    assert aggregate_only.aggregate_usage.input_tokens == 15
-    assert undefined.usage is None
-    assert undefined.aggregate_usage is None
-    assert empty.usage is None
-    assert empty.aggregate_usage is None
-    assert unusable.usage is None
-    assert unusable.aggregate_usage is None
-
-
-def test_snapshot_usage_leaves_unusable_fields_unreported() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-
-    backend.queue_get_accumulated_usage(
-        session_id,
-        {
-            "aggregateUsage": {
-                "inputTokens": float("nan"),
-                "outputTokens": "many",
-                "cacheReadTokens": True,
-                "cacheWriteTokens": -2,
-                "totalCost": 0.3,
-            }
-        },
-    )
-    snapshot = adapter.read_activity_snapshot(session_id)
-
-    assert snapshot.usage is None
-    assert snapshot.aggregate_usage is not None
-    assert snapshot.aggregate_usage.input_tokens is None
-    assert snapshot.aggregate_usage.output_tokens is None
-    assert snapshot.aggregate_usage.cache_read_tokens is None
-    assert snapshot.aggregate_usage.cache_write_tokens is None
-    assert snapshot.aggregate_usage.total_cost == 0.3
-
-    backend.queue_get_accumulated_usage(
-        session_id,
-        {"usage": {"inputTokens": -100, "outputTokens": 20}},
-    )
-    negative_tokens = adapter.read_activity_snapshot(session_id)
-
-    assert isinstance(negative_tokens.usage, ClineAccumulatedUsage)
-    assert negative_tokens.usage.input_tokens is None
-    assert negative_tokens.usage.output_tokens == 20
-
-
-def test_snapshot_usage_preserves_an_observed_zero_total_cost_as_real_evidence() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-
-    # The qualified free model (SDK2c, issue #413) observably reports a
-    # totalCost of 0. An observed zero is real evidence in each scope — never
-    # an unknown placeholder, never collapsed with absence, and never
-    # substituted across the two aggregation scopes.
-    backend.queue_get_accumulated_usage(
-        session_id,
-        {
-            "usage": {"inputTokens": 10, "outputTokens": 20, "totalCost": 0},
-            "aggregateUsage": {"inputTokens": 15, "outputTokens": 25, "totalCost": 0},
-        },
-    )
-    snapshot = adapter.read_activity_snapshot(session_id)
-
-    assert isinstance(snapshot.usage, ClineAccumulatedUsage)
-    assert isinstance(snapshot.aggregate_usage, ClineAccumulatedUsage)
-    assert snapshot.usage.total_cost == 0
-    assert snapshot.aggregate_usage.total_cost == 0
-    # The aggregate extraction returns the exact decimal zero — real,
-    # finite evidence the cost path consumes as a truthful reading.
-    zero = aggregate_usage_cost_usd(snapshot.aggregate_usage)
-    assert zero == Decimal("0")
-    assert zero is not None and zero.is_finite()
-
-    # An aggregate scope that is still absent stays unknown, never zero by
-    # substitution from the root scope.
-    backend.queue_get_accumulated_usage(session_id, {"usage": {"totalCost": 0}})
-    root_only = adapter.read_activity_snapshot(session_id)
-
-    assert isinstance(root_only.usage, ClineAccumulatedUsage)
-    assert root_only.usage.total_cost == 0
-    assert root_only.aggregate_usage is None
-    assert aggregate_usage_cost_usd(root_only.aggregate_usage) is None
-
-
-def test_snapshot_usage_after_a_hub_restart_is_a_new_observation() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-
-    backend.queue_get_accumulated_usage(
-        session_id,
-        {"aggregateUsage": {"inputTokens": 1000, "outputTokens": 2000, "totalCost": 5.0}},
-    )
-    before = adapter.read_activity_snapshot(session_id)
-    backend.queue_get_accumulated_usage(
-        session_id,
-        {"aggregateUsage": {"inputTokens": 40, "outputTokens": 80, "totalCost": 0.2}},
-    )
-    after = adapter.read_activity_snapshot(session_id)
-
-    assert before.aggregate_usage is not None
-    assert after.aggregate_usage is not None
-    assert before.aggregate_usage.total_cost == 5.0
-    assert before.aggregate_usage.input_tokens == 1000
-    assert after.aggregate_usage.total_cost == 0.2
-    assert after.aggregate_usage.input_tokens == 40
-
-
-def test_snapshot_read_failures_use_normalized_classifications() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-
-    backend.queue_get_accumulated_usage(
-        session_id,
-        ClineSessionNotFoundError("session 'x' is not known to this backend instance"),
-    )
-    with pytest.raises(AgentSessionNotFoundError):
-        adapter.read_activity_snapshot(session_id)
-
-    backend.queue_get_accumulated_usage(
-        session_id,
-        ClineBackendUncertainOutcomeError("SECRET-USAGE-MARKER"),
-    )
-    with pytest.raises(AgentRuntimeDeliveryUncertainError) as excinfo:
-        adapter.read_activity_snapshot(session_id)
-
-    assert "SECRET-USAGE-MARKER" not in str(excinfo.value)
-    assert "SECRET-USAGE-MARKER" not in repr(excinfo.value)
-    assert excinfo.value.__cause__ is None
-    assert excinfo.value.__context__ is None
 
 
 def test_project_usage_summary_parses_the_pinned_wrapper_conservatively() -> None:
@@ -3784,77 +3474,44 @@ def test_project_usage_summary_parses_the_pinned_wrapper_conservatively() -> Non
     assert project_usage_summary("not-an-object") == (None, None)  # type: ignore[arg-type]
     assert project_usage_summary({}) == (None, None)
     assert project_usage_summary({"usage": 5}) == (None, None)
+
+
+def test_projected_usage_preserves_an_observed_zero_total_cost_as_real_evidence() -> None:
+    # The qualified free model (SDK2c, issue #413) observably reports a
+    # totalCost of 0. An observed zero is real evidence in each scope — never
+    # an unknown placeholder, never collapsed with absence, and never
+    # substituted across the two aggregation scopes (issue #446: the scope
+    # discipline lives in the shared projection both consumers reuse).
+    usage, aggregate = project_usage_summary(
+        {
+            "usage": {"inputTokens": 10, "outputTokens": 20, "totalCost": 0},
+            "aggregateUsage": {"inputTokens": 15, "outputTokens": 25, "totalCost": 0},
+        }
+    )
+    assert usage is not None and aggregate is not None
+    assert usage.total_cost == 0
+    assert aggregate.total_cost == 0
+    # The aggregate extraction returns the exact decimal zero — real,
+    # finite evidence the cost path consumes as a truthful reading.
+    zero = aggregate_usage_cost_usd(aggregate)
+    assert zero == Decimal("0")
+    assert zero is not None and zero.is_finite()
+
+    # An aggregate scope that is still absent stays unknown, never zero by
+    # substitution from the root scope.
+    usage_only, aggregate_only = project_usage_summary({"usage": {"totalCost": 0}})
+    assert usage_only is not None and usage_only.total_cost == 0
+    assert aggregate_only is None
+    assert aggregate_usage_cost_usd(aggregate_only) is None
     nan_scope = {"inputTokens": float("nan"), "outputTokens": True}
     assert project_usage_summary({"usage": nan_scope}) == (None, None)
 
 
-def test_unsubscribe_is_explicit_idempotent_and_stops_only_its_delivery() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
-    subscription = adapter.subscribe_activity(session_id, listener)
-
-    subscription.unsubscribe()
-    subscription.unsubscribe()
-    backend.emit(_agent_event(session_id, {"type": "iteration_start", "iteration": 1}))
-
-    assert subscription.active is False
-    assert observations == []
-    assert [call.operation for call in backend.calls()].count("subscribe") == 1
-
-
-def test_a_disposed_attachment_invalidates_subscriptions_without_replacement() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
-    adapter.subscribe_activity(session_id, listener)
-
-    backend.dispose()
-    backend.emit(_agent_event(session_id, {"type": "iteration_start", "iteration": 1}))
-
-    assert observations == []
-    assert [call.operation for call in backend.calls()].count("subscribe") == 1
-
-
-def test_observations_flow_during_a_parked_send() -> None:
-    adapter, backend, resolver, session_id = _ready_adapter()
-    resolver.set_bound(session_id, _context())
-    entered, release = threading.Event(), threading.Event()
-    backend.gate_operation("send", session_id, entered=entered, release=release)
-    backend.queue_send(session_id, _completed("Continued the authorized work."))
-    send_errors: list[BaseException] = []
-
-    def _parked_send() -> None:
-        try:
-            adapter.send(session_id, "Continue the work.")
-        except BaseException as error:  # noqa: BLE001 - captured for assertion
-            send_errors.append(error)
-
-    sender = threading.Thread(target=_parked_send)
-    sender.start()
-    assert entered.wait(timeout=5)
-
-    observations, listener = _collector()
-    adapter.subscribe_activity(session_id, listener)
-    backend.emit(_agent_event(session_id, {"type": "iteration_start", "iteration": 1}))
-    backend.queue_get_accumulated_usage(session_id, {"usage": {"inputTokens": 1}})
-    snapshot = adapter.read_activity_snapshot(session_id)
-
-    assert _kinds(observations) == [ClineActivityKind.ITERATION_STARTED]
-    assert snapshot.usage is not None
-    assert snapshot.usage.input_tokens == 1
-
-    release.set()
-    sender.join(timeout=5)
-
-    assert not sender.is_alive()
-    assert send_errors == []
-
-
 def test_projected_activity_carries_only_the_permitted_content() -> None:
-    adapter, backend, _resolver, session_id = _bound_adapter()
-    observations, listener = _collector()
-    adapter.subscribe_activity(session_id, listener)
+    session_id = "cline-session-1"
+    events = []
 
-    backend.emit(
+    events.append(
         _agent_event(
             session_id,
             {
@@ -3866,13 +3523,13 @@ def test_projected_activity_carries_only_the_permitted_content() -> None:
             },
         )
     )
-    backend.emit(
+    events.append(
         _agent_event(
             session_id,
             {"type": "content_end", "contentType": "text", "text": _COMMENTARY_TEXT},
         )
     )
-    backend.emit(
+    events.append(
         _agent_event(
             session_id,
             {
@@ -3884,7 +3541,7 @@ def test_projected_activity_carries_only_the_permitted_content() -> None:
             },
         )
     )
-    backend.emit(
+    events.append(
         _agent_event(
             session_id,
             {
@@ -3896,7 +3553,7 @@ def test_projected_activity_carries_only_the_permitted_content() -> None:
             },
         )
     )
-    backend.emit(
+    events.append(
         _agent_event(
             session_id,
             {
@@ -3910,19 +3567,19 @@ def test_projected_activity_carries_only_the_permitted_content() -> None:
             },
         )
     )
-    backend.emit(
+    events.append(
         _agent_event(
             session_id,
             {"type": "notice", "noticeType": "status", "message": _NOTICE_SENTINEL},
         )
     )
-    backend.emit(
+    events.append(
         _agent_event(
             session_id,
             {"type": "done", "reason": "completed", "text": _DONE_TEXT_SENTINEL, "iterations": 3},
         )
     )
-    backend.emit(
+    events.append(
         _agent_event(
             session_id,
             {
@@ -3933,7 +3590,7 @@ def test_projected_activity_carries_only_the_permitted_content() -> None:
             },
         )
     )
-    backend.emit(
+    events.append(
         _snapshot_event(
             session_id,
             {
@@ -3944,6 +3601,8 @@ def test_projected_activity_carries_only_the_permitted_content() -> None:
             },
         )
     )
+
+    observations = _projected(session_id, *events)
 
     assert _kinds(observations) == [
         ClineActivityKind.THINKING_STARTED,
@@ -3960,25 +3619,6 @@ def test_projected_activity_carries_only_the_permitted_content() -> None:
     assert isinstance(commentary, ClineCommentaryActivity)
     assert commentary.text == _COMMENTARY_TEXT
     _assert_sentinels_absent(observations)
-
-
-def test_activity_surface_validates_its_inputs() -> None:
-    adapter, _backend, _resolver, session_id = _bound_adapter()
-    _observations, listener = _collector()
-
-    with pytest.raises(ValueError):
-        adapter.subscribe_activity("", listener)
-    with pytest.raises(ValueError):
-        adapter.subscribe_activity("   ", listener)
-    with pytest.raises(ValueError):
-        adapter.subscribe_activity(session_id, "not-callable")  # type: ignore[arg-type]
-    with pytest.raises(ValueError):
-        adapter.read_activity_snapshot("")
-    with pytest.raises(ValueError):
-        adapter.read_activity_snapshot("   ")
-
-
-# --- detached session establishment capability (issue #324) -------------------
 
 
 def test_allocate_detached_session_starts_without_any_turn_and_registers_the_identity() -> None:
