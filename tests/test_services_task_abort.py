@@ -211,7 +211,6 @@ def _open_execution(
         created_at=_OBSERVED,
         updated_at=_OBSERVED,
         implementation_result=None,
-        last_qualifying_activity_at=None,
         review_iteration_id=None,
     )
 

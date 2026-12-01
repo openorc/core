@@ -543,7 +543,6 @@ class OpenOrcTaskExecutionRead(BaseModel):
     review_iteration_id: UUID | None
     created_at: datetime
     updated_at: datetime
-    last_qualifying_activity_at: datetime | None
     result: OpenOrcTaskExecutionResultRead | None
 
 
@@ -754,7 +753,6 @@ class TaskHistoryExecutionRead(BaseModel):
     review_iteration_id: UUID | None
     created_at: datetime
     updated_at: datetime
-    last_qualifying_activity_at: datetime | None
     result: OpenOrcTaskExecutionResultRead | None
 
 

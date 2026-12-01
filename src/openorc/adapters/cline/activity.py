@@ -29,15 +29,15 @@ fence, the same presentation tolerance the shared protocol funnel applies
 to formal responses — so formal protocol output is never relabelled as
 progress.
 
-The E6 qualifying-activity pulse (issue #246) is the smallest content-free,
-runtime-neutral projection on top of this vocabulary:
+The E6 qualifying-activity classification (issue #246) is the smallest
+content-free, runtime-neutral projection on top of this vocabulary:
 ``project_qualifying_pulse`` classifies an observation as genuine
 implementation activity (thinking indicators, commentary, tool lifecycle,
-iteration progress) versus passive runtime bookkeeping, and
-``ClineAdapter.subscribe_qualifying_activity`` delivers only a
-zero-argument pulse to its consumer — no kind, detail, session, or SDK
-content crosses that seam. The pulse is advisory runtime observation and
-never workflow authority.
+iteration progress) versus passive runtime bookkeeping. The detached-turn
+observation source delivers the result only as the content-free
+``TURN_ACTIVITY`` evidence family — no kind, detail, session, or SDK
+content crosses that seam. The classification is advisory runtime
+observation and never workflow authority.
 
 All observation is advisory. A completed turn, tool, or SDK ``done`` event
 never completes an OpenOrc Execution/Task, validates a review, grants Owner

@@ -421,7 +421,6 @@ def _execution_row(
         _OBSERVED,
         _OBSERVED,
         result_payload,
-        None,
         claimed_iteration_id,
     )
 

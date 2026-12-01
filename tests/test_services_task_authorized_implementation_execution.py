@@ -205,9 +205,6 @@ _EXECUTIONS_LIST = _sql_has("from openorc.executions where task_id")
 _EXECUTION_INSERT = _sql_has("insert into openorc.executions")
 _EXECUTION_CLAIM = _sql_has("update openorc.executions", "set status = 'running'")
 _EXECUTION_COMPLETE = _sql_has("update openorc.executions", "set status = 'succeeded'")
-_EXECUTION_ACTIVITY = _sql_lacks(
-    _sql_has("update openorc.executions", "last_qualifying_activity_at = now()"), "set status"
-)
 _EXECUTION_GUARDED_UPDATE = _sql_has("update openorc.executions", "status = %s")
 _EVENT_INSERT = _sql_has("insert into openorc.workflow_events")
 
@@ -339,7 +336,6 @@ def _execution_row(
     number: int = 1,
     status: str = "queued",
     implementation_result: Any = None,
-    last_activity: Any = None,
 ) -> tuple[Any, ...]:
     return (
         execution_id,
@@ -351,7 +347,6 @@ def _execution_row(
         _OBSERVED,
         _OBSERVED,
         implementation_result,
-        last_activity,
         None,
     )
 
@@ -610,14 +605,13 @@ def _script_admission(
     conn.on(_EXECUTIONS_LIST, executions if executions is not None else [])
     conn.on(_SESSION_ROLE_READ, ("producer",))
     conn.on(_EXECUTION_INSERT, _execution_row())
-    conn.on(_EXECUTION_CLAIM, _execution_row(status="running", last_activity=_OBSERVED))
+    conn.on(_EXECUTION_CLAIM, _execution_row(status="running"))
 
 
 def _script_happy_path(
     conn: ScriptedConnection,
     *,
     complete_row: tuple[Any, ...] | None = None,
-    with_activity_writes: bool = False,
     finalize_rejects: bool = False,
 ) -> None:
     """The full admission + R1 + R2 + finalize flow in call order."""
@@ -632,14 +626,7 @@ def _script_happy_path(
     else:
         conn.on(
             _EXECUTION_COMPLETE,
-            complete_row
-            if complete_row is not None
-            else _execution_row(status="succeeded", last_activity=_OBSERVED),
-        )
-    if with_activity_writes:
-        conn.on_repeat(
-            _EXECUTION_ACTIVITY,
-            _execution_row(status="running", last_activity=_OBSERVED),
+            complete_row if complete_row is not None else _execution_row(status="succeeded"),
         )
 
 
@@ -653,7 +640,6 @@ _RESULT_CANDIDATE = implementation_result_candidate(
 _COMPLETE_RESULT_ROW = _execution_row(
     status="succeeded",
     implementation_result=dict(_RESULT_CANDIDATE),
-    last_activity=_OBSERVED,
 )
 
 
@@ -898,7 +884,7 @@ def test_the_detached_dispatch_records_registers_admits_and_attaches_exactly_onc
     _script_subject_reads(conn)  # R2 passes
     _script_detached_attach(conn)
     conn.on(_TASK_READ, _task_row())
-    conn.on(_EXECUTION_READ, _execution_row(status="running", last_activity=_OBSERVED))
+    conn.on(_EXECUTION_READ, _execution_row(status="running"))
     pool, runtime, attachment = _arrange_detached(conn)
     registrar = _RecordingRegistrar()
     handoff = _RecordingHandoff()
@@ -951,7 +937,7 @@ def test_the_detached_dispatch_admits_the_persisted_acceptance_verbatim() -> Non
     _script_subject_reads(conn)  # R2
     _script_detached_attach(conn)
     conn.on(_TASK_READ, _task_row())
-    conn.on(_EXECUTION_READ, _execution_row(status="running", last_activity=_OBSERVED))
+    conn.on(_EXECUTION_READ, _execution_row(status="running"))
     pool, runtime, _attachment = _arrange_detached(conn)
 
     _dispatch_detached_call(
@@ -1190,8 +1176,8 @@ def test_a_detached_staged_early_completion_settles_in_dispatch_and_fires_the_ha
     _script_detached_attach(conn, staged=_staged_early_completion_row())
     # The settlement routing inside the attach: attribution, validation,
     # the shared finalize, the receipt settlement, and the consumption.
-    conn.on(_EXECUTION_READ, _execution_row(status="running", last_activity=_OBSERVED))
-    conn.on(_EXECUTION_READ_LOCKED, _execution_row(status="running", last_activity=_OBSERVED))
+    conn.on(_EXECUTION_READ, _execution_row(status="running"))
+    conn.on(_EXECUTION_READ_LOCKED, _execution_row(status="running"))
     conn.on(_TASK_READ_LOCKED, _task_row())
     conn.on(_REVISION_READ, _revision_row())
     conn.on(_GATES_LIST, [_gate_row()])
@@ -1306,7 +1292,7 @@ def test_a_staged_interrupted_completion_settles_and_hands_off_the_interrupt_set
     conn.on(_EARLY_COMPLETION_DELETE, None)
     # The post-dispatch reload reflects the untouched running attempt.
     conn.on(_TASK_READ, _task_row())
-    conn.on(_EXECUTION_READ, _execution_row(status="running", last_activity=_OBSERVED))
+    conn.on(_EXECUTION_READ, _execution_row(status="running"))
     pool, runtime, attachment = _arrange_detached(conn)
     registrar = _RecordingRegistrar()
     handoff = _RecordingHandoff()

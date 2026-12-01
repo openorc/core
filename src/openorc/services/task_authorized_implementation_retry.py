@@ -58,10 +58,10 @@ transaction spans an attachment or any runtime call):
    the new retry Execution through the shared settlement. The queue-mode
    interim keeps the blocking external mechanics: process-local attachment to
    the same admitted Producer session, R1 revalidation, the native PLAN→ACT
-   control on the same external session ID, the optional qualifying-activity
-   subscription, R2 revalidation immediately before the one send carrying the
-   canonical accepted Reviewer envelope, and the guarded one-shot finalize
-   reusing E6's exact failure discipline. An uncertain ACT/send/finalize (or
+   control on the same external session ID, R2 revalidation immediately
+   before the one send carrying the canonical accepted Reviewer envelope,
+   and the guarded one-shot finalize reusing E6's exact failure discipline.
+   An uncertain ACT/send/finalize (or
    the detached path's uncertain admission) leaves the new Execution
    conservatively ``running``; only a positively proven pre-effect failure
    finalizes it truthfully. No automatic retries live in this service, and no

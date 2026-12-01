@@ -40,11 +40,10 @@ Executions are attempt/history records, not generic CRUD rows:
   later through GitHub.
 - The E6 additive operations (issue #81) are focused one-shot primitives on
   the same guarded-conditional discipline: the dispatch claim moves a
-  queued attempt to running and initializes the qualifying-activity marker
-  in the same statement; the completion persists the validated canonical
-  implementation_result payload and stamps succeeded in one statement; the
-  activity marker advances only while the row is running. None of them
-  ever rewrites a finalized row.
+  queued attempt to running and stamps the dispatch instant in the same
+  statement; the completion persists the validated canonical
+  implementation_result payload and stamps succeeded in one statement.
+  None of them ever rewrites a finalized row.
 """
 
 from __future__ import annotations
@@ -72,14 +71,12 @@ __all__ = [
     "get_execution",
     "get_execution_for_update",
     "list_task_executions",
-    "record_execution_activity",
     "update_execution_status",
 ]
 
 _EXECUTION_COLUMNS = (
     "id, workspace_id, task_id, producer_session_id, execution_number, status, "
-    "created_at, updated_at, implementation_result, last_qualifying_activity_at, "
-    "review_iteration_id"
+    "created_at, updated_at, implementation_result, review_iteration_id"
 )
 
 
@@ -94,8 +91,7 @@ def _execution_from_row(row: Sequence[Any]) -> Execution:
         created_at=normalize_utc(row[6]),
         updated_at=normalize_utc(row[7]),
         implementation_result=row[8],
-        last_qualifying_activity_at=None if row[9] is None else normalize_utc(row[9]),
-        review_iteration_id=row[10],
+        review_iteration_id=row[9],
     )
 
 
@@ -257,16 +253,15 @@ def claim_execution_running(pool: DatabasePool, *, execution_id: UUID) -> Execut
     """Apply the E6 dispatch claim to a queued attempt (issue #81).
 
     One conditional statement moves the attempt from ``queued`` to
-    ``running`` and initializes ``last_qualifying_activity_at`` with the
-    database dispatch instant in the same write, so the F5 activity marker
-    is born atomically with the claim that authorizes activity writes.
-    ``None`` means the attempt is missing or no longer queued — a rejected
-    no-op that must never be retried blindly.
+    ``running`` and stamps the dispatch instant (``updated_at``) with
+    database time in the same write. ``None`` means the attempt is missing
+    or no longer queued — a rejected no-op that must never be retried
+    blindly.
     """
     with transaction(pool) as conn:
         row = conn.execute(
             "update openorc.executions "
-            "set status = 'running', last_qualifying_activity_at = now(), updated_at = now() "
+            "set status = 'running', updated_at = now() "
             "where id = %s and status = 'queued' "
             f"returning {_EXECUTION_COLUMNS}",
             (execution_id,),
@@ -301,25 +296,5 @@ def complete_execution_with_result(
             "where id = %s and status = 'running' "
             f"returning {_EXECUTION_COLUMNS}",
             (Jsonb(dict(implementation_result)), execution_id),
-        ).fetchone()
-    return None if row is None else _execution_from_row(row)
-
-
-def record_execution_activity(pool: DatabasePool, *, execution_id: UUID) -> Execution | None:
-    """Advance the F5 qualifying-activity marker with database time.
-
-    The marker moves monotonically (database ``now()``) and only while the
-    attempt is still ``running``: a finalized Execution absorbs history and
-    late callbacks are dropped as a rejected no-op. No activity content is
-    persisted — the caller decides qualification; this statement only
-    stamps the instant.
-    """
-    with transaction(pool) as conn:
-        row = conn.execute(
-            "update openorc.executions "
-            "set last_qualifying_activity_at = now(), updated_at = now() "
-            "where id = %s and status = 'running' "
-            f"returning {_EXECUTION_COLUMNS}",
-            (execution_id,),
         ).fetchone()
     return None if row is None else _execution_from_row(row)

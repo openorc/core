@@ -292,7 +292,6 @@ def _execution_row(*, status: str = "running", review_iteration_id: Any = None) 
         _OBSERVED,
         _OBSERVED,
         None,
-        None,
         review_iteration_id,
     )
 

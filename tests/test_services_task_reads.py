@@ -637,7 +637,6 @@ def test_execution_facts_project_only_the_safe_result_fields() -> None:
             "notes": "n",
             "internal_control": "never-exposed",
         },
-        last_qualifying_activity_at=_OBSERVED,
         review_iteration_id=None,
     )
 
@@ -777,7 +776,6 @@ def _completed_execution() -> Any:
             "validation": ["Deterministic suite green."],
             "notes": None,
         },
-        last_qualifying_activity_at=_OBSERVED,
         review_iteration_id=None,
     )
 
