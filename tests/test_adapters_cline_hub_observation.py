@@ -484,6 +484,38 @@ def test_presentation_projection_failure_does_not_change_operational_delivery(
     assert [e.kind for e in presentation.drain()] == [TelemetryEventKind.INVALIDATED]
 
 
+def test_one_native_event_is_projected_exactly_once_for_both_consumers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The consolidation (issue #446): each native session event is projected
+    exactly once through the shared pinned-SDK projection, and that single
+    typed pass drives BOTH the operational ``TURN_USAGE`` pulse and the
+    presentation conversion — no consumer reprojects the same native event
+    independently."""
+    delivered: list[Any] = []
+    backend, source, _lease = _observe_session(delivered)
+    presentation = source.observe_presentation(
+        connection_id=_CONNECTION_ID, external_session_id=_EXTERNAL_SESSION
+    )
+
+    real = source_module.project_session_event
+    projected_events: list[ClineSessionEvent] = []
+
+    def counting(event: ClineSessionEvent, *, expected_session_id: str) -> list[Any]:
+        projected_events.append(event)
+        return real(event, expected_session_id=expected_session_id)
+
+    monkeypatch.setattr(source_module, "project_session_event", counting)
+
+    backend.emit(_usage_signal_event())
+
+    # ONE projection pass for the one native event — and both consumers
+    # received their derived outputs from it.
+    assert projected_events == [_usage_signal_event()]
+    assert [e.family for e in delivered] == [TurnEvidenceFamily.TURN_USAGE]
+    assert [e.kind for e in presentation.drain()] == [TelemetryEventKind.USAGE]
+
+
 def test_presentation_overflow_or_source_loss_invalidates_only_presentation() -> None:
     delivered: list[Any] = []
     backend, source, _lease = _observe_session(delivered)

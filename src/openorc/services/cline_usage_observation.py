@@ -10,19 +10,19 @@ threads, and no per-event database writes.
   Task/role/Connection session identity, parameterized by three trusted
   caller seams: the cumulative aggregate usage reading, the eligible
   autonomous operation's durable detached-turn receipt identity sampled
-  per evaluation, and the post-commit Interrupt dispatch. The lease-attached
-  observer (:class:`SessionUsageCostObserver`) and the detached-turn
-  observation host (issue #341) compose the same engine with their own
-  seams — the evaluation order, coalescing, and best-effort containment
-  are identical everywhere, and every cost/budget decision stays in
-  ``task_cost_accounting`` and the shared E10b machinery. The synchronous
-  attachment observer supplies no eligibility seam (issue #444): its
-  evaluations checkpoint accounting coverage only, and enforcement waits
-  for the consolidated seam (issue #446). The engine also owns the explicit
-  checkpoint-only terminal evaluation mode (``run_terminal_checkpoint``,
-  issue #445): the deliberate terminal-turn accounting boundary that
-  bypasses the coalescing engine and never consults the operation
-  eligibility seam at all.
+  per evaluation, and the post-commit Interrupt dispatch. Since the
+  consolidation (issue #446) the observation host (issue #341) is the
+  engine's only composer: the attachment-era lease-attached observer is
+  removed, and every cost evaluation runs from the process-resident
+  operational observation lifetime — never from an attachment lease, never
+  from optional presentation demand, and never from the lossy bounded G5
+  presentation buffer. The evaluation order, coalescing, and best-effort
+  containment are identical everywhere, and every cost/budget decision
+  stays in ``task_cost_accounting`` and the shared E10b machinery. The
+  engine also owns the explicit checkpoint-only terminal evaluation mode
+  (``run_terminal_checkpoint``, issue #445): the deliberate terminal-turn
+  accounting boundary that bypasses the coalescing engine and never
+  consults the operation eligibility seam at all.
 - Live usage signals only REQUEST a cumulative re-read: the driver coalesces
   bursts through per-session single-flight evaluation — at most one
   evaluation runs at a time, arrivals during an evaluation collapse into one
@@ -38,7 +38,11 @@ threads, and no per-event database writes.
   service call. Only the runtime's session-wide ``aggregate_usage`` scope
   is a cost source: the root/lead-agent ``usage`` scope is never added to
   it and never substituted for a missing aggregate — a root-only reading is
-  unknown, never the Task-session aggregate.
+  unknown, never the Task-session aggregate. The scope mapping is the
+  pinned integration's own shared projection
+  (:func:`openorc.adapters.cline.project_usage_summary` and
+  :func:`openorc.adapters.cline.aggregate_usage_cost_usd`), reused by the
+  accounting consultation and the presentation snapshot alike.
 - Every evaluation is best-effort: an unavailable reading, a failed
   attestation, or a foreign/stale observation never fails the workflow
   interaction, never retries, and never fabricates a decision. A composed
@@ -58,48 +62,21 @@ from collections.abc import Callable
 from decimal import Decimal
 from uuid import UUID
 
-from openorc.adapters.cline import (
-    ClineActivityKind,
-    ClineActivityObservation,
-    ClineActivitySnapshot,
-    ClineAdapter,
-    Subscription,
-    aggregate_usage_cost_usd,
-)
 from openorc.domain.intents import TaskInterruptIntent
 from openorc.persistence.pool import DatabasePool
-from openorc.services import task_abort, task_cost_accounting
+from openorc.services import task_cost_accounting
 
 __all__ = [
     "SessionCostEvaluationDriver",
-    "SessionUsageCostObserver",
-    "aggregate_snapshot_cost_usd",
 ]
 
 logger = logging.getLogger(__name__)
 
 #: The trusted post-commit Interrupt dispatch seam: one registered exact-session
 #: Interrupt intent, dispatched strictly after the blocking composition committed
-#: with no database transaction open. The lease-attached observer binds the
-#: shared E10b dispatch machinery over its own adapter; the detached-turn
-#: observation host binds the composition-rooted dispatcher its process
-#: composed.
+#: with no database transaction open. The detached-turn observation host binds
+#: the composition-rooted dispatcher its process composed.
 InterruptDispatch = Callable[[TaskInterruptIntent, str], None]
-
-
-def aggregate_snapshot_cost_usd(snapshot: ClineActivitySnapshot) -> Decimal | None:
-    """Extract the aggregate USD total from one typed activity snapshot.
-
-    ONLY the runtime's session-wide ``aggregate_usage`` scope is a cost
-    source: the root/lead-agent ``usage`` scope is never added to it and
-    never substituted for a missing aggregate — an absent scope or reading
-    is unknown (``None``), and a malformed, non-numeric, or non-finite
-    value is unusable rather than invented. The returned value is an exact
-    decimal, never a binary float. The conversion itself is the pinned
-    integration's own interpretation
-    (:func:`openorc.adapters.cline.aggregate_usage_cost_usd`).
-    """
-    return aggregate_usage_cost_usd(snapshot.aggregate_usage)
 
 
 class SessionCostEvaluationDriver:
@@ -346,111 +323,3 @@ class SessionCostEvaluationDriver:
                     type(error).__name__,
                     self._task_agent_session_id,
                 )
-
-
-class SessionUsageCostObserver:
-    """Best-effort usage observation over one exact attached Task/role session.
-
-    The caller resolves the durable binding identity (trusted composition
-    or an established session workflow) and owns the observer's lifecycle:
-    ``start`` subscribes, ``dispose`` unsubscribes. Every evaluation goes
-    through the shared :class:`SessionCostEvaluationDriver` — composed here
-    over this attachment's snapshot read and the shared E10b dispatch
-    machinery — and the cost-accounting service; the observer itself decides
-    nothing about workflow meaning. The observer supplies no
-    observing-operation eligibility seam (issue #444): its evaluations
-    checkpoint accounting coverage only and never attempt enforcement — the
-    synchronous attachment seam has no durable observing-operation evidence
-    of its own, and enforcement waits for the consolidated seam (issue
-    #446).
-    """
-
-    def __init__(
-        self,
-        pool: DatabasePool,
-        cline_adapter: ClineAdapter,
-        *,
-        workspace_id: UUID,
-        task_id: UUID,
-        task_agent_session_id: UUID,
-        connection_id: UUID,
-        external_session_id: str,
-    ) -> None:
-        if not isinstance(workspace_id, UUID):
-            raise ValueError("workspace_id must be a UUID")
-        if not isinstance(task_id, UUID):
-            raise ValueError("task_id must be a UUID")
-        if not isinstance(task_agent_session_id, UUID):
-            raise ValueError("task_agent_session_id must be a UUID")
-        if not isinstance(connection_id, UUID):
-            raise ValueError("connection_id must be a UUID")
-        if not isinstance(external_session_id, str) or not external_session_id.strip():
-            raise ValueError("external_session_id must be a non-empty string")
-        self._pool = pool
-        self._cline_adapter = cline_adapter
-        self._external_session_id = external_session_id
-        # The shared evaluation engine over this attachment's trusted seams:
-        # the snapshot read (SDK I/O, no transaction open) and the shared
-        # E10b dispatch machinery bound to the same adapter. No
-        # observing-operation eligibility seam: this synchronous attachment
-        # evaluation is checkpoint-only (issue #444).
-        self._driver = SessionCostEvaluationDriver(
-            pool,
-            workspace_id=workspace_id,
-            task_id=task_id,
-            task_agent_session_id=task_agent_session_id,
-            connection_id=connection_id,
-            read_cumulative_usage=self._read_snapshot_cost,
-            dispatch_interrupt=self._dispatch_interrupt,
-        )
-        # The subscription guard. The lock guards the subscription handle
-        # only — never a database transaction and never an SDK call.
-        self._lock = threading.Lock()
-        self._subscription: Subscription | None = None
-
-    def _read_snapshot_cost(self) -> Decimal | None:
-        return aggregate_snapshot_cost_usd(
-            self._cline_adapter.read_activity_snapshot(self._external_session_id)
-        )
-
-    def _dispatch_interrupt(self, intent: TaskInterruptIntent, external_session_id: str) -> None:
-        task_abort.dispatch_registered_task_interrupt(
-            self._pool,
-            self._cline_adapter,
-            intent=intent,
-            external_session_id=external_session_id,
-        )
-
-    def start(self) -> None:
-        """Subscribe the live ``USAGE_OBSERVED`` listener (idempotent while active)."""
-        with self._lock:
-            if self._subscription is not None:
-                return
-            self._subscription = self._cline_adapter.subscribe_activity(
-                self._external_session_id, self._on_observation
-            )
-
-    def dispose(self) -> None:
-        """Unsubscribe idempotently; disposal never implies a workflow decision."""
-        with self._lock:
-            if self._subscription is not None:
-                self._subscription.unsubscribe()
-                self._subscription = None
-        self._driver.dispose()
-
-    def observe_now(self) -> None:
-        """Run one cumulative checkpoint at a natural interaction/lease boundary.
-
-        The same best-effort evaluation the live listener requests, invoked
-        explicitly so workflow operations can checkpoint at session/lease
-        boundaries without any timer or polling engine. Never raises to the
-        workflow caller.
-        """
-        self._driver.request_evaluation()
-
-    def _on_observation(self, observation: ClineActivityObservation) -> None:
-        # Only usage observations request a cumulative re-read; every other
-        # activity kind is projection material, not a cost signal.
-        if observation.kind is not ClineActivityKind.USAGE_OBSERVED:
-            return
-        self._driver.request_evaluation()

@@ -14,16 +14,18 @@ verdicts; no Hub payload, event name, status token, or identity comparison
 crosses this boundary upward.
 
 The exact-session observation (issue #341, as amended by issue #444) also
-subscribes the session's live event stream beside its Hub run stream:
-projected through the same D6c mapping the adapter's activity surface uses,
-only one content-free neutral envelope is delivered — that a usage signal
-arrived (``TURN_USAGE``), the cost path's cumulative re-read trigger. Every
-kind, tool name, commentary, and payload detail stays inside this
-integration. The bounded cumulative usage consultation
-(``consult_session_usage``) reads the runtime's session-wide aggregate
-through the already-attached backend and exposes only the sanitized neutral
-reading — the same aggregate-only cost rule the adapter's snapshot read
-applies.
+subscribes the session's live event stream beside its Hub run stream. Each
+native session event is projected exactly ONCE through the shared pinned-SDK
+projection (:mod:`openorc.adapters.cline.activity`, issue #446), and the
+resulting typed observations drive both consumers: only one content-free
+neutral operational envelope is delivered — that a usage signal arrived
+(``TURN_USAGE``), the cost path's cumulative re-read trigger — while the
+same observations feed the bounded presentation conversion. Every kind,
+tool name, commentary, and payload detail stays inside this integration.
+The bounded cumulative usage consultation (``consult_session_usage``) reads
+the runtime's session-wide aggregate through the already-attached backend
+and exposes only the sanitized neutral reading — the same aggregate-only
+cost rule the presentation snapshot projection applies.
 
 Failures of the source's own bounded transport mechanics surface as the
 neutral :class:`DetachedTurnObservationSourceError` with a safe reason;
@@ -42,6 +44,7 @@ from uuid import UUID
 from openorc.adapters.agent_runtime.telemetry import BufferedPresentationObservation
 from openorc.adapters.cline.activity import (
     ClineActivityKind,
+    ClineActivityObservation,
     aggregate_usage_cost_usd,
     project_session_event,
     project_usage_summary,
@@ -910,15 +913,23 @@ class ClineHubTurnObservationSource:
         deliver: Callable[[ObservedTurnEvidence], None],
         token: object,
     ) -> Callable[[ClineSessionEvent], None]:
-        """Wrap one session's live activity deliveries into neutral pulses."""
+        """Wrap one session's live activity deliveries into neutral pulses.
+
+        Each native session event is projected EXACTLY ONCE through the
+        shared pinned-SDK projection (issue #446): the resulting typed
+        observations drive both the operational usage pulse and the
+        presentation conversion, so the two consumers never reproject the
+        same native event independently.
+        """
 
         def listener(event: ClineSessionEvent) -> None:
-            for evidence in self._wrap_session_activity(
-                event, expected_session_id=external_session_id
+            observations = project_session_event(event, expected_session_id=external_session_id)
+            for evidence in self._session_activity_pulses(
+                observations, expected_session_id=external_session_id
             ):
                 deliver(evidence)
             try:
-                projected = project_live(event, external_session_id)
+                projected = project_live(observations, external_session_id)
                 if projected:
                     with self._lock:
                         lease = self._observations.get((connection_id, external_session_id))
@@ -945,20 +956,23 @@ class ClineHubTurnObservationSource:
                     presentation.invalidate()
                 lease.presentations.clear()
 
-    def _wrap_session_activity(
-        self, event: ClineSessionEvent, *, expected_session_id: str
+    def _session_activity_pulses(
+        self,
+        observations: Sequence[ClineActivityObservation],
+        *,
+        expected_session_id: str,
     ) -> list[ObservedTurnEvidence]:
-        """Wrap one live session event into its neutral usage pulse.
+        """Derive the operational usage pulses from one shared projection.
 
-        The event is projected through the same D6c mapping the adapter's
-        activity surface applies, and only one content-free family is
-        recognized: a usage observation is a ``TURN_USAGE`` pulse (the cost
-        path's cumulative re-read trigger). Every other projected kind, and
-        every unprojected or malformed event, is not delivered — nothing is
+        The observations are already the shared typed projection of one
+        native session event (issue #446); only one content-free family is
+        recognized here: a usage observation is a ``TURN_USAGE`` pulse (the
+        cost path's cumulative re-read trigger). Every other projected
+        kind is presentation material, not a cost signal — nothing is
         invented from absence (issue #444: no model-activity pulse exists).
         """
         pulses: list[ObservedTurnEvidence] = []
-        for observation in project_session_event(event, expected_session_id=expected_session_id):
+        for observation in observations:
             if observation.kind is ClineActivityKind.USAGE_OBSERVED:
                 family = TurnEvidenceFamily.TURN_USAGE
             else:

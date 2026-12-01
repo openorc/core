@@ -21,9 +21,10 @@ nothing else:
 Boundary discipline:
 
 - The caller supplies durable Task/session identifiers, the Cline typed
-  aggregate value (an exact ``Decimal`` extracted from
-  ``ClineActivitySnapshot.aggregate_usage`` — never a raw SDK object), and
-  the eligible operation's durable detached-turn receipt identity. Snapshot
+  aggregate value (an exact ``Decimal`` extracted from the shared
+  pinned-usage projection's session-wide ``aggregate_usage`` scope — never
+  a raw SDK object), and
+  the eligible operation's durable detached-turn receipt identity. Usage
   reads are SDK I/O and happen OUTSIDE any database transaction; the
   checkpoint and the budget evaluation compose in one fresh short
   ``composed_transaction`` whose FIRST lock acquisition is the

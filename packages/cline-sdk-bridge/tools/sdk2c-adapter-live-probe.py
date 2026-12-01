@@ -80,6 +80,7 @@ from openorc.adapters.cline import (  # noqa: E402
     ClineConstructionContextResolver,
     ClineConstructionMode,
     ClineSessionIdentity,
+    project_usage_summary,
 )
 from openorc.adapters.cline.bridge_process import ClineBridgeProcessBackend  # noqa: E402
 from openorc.adapters.cline.hub_observation import ClineHubTurnObservationSource  # noqa: E402
@@ -795,7 +796,13 @@ def _continue_with_producer(
         reading = source.consult_session_usage(
             connection_id=resolver.connection_id, external_session_id=producer_id
         )
-        snapshot = adapter.read_activity_snapshot(producer_id)
+        # The adapter no longer carries a usage-snapshot read (issue #446):
+        # the scope attestation reads the backend's native usage summary
+        # directly and projects it through the integration's shared
+        # pinned-usage mapping.
+        root_scope, aggregate_scope = project_usage_summary(
+            backend.get_accumulated_usage(producer_id)
+        )
         emit(
             "usage_attestation",
             {
@@ -805,12 +812,10 @@ def _continue_with_producer(
                     else str(reading.aggregate_total_usd)
                 ),
                 "root_scope": usage_state(
-                    snapshot.usage.total_cost if snapshot.usage is not None else None
+                    root_scope.total_cost if root_scope is not None else None
                 ),
                 "aggregate_scope": usage_state(
-                    snapshot.aggregate_usage.total_cost
-                    if snapshot.aggregate_usage is not None
-                    else None
+                    aggregate_scope.total_cost if aggregate_scope is not None else None
                 ),
                 "usage_pulses": producer_collector.usage_pulses,
             },

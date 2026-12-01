@@ -42,7 +42,6 @@ from openorc.adapters.cline import (
     ClineAdapter,
     ClineBridgeProtocolError,
 )
-from openorc.adapters.cline.activity import ClineActivitySnapshot
 from openorc.adapters.cline.errors import (
     ClineBackendUncertainOutcomeError,
     ClineRemoteAttachmentRejectedError,
@@ -497,27 +496,23 @@ def test_bound_producer_attachment_keeps_the_snapshot_base_and_exact_identity() 
             connection_row,
             connection_row,
             (_SECRET,),
-            # The wired usage observer's start(): the subscription resolves
-            # the exact bound context before its backend effect.
-            [binding],
-            connection_row,
-            route_row,
             # The wired resolver's bound resolution:
             [binding],
             connection_row,
             route_row,
             # A successful adapter observation through the attached backend:
+            # the read resolves the bound context before and re-verifies it
+            # after the external I/O.
             [binding],
             connection_row,
             route_row,
-            # The lease-boundary usage checkpoint before the observer disposes:
             [binding],
             connection_row,
             route_row,
         ]
     )
     backend = FakeClineSdkBackend()
-    backend.queue_get_accumulated_usage("ext-1", {"usage": None, "aggregateUsage": None})
+    backend.queue_get("ext-1", {"sessionId": "ext-1"})
     backend.queue_get_accumulated_usage("ext-1", {"usage": None, "aggregateUsage": None})
     factory = _ScriptedBackendFactory(backend)
 
@@ -542,10 +537,10 @@ def test_bound_producer_attachment_keeps_the_snapshot_base_and_exact_identity() 
         assert context.cwd == _ORIGINAL_BASE
         assert context.workspace_root == _ORIGINAL_BASE
         # A successful adapter observation through the attached backend:
-        snapshot = attached.adapter.read_activity_snapshot("ext-1")
-        assert isinstance(snapshot, ClineActivitySnapshot)
-        assert snapshot.usage is None
-        assert snapshot.aggregate_usage is None
+        snapshot = attached.adapter.read_telemetry_snapshot("ext-1")
+        assert snapshot.session_id == "ext-1"
+        assert snapshot.root_usage.value is None
+        assert snapshot.aggregate_usage.value is None
 
     (connect_call,) = [call for call in backend.calls() if call.operation == "connect"]
     assert connect_call.remote is not None
@@ -1329,14 +1324,16 @@ def test_attachment_failures_never_leak_secret_or_endpoint_material(
     assert malformed not in repr(refusal.value)
 
 
-# --- F8f: the live cost-enforcement observation lifecycle (issue #291) ---
+# --- the consolidation (issue #446): no attachment ever observes usage ------
 
 
-def test_bound_attachment_subscribes_the_usage_observer_and_disposes_at_the_lease_exit() -> None:
-    """The BOUND-phase attach owns one usage observer for the established
-    binding: subscribed best-effort at attach, checkpointed at the lease
-    boundary, and disposed idempotently on the lease exit — inside the same
-    single-disposal ownership as the backend."""
+def test_bound_attachment_subscribes_nothing_and_never_reads_usage() -> None:
+    """No attachment composes a usage observation (issue #446): the
+    attachment-era lease-attached cost observer is removed. A BOUND attach
+    acquires and releases the exact session's adapter with NO live session
+    subscription, NO lease-boundary cost checkpoint, and NO durable
+    cost-accounting side effect — live usage accounting belongs exclusively
+    to the detached-turn observation host's operational registration."""
     workspace_id = uuid.uuid4()
     task_id = uuid.uuid4()
     connection_id = uuid.uuid4()
@@ -1356,27 +1353,17 @@ def test_bound_attachment_subscribes_the_usage_observer_and_disposes_at_the_leas
     connection_row = _connection_row(
         workspace_id, connection_id, safe_config=_selected_config(), auth_reference=reference
     )
-    route_row = _route_row(
-        workspace_id,
-        connection_id,
-        runtime_config={"cline": {"provider": "configured-provider", "model": "configured-model"}},
-    )
-    read_group = ([binding], connection_row, route_row)
     conn = ScriptedConnection(
         [
-            # Composition: binding, connection validation, credential + Vault.
+            # Composition only: binding, connection validation, credential
+            # + Vault. No observer subscription reads, no boundary reads.
             binding,
             connection_row,
             connection_row,
             (_SECRET,),
-            # The observer's start(): the subscription's context resolution.
-            *read_group,
-            # The lease-boundary usage checkpoint before the observer disposes.
-            *read_group,
         ]
     )
     backend = FakeClineSdkBackend()
-    backend.queue_get_accumulated_usage("ext-1", {"usage": None, "aggregateUsage": None})
     factory = _ScriptedBackendFactory(backend)
 
     with attach_cline_runtime(
@@ -1390,25 +1377,20 @@ def test_bound_attachment_subscribes_the_usage_observer_and_disposes_at_the_leas
             backend_factory=factory,
         ),
     ):
-        subscriptions = [call for call in backend.calls() if call.operation == "subscribe"]
-        assert len(subscriptions) == 1
-        assert subscriptions[0].session_id == "ext-1"
-        assert backend._subscriptions[0].active is True
+        assert [call for call in backend.calls() if call.operation == "subscribe"] == []
+        assert [call for call in backend.calls() if call.operation == "get_accumulated_usage"] == []
 
-    # The lease exit deactivated the subscription exactly once and disposed
-    # the backend exactly once.
-    assert len(backend._subscriptions) == 1
-    assert backend._subscriptions[0].active is False
-    operations = [call.operation for call in backend.calls()]
-    assert operations.count("dispose") == 1
-    # The boundary checkpoint read the session's aggregate usage exactly once.
-    usage_reads = [call for call in backend.calls() if call.operation == "get_accumulated_usage"]
-    assert len(usage_reads) == 1
+    # The lease exit disposed the backend exactly once — and nothing else
+    # ever subscribed or checkpointed.
+    assert [call.operation for call in backend.calls()].count("dispose") == 1
+    assert [call for call in backend.calls() if call.operation == "subscribe"] == []
+    assert [call for call in backend.calls() if call.operation == "get_accumulated_usage"] == []
 
 
-def test_fresh_attachment_subscribes_no_usage_observer() -> None:
-    """A FRESH-phase attach has no established external session to observe
-    yet: later BOUND attachments own the established binding's usage."""
+def test_fresh_attachment_subscribes_nothing() -> None:
+    """A FRESH-phase attach composes no usage observation either: no
+    attachment ever subscribes a session stream or checkpoints cost at its
+    lease boundary (issue #446)."""
     workspace_id = uuid.uuid4()
     task_id = uuid.uuid4()
     connection_id = uuid.uuid4()
@@ -1452,68 +1434,6 @@ def test_fresh_attachment_subscribes_no_usage_observer() -> None:
     ) as attached:
         assert attached.selected_configuration is not None
 
-    assert [call.operation for call in backend.calls() if call.operation == "subscribe"] == []
-
-
-def test_observational_bound_attachment_registers_no_usage_observer() -> None:
-    """The narrowly scoped observational option (issue #424): a BOUND attach
-    with ``register_usage_observer=False`` — the authorized Task telemetry
-    snapshot read's production lease — acquires and releases the exact
-    session's adapter WITHOUT subscribing the usage observer and WITHOUT the
-    lease-boundary cost checkpoint: no additional live subscription beside
-    the operational observer and no durable cost-accounting side effect."""
-    workspace_id = uuid.uuid4()
-    task_id = uuid.uuid4()
-    connection_id = uuid.uuid4()
-    reference = _auth_reference(uuid.uuid4())
-    conn = ScriptedConnection(
-        [
-            # Composition only: binding, connection validation, credential
-            # + Vault. No observer subscription reads, no boundary reads.
-            _binding_row(
-                workspace_id,
-                task_id,
-                connection_id,
-                lifecycle_status="ready",
-                external_session_id="ext-1",
-            ),
-            _connection_row(
-                workspace_id,
-                connection_id,
-                safe_config=_selected_config(),
-                auth_reference=reference,
-            ),
-            _connection_row(
-                workspace_id,
-                connection_id,
-                safe_config=_selected_config(),
-                auth_reference=reference,
-            ),
-            (_SECRET,),
-        ]
-    )
-    backend = FakeClineSdkBackend()
-    factory = _ScriptedBackendFactory(backend)
-
-    with attach_cline_runtime(
-        _pool(conn),
-        **_attach_kwargs(
-            workspace_id,
-            task_id,
-            phase=ClineAttachmentPhase.BOUND,
-            external_session_id="ext-1",
-            working_directory=_ORIGINAL_BASE,
-            backend_factory=factory,
-        ),
-        register_usage_observer=False,
-    ) as attached:
-        assert attached.selected_configuration is None
-        assert [call.operation for call in backend.calls() if call.operation == "subscribe"] == []
-        assert [call for call in backend.calls() if call.operation == "get_accumulated_usage"] == []
-
-    # The lease exit disposed the backend exactly once — and nothing else
-    # ever subscribed or checkpointed.
-    assert [call.operation for call in backend.calls()].count("dispose") == 1
     assert [call.operation for call in backend.calls() if call.operation == "subscribe"] == []
     assert [call for call in backend.calls() if call.operation == "get_accumulated_usage"] == []
 

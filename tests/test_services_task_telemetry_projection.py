@@ -436,10 +436,10 @@ def test_binding_enumeration_is_scoped_to_the_exact_task_workspace(
 def test_the_production_factory_composes_the_observational_attachment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The production telemetry lease passes the narrowly scoped
-    observational option: the exact BOUND binding is attached with NO
-    usage-observer registration and NO boundary cost checkpoint (issue
-    #424) — the read-and-discard contract holds at the composition seam."""
+    """The production telemetry lease attaches the exact BOUND binding with
+    NO usage observation of any kind (issue #424, as consolidated by issue
+    #446): no attachment ever registers an observer or checkpoints cost, so
+    the read-and-discard contract holds at the composition seam."""
     recorded: dict[str, Any] = {}
 
     @contextmanager
@@ -459,4 +459,4 @@ def test_the_production_factory_composes_the_observational_attachment(
     assert recorded["role"] is WorkflowRole.PRODUCER
     assert recorded["phase"] is ClineAttachmentPhase.BOUND
     assert recorded["external_session_id"] == "prod-1"
-    assert recorded["register_usage_observer"] is False
+    assert "register_usage_observer" not in recorded

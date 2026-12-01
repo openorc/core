@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import Final
 
@@ -15,15 +16,15 @@ from openorc.adapters.agent_runtime.telemetry import (
 )
 from openorc.adapters.cline.activity import (
     ClineActivityKind,
+    ClineActivityObservation,
     ClineCommentaryActivity,
     ClineIterationActivity,
     ClineNoticeActivity,
     ClineRuntimeErrorActivity,
     ClineToolActivity,
     ClineUsageActivity,
-    project_session_event,
 )
-from openorc.adapters.cline.values import ClineHubEvent, ClineSessionEvent
+from openorc.adapters.cline.values import ClineHubEvent
 
 _EVENT_KINDS = {
     ClineActivityKind.THINKING_STARTED: TelemetryEventKind.THINKING_STARTED,
@@ -44,10 +45,19 @@ _EVENT_KINDS = {
 _TERMINAL_HUB_KINDS: Final = frozenset({"run.completed", "run.failed", "run.aborted"})
 
 
-def project_live(event: ClineSessionEvent, session_id: str) -> list[TelemetryEvent]:
-    """Convert D6c's safe observations without forwarding native objects."""
+def project_live(
+    observations: Sequence[ClineActivityObservation], session_id: str
+) -> list[TelemetryEvent]:
+    """Convert D6c's safe observations without forwarding native objects.
+
+    The presentation conversion of the ONE shared typed projection: the
+    caller projects each native session event exactly once through
+    ``project_session_event`` and hands the resulting observations here, so
+    the operational and presentation consumers of one event never
+    reproject it independently (issue #446).
+    """
     result: list[TelemetryEvent] = []
-    for item in project_session_event(event, expected_session_id=session_id):
+    for item in observations:
         kind = _EVENT_KINDS.get(item.kind)
         if kind is None:
             continue

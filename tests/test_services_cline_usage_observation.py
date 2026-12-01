@@ -1,12 +1,15 @@
-"""Deterministic per-session usage-observation integration behavior (issue #240).
+"""Deterministic per-session cost-evaluation engine behavior (issues #240, #341, #446).
 
-The observer is best-effort plumbing between an attached Cline runtime and
-the cost-accounting service. These tests prove the seam discipline with
-deterministic fakes: aggregate-scope-only cost extraction, single-flight
-coalescing of live ``USAGE_OBSERVED`` signals, no database transaction
-across the SDK snapshot read, silent unknown on adapter failure, post-commit
-interrupt dispatch through the shared E10b machinery, and lifecycle
-idempotence — never any workflow decision made here.
+The shared :class:`SessionCostEvaluationDriver` is the only cost-evaluation
+engine: since the consolidation (issue #446) the detached-turn observation
+host (issue #341) is its only composer, and the attachment-era lease-attached
+observer is removed. These tests prove the engine's seam discipline with
+deterministic fakes: single-flight coalescing of live usage signals, no
+database transaction across the SDK usage read, silent unknown on an
+unavailable reading, post-commit interrupt dispatch through the caller's
+trusted seam, best-effort containment of service and dispatch failures, the
+evaluator handoff race, and the checkpoint-only terminal evaluation mode
+(issue #445) — never any workflow decision made here.
 """
 
 from __future__ import annotations
@@ -20,14 +23,8 @@ from uuid import uuid4
 import pytest
 
 from openorc.adapters.agent_runtime import AgentRuntimeError
-from openorc.adapters.cline import ClineActivityKind, ClineActivitySnapshot
-from openorc.adapters.cline.activity import ClineAccumulatedUsage
-from openorc.services import task_abort, task_cost_accounting
-from openorc.services.cline_usage_observation import (
-    SessionCostEvaluationDriver,
-    SessionUsageCostObserver,
-    aggregate_snapshot_cost_usd,
-)
+from openorc.services import task_cost_accounting
+from openorc.services.cline_usage_observation import SessionCostEvaluationDriver
 
 _WS = uuid4()
 _TASK = uuid4()
@@ -36,198 +33,107 @@ _CONN = uuid4()
 _EXTERNAL = "fake-session-1"
 
 
-class _FakeSubscription:
-    def __init__(self) -> None:
-        self.unsubscribed = False
+def _driver(
+    read_cumulative_usage: Any,
+    *,
+    eligible: Any = None,
+    dispatch: Any = None,
+) -> SessionCostEvaluationDriver:
+    """Compose the engine over scripted trusted seams.
 
-    def unsubscribe(self) -> None:
-        self.unsubscribed = True
-
-
-class _FakeAdapter:
-    """Duck-typed adapter seam recording subscriptions and snapshot reads."""
-
-    def __init__(self, snapshot: ClineActivitySnapshot | None = None) -> None:
-        self.subscriptions: list[tuple[str, Any]] = []
-        self.snapshot_reads = 0
-        self._snapshot = snapshot
-        self._subscription: _FakeSubscription | None = None
-
-    def subscribe_activity(self, session_id: str, listener: Any) -> _FakeSubscription:
-        self.subscriptions.append((session_id, listener))
-        self._subscription = _FakeSubscription()
-        return self._subscription
-
-    def read_activity_snapshot(self, session_id: str) -> Any:  # noqa: ANN401 - test fake
-        self.snapshot_reads += 1
-        return self._snapshot
-
-    def emit_usage(self) -> None:
-        assert self.subscriptions, "no subscription to deliver to"
-        _, listener = self.subscriptions[0]
-        listener(SimpleNamespace(kind=ClineActivityKind.USAGE_OBSERVED))
-
-
-def _snapshot(
-    *, aggregate: ClineAccumulatedUsage | None = None, usage: ClineAccumulatedUsage | None = None
-) -> ClineActivitySnapshot:
-    return ClineActivitySnapshot(session_id=_EXTERNAL, usage=usage, aggregate_usage=aggregate)
-
-
-def _observer(adapter: _FakeAdapter) -> SessionUsageCostObserver:
-    # The service seams are monkeypatched at module level in these tests, so
-    # the pool is only ever passed through and never used.
-    return SessionUsageCostObserver(
+    The service seams are monkeypatched at module level in these tests, so
+    the pool is only ever passed through and never used.
+    """
+    return SessionCostEvaluationDriver(
         SimpleNamespace(),  # type: ignore[arg-type]
-        adapter,  # type: ignore[arg-type]
         workspace_id=_WS,
         task_id=_TASK,
         task_agent_session_id=_SESSION,
         connection_id=_CONN,
-        external_session_id=_EXTERNAL,
+        read_cumulative_usage=read_cumulative_usage,
+        dispatch_interrupt=dispatch or (lambda intent, external_session_id: None),
+        eligible_operation_receipt_id=eligible,
     )
 
 
-def test_aggregate_extraction_uses_only_the_aggregate_scope() -> None:
-    # The session-wide aggregate scope is the only cost source; a root-only
-    # reading is unknown, never substituted for the Task-session aggregate.
-    assert aggregate_snapshot_cost_usd(
-        _snapshot(
-            aggregate=ClineAccumulatedUsage(total_cost=0.2),
-            usage=ClineAccumulatedUsage(total_cost=5.0),
-        )
-    ) == Decimal("0.2")
-    root_only = _snapshot(usage=ClineAccumulatedUsage(total_cost=5.0))
-    assert aggregate_snapshot_cost_usd(root_only) is None
-    assert aggregate_snapshot_cost_usd(_snapshot()) is None
-    no_reading = _snapshot(aggregate=ClineAccumulatedUsage(input_tokens=10))
-    assert aggregate_snapshot_cost_usd(no_reading) is None
-    # A malformed non-numeric total is unusable rather than invented.
-    malformed = SimpleNamespace(aggregate_usage=SimpleNamespace(total_cost="oops"))
-    assert aggregate_snapshot_cost_usd(malformed) is None  # type: ignore[arg-type]
+def _record_service(monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]]) -> None:
+    def _record(pool: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return SimpleNamespace(interrupt_dispatches=())
+
+    monkeypatch.setattr(task_cost_accounting, "observe_session_usage", _record)
 
 
-def test_live_usage_observations_coalesce_into_single_flight_evaluations(
+def test_live_usage_signals_coalesce_into_single_flight_evaluations(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls: list[Decimal | None] = []
-    monkeypatch.setattr(
-        task_cost_accounting,
-        "observe_session_usage",
-        lambda pool, **kwargs: (
-            calls.append(kwargs["aggregate_total_cost"]),
-            SimpleNamespace(interrupt_dispatches=()),
-        )[1],
-    )
-    snapshot = _snapshot(aggregate=ClineAccumulatedUsage(total_cost=0.4))
-
-    # The first evaluation blocks inside the SDK snapshot read (SDK I/O with
-    # no database transaction open); arrivals during an evaluation coalesce
-    # into exactly one trailing re-run.
-    main_blocked = threading.Event()
-    second_done = threading.Event()
+    calls: list[dict[str, Any]] = []
+    _record_service(monkeypatch, calls)
+    readings: list[int] = []
+    blocked = threading.Event()
     release = threading.Event()
 
-    class _BlockingAdapter(_FakeAdapter):
-        def read_activity_snapshot(self, session_id: str) -> Any:  # noqa: ANN401 - test fake
-            self.snapshot_reads += 1
-            if self.snapshot_reads == 1:
-                main_blocked.set()
-                assert release.wait(timeout=5)
-            return self._snapshot
+    def read() -> Decimal:
+        readings.append(1)
+        if len(readings) == 1:
+            blocked.set()
+            assert release.wait(timeout=5)
+        return Decimal("0.4")
 
-    blocking_adapter = _BlockingAdapter(snapshot=snapshot)
-    observer = _observer(blocking_adapter)
-    observer.start()
+    driver = _driver(read)
 
-    def emit_second() -> None:
-        assert main_blocked.wait(timeout=5)
-        blocking_adapter.emit_usage()
-        blocking_adapter.emit_usage()
-        second_done.set()
-        release.set()
+    # The first evaluation blocks inside the SDK usage read (SDK I/O with no
+    # database transaction open); arrivals during an evaluation coalesce into
+    # exactly one trailing re-run.
+    worker = threading.Thread(target=driver.request_evaluation)
+    worker.start()
+    assert blocked.wait(timeout=5)
+    driver.request_evaluation()
+    driver.request_evaluation()
+    release.set()
+    worker.join(timeout=5)
 
-    second = threading.Thread(target=emit_second)
-    second.start()
-    blocking_adapter.emit_usage()  # runs the first (blocked) evaluation inline
-    second.join(timeout=5)
-
-    # Three live signals produced exactly two evaluations: the in-flight
-    # one and one trailing coalesced re-run.
-    assert blocking_adapter.snapshot_reads == 2
-    assert len(calls) == 2
-    assert calls == [Decimal("0.4"), Decimal("0.4")]
-    observer.dispose()
+    # Three live signals produced exactly two evaluations: the in-flight one
+    # and one trailing coalesced re-run.
+    assert len(readings) == 2
+    assert [call["aggregate_total_cost"] for call in calls] == [Decimal("0.4"), Decimal("0.4")]
+    driver.dispose()
 
 
-def test_non_usage_observations_never_request_evaluation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    called: list[bool] = []
-
-    def _fail(**kwargs: Any) -> None:
-        called.append(True)
-
-    monkeypatch.setattr(task_cost_accounting, "observe_session_usage", _fail)
-    adapter = _FakeAdapter()
-    observer = _observer(adapter)
-    observer.start()
-    _, listener = adapter.subscriptions[0]
-    listener(SimpleNamespace(kind=ClineActivityKind.TOOL_STARTED))
-    listener(SimpleNamespace(kind=ClineActivityKind.RUNTIME_STATUS))
-
-    assert adapter.snapshot_reads == 0
-    assert called == []
-    observer.dispose()
-
-
-def test_snapshot_read_failure_is_a_silent_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_unavailable_reading_is_a_silent_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
     def _fail(**kwargs: Any) -> None:
         raise AssertionError("the service must not be called on an unknown reading")
 
     monkeypatch.setattr(task_cost_accounting, "observe_session_usage", _fail)
 
-    def _raise(session_id: str) -> ClineActivitySnapshot:
+    def _raise() -> Decimal:
         raise AgentRuntimeError("hub unavailable")
 
-    adapter = _FakeAdapter()
-    adapter.read_activity_snapshot = _raise  # type: ignore[method-assign]
-    observer = _observer(adapter)
-    observer.start()
-
-    adapter.emit_usage()  # must not raise to the workflow interaction
-
-    assert adapter.snapshot_reads == 0
-    observer.dispose()
+    # The failed reading is contained best-effort: the evaluation never
+    # raises to the workflow interaction and never invents a decision.
+    _driver(_raise).request_evaluation()
 
 
-def test_blocked_observation_dispatches_registered_interrupts_post_commit(
+def test_a_crossing_dispatches_registered_interrupts_post_commit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     intent = SimpleNamespace(task_agent_session_id=_SESSION, workflow_role="producer")
     dispatches: list[tuple[Any, str]] = []
-    monkeypatch.setattr(
-        task_cost_accounting,
-        "observe_session_usage",
-        lambda pool, **kwargs: SimpleNamespace(
-            interrupt_dispatches=((intent, "external-1"),),
-        ),
-    )
-    monkeypatch.setattr(
-        task_abort,
-        "dispatch_registered_task_interrupt",
-        lambda pool, adapter_, *, intent, external_session_id: dispatches.append(
-            (intent, external_session_id)
-        ),
-    )
-    adapter = _FakeAdapter(snapshot=_snapshot(aggregate=ClineAccumulatedUsage(total_cost=9.0)))
-    observer = _observer(adapter)
-    observer.start()
 
-    adapter.emit_usage()
+    def _service(pool: Any, **kwargs: Any) -> Any:
+        return SimpleNamespace(interrupt_dispatches=((intent, "external-1"),))
+
+    monkeypatch.setattr(task_cost_accounting, "observe_session_usage", _service)
+    driver = _driver(
+        lambda: Decimal("9.0"),
+        dispatch=lambda received_intent, external_session_id: dispatches.append(
+            (received_intent, external_session_id)
+        ),
+    )
+
+    driver.request_evaluation()
 
     assert dispatches == [(intent, "external-1")]
-    observer.dispose()
 
 
 def test_dispatch_failure_never_fails_the_workflow_interaction(
@@ -244,80 +150,25 @@ def test_dispatch_failure_never_fails_the_workflow_interaction(
     def _boom(*args: Any, **kwargs: Any) -> None:
         raise RuntimeError("unexpected dispatch failure")
 
-    monkeypatch.setattr(task_abort, "dispatch_registered_task_interrupt", _boom)
-    adapter = _FakeAdapter(snapshot=_snapshot(aggregate=ClineAccumulatedUsage(total_cost=9.0)))
-    observer = _observer(adapter)
-    observer.start()
-
-    adapter.emit_usage()  # best-effort: the durable intent records the truth
-
-    observer.dispose()
+    # Best-effort: the durable intent records the truth; the evaluation
+    # never raises.
+    _driver(lambda: Decimal("9.0"), dispatch=_boom).request_evaluation()
 
 
-def test_observe_now_checkpoints_without_subscription(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[Decimal | None] = []
-    monkeypatch.setattr(
-        task_cost_accounting,
-        "observe_session_usage",
-        lambda pool, **kwargs: (
-            calls.append(kwargs["aggregate_total_cost"]),
-            SimpleNamespace(interrupt_dispatches=()),
-        )[1],
-    )
-    adapter = _FakeAdapter(snapshot=_snapshot(aggregate=ClineAccumulatedUsage(total_cost=1.0)))
-    observer = _observer(adapter)
-
-    observer.observe_now()
-
-    assert adapter.subscriptions == []
-    assert adapter.snapshot_reads == 1
-    assert calls == [Decimal("1.0")]
-
-
-def test_start_and_dispose_are_idempotent_and_disposal_stops_evaluation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        task_cost_accounting,
-        "observe_session_usage",
-        lambda pool, **kwargs: SimpleNamespace(interrupt_dispatches=()),
-    )
-    adapter = _FakeAdapter(snapshot=_snapshot(aggregate=ClineAccumulatedUsage(total_cost=1.0)))
-    observer = _observer(adapter)
-
-    observer.start()
-    observer.start()  # idempotent while active
-    assert len(adapter.subscriptions) == 1
-
-    observer.dispose()
-    observer.dispose()  # idempotent
-    assert adapter._subscription is not None
-    assert adapter._subscription.unsubscribed is True
-
-    adapter.emit_usage()  # disposed: no evaluation runs
-    assert adapter.snapshot_reads == 0
-
-
-def test_service_failure_is_contained_at_the_observer_boundary(
+def test_service_failure_is_contained_at_the_engine_boundary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # A transient persistence failure, an account-operational refusal, or
     # any other application-service error must stay best-effort at the
-    # listener boundary: it never propagates into the adapter's subscribed
-    # listener and never disrupts the workflow interaction. (Direct
+    # engine boundary: it never propagates into the observation host's
+    # delivery thread and never disrupts the workflow interaction. (Direct
     # application-service callers keep their typed errors untouched.)
     def _boom(pool: Any, **kwargs: Any) -> None:
         raise RuntimeError("transient persistence failure")
 
     monkeypatch.setattr(task_cost_accounting, "observe_session_usage", _boom)
-    adapter = _FakeAdapter(snapshot=_snapshot(aggregate=ClineAccumulatedUsage(total_cost=1.0)))
-    observer = _observer(adapter)
-    observer.start()
 
-    adapter.emit_usage()  # must not raise through the listener
-
-    assert adapter.snapshot_reads == 1
-    observer.dispose()
+    _driver(lambda: Decimal("1.0")).request_evaluation()  # must not raise
 
 
 class _ReleaseHookLock:
@@ -355,40 +206,34 @@ def test_the_evaluation_handoff_never_drops_a_pending_notification(
     # notification that arrives exactly in the handoff interval must be
     # handled by a newly admitted evaluator, never silently dropped while
     # an active turn may still be crossing its budget.
-    calls: list[Decimal | None] = []
-    monkeypatch.setattr(
-        task_cost_accounting,
-        "observe_session_usage",
-        lambda pool, **kwargs: (
-            calls.append(kwargs["aggregate_total_cost"]),
-            SimpleNamespace(interrupt_dispatches=()),
-        )[1],
-    )
-    snapshot = _snapshot(aggregate=ClineAccumulatedUsage(total_cost=0.4))
+    calls: list[dict[str, Any]] = []
+    _record_service(monkeypatch, calls)
+    readings: list[int] = []
     main_blocked = threading.Event()
     second_read_started = threading.Event()
     release_first = threading.Event()
     release_second = threading.Event()
 
-    class _BlockingAdapter(_FakeAdapter):
-        def read_activity_snapshot(self, session_id: str) -> Any:  # noqa: ANN401 - test fake
-            self.snapshot_reads += 1
-            if self.snapshot_reads == 1:
-                main_blocked.set()
-                assert release_first.wait(timeout=5)
-            elif self.snapshot_reads == 2:
-                second_read_started.set()
-                assert release_second.wait(timeout=5)
-            return self._snapshot
+    def read() -> Decimal:
+        readings.append(1)
+        if len(readings) == 1:
+            main_blocked.set()
+            assert release_first.wait(timeout=5)
+        elif len(readings) == 2:
+            second_read_started.set()
+            assert release_second.wait(timeout=5)
+        return Decimal("0.4")
 
-    blocking_adapter = _BlockingAdapter(snapshot=snapshot)
-    observer = _observer(blocking_adapter)
+    driver = _driver(read)
     hook_lock = _ReleaseHookLock()
     # The deterministic handoff seam: swap in a lock wrapper that fires an
     # armed hook exactly once, right after a release. The single-flight
-    # evaluation engine (issue #341 extraction) owns that lock.
-    observer._driver._lock = hook_lock  # type: ignore[assignment]
-    observer.start()
+    # evaluation engine owns that lock.
+    driver._lock = hook_lock  # type: ignore[assignment]
+
+    worker = threading.Thread(target=driver.request_evaluation)
+    worker.start()
+    assert main_blocked.wait(timeout=5)
 
     def emit_second() -> None:
         # Coalesced into the first evaluator's trailing re-run; then, while
@@ -396,113 +241,71 @@ def test_the_evaluation_handoff_never_drops_a_pending_notification(
         # hook and release it: the next lock release is the evaluator's
         # exit decision, and a notification arriving exactly there must be
         # handled by a newly admitted evaluator.
-        assert main_blocked.wait(timeout=5)
-        blocking_adapter.emit_usage()
+        driver.request_evaluation()
         release_first.set()
         assert second_read_started.wait(timeout=5)
-        hook_lock.arm(lambda: blocking_adapter.emit_usage())
+        hook_lock.arm(driver.request_evaluation)
         release_second.set()
 
     second = threading.Thread(target=emit_second)
     second.start()
-    blocking_adapter.emit_usage()  # evaluation 1 (blocked), then trailing evaluation 2
     second.join(timeout=5)
+    worker.join(timeout=5)
 
     # Three evaluations ran: the blocked first, the trailing coalesced
     # second, and the handoff notification's own evaluation. With the
-    # dropped-notification bug the handoff emit would only set a pending
+    # dropped-notification bug the handoff request would only set a pending
     # flag nobody consumes and the read count would stay at two.
-    assert blocking_adapter.snapshot_reads == 3
+    assert len(readings) == 3
     assert len(calls) == 3
-    observer.dispose()
+    driver.dispose()
 
 
-def test_observer_identity_shape_fails_closed() -> None:
-    adapter = _FakeAdapter()
+def test_engine_identity_shape_fails_closed() -> None:
     with pytest.raises(ValueError):
-        SessionUsageCostObserver(
+        SessionCostEvaluationDriver(
             SimpleNamespace(),  # type: ignore[arg-type]
-            adapter,  # type: ignore[arg-type]
             workspace_id="not-a-uuid",  # type: ignore[arg-type]
             task_id=_TASK,
             task_agent_session_id=_SESSION,
             connection_id=_CONN,
-            external_session_id=_EXTERNAL,
+            read_cumulative_usage=lambda: None,
+            dispatch_interrupt=lambda intent, external_session_id: None,
         )
     with pytest.raises(ValueError):
-        SessionUsageCostObserver(
+        SessionCostEvaluationDriver(
             SimpleNamespace(),  # type: ignore[arg-type]
-            adapter,  # type: ignore[arg-type]
             workspace_id=_WS,
             task_id=_TASK,
             task_agent_session_id=_SESSION,
             connection_id=_CONN,
-            external_session_id="   ",
+            read_cumulative_usage=lambda: None,
+            dispatch_interrupt="not-callable",  # type: ignore[arg-type]
         )
 
 
-# --- F8f, as amended by issue #444: the synchronous seam is checkpoint-only ---
+# --- the shared engine supplies no operation evidence without its seam -------
 
 
-def test_the_synchronous_evaluation_never_supplies_operation_evidence(
+def test_an_evaluation_without_the_eligibility_seam_supplies_no_operation_evidence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    receipts: list[Any] = []
-    adapter = _FakeAdapter(snapshot=_snapshot(aggregate=ClineAccumulatedUsage(total_cost=1.0)))
-    observer = _observer(adapter)
+    calls: list[dict[str, Any]] = []
+    _record_service(monkeypatch, calls)
+    driver = _driver(lambda: Decimal("1.0"))
 
-    def _record(pool, **kwargs):
-        receipts.append(kwargs["eligible_operation_receipt_id"])
-        return SimpleNamespace(interrupt_dispatches=())
+    # A composer without an eligibility seam — the only shape left after the
+    # consolidation removed the attachment-era observer (issue #444, #446) —
+    # never supplies observing-operation evidence and never attempts
+    # enforcement.
+    driver.request_evaluation()
+    driver.request_evaluation()
 
-    monkeypatch.setattr(task_cost_accounting, "observe_session_usage", _record)
-    observer.start()
-
-    # Every synchronous attachment evaluation — live usage signal or not —
-    # carries no observing-operation evidence: this seam has no durable
-    # admitted/start-correlated operation of its own, so it never attempts
-    # enforcement (issue #444).
-    adapter.emit_usage()
-    adapter.emit_usage()
-
-    assert receipts == [None, None]
-
-
-def test_a_boundary_checkpoint_carries_no_operation_evidence(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    receipts: list[Any] = []
-    adapter = _FakeAdapter(snapshot=_snapshot(aggregate=ClineAccumulatedUsage(total_cost=1.0)))
-    observer = _observer(adapter)
-
-    def _record(pool, **kwargs):
-        receipts.append(kwargs["eligible_operation_receipt_id"])
-        return SimpleNamespace(interrupt_dispatches=())
-
-    monkeypatch.setattr(task_cost_accounting, "observe_session_usage", _record)
-
-    # A lease-boundary checkpoint runs outside any send: it checkpoints
-    # accounting coverage and never attempts enforcement (issue #444).
-    observer.observe_now()
-    assert receipts == [None]
+    assert len(calls) == 2
+    assert all(call["eligible_operation_receipt_id"] is None for call in calls)
 
 
 # --- the checkpoint-only terminal evaluation mode (issue #445) ----------------------
-
-
-def _driver(read_cumulative_usage: Any, *, eligible: Any = None) -> SessionCostEvaluationDriver:
-    # The service seams are monkeypatched at module level in these tests, so
-    # the pool is only ever passed through and never used.
-    return SessionCostEvaluationDriver(
-        SimpleNamespace(),  # type: ignore[arg-type]
-        workspace_id=_WS,
-        task_id=_TASK,
-        task_agent_session_id=_SESSION,
-        connection_id=_CONN,
-        read_cumulative_usage=read_cumulative_usage,
-        dispatch_interrupt=lambda intent, external_session_id: None,
-        eligible_operation_receipt_id=eligible,
-    )
 
 
 def test_the_terminal_checkpoint_supplies_no_operation_evidence(

@@ -107,6 +107,8 @@ from openorc.adapters.cline import (
     ClineSessionContinuity,
     ConnectionControlEndpointError,
     parse_control_endpoint_url,
+    project_session_event,
+    project_usage_summary,
 )
 from openorc.domain.connections import AdapterType, WorkflowRole
 from openorc.domain.sessions import TaskAgentSession, TaskSessionLifecycleStatus
@@ -1309,7 +1311,7 @@ def test_d1_uncertain_send_latch_refuses_reconstruction_on_the_same_adapter(
         live.producer_count_before_restart = pre_interrupt.transcript_message_count
 
         observations: list[Any] = []
-        subscription = adapter.subscribe_activity(producer_id, observations.append)
+        subscription = _subscribe_activity(_backend_of(adapter), producer_id, observations)
         outcome: list[BaseException | None] = []
 
         def _interrupted_turn() -> None:
@@ -1443,7 +1445,7 @@ def test_e_activity_and_usage_observations(live: _Live) -> None:
             working_directory=live.reviewer_directory,
         )
         observations: list[Any] = []
-        subscription = bound.adapter.subscribe_activity(reviewer_id, observations.append)
+        subscription = _subscribe_activity(_backend_of(bound.adapter), reviewer_id, observations)
         reply = bound.adapter.send(
             reviewer_id,
             f"Run the shell command `echo {probe}` and report its exit status. Then reply done.",
@@ -1458,17 +1460,19 @@ def test_e_activity_and_usage_observations(live: _Live) -> None:
         )
         with suppress(Exception):
             subscription.unsubscribe()
-        snapshot = bound.adapter.read_activity_snapshot(reviewer_id)
-        assert snapshot.session_id == reviewer_id
+        # The adapter no longer carries a usage-snapshot read (issue #446):
+        # the scope observation reads the backend's native usage summary
+        # directly and projects it through the shared pinned-usage mapping.
+        root_scope, aggregate_scope = project_usage_summary(
+            _backend_of(bound.adapter).get_accumulated_usage(reviewer_id)
+        )
         # Usage scopes are runtime bookkeeping: absent scopes stay None
         # (unknown) and are never substituted from the other scope. A Hub
         # restart may reset them while the conversation survives; a reset is
         # observational only — never terminal-session-loss evidence and never
         # a reason to invalidate the durable TaskAgentSession.
-        assert snapshot.usage is None or isinstance(snapshot.usage, ClineAccumulatedUsage)
-        assert snapshot.aggregate_usage is None or isinstance(
-            snapshot.aggregate_usage, ClineAccumulatedUsage
-        )
+        assert root_scope is None or isinstance(root_scope, ClineAccumulatedUsage)
+        assert aggregate_scope is None or isinstance(aggregate_scope, ClineAccumulatedUsage)
     kinds = {observation.kind for observation in observations}
     representative = kinds & {
         ClineActivityKind.TOOL_STARTED,
@@ -1489,7 +1493,10 @@ def test_e_activity_and_usage_observations(live: _Live) -> None:
         and probe in repr(observation.detail)
     ]
     assert not leaked, "prompt material leaked into projected activity details"
-    assert probe not in repr(snapshot), "prompt material leaked into the usage snapshot"
+    # The usage scopes' representations carry no probe material either.
+    assert probe not in repr((root_scope, aggregate_scope)), (
+        "prompt material leaked into the usage scopes"
+    )
     live.record(
         "E observational activity/usage",
         "EXECUTED",
@@ -1517,7 +1524,7 @@ def _conversation_digest(conversation: list[Any]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _usage_summary_text(snapshot: Any) -> str:
+def _usage_summary_text(summary: Any) -> str:
     """Bounded per-scope usage rendering for recorded evidence.
 
     The aggregate scope and the root scope are reported separately and an
@@ -1525,7 +1532,9 @@ def _usage_summary_text(snapshot: Any) -> str:
     genuinely observed zero stays zero (real evidence, never unknown), and
     an absent or unusable scope renders as absent/unknown. No invented
     spend, no inference across scopes, and no cost accounting here — this is
-    diagnostic text for the recorded evidence.
+    diagnostic text for the recorded evidence. The adapter no longer carries
+    a usage-snapshot read (issue #446): the raw native summary is projected
+    through the integration's shared pinned-usage mapping.
     """
 
     def _scope_state(scope: Any) -> str:
@@ -1538,9 +1547,32 @@ def _usage_summary_text(snapshot: Any) -> str:
             return "cost_zero"
         return "cost_nonzero"
 
-    aggregate = getattr(snapshot, "aggregate_usage", None)
-    usage = getattr(snapshot, "usage", None)
-    return f"aggregate={_scope_state(aggregate)} root={_scope_state(usage)}"
+    root, aggregate = project_usage_summary(summary)
+    return f"aggregate={_scope_state(aggregate)} root={_scope_state(root)}"
+
+
+def _backend_of(adapter: Any) -> Any:
+    """The concrete bridge backend behind an attached adapter.
+
+    Integration-only seam: the adapter composes no subscription or
+    usage-snapshot surface (issue #446), so the live scenarios reach the
+    established backend directly for observational subscriptions and usage
+    readings.
+    """
+    return adapter._backend
+
+
+def _subscribe_activity(backend: Any, session_id: str, sink: list[Any]) -> Any:
+    """Subscribe the exact session's live stream through the backend seam.
+
+    Deliveries are projected through the shared pinned-SDK projection
+    (issue #446): the same typed observations the operational and
+    presentation consumers use, never the opaque SDK event payload.
+    """
+    return backend.subscribe(
+        session_id,
+        lambda event: sink.extend(project_session_event(event, expected_session_id=session_id)),
+    )
 
 
 def test_d3_hub_restart_recovery(live: _Live) -> None:
@@ -1587,7 +1619,7 @@ def test_d3_hub_restart_recovery(live: _Live) -> None:
             live.producer_conversation_digest = _conversation_digest(pre_restart_conversation)
             live.producer_conversation_count = len(pre_restart_conversation)
             live.producer_usage_before_restart = _usage_summary_text(
-                bound.adapter.read_activity_snapshot(producer_id)
+                _backend_of(bound.adapter).get_accumulated_usage(producer_id)
             )
         if os.environ.get(_RESTART_COMMAND_ENV, "").strip():
             _run_restart_hook()
@@ -1685,7 +1717,9 @@ def test_d3_hub_restart_recovery(live: _Live) -> None:
         # a root-scope reading; a genuine reset, a real zero, and absence are
         # each distinct observations — never spend or loss evidence, and the
         # application cost accounting is never changed here.
-        usage_after = _usage_summary_text(bound.adapter.read_activity_snapshot(producer_id))
+        usage_after = _usage_summary_text(
+            _backend_of(bound.adapter).get_accumulated_usage(producer_id)
+        )
     pre_usage = live.producer_usage_before_restart
     live.record(
         "D3 hub-restart recovery",

@@ -140,12 +140,6 @@ def build_cline_telemetry_factory(
                 role=session.role,
                 phase=ClineAttachmentPhase.BOUND,
                 external_session_id=external_session_id,
-                # The pure observational read-and-discard lease (issue #424):
-                # no usage-observer registration and no boundary cost
-                # checkpoint — no additional live subscription beside the
-                # operational observer and no durable cost-accounting side
-                # effect.
-                register_usage_observer=False,
             ) as attached:
                 yield attached.adapter
 

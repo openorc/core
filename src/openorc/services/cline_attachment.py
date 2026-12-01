@@ -90,7 +90,6 @@ from openorc.persistence.pool import DatabasePool
 from openorc.persistence.sessions import get_task_agent_session
 from openorc.services import task_abort
 from openorc.services.cline_construction import DurableClineConstructionContextResolver
-from openorc.services.cline_usage_observation import SessionUsageCostObserver
 from openorc.services.connection_credentials import resolve_connection_runtime_credential
 from openorc.services.connection_discovery import DISCOVERY_UNSUPPORTED_MESSAGE
 from openorc.services.errors import (
@@ -320,7 +319,6 @@ def attach_cline_runtime(
     external_session_id: str | None = None,
     working_directory: str | None = None,
     backend_factory: Callable[[], ClineSdkBackend] = ClineBridgeProcessBackend,
-    register_usage_observer: bool = True,
 ) -> Iterator[AttachedClineRuntime]:
     """Acquire one attached ``ClineAdapter`` for the exact admitted Connection.
 
@@ -332,18 +330,15 @@ def attach_cline_runtime(
     resolver. Exit — normal, exceptional, or cancelled — disposes the backend
     exactly once.
 
-    ``register_usage_observer`` is the narrowly scoped observational option
-    (issue #424): the default ``True`` keeps the established F8f behavior —
-    every BOUND attachment owns the established binding's live usage-cost
-    observation, subscribed best-effort and checkpointed at the lease
-    boundary. A pure observational read-and-discard consumer (the authorized
-    Task telemetry snapshot read) passes ``False`` to acquire the same
-    exact-session adapter lease with NO usage-observer registration and NO
-    boundary cost checkpoint — no additional live subscription beside the
-    operational observer and no durable cost-accounting side effect. The
-    option changes nothing else: the same binding/connection/credential
-    validation, the same adapter composition, and the same guaranteed
-    single backend disposal apply.
+    The attachment composes no usage observation of its own (issue #446): the
+    attachment-era lease-attached cost observer is removed, and live usage
+    accounting runs exclusively from the process-resident detached-turn
+    observation host's operational registration — the exact-session live
+    subscription, the shared ``SessionCostEvaluationDriver`` over the source's
+    neutral usage consultation, and the terminal-turn checkpoints. A read-only
+    lease therefore carries no live subscription and no durable cost-accounting
+    side effect, and no dispatch lease ever duplicates the operational
+    observer's subscription.
 
     This composition performs no session effect and mutates no Task/session
     state: the caller owns workflow authorization, fresh establishment via
@@ -474,62 +469,19 @@ def attach_cline_runtime(
                 selected_role_route=selected_role_route,
             )
             adapter = ClineAdapter(backend, resolver)
-            # The live cost-enforcement observation (issue #291, F8f): on the
-            # BOUND phase the established binding's exact identity drives one
-            # SessionUsageCostObserver over THIS attachment — subscribed
-            # best-effort, checkpointed at the lease boundary, and disposed
-            # idempotently on every exit path (normal, exceptional,
-            # cancelled) inside the same single-disposal ownership as the
-            # backend. A FRESH-phase attach has no established external
-            # session to observe yet: later BOUND attachments own the
-            # established binding's usage. Subscription failures and
-            # boundary-checkpoint failures are contained best-effort and
-            # never fail the attachment or the workflow interaction.
-            usage_observer: SessionUsageCostObserver | None = None
-            if phase is ClineAttachmentPhase.BOUND and register_usage_observer:
-                # The BOUND validation guarantees a non-blank external
-                # session identity for the established binding.
-                assert binding.external_session_id is not None  # caller-checked
-                assert binding.external_session_id.strip()  # caller-checked
-                usage_observer = SessionUsageCostObserver(
-                    pool,
-                    adapter,
-                    workspace_id=workspace_id,
-                    task_id=task_id,
-                    task_agent_session_id=binding.id,
-                    connection_id=binding.connection_id,
-                    external_session_id=binding.external_session_id,
-                )
-                try:
-                    usage_observer.start()
-                except Exception as error:  # noqa: BLE001 - best-effort subscription
-                    logger.warning(
-                        "cline usage observation subscription failed (%s) for task session %s",
-                        type(error).__name__,
-                        binding.id,
-                    )
-                    usage_observer = None
-            try:
-                yield AttachedClineRuntime(
-                    adapter=adapter,
-                    selected_configuration=(
-                        selection if phase is ClineAttachmentPhase.FRESH else None
-                    ),
-                    selected_runtime_config=(
-                        None if selected_role_route is None else selected_role_route.runtime_config
-                    ),
-                )
-            finally:
-                if usage_observer is not None:
-                    try:
-                        usage_observer.observe_now()
-                    except Exception as error:  # noqa: BLE001 - best-effort boundary checkpoint
-                        logger.warning(
-                            "cline usage boundary checkpoint failed (%s) for task session %s",
-                            type(error).__name__,
-                            binding.id,
-                        )
-                    usage_observer.dispose()
+            # No usage observation is composed here (issue #446): live usage
+            # accounting belongs exclusively to the detached-turn observation
+            # host's operational registration, so no attachment lease ever
+            # subscribes a duplicate session stream, runs a boundary cost
+            # checkpoint, or imposes a durable accounting side effect on a
+            # read-only lease.
+            yield AttachedClineRuntime(
+                adapter=adapter,
+                selected_configuration=(selection if phase is ClineAttachmentPhase.FRESH else None),
+                selected_runtime_config=(
+                    None if selected_role_route is None else selected_role_route.runtime_config
+                ),
+            )
         finally:
             backend.dispose()
 

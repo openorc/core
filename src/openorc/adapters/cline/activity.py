@@ -1,16 +1,14 @@
 """Typed activity/usage observations and the pure event projection of the
-Cline adapter (issue #164, D6c).
+Cline integration (issue #164, D6c; consolidated by issue #446).
 
-D6c exposes a Cline-specific, exact-Task-session, safe and typed
-observational activity/usage surface on
-:class:`openorc.adapters.cline.adapter.ClineAdapter`: ``subscribe_activity``
-delivers a live projection of supported SDK session events to a consumer
-listener, and ``read_activity_snapshot`` reports the usage the runtime
-currently accounts for the session. This module defines the immutable typed
-observations, the conservative pinned-SDK event mapping, and the pure
-projection functions; the adapter owns binding resolution, the backend
-subscription, and delivery, and nothing above the D6c projection ever
-receives the opaque SDK event payload.
+The pinned-SDK event projection here is the integration's ONE safe typed
+translation of backend session events: ``project_session_event`` delivers
+the immutable observations every consumer shares. The detached-turn
+observation source (``hub_observation``) projects each native session event
+once through it and derives both the operational ``TURN_USAGE`` cost pulse
+and the presentation projection from that single typed pass; no consumer
+reprojects the same native event independently, and nothing above the
+projection ever receives the opaque SDK event payload.
 
 Authority and meaning stay above this boundary. The projection is an
 allowlist, never a sanitization of a raw SDK object: every observation is
@@ -503,40 +501,6 @@ class ClineAccumulatedUsage:
                 raise ValueError(
                     f"ClineAccumulatedUsage.{name} must be None or a non-negative finite number"
                 )
-
-
-@dataclass(frozen=True)
-class ClineActivitySnapshot:
-    """The current observational usage snapshot of one bound session.
-
-    ``usage`` is the runtime's root/lead-agent session totals and
-    ``aggregate_usage`` the totals including teammates and subagents, as
-    the pinned ``SessionUsageSummary`` reports them. The scopes are
-    preserved distinctly and never substituted for one another: an absent
-    or unusable scope is ``None`` (unknown), never filled from the other
-    scope, and a root-only total is never presented as the Task-session
-    aggregate. Both are runtime-observed bookkeeping within the current
-    Cline Hub lifetime: a Hub restart may reset them even when the
-    conversation survives, successive reads are independent observations
-    rather than a lifetime ledger, and neither is evidence of delivery,
-    continuity, success, or Task progress.
-    """
-
-    session_id: str
-    usage: ClineAccumulatedUsage | None = None
-    aggregate_usage: ClineAccumulatedUsage | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.session_id, str) or not self.session_id.strip():
-            raise ValueError("ClineActivitySnapshot.session_id must be a non-empty string")
-        if self.usage is not None and not isinstance(self.usage, ClineAccumulatedUsage):
-            raise ValueError("ClineActivitySnapshot.usage must be None or a ClineAccumulatedUsage")
-        if self.aggregate_usage is not None and not isinstance(
-            self.aggregate_usage, ClineAccumulatedUsage
-        ):
-            raise ValueError(
-                "ClineActivitySnapshot.aggregate_usage must be None or a ClineAccumulatedUsage"
-            )
 
 
 type ClineActivityDetail = (
