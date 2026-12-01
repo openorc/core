@@ -43,7 +43,7 @@ import type {
   SdkStartInput,
   SdkStartResult,
 } from "./bridge.js";
-import type { WireRemoteConfig } from "./types.js";
+import type { WireReasoningEffort, WireRemoteConfig } from "./types.js";
 
 /** Structural surface of the officially exported `NodeHubClient` (issue
  * #321).
@@ -134,6 +134,26 @@ function extractResumeSessionId(payload: unknown): string | undefined {
   return undefined;
 }
 
+/** The neutral reasoning-effort preference expanded into the pinned SDK's
+ * native optional config fields (issue #435): an unset preference omits both
+ * native fields entirely, the neutral "none" level is `thinking: false` with
+ * `reasoningEffort` omitted, and any other supported level is
+ * `thinking: true` plus `reasoningEffort: <level>`. Best-effort: Cline
+ * interprets the requested effort with its own model-specific capability and
+ * normalization rules — no model compatibility matrix, catalog, or
+ * inference-depth guarantee is invented here. */
+export function nativeReasoningFields(
+  effort: WireReasoningEffort | undefined,
+): { thinking?: boolean; reasoningEffort?: WireReasoningEffort } {
+  if (effort === undefined) {
+    return {};
+  }
+  if (effort === "none") {
+    return { thinking: false };
+  }
+  return { thinking: true, reasoningEffort: effort };
+}
+
 class ClineCoreBridgeClient implements BridgeSdkClient {
   /** The lazily established hub-client attachment for this generation:
    * created on the first hub operation, reused thereafter, disposed with
@@ -150,8 +170,16 @@ class ClineCoreBridgeClient implements BridgeSdkClient {
     // Single documented boundary cast: the D2 contract forbids synthesizing
     // `enableSpawnAgent`/`enableAgentTeams`, which the pinned 0.2.1 SDK config
     // type (`CoreRuntimeFeatures`) still marks as required booleans; the
-    // pinned runtime treats absent flags as disabled.
-    const result = await this.core.start(input as unknown as ClineCoreStartInput);
+    // pinned runtime treats absent flags as disabled. The neutral
+    // reasoning-effort preference (issue #435) expands into the pinned SDK's
+    // native optional config fields exactly here, at the real call boundary;
+    // an unset preference leaves both native fields absent.
+    const { reasoningEffort, ...config } = input.config;
+    const result = await this.core.start({
+      config: { ...config, ...nativeReasoningFields(reasoningEffort) },
+      interactive: input.interactive,
+      toolPolicies: input.toolPolicies,
+    } as unknown as ClineCoreStartInput);
     return result.result === undefined
       ? { sessionId: result.sessionId }
       : { sessionId: result.sessionId, result: result.result };
@@ -210,6 +238,11 @@ class ClineCoreBridgeClient implements BridgeSdkClient {
         mode: construction.mode,
         rules: construction.rules,
         enableTools: construction.enableTools,
+        // The sessionConfig fields mirror the SDK's own remote
+        // session-creation payload, so the neutral reasoning-effort
+        // preference (issue #435) resolves identically for the resumed
+        // incarnation; unset stays absent.
+        ...nativeReasoningFields(construction.reasoningEffort),
       },
       metadata: {
         interactive: construction.interactive,

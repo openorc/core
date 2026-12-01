@@ -46,7 +46,14 @@ class RoleBindingConfigurationUpdate(BaseModel):
 
 
 class RoleBindingConfigurationRead(BaseModel):
-    """One role binding's durable configuration state."""
+    """One role binding's durable configuration state.
+
+    The ``runtime_config`` field keeps the authoritative typed
+    ``RoleRuntimeConfiguration`` schema in the published OpenAPI surface; an
+    unset reasoning effort is omitted from serialized responses by the nested
+    model's own canonical serializer (issue #435), never by a response-level
+    override that would degrade the typed schema.
+    """
 
     id: UUID
     workspace_id: UUID

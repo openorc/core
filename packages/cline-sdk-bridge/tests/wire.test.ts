@@ -154,6 +154,37 @@ describe("wire framing over a spawned bridge subprocess", () => {
     expect((responseFor(4)?.error as { data: { reason: string } }).data.reason).toBe("invalid_params");
   });
 
+  it("carries a valid reasoning effort and rejects values outside the vocabulary (issue #435)", async () => {
+    bridge.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "connect", params: CONNECT })}\n`);
+    await until(() => responseFor(1));
+
+    bridge.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "start", params: { ...START, reasoning_effort: "high" } })}\n`,
+    );
+    await until(() => responseFor(2));
+    expect(responseFor(2)?.result).toEqual({ session_id: "s1", result: null });
+
+    // An explicit null is equivalent to absence, never an error.
+    bridge.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "start", params: { ...START, reasoning_effort: null } })}\n`,
+    );
+    await until(() => responseFor(3));
+    expect(responseFor(3)?.result).toEqual({ session_id: "s1", result: null });
+
+    // Values outside the neutral vocabulary are payload-free wire errors.
+    let id = 4;
+    for (const bad of ["ultra", 1, true]) {
+      bridge.write(
+        `${JSON.stringify({ jsonrpc: "2.0", id, method: "start", params: { ...START, reasoning_effort: bad } })}\n`,
+      );
+      await until(() => responseFor(id));
+      expect((responseFor(id)?.error as { data: { reason: string } }).data.reason).toBe(
+        "invalid_params",
+      );
+      id += 1;
+    }
+  });
+
   it("completes out-of-order responses while preserving request ids", async () => {
     const slow = await spawnHarness({
       outcomes: {

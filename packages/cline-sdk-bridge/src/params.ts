@@ -6,6 +6,7 @@
  */
 
 import {
+  type WireReasoningEffort,
   type WireRemoteConfig,
   type WireResumeRequest,
   type WireStartRequest,
@@ -61,6 +62,36 @@ function optionalString(params: JsonObject, key: string): string | undefined {
   return value;
 }
 
+/** The neutral reasoning-effort vocabulary (issue #435); the bridge carries
+ * the neutral preference and never interprets it natively — the pinned SDK's
+ * native `thinking`/`reasoningEffort` expansion happens only in
+ * `sdk-client.ts` at the actual call boundary. */
+const REASONING_EFFORT_LEVELS: readonly string[] = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+function optionalReasoningEffort(
+  params: JsonObject,
+  key: string,
+): WireReasoningEffort | undefined {
+  // Absent and null are equivalent: both mean no explicit override and stay
+  // absent on the validated wire shape.
+  const value = params[key];
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value !== "string" || !REASONING_EFFORT_LEVELS.includes(value)) {
+    throw invalidParams();
+  }
+  return value as WireReasoningEffort;
+}
+
 function requireSessionId(params: JsonObject): string {
   return requireNonEmptyString(params, "session_id");
 }
@@ -102,7 +133,7 @@ export function validateStartParams(params: unknown): WireStartRequest {
   if (!isJsonObject(toolPolicies)) {
     throw invalidParams();
   }
-  return {
+  const request: WireStartRequest = {
     provider_id: requireNonEmptyString(object, "provider_id"),
     model_id: requireNonEmptyString(object, "model_id"),
     mode,
@@ -114,6 +145,11 @@ export function validateStartParams(params: unknown): WireStartRequest {
     interactive: requireBoolean(object, "interactive"),
     tool_policies: toolPolicies,
   };
+  const reasoningEffort = optionalReasoningEffort(object, "reasoning_effort");
+  if (reasoningEffort !== undefined) {
+    request.reasoning_effort = reasoningEffort;
+  }
+  return request;
 }
 
 /** `resume` params (issue #408): the exact existing session ID plus the
@@ -129,7 +165,7 @@ export function validateResumeParams(params: unknown): WireResumeRequest {
   if (!isJsonObject(toolPolicies)) {
     throw invalidParams();
   }
-  return {
+  const request: WireResumeRequest = {
     session_id: requireSessionId(object),
     provider_id: requireNonEmptyString(object, "provider_id"),
     model_id: requireNonEmptyString(object, "model_id"),
@@ -142,6 +178,11 @@ export function validateResumeParams(params: unknown): WireResumeRequest {
     interactive: requireBoolean(object, "interactive"),
     tool_policies: toolPolicies,
   };
+  const reasoningEffort = optionalReasoningEffort(object, "reasoning_effort");
+  if (reasoningEffort !== undefined) {
+    request.reasoning_effort = reasoningEffort;
+  }
+  return request;
 }
 
 /** `send` params: exact target session ID and verbatim prompt. */

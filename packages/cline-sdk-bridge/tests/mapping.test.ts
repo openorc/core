@@ -105,6 +105,39 @@ describe("start construction mapping", () => {
     expect(Object.hasOwn(calls[0]?.args["construction"] as JsonObject, "sessionId")).toBe(false);
   });
 
+  it("carries a set reasoning-effort preference and leaves an unset one absent (issue #435)", async () => {
+    // A supported neutral level maps verbatim onto the SDK start config and
+    // the resume construction bundle; an unset preference stays absent.
+    const effort = new FakeClineCoreClient();
+    const calls = await wireCalls(effort, "start", {
+      ...START,
+      reasoning_effort: "high",
+    } as JsonObject);
+    const config = calls[0]?.args["config"] as JsonObject;
+    expect(config["reasoningEffort"]).toBe("high");
+
+    const resumeEffort = new FakeClineCoreClient();
+    resumeEffort.script("resume", [{ ok: { sessionId: "exact-session-9" } }]);
+    const resumeCalls = await wireCalls(resumeEffort, "resume", {
+      ...RESUME,
+      reasoning_effort: "none",
+    } as JsonObject);
+    expect((resumeCalls[0]?.args["construction"] as JsonObject)["reasoningEffort"]).toBe("none");
+
+    // The unset pair-only requests map without any reasoning-effort field.
+    const unset = new FakeClineCoreClient();
+    const unsetCalls = await wireCalls(unset, "start", START as JsonObject);
+    expect(
+      Object.hasOwn(unsetCalls[0]?.args["config"] as JsonObject, "reasoningEffort"),
+    ).toBe(false);
+    const unsetResume = new FakeClineCoreClient();
+    unsetResume.script("resume", [{ ok: { sessionId: "exact-session-9" } }]);
+    const unsetResumeCalls = await wireCalls(unsetResume, "resume", RESUME as JsonObject);
+    expect(
+      Object.hasOwn(unsetResumeCalls[0]?.args["construction"] as JsonObject, "reasoningEffort"),
+    ).toBe(false);
+  });
+
   it("round-trips a resume reply's verified identity as the wire session_id", async () => {
     const fake = new FakeClineCoreClient();
     fake.script("resume", [{ ok: { sessionId: "exact-session-9" } }]);

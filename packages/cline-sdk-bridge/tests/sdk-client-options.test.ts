@@ -22,6 +22,7 @@ const sdkMock = vi.hoisted(() => {
   }> = [];
   const constructionOptions: unknown[] = [];
   const pendingPromptsCalls: Array<{ sessionId: unknown }> = [];
+  const startCalls: Array<Record<string, unknown>> = [];
   let commandReply: { payload?: Record<string, unknown> } = { payload: { recorded: true } };
   let failPendingPrompts = false;
 
@@ -54,6 +55,10 @@ const sdkMock = vi.hoisted(() => {
 
   const fakeCore = {
     dispose: async () => {},
+    start: async (input: Record<string, unknown>) => {
+      startCalls.push(input);
+      return { sessionId: "sdk-start-1" };
+    },
     pendingPrompts: {
       list: async (input: { sessionId: string }) => {
         pendingPromptsCalls.push({ sessionId: input.sessionId });
@@ -69,6 +74,7 @@ const sdkMock = vi.hoisted(() => {
     commandCalls,
     constructionOptions,
     pendingPromptsCalls,
+    startCalls: () => startCalls,
     commandReply: () => commandReply,
     setCommandReply: (reply: { payload?: Record<string, unknown> }) => {
       commandReply = reply;
@@ -144,6 +150,7 @@ beforeEach(() => {
   sdkMock.commandCalls.length = 0;
   sdkMock.constructionOptions.length = 0;
   sdkMock.pendingPromptsCalls.length = 0;
+  sdkMock.startCalls().length = 0;
   sdkMock.setPendingPromptsFailure(false);
   sdkMock.setCommandReply({ payload: { recorded: true } });
 });
@@ -251,5 +258,103 @@ describe("native session.resume call-site contract (issue #408)", () => {
 
     expect(result).toEqual({ sessionId: "exact-session-1" });
     expect(sdkMock.pendingPromptsCalls).toEqual([{ sessionId: "exact-session-1" }]);
+  });
+});
+
+describe("native reasoning-effort call-site contract (issue #435)", () => {
+  const BASE_START_INPUT = {
+    config: {
+      providerId: "provider-a",
+      modelId: "model-a",
+      mode: "plan" as const,
+      rules: "# Producer rules\nBe careful.",
+      systemPrompt: "",
+      cwd: "/workspace/producer",
+      workspaceRoot: "/workspace",
+      enableTools: true,
+    },
+    interactive: true,
+    toolPolicies: { "*": { autoApprove: true }, ask_question: { enabled: false } },
+  };
+
+  it("expands the neutral preference into the native start config fields at the real call site", async () => {
+    const client = await createRealClientFactory()(REMOTE);
+
+    // An active level: native thinking=true plus reasoningEffort=<level>.
+    await client.start({
+      ...BASE_START_INPUT,
+      config: { ...BASE_START_INPUT.config, reasoningEffort: "high" },
+    });
+    // The neutral "none" level: native thinking=false, reasoningEffort omitted.
+    await client.start({
+      ...BASE_START_INPUT,
+      config: { ...BASE_START_INPUT.config, reasoningEffort: "none" },
+    });
+    // An unset preference: both native fields stay absent entirely.
+    await client.start(BASE_START_INPUT);
+
+    const calls = sdkMock.startCalls();
+    expect(calls).toHaveLength(3);
+    expect(calls[0]?.["config"]).toEqual({
+      providerId: "provider-a",
+      modelId: "model-a",
+      mode: "plan",
+      rules: "# Producer rules\nBe careful.",
+      systemPrompt: "",
+      cwd: "/workspace/producer",
+      workspaceRoot: "/workspace",
+      enableTools: true,
+      thinking: true,
+      reasoningEffort: "high",
+    });
+    expect(calls[1]?.["config"]).toEqual({
+      providerId: "provider-a",
+      modelId: "model-a",
+      mode: "plan",
+      rules: "# Producer rules\nBe careful.",
+      systemPrompt: "",
+      cwd: "/workspace/producer",
+      workspaceRoot: "/workspace",
+      enableTools: true,
+      thinking: false,
+    });
+    expect(Object.hasOwn(calls[1]?.["config"] as object, "reasoningEffort")).toBe(false);
+    expect(calls[2]?.["config"]).toEqual({ ...BASE_START_INPUT.config });
+    expect(Object.hasOwn(calls[2]?.["config"] as object, "thinking")).toBe(false);
+    expect(Object.hasOwn(calls[2]?.["config"] as object, "reasoningEffort")).toBe(false);
+  });
+
+  it("expands the neutral preference into the native resume sessionConfig fields", async () => {
+    sdkMock.setCommandReply({ payload: { snapshot: { sessionId: "exact-session-1" } } });
+    const client = await createRealClientFactory()(REMOTE);
+
+    await client.resume({
+      ...RESUME_INPUT,
+      construction: { ...RESUME_INPUT.construction, reasoningEffort: "medium" },
+    });
+    const active = sdkMock.commandCalls[0]?.payload as { sessionConfig: Record<string, unknown> };
+    expect(active.sessionConfig).toEqual({
+      ...EXPECTED_RESUME_PAYLOAD.sessionConfig,
+      thinking: true,
+      reasoningEffort: "medium",
+    });
+
+    sdkMock.commandCalls.length = 0;
+    await client.resume({
+      ...RESUME_INPUT,
+      construction: { ...RESUME_INPUT.construction, reasoningEffort: "none" },
+    });
+    const off = sdkMock.commandCalls[0]?.payload as { sessionConfig: Record<string, unknown> };
+    expect(off.sessionConfig).toEqual({
+      ...EXPECTED_RESUME_PAYLOAD.sessionConfig,
+      thinking: false,
+    });
+    expect(Object.hasOwn(off.sessionConfig, "reasoningEffort")).toBe(false);
+
+    // The unset preference keeps the historical sessionConfig shape exactly.
+    sdkMock.commandCalls.length = 0;
+    await client.resume(RESUME_INPUT);
+    const unset = sdkMock.commandCalls[0]?.payload as { sessionConfig: Record<string, unknown> };
+    expect(unset.sessionConfig).toEqual(EXPECTED_RESUME_PAYLOAD.sessionConfig);
   });
 });

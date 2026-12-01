@@ -98,6 +98,10 @@ def update_role_binding_configuration(
         role=role,
         connection_id=payload.connection_id,
         runtime_config=(
+            # The typed model's own canonical serializer (issue #435) already
+            # omits an unset reasoning effort, so absent/null preferences never
+            # reach persistence as an explicit null and same-value writes stay
+            # no-ops.
             None if payload.runtime_config is None else payload.runtime_config.model_dump()
         ),
         role_prompt_override=payload.role_prompt_override,

@@ -190,14 +190,19 @@ def set_role_binding_configuration(
             connection = get_connection(transaction_pool, connection_id)
             if connection is None or connection.workspace_id != workspace_id:
                 raise NotFoundError("the requested connection is not available in this workspace")
-            _validate_adapter_compatibility(connection.adapter, canonical_config)
+            # The adapter-specific compatibility check returns the authoritative
+            # canonical form (issue #435): an unset reasoning effort canonicalizes
+            # to omission at this single boundary, so absent/null preferences
+            # never reach persistence as an explicit null and same-value writes
+            # stay no-ops regardless of the caller's serialization.
+            validated_config = _validate_adapter_compatibility(connection.adapter, canonical_config)
             try:
                 binding, changed = set_role_binding(
                     transaction_pool,
                     workspace_id=workspace_id,
                     role=role,
                     connection_id=connection_id,
-                    runtime_config=canonical_config,
+                    runtime_config=validated_config,
                     role_prompt_override=role_prompt_override,
                 )
             except psycopg_errors.ForeignKeyViolation as error:
@@ -267,23 +272,25 @@ def _require_valid_configuration(
 
 def _validate_adapter_compatibility(
     adapter: AdapterType, runtime_config: Mapping[str, object] | None
-) -> None:
+) -> Mapping[str, object] | None:
     """Validate runtime configuration compatibility through the adapter contract.
 
     The addressed Connection's adapter owns the authoritative typed
     configuration schema (issue #433). v1 has exactly the Cline contract; a
     configured value is validated through it and an adapter without a
     runtime-configuration contract fails closed — never silently accepted,
-    never validated through invented generic field rules.
+    never validated through invented generic field rules. The returned value
+    is the adapter contract's authoritative canonical form (issue #435): the
+    single point where an unset reasoning effort canonicalizes to omission
+    before persistence.
     """
     if runtime_config is None:
-        return
+        return None
     if adapter is AdapterType.CLINE:
         try:
-            validate_role_runtime_config(runtime_config)
+            return validate_role_runtime_config(runtime_config)
         except ValueError as error:
             raise InvalidCommandError(str(error)) from error
-        return
     raise InvalidCommandError(
         "the addressed connection's adapter has no runtime configuration contract"
     )

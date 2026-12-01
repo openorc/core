@@ -91,12 +91,16 @@ from openorc.adapters.cline.reconciliation import (
     ClineSessionEvidence,
     classify_session_evidence,
 )
-from openorc.adapters.cline.runtime_config import ClineRuntimeConfiguration
+from openorc.adapters.cline.runtime_config import (
+    ClineRuntimeConfiguration,
+    ReasoningEffortPreference,
+)
 from openorc.adapters.cline.values import (
     ClineResumeRequest,
     ClineResumeResult,
     ClineRunAdmission,
     ClineSessionEvent,
+    ClineStartRequest,
     ClineStartResult,
 )
 from openorc.domain.connections import WorkflowRole
@@ -691,9 +695,60 @@ def test_reconstruction_sequence_restores_the_exact_id_with_the_full_bundle() ->
         "*": {"autoApprove": True},
         "ask_question": {"enabled": False},
     }
+    # A pair-only configuration carries no explicit effort preference
+    # (issue #435): the neutral value stays unset on the construction input.
+    assert rebuild.reasoning_effort is None
     # The native resume carries no transcript: Hub-side saved loading only.
     assert "read_messages" not in operations[2:]
     assert [call.operation for call in backend.calls()].count("send") == 1
+
+
+def test_reasoning_effort_preference_maps_onto_fresh_and_reconstructed_construction() -> None:
+    # The optional per-role reasoning-effort preference (issue #435) rides the
+    # existing typed selected-configuration path: the fresh start carries the
+    # resolved neutral preference, and a legitimate same-ID reconstruction
+    # resolves the CURRENT role configuration — never a historical snapshot.
+    def config(effort: ReasoningEffortPreference | None) -> ClineRuntimeConfiguration:
+        return ClineRuntimeConfiguration(
+            provider="configured-provider", model="configured-model", reasoning_effort=effort
+        )
+
+    adapter, backend, resolver, session_id = _ready_adapter(
+        context=_context(runtime_config=config("high"))
+    )
+    _bind_checkout(resolver, session_id)
+
+    start = backend.calls()[0].request
+    assert isinstance(start, ClineStartRequest)
+    assert start.reasoning_effort == "high"
+
+    # The Owner changed the role preference after establishment: the
+    # authorized reconstruction resolves the current configuration.
+    resolver.set_bound(
+        session_id,
+        _context(cwd=_TASK_CHECKOUT, workspace_root=_TASK_CHECKOUT, runtime_config=config("none")),
+    )
+    adapter.reconstruct_session(session_id, target_mode=ClineConstructionMode.PLAN)
+    rebuild = backend.calls()[-1].request
+    assert isinstance(rebuild, ClineResumeRequest)
+    assert rebuild.session_id == session_id
+    assert rebuild.reasoning_effort == "none"
+
+    # An unconfigured preference carries no explicit effort on either path.
+    unset_adapter, unset_backend, unset_resolver, unset_session = _ready_adapter(
+        context=_context(runtime_config=config(None))
+    )
+    unset_start = unset_backend.calls()[0].request
+    assert isinstance(unset_start, ClineStartRequest)
+    assert unset_start.reasoning_effort is None
+    unset_resolver.set_bound(
+        unset_session,
+        _context(cwd=_TASK_CHECKOUT, workspace_root=_TASK_CHECKOUT, runtime_config=config(None)),
+    )
+    unset_adapter.reconstruct_session(unset_session, target_mode=ClineConstructionMode.PLAN)
+    unset_rebuild = unset_backend.calls()[-1].request
+    assert isinstance(unset_rebuild, ClineResumeRequest)
+    assert unset_rebuild.reasoning_effort is None
 
 
 def test_the_three_authorized_transitions_reconstruct_the_same_id() -> None:

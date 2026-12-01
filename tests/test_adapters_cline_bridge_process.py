@@ -588,6 +588,35 @@ def test_native_resume_forwards_the_full_bundle_without_any_transcript(tmp_path:
     assert args["interactive"] is False
     assert args["tool_policies"] == {"write": {"allowed": True}}
     assert "initial_messages" not in args
+    # A pair-only request carries no explicit effort preference on the wire
+    # (issue #435): unset stays absent.
+    assert "reasoning_effort" not in args
+
+
+def test_reasoning_effort_rides_the_construction_wire(tmp_path: Path) -> None:
+    # The neutral reasoning-effort preference (issue #435) is transported
+    # verbatim on the start and resume construction bundles when set; an
+    # unset preference stays absent (covered by the full-bundle tests above).
+    # A value outside the vocabulary never leaves Python: the typed request
+    # validates the neutral vocabulary before dispatch.
+    script = {"outcomes": {}}
+    command, child_env, record_path = _scripted_child(tmp_path, "effort", script)
+    backend = _make_backend(command, child_env)
+    backend.connect(_remote_config())
+    session_id = backend.start(_start_request(reasoning_effort="high")).session_id
+    backend.resume_session(_resume_request(session_id, reasoning_effort="none"))
+    backend.dispose()
+
+    calls = _recorded_calls(record_path)
+    assert calls[1]["args"]["reasoning_effort"] == "high"
+    resumes = [call for call in calls if call["method"] == "resume"]
+    assert resumes[0]["args"]["reasoning_effort"] == "none"
+
+    # The typed request rejects an unsupported level before any bridge effect.
+    with pytest.raises(ValueError, match="reasoning_effort"):
+        _start_request(reasoning_effort="ultra")
+    with pytest.raises(ValueError, match="reasoning_effort"):
+        _resume_request("sess-x", reasoning_effort=1)
 
 
 def test_independent_calls_progress_during_a_long_send(tmp_path: Path) -> None:

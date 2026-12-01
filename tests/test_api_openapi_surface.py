@@ -396,6 +396,31 @@ def test_the_published_budget_schema_is_exact_decimal_text(settings_factory) -> 
             assert {member.get("type") for member in members} == {"string", "null"}
 
 
+def test_the_role_binding_runtime_config_schema_stays_typed(settings_factory) -> None:
+    # Regression (issue #435 review): the role-binding GET/PUT responses keep
+    # the authoritative typed runtime configuration schema — a $ref to the
+    # nested Cline shape, never a degraded generic object — and the schema
+    # exposes the full neutral reasoning-effort vocabulary even though unset
+    # efforts serialize to omission.
+    schema = _openapi(settings_factory())
+    components = schema["components"]["schemas"]
+    cline_schema = components["ClineRuntimeConfiguration"]
+    assert set(cline_schema["required"]) == {"provider", "model"}
+    members = cline_schema["properties"]["reasoning_effort"]["anyOf"]
+    assert next(member for member in members if member.get("type") == "string")["enum"] == [
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+    ]
+    for response_model in ("RoleBindingConfigurationRead", "RoleBindingConfigurationUpdate"):
+        ref = components[response_model]["properties"]["runtime_config"]["anyOf"][0]
+        assert ref["$ref"].endswith("RoleRuntimeConfiguration")
+
+
 def test_the_api_metadata_describes_the_versioned_contract(settings_factory) -> None:
     schema = _openapi(settings_factory())
     info = schema["info"]

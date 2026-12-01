@@ -368,8 +368,9 @@ def _remote_params(remote: ClineRemoteConfig) -> JsonObject:
 
 def _start_params(request: ClineStartRequest) -> JsonObject:
     """Flatten the complete fresh-construction bundle verbatim; nothing
-    synthesized. Same-ID reconstruction is the ``resume`` operation."""
-    return {
+    synthesized. Same-ID reconstruction is the ``resume`` operation. An unset
+    reasoning-effort preference stays absent on the wire (issue #435)."""
+    params: JsonObject = {
         "provider_id": request.provider_id,
         "model_id": request.model_id,
         "mode": request.mode.value,
@@ -381,13 +382,17 @@ def _start_params(request: ClineStartRequest) -> JsonObject:
         "interactive": request.interactive,
         "tool_policies": request.tool_policies,
     }
+    if request.reasoning_effort is not None:
+        params["reasoning_effort"] = request.reasoning_effort
+    return params
 
 
 def _resume_params(request: ClineResumeRequest) -> JsonObject:
     """Flatten the complete reconstruction bundle verbatim; nothing
     synthesized. The Hub performs the saved-history loading (issue #408) —
-    no transcript is ever uploaded."""
-    return {
+    no transcript is ever uploaded. An unset reasoning-effort preference
+    stays absent on the wire (issue #435)."""
+    params: JsonObject = {
         "session_id": request.session_id,
         "provider_id": request.provider_id,
         "model_id": request.model_id,
@@ -400,6 +405,9 @@ def _resume_params(request: ClineResumeRequest) -> JsonObject:
         "interactive": request.interactive,
         "tool_policies": request.tool_policies,
     }
+    if request.reasoning_effort is not None:
+        params["reasoning_effort"] = request.reasoning_effort
+    return params
 
 
 def _default_entrypoint_path() -> Path:
