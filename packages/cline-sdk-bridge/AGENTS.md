@@ -43,6 +43,44 @@ Documentation defines the candidate public contract. Source inspection/live prob
 - Do not drop to `@cline/agents` / `AgentRuntime` merely because a lower-level method exists.
 - Do not import private Cline packages, private Hub protocol, or private on-disk configuration as product contracts.
 
+## Verified native fixtures and contract checks (issue #443)
+
+- Representative native fixtures for the pinned SDK contract live in
+  `tests/contract/native-fixtures.ts`, typed directly against the installed
+  `@cline/sdk` public declarations — real `ClineCore` method return signatures
+  and the SDK's exported types, never handwritten mirror types. They cover the
+  fields and variants the bridge and the Python adapter consume: conversation
+  messages, send results (including the pinned `aborted` interruption variant),
+  start results, session records, usage summaries, agent usage events, and the
+  typed discovery replies.
+- `tests/contract/contract.test.ts` keeps the committed JSON export
+  (`tests/contract/native-fixtures.json`) byte-for-byte in sync with the typed
+  fixtures and carries representative negative cases (`@ts-expect-error`) that
+  fail the typecheck when a fixture would silently pass under an incompatible
+  contract change. `npm run typecheck` and `npm test` (both run in CI) enforce
+  this; regenerate the export deliberately with `npm test -- -u`.
+- `tsconfig.contract.json` is a bundler-resolution type-check island for
+  `tests/contract/**`: the pinned 0.2.1 declaration files use extensionless
+  relative imports, which fail under the repository's strict NodeNext settings
+  and silently collapse the whole SDK type surface to `any` (hidden by
+  `skipLibCheck`), so the island is where the real declaration checking
+  happens. The `@cline/sdk-internal/*` path mapping reads the pinned
+  `@cline/shared` declaration files directly because the pinned
+  `@cline/shared` index does not re-export the Agent* family (`AgentResult`,
+  `AgentEvent`) that `@cline/core`'s own index re-exports brokenly — a
+  documented packaging workaround, never a handwritten mirror.
+- `tests/helpers/native-fixtures-json.ts` is the bridge-side JSON loader;
+  `tests/fakes/native_cline_fixtures.py` (in the repository test suite) is the
+  Python-side consumer. When adding a fixture family, extend the typed island
+  first, regenerate the export, then update the consumers.
+- Opaque surfaces without public types (`run.enqueue`/`run.list`/
+  `session.resume` replies, Hub event envelope payloads) deliberately have no
+  typed fixture: their shapes stay grounded in pinned-source and qualification
+  evidence (`QUALIFICATION-0-2-1.md`, the adapter qualification record, and the
+  recorded live probes). Discovery fixtures use the declared
+  `ProviderAuthInfo`/`ProviderModel` vocabulary — the typed check rejects
+  promotional or invented shapes.
+
 ## It may own
 
 Official SDK invocation, request/reply correlation, plain-JSON translation, SDK connection lifecycle, public session/message/history reads, asynchronous ClineCore event forwarding, usage/runtime-state forwarding, and the SDK control/reconstruction calls required by the backend contract. For issue #321 it also owns official public Hub command invocation and Hub event envelope observation through the officially exported `NodeHubClient` for nonblocking `run.enqueue` admission, status-only `run.list` reads, and envelope forwarding — reusing the admitted endpoint, authentication, and exact session identity, never constructing a delivery mode into a hub command payload, and never treating a client-side dispatch timeout (`hub_command_timeout`) or a Hub transport failure as a refusal (both are uncertain outcomes that never authorize a resend). For issue #409 it also owns the session-independent discovery reads `providers.list` and `providers.models.list` through the same public `NodeHubClient` surface with the Node-side allowlisted projection described under Package policy.

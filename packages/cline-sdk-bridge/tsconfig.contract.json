@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "paths": {
+      "@cline/sdk-internal/*": ["./node_modules/@cline/shared/dist/*"]
+    }
+  },
+  "include": ["tests/contract/**/*.ts"],
+  "exclude": ["node_modules", "dist"]
+}

@@ -116,6 +116,13 @@ from openorc.protocol.models import (
     WORKSPACE_RESULT_FAMILY,
 )
 from tests.fakes.cline_sdk_backend import FakeClineSdkBackend
+from tests.fakes.native_cline_fixtures import (
+    native_aborted_send_result,
+    native_agent_usage_event,
+    native_conversation_messages,
+    native_send_result,
+    native_usage_summary,
+)
 
 # --- shared test constants and helpers ---
 
@@ -135,6 +142,8 @@ _READY_PAYLOAD = json.dumps({"type": "session_ready", "schema_version": 1, "stat
 _INITIALIZATION = "You are the Producer role in an OpenOrc Task session."
 
 _RAW_MESSAGES = [
+    # Same verified message family as tests/fakes/native_cline_fixtures
+    # (issue #443); locally authored for these exact initialization texts.
     {"id": "m1", "role": "user", "content": [{"type": "text", "text": _INITIALIZATION}], "ts": 1},
     {
         "id": "m2",
@@ -153,12 +162,23 @@ def _packaged_role_prompt(role: str) -> str:
 
 
 def _completed(text: str) -> dict[str, object]:
-    """The pinned SDK-native successful AgentResult shape (R2b)."""
-    return {"finishReason": "completed", "text": text}
+    """The pinned SDK-native successful ``AgentResult`` shape (issue #443): the
+    bridge contract checks' verified representative fixture with the reply text
+    varied."""
+    result = native_send_result()
+    result["text"] = text
+    return result
 
 
 def _failed(text: str, finish_reason: str = "error") -> dict[str, object]:
-    return {"finishReason": finish_reason, "text": text, "error": {"message": text}}
+    """The pinned SDK-native non-success ``AgentResult`` shape (issue #443):
+    the verified fixture with a declared ``AgentFinishReason`` variant. The
+    declared contract carries no ``error`` payload, and the adapter consumes
+    ``finishReason``/``text`` only."""
+    result = native_aborted_send_result()
+    result["text"] = text
+    result["finishReason"] = finish_reason
+    return result
 
 
 def _identity(
@@ -2019,7 +2039,7 @@ def test_reconciliation_reads_the_exact_bound_transcript_without_runtime_effects
     adapter, _ = _reconcile_instance(backend, session_id)
     backend.queue_get(session_id, {"sessionId": session_id, "status": "running"})
     backend.queue_read_messages(session_id, list(_RAW_MESSAGES))
-    backend.queue_get_accumulated_usage(session_id, {"totalTokens": 5})
+    backend.queue_get_accumulated_usage(session_id, native_usage_summary())
 
     result = adapter.reconcile_session(session_id)
 
@@ -3388,25 +3408,11 @@ def test_notice_done_and_error_events_project_safe_classifications_only() -> Non
 
 
 def test_live_usage_event_projects_per_turn_figures_and_totals() -> None:
+    # The verified pinned AgentUsageEvent fixture (issue #443).
     session_id = "cline-session-1"
     observations = _projected(
         session_id,
-        _agent_event(
-            session_id,
-            {
-                "type": "usage",
-                "inputTokens": 10,
-                "outputTokens": 20,
-                "cacheReadTokens": 5,
-                "cacheWriteTokens": 6,
-                "cost": 0.01,
-                "totalInputTokens": 100,
-                "totalOutputTokens": 200,
-                "totalCacheReadTokens": 50,
-                "totalCacheWriteTokens": 60,
-                "totalCost": 0.5,
-            },
-        ),
+        _agent_event(session_id, native_agent_usage_event()),
     )
 
     assert _kinds(observations) == [ClineActivityKind.USAGE_OBSERVED]
@@ -3808,11 +3814,14 @@ def test_recognized_hub_admission_refusals_classify_as_known_refusals() -> None:
 
 def test_read_conversation_projects_the_native_messages_defensively() -> None:
     """The verified pinned message contract (``{role, content, ...metadata}``,
-    issue #419): the native ``role`` is the kind token, and only recognized
-    textual content is preserved — a string content value verbatim, or the
-    ``type: "text"`` blocks of a content array joined in order. Tool
-    payloads, blank content, message metadata, and unknown shapes are never
-    stringified or guessed into content."""
+    issue #419, shared fixtures via issue #443): the native ``role`` is the
+    kind token, and only recognized textual content is preserved — a string
+    content value verbatim, or the ``type: "text"`` blocks of a content array
+    joined in order. The positive-path messages come from the bridge contract
+    checks' verified export (including the declared optional
+    agent/sessionId/modelInfo/metrics fields); tool payloads, blank content,
+    message metadata, and unknown shapes are never stringified or guessed into
+    content, and the trailing non-dict entry stays a local defensive case."""
     from typing import cast
 
     from openorc.adapters.cline.values import JsonObject
@@ -3822,40 +3831,7 @@ def test_read_conversation_projects_the_native_messages_defensively() -> None:
         session_id,
         cast(
             list[JsonObject],
-            [
-                {"id": "m1", "role": "user", "content": "Reviewer message one.", "ts": 1},
-                {
-                    "id": "m2",
-                    "role": "assistant",
-                    "content": [
-                        {"type": "text", "text": "Reviewer message two."},
-                        {
-                            "type": "tool_use",
-                            "id": "t1",
-                            "name": "read_file",
-                            "input": {"path": "/workspace/task"},
-                        },
-                        {"type": "text", "text": "Trailing commentary."},
-                    ],
-                    "ts": 2,
-                    "metadata": {"internal": {"detail": 1}},
-                },
-                {
-                    "id": "m3",
-                    "role": "assistant",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": "t1",
-                            "name": "read_file",
-                            "content": "tool result body",
-                        },
-                    ],
-                    "ts": 3,
-                },
-                {"id": "m4", "role": "assistant", "content": "   ", "ts": 4},
-                "not-a-dict",
-            ],
+            [*native_conversation_messages(), "not-a-dict"],
         ),
     )
 
@@ -3868,7 +3844,8 @@ def test_read_conversation_projects_the_native_messages_defensively() -> None:
         ),
         ConversationMessage(index=2, kind="assistant", text=None),
         ConversationMessage(index=3, kind="assistant", text=None),
-        ConversationMessage(index=4, kind=None, text=None),
+        ConversationMessage(index=4, kind="assistant", text="Assistant replay summary."),
+        ConversationMessage(index=5, kind=None, text=None),
     ]
     # A pure observational read: the read itself sends nothing beyond the
     # construction-time readiness handshake.

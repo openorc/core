@@ -8,6 +8,7 @@
 
 import { describe, expect, it } from "vitest";
 import { FakeClineCoreClient, hubCommandRefusal } from "./helpers/fake-client.js";
+import { loadNativeFixturesJson } from "./helpers/native-fixtures-json.js";
 import {
   errorOf,
   fixedFactory,
@@ -19,48 +20,16 @@ import {
 
 const CONNECT = { endpoint: "wss://hub.example/remote", client_identity: "openorc-core/test" };
 
-/** A fully populated native provider record carrying every secret-bearing
- * and irrelevant field the pinned `providers.list` reply embeds. */
-const SECRET_BEARING_PROVIDER = {
-  id: "anthropic",
-  name: "Anthropic",
-  enabled: true,
-  configured: true,
-  models: 12,
-  apiKey: "sk-ant-SECRET-VALUE",
-  oauthAccessTokenPresent: true,
-  configValues: { apiKey: "SECRET", baseUrl: "https://api.example" },
-  auth: { type: "api_key" },
-  baseUrl: "https://api.anthropic.com",
-  authDescription: "how auth works",
-  baseUrlDescription: "where to reach it",
-  configFields: [{ path: "apiKey", label: "API key", type: "password", secret: true }],
-  modelList: [{ id: "m1", name: "Model One", contextWindow: 200000 }],
-  color: "#ff0000",
-  letter: "A",
-  family: "anthropic",
-  protocol: "anthropic",
-  client: "anthropic",
-  capabilities: ["streaming", "vision"],
-  modelTools: ["read_files"],
-};
+/** The verified pinned discovery-reply fixtures (issue #443): fully populated
+ * declared provider/model records carrying every secret-bearing and
+ * irrelevant field the native replies embed, in the declared vocabulary. */
+const SECRET_BEARING_PROVIDER = (
+  loadNativeFixturesJson()["providerCatalogReply"] as { providers: Array<Record<string, unknown>> }
+).providers[0] as Record<string, unknown>;
 
-/** A fully populated native model record carrying the promotional feed
- * metadata the projection must drop. */
-const SECRET_BEARING_MODEL = {
-  id: "anthropic/claude-sonnet-4",
-  name: "Claude Sonnet 4",
-  description: "balanced model",
-  operation: "completion",
-  contextWindow: 200000,
-  supportsAttachments: true,
-  supportsVision: true,
-  supportsReasoning: true,
-  operationModes: ["plan", "act"],
-  inputModalities: ["text", "image"],
-  outputModalities: ["text"],
-  featured: { tier: "recommended", rank: 1, tags: ["NEW"] },
-};
+const SECRET_BEARING_MODEL = (
+  loadNativeFixturesJson()["providerModelsReply"] as { models: Array<Record<string, unknown>> }
+).models[0] as Record<string, unknown>;
 
 async function connectedBridge(fake: FakeClineCoreClient) {
   const bridge = startTestBridge(fixedFactory(fake));
@@ -193,8 +162,8 @@ describe("provider model discovery (list_provider_models)", () => {
           supports_attachments: true,
           supports_vision: true,
           supports_reasoning: true,
-          operation: "completion",
-          operation_modes: ["plan", "act"],
+          operation: "language",
+          operation_modes: ["streaming"],
           input_modalities: ["text", "image"],
           output_modalities: ["text"],
         },

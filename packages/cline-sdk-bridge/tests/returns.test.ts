@@ -5,6 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 import { FakeClineCoreClient } from "./helpers/fake-client.js";
+import { loadNativeFixturesJson } from "./helpers/native-fixtures-json.js";
 import { fixedFactory, requestLine, resultOf, startTestBridge, until } from "./helpers/test-bridge.js";
 
 const CONNECT = { endpoint: "wss://hub.example/remote", client_identity: "openorc-core/test" };
@@ -37,16 +38,13 @@ async function call(method: string, params: unknown, script?: Array<Record<strin
 
 describe("native return shapes", () => {
   it("forwards a representative send AgentResult as plain JSON", async () => {
-    const native = {
-      text: "final answer",
-      iterations: 3,
-      finishReason: "completed",
-      usage: { inputTokens: 10, outputTokens: 5 },
-      messages: [{ role: "assistant", content: "final answer", metadata: { nested: true } }],
-      model: { id: "model-a", provider: "provider-a" },
-    };
-    const result = await call("send", { session_id: "cline-session-1", prompt: "go" }, [{ ok: native }]);
-    expect(result).toEqual(native);
+    // The verified pinned AgentResult fixture (issue #443): the exported
+    // dates cross as ISO strings unchanged, exactly as recorded.
+    const exported = loadNativeFixturesJson();
+    const result = await call("send", { session_id: "cline-session-1", prompt: "go" }, [
+      { ok: exported["sendResult"] },
+    ]);
+    expect(result).toEqual(exported["sendResult"]);
   });
 
   it("maps the SDK's legitimate undefined send response to JSON null", async () => {
@@ -69,11 +67,12 @@ describe("native return shapes", () => {
   });
 
   it("returns representative usage summaries unchanged", async () => {
-    const usage = {
-      usage: { inputTokens: 100, outputTokens: 40, cacheReadTokens: 0, cacheWriteTokens: 0, totalCost: 0.02 },
-      aggregateUsage: { inputTokens: 150, outputTokens: 60, cacheReadTokens: 5, cacheWriteTokens: 1, totalCost: 0.03 },
-    };
-    expect(await call("get_accumulated_usage", { session_id: "cline-session-1" }, [{ ok: usage }])).toEqual(usage);
+    const exported = loadNativeFixturesJson();
+    expect(
+      await call("get_accumulated_usage", { session_id: "cline-session-1" }, [
+        { ok: exported["usageSummary"] },
+      ]),
+    ).toEqual(exported["usageSummary"]);
   });
 
   it("returns history arrays unchanged", async () => {
@@ -85,10 +84,7 @@ describe("native return shapes", () => {
   });
 
   it("returns message arrays with full nested structure", async () => {
-    const messages = [
-      { role: "user", content: "q", metadata: { deep: { list: [1, { x: null }] } } },
-      { role: "assistant", content: "a", metadata: { toolCalls: [{ name: "read_file", args: { path: "/w" } }] } },
-    ];
+    const messages = loadNativeFixturesJson()["conversationMessages"];
     expect(await call("read_messages", { session_id: "cline-session-1" }, [{ ok: messages }])).toEqual(messages);
   });
 });
