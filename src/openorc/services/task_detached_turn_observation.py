@@ -80,6 +80,16 @@ interprets native evidence.
   (:class:`openorc.services.cline_usage_observation.SessionCostEvaluationDriver`)
   over the neutral usage consultation and this operation eligibility, so
   the existing cost policy enforces while the dispatch worker is gone — the
+  cost rule lives entirely in ``task_cost_accounting`` and the shared E10b
+  machinery. On every positively established termination (settled result,
+  observed failure, result-not-applied, interrupted turn, staged early
+  completion, and the positively settling status-only reconciliations) the
+  host also attempts the exact session's explicit checkpoint-only terminal
+  cost evaluation (``run_terminal_checkpoint``, issue #445) strictly after
+  the settlement committed and strictly before the observation cleanup
+  releases the capability — checkpoint-only accounting that never consults
+  the operation eligibility seam, never delays the settlement, and never
+  blocks the workflow on an unavailable reading.
 - The Task-scoped presentation-interest lifecycle (issue #425): beside the
   operational registration seam, the host acquires and releases bounded,
   demand-driven presentation interest for authorized Task sessions through
@@ -225,6 +235,38 @@ _CLEANUP_SETTLEMENT_KINDS: Final[frozenset[TurnSettlementKind]] = frozenset(
         TurnSettlementKind.SETTLED_RESULT_NOT_APPLIED,
         TurnSettlementKind.SETTLED_INTERRUPTED_TURN,
         TurnSettlementKind.NO_OUTSTANDING_RUN,
+    }
+)
+
+# The settlement classifications that POSITIVELY establish the observed
+# turn's termination (issue #445): after one of these, the host attempts
+# the exact session's checkpoint-only terminal cost evaluation — one
+# explicit cumulative read and checkpoint through the still-composed cost
+# driver, strictly after the settlement committed and strictly before the
+# observation cleanup releases the capability. A staged early completion is
+# positively delivered and durably staged termination evidence, so it
+# checkpoints too; its later acknowledgement-attach settlement is the
+# high-water no-op. Admitted, unresolved, no-outstanding-run, duplicate,
+# and stale outcomes establish nothing and checkpoint nothing.
+_TERMINAL_CHECKPOINT_SETTLEMENT_KINDS: Final[frozenset[TurnSettlementKind]] = frozenset(
+    {
+        TurnSettlementKind.SETTLED_VALIDATED_RESULT,
+        TurnSettlementKind.SETTLED_OBSERVED_FAILURE,
+        TurnSettlementKind.SETTLED_RESULT_NOT_APPLIED,
+        TurnSettlementKind.SETTLED_INTERRUPTED_TURN,
+        TurnSettlementKind.STAGED_PENDING_ACKNOWLEDGEMENT,
+    }
+)
+
+# The status-only reconciliation classifications that POSITIVELY settle the
+# receipt's turn to terminal (issue #445): the same checkpoint-only terminal
+# evaluation rides those settlements through the entry's still-live
+# observation. Unresolved and never-success classifications establish
+# nothing and checkpoint nothing.
+_TERMINAL_CHECKPOINT_STATUS_KINDS: Final[frozenset[TurnStatusClassificationKind]] = frozenset(
+    {
+        TurnStatusClassificationKind.CLASSIFIED_FAILURE,
+        TurnStatusClassificationKind.RESULT_NOT_APPLIED,
     }
 )
 
@@ -2088,6 +2130,14 @@ class DetachedTurnObservationHost:
                     entry.task_agent_session_id,
                 )
                 return
+        if outcome.kind in _TERMINAL_CHECKPOINT_SETTLEMENT_KINDS:
+            # The deliberate terminal-turn cost checkpoint (issue #445):
+            # strictly after the settlement committed and strictly before
+            # the observation cleanup releases the capability. Checkpoint-
+            # only accounting, never an enforcement trigger; a failed or
+            # unavailable reading never affects the settlement, the
+            # cleanup, or the continuation.
+            self._terminal_checkpoint_for_entry(entry)
         if outcome.kind in _CLEANUP_SETTLEMENT_KINDS:
             self._cleanup_after_settlement(entry, lease)
         if (
@@ -2244,6 +2294,29 @@ class DetachedTurnObservationHost:
             driver.dispose()
         return lease_handle
 
+    def _terminal_checkpoint_for_entry(self, entry: _SessionObservation) -> None:
+        """Attempt the entry's checkpoint-only terminal cost evaluation (issue #445).
+
+        The explicit terminal-turn accounting boundary: one bounded
+        cumulative usage read and one checkpoint through the
+        :class:`SessionCostEvaluationDriver` terminal mode, which supplies
+        NO observing-operation eligibility — terminal accounting is
+        checkpoint-only and never a cost-limit enforcement trigger, even
+        when a successor registration has renewed the observation and
+        positively attributed its own operation's start. The driver is
+        resolved and liveness-checked under the registry lock, which is
+        never held across the SDK I/O; a detached observation skips the
+        attempt honestly. The terminal mode is fully contained: an
+        unavailable reading or a failed checkpoint never raises and never
+        affects the caller's settlement, cleanup, or continuation.
+        """
+        with self._lock:
+            driver = None
+            if self._sessions.get(entry.task_agent_session_id) is entry:
+                driver = entry.cost_evaluation
+        if driver is not None:
+            driver.run_terminal_checkpoint()
+
     def _reconcile_reconnected_connection(self, *, connection_id: UUID) -> None:
         """Re-establish observation after a fresh attachment replaced a dead one.
 
@@ -2372,6 +2445,12 @@ class DetachedTurnObservationHost:
                     and epoch.receipt_id == receipt_id
                 ):
                     epoch.start_claimed = False
+        if classification.kind in _TERMINAL_CHECKPOINT_STATUS_KINDS:
+            # The status-only reconciliation positively settled the receipt's
+            # turn to terminal (issue #445): the same checkpoint-only
+            # terminal cost evaluation rides the settlement through the
+            # entry's still-live observation, before any subsequent detach.
+            self._terminal_checkpoint_for_entry(entry)
 
     def _detach_entry(self, entry: _SessionObservation) -> ObservationLease | None:
         """Detach one entry atomically under the registry lock."""

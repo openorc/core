@@ -18,7 +18,11 @@ threads, and no per-event database writes.
   ``task_cost_accounting`` and the shared E10b machinery. The synchronous
   attachment observer supplies no eligibility seam (issue #444): its
   evaluations checkpoint accounting coverage only, and enforcement waits
-  for the consolidated seam (issue #446).
+  for the consolidated seam (issue #446). The engine also owns the explicit
+  checkpoint-only terminal evaluation mode (``run_terminal_checkpoint``,
+  issue #445): the deliberate terminal-turn accounting boundary that
+  bypasses the coalescing engine and never consults the operation
+  eligibility seam at all.
 - Live usage signals only REQUEST a cumulative re-read: the driver coalesces
   bursts through per-session single-flight evaluation — at most one
   evaluation runs at a time, arrivals during an evaluation collapse into one
@@ -201,6 +205,69 @@ class SessionCostEvaluationDriver:
         """Stop further evaluations; idempotent. Disposal implies no workflow decision."""
         with self._lock:
             self._closed = True
+
+    def run_terminal_checkpoint(self) -> None:
+        """Run one explicit checkpoint-only terminal cost evaluation (issue #445).
+
+        The deliberate terminal-turn accounting boundary, distinct from the
+        live usage-triggered evaluation: one bounded cumulative usage read
+        (SDK I/O with no database transaction open) and one
+        ``observe_session_usage`` call that UNCONDITIONALLY supplies no
+        observing-operation eligibility evidence. Terminal accounting is
+        checkpoint-only and never a cost-limit enforcement trigger —
+        independently of any successor operation's positively attributed
+        start on a renewed observation, whose live eligibility this mode
+        never consults.
+
+        The evaluation deliberately bypasses the single-flight coalescing
+        engine: it is an explicit accounting action that must never be
+        collapsed into an in-flight usage evaluation and never be discarded
+        by the ``_pending``/``_closed`` handoff before the observation is
+        released. The disposal check under the lock guards only the
+        liveness read — never a database transaction and never an SDK call
+        — so a disposed observation skips the attempt honestly. A terminal
+        checkpoint may overlap an in-flight usage evaluation: both are short
+        composed transactions over the same checkpoint service with the
+        same lock ordering, and the cumulative high-water semantics make
+        either outcome idempotent.
+
+        Best-effort containment throughout: an unavailable reading or a
+        failed checkpoint is logged and contained — it never raises and
+        never affects the caller's settlement, cleanup, or continuation. A
+        checkpoint-only evaluation composes no block and therefore no
+        interrupt dispatches; the shared dispatch handler is still invoked
+        so no composed dispatch could ever be silently dropped.
+        """
+        with self._lock:
+            if self._closed:
+                return
+        try:
+            aggregate_total_cost = self._read_cumulative_usage()
+        except Exception as error:  # noqa: BLE001 - best-effort reading
+            logger.warning(
+                "the terminal cumulative usage reading failed (%s) for task session %s",
+                type(error).__name__,
+                self._task_agent_session_id,
+            )
+            return
+        try:
+            observation = task_cost_accounting.observe_session_usage(
+                self._pool,
+                workspace_id=self._workspace_id,
+                task_id=self._task_id,
+                task_agent_session_id=self._task_agent_session_id,
+                connection_id=self._connection_id,
+                aggregate_total_cost=aggregate_total_cost,
+                eligible_operation_receipt_id=None,
+            )
+        except Exception as error:  # noqa: BLE001 - best-effort boundary
+            logger.warning(
+                "the terminal usage cost checkpoint failed (%s) for task session %s",
+                type(error).__name__,
+                self._task_agent_session_id,
+            )
+            return
+        self._handle_dispatches(observation)
 
     def _run_evaluation(self) -> None:
         # The cumulative usage read is SDK I/O with no database transaction

@@ -24,6 +24,7 @@ from openorc.adapters.cline import ClineActivityKind, ClineActivitySnapshot
 from openorc.adapters.cline.activity import ClineAccumulatedUsage
 from openorc.services import task_abort, task_cost_accounting
 from openorc.services.cline_usage_observation import (
+    SessionCostEvaluationDriver,
     SessionUsageCostObserver,
     aggregate_snapshot_cost_usd,
 )
@@ -484,3 +485,129 @@ def test_a_boundary_checkpoint_carries_no_operation_evidence(
     # accounting coverage and never attempts enforcement (issue #444).
     observer.observe_now()
     assert receipts == [None]
+
+
+# --- the checkpoint-only terminal evaluation mode (issue #445) ----------------------
+
+
+def _driver(read_cumulative_usage: Any, *, eligible: Any = None) -> SessionCostEvaluationDriver:
+    # The service seams are monkeypatched at module level in these tests, so
+    # the pool is only ever passed through and never used.
+    return SessionCostEvaluationDriver(
+        SimpleNamespace(),  # type: ignore[arg-type]
+        workspace_id=_WS,
+        task_id=_TASK,
+        task_agent_session_id=_SESSION,
+        connection_id=_CONN,
+        read_cumulative_usage=read_cumulative_usage,
+        dispatch_interrupt=lambda intent, external_session_id: None,
+        eligible_operation_receipt_id=eligible,
+    )
+
+
+def test_the_terminal_checkpoint_supplies_no_operation_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Even a live eligibility seam returning a durable receipt is ignored:
+    # terminal accounting is unconditionally checkpoint-only, independent of
+    # any successor operation's positively attributed start (issue #445).
+    readings: list[Decimal | None] = []
+    receipts: list[Any] = []
+
+    def _record(pool: Any, **kwargs: Any) -> Any:
+        readings.append(kwargs["aggregate_total_cost"])
+        receipts.append(kwargs["eligible_operation_receipt_id"])
+        return SimpleNamespace(interrupt_dispatches=())
+
+    monkeypatch.setattr(task_cost_accounting, "observe_session_usage", _record)
+    driver = _driver(lambda: Decimal("2.5"), eligible=lambda: uuid4())
+
+    driver.run_terminal_checkpoint()
+
+    assert readings == [Decimal("2.5")]
+    assert receipts == [None]
+
+
+def test_a_disposed_driver_skips_the_terminal_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    reads: list[int] = []
+
+    def _fail(**kwargs: Any) -> None:
+        raise AssertionError("the service must not be called from a disposed driver")
+
+    monkeypatch.setattr(task_cost_accounting, "observe_session_usage", _fail)
+    driver = _driver(lambda: reads.append(1) or Decimal("1.0"))  # type: ignore[func-returns-value]
+
+    driver.dispose()
+    driver.run_terminal_checkpoint()
+
+    assert reads == []  # a disposed observation skips the attempt honestly
+
+
+def test_terminal_checkpoint_failures_are_contained(monkeypatch: pytest.MonkeyPatch) -> None:
+    # An unavailable reading or a failed checkpoint is contained best-effort:
+    # it never raises and never affects the caller's settlement, cleanup, or
+    # continuation (issue #445).
+    def _raise() -> Decimal:
+        raise AgentRuntimeError("the hub attachment is unusable")
+
+    _driver(_raise).run_terminal_checkpoint()  # must not raise
+
+    def _boom(pool: Any, **kwargs: Any) -> None:
+        raise RuntimeError("transient persistence failure")
+
+    monkeypatch.setattr(task_cost_accounting, "observe_session_usage", _boom)
+    _driver(lambda: Decimal("1.0")).run_terminal_checkpoint()  # must not raise
+
+
+def test_the_terminal_checkpoint_does_not_ride_the_single_flight_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Regression (issue #445 review): the terminal checkpoint bypasses the
+    # coalescing engine. A usage evaluation already in flight must never
+    # collapse or discard the explicit terminal read: the checkpoint runs
+    # its own read immediately, without waiting for the in-flight
+    # evaluation and without consuming or resetting its pending flag.
+    calls: list[dict[str, Any]] = []
+
+    def _record(pool: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return SimpleNamespace(interrupt_dispatches=())
+
+    monkeypatch.setattr(task_cost_accounting, "observe_session_usage", _record)
+    reads: list[int] = []
+    blocked = threading.Event()
+    release = threading.Event()
+
+    def read() -> Decimal:
+        reads.append(1)
+        if len(reads) == 1:
+            blocked.set()
+            assert release.wait(timeout=5)
+        return Decimal("1.0")
+
+    driver = _driver(read, eligible=lambda: uuid4())
+    worker = threading.Thread(target=driver.request_evaluation)
+    worker.start()
+    assert blocked.wait(timeout=5)
+
+    # A live usage signal arriving during the blocked evaluation sets only
+    # the pending flag — the unchanged single-flight behavior.
+    driver.request_evaluation()
+
+    # The terminal checkpoint still runs its own read immediately, and it
+    # supplies no operation evidence.
+    driver.run_terminal_checkpoint()
+    assert len(reads) == 2
+    assert len(calls) == 1
+    assert calls[0]["eligible_operation_receipt_id"] is None
+
+    release.set()
+    worker.join(timeout=5)
+
+    # The live evaluation and its trailing coalesced re-run then proceed
+    # unchanged, each consulting the eligibility seam itself.
+    assert len(reads) == 3
+    assert len(calls) == 3
+    assert calls[1]["eligible_operation_receipt_id"] is not None
+    assert calls[2]["eligible_operation_receipt_id"] is not None
+    driver.dispose()
