@@ -1,0 +1,397 @@
+{
+  "conversationMessages": [
+    {
+      "id": "m1",
+      "role": "user",
+      "content": "Reviewer message one.",
+      "ts": 1
+    },
+    {
+      "id": "m2",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "Reviewer message two."
+        },
+        {
+          "type": "tool_use",
+          "id": "t1",
+          "name": "read_file",
+          "input": {
+            "path": "/workspace/task"
+          }
+        },
+        {
+          "type": "text",
+          "text": "Trailing commentary."
+        }
+      ],
+      "ts": 2,
+      "metadata": {
+        "internal": {
+          "detail": 1
+        }
+      }
+    },
+    {
+      "id": "m3",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "t1",
+          "name": "read_file",
+          "content": "tool result body"
+        }
+      ],
+      "ts": 3
+    },
+    {
+      "id": "m4",
+      "role": "assistant",
+      "content": "   ",
+      "ts": 4
+    },
+    {
+      "id": "m5",
+      "role": "assistant",
+      "agent": "orchestrator",
+      "sessionId": "cline-session-1",
+      "content": [
+        {
+          "type": "text",
+          "text": "Assistant replay summary."
+        }
+      ],
+      "modelInfo": {
+        "id": "model-a",
+        "provider": "provider-a",
+        "family": "anthropic"
+      },
+      "metrics": {
+        "inputTokens": 10,
+        "outputTokens": 5,
+        "cost": 0.01
+      },
+      "metadata": {
+        "activity": [
+          1,
+          {
+            "kind": "tool"
+          },
+          null
+        ]
+      },
+      "ts": 5
+    }
+  ],
+  "sendResult": {
+    "text": "final answer",
+    "usage": {
+      "inputTokens": 10,
+      "outputTokens": 5,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "totalCost": 0.02
+    },
+    "messages": [
+      {
+        "id": "m2",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Reviewer message two."
+          },
+          {
+            "type": "tool_use",
+            "id": "t1",
+            "name": "read_file",
+            "input": {
+              "path": "/workspace/task"
+            }
+          },
+          {
+            "type": "text",
+            "text": "Trailing commentary."
+          }
+        ],
+        "ts": 2,
+        "metadata": {
+          "internal": {
+            "detail": 1
+          }
+        }
+      },
+      {
+        "id": "m3",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "t1",
+            "name": "read_file",
+            "content": "tool result body"
+          }
+        ],
+        "ts": 3
+      }
+    ],
+    "toolCalls": [
+      {
+        "id": "t1",
+        "name": "read_file",
+        "input": {
+          "path": "/workspace/task"
+        },
+        "output": "file body",
+        "durationMs": 12,
+        "startedAt": "2026-01-02T03:04:05.678Z",
+        "endedAt": "2026-01-02T03:04:05.690Z"
+      }
+    ],
+    "iterations": 3,
+    "finishReason": "completed",
+    "model": {
+      "id": "model-a",
+      "provider": "provider-a"
+    },
+    "startedAt": "2026-01-02T03:04:05.678Z",
+    "endedAt": "2026-01-02T03:04:10.678Z",
+    "durationMs": 5000
+  },
+  "abortedSendResult": {
+    "text": "interrupted turn",
+    "usage": {
+      "inputTokens": 4,
+      "outputTokens": 2,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "totalCost": 0.004
+    },
+    "messages": [
+      {
+        "id": "m2",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Reviewer message two."
+          },
+          {
+            "type": "tool_use",
+            "id": "t1",
+            "name": "read_file",
+            "input": {
+              "path": "/workspace/task"
+            }
+          },
+          {
+            "type": "text",
+            "text": "Trailing commentary."
+          }
+        ],
+        "ts": 2,
+        "metadata": {
+          "internal": {
+            "detail": 1
+          }
+        }
+      }
+    ],
+    "toolCalls": [],
+    "iterations": 1,
+    "finishReason": "aborted",
+    "model": {
+      "id": "model-a",
+      "provider": "provider-a"
+    },
+    "startedAt": "2026-01-02T03:04:05.678Z",
+    "endedAt": "2026-01-02T03:04:06.678Z",
+    "durationMs": 1000
+  },
+  "startResult": {
+    "sessionId": "cline-session-1",
+    "manifest": {
+      "version": 1,
+      "session_id": "cline-session-1",
+      "source": "core",
+      "pid": 4242,
+      "started_at": "2026-01-02T03:04:05.678Z",
+      "status": "running",
+      "interactive": true,
+      "provider": "provider-a",
+      "model": "model-a",
+      "cwd": "/workspace/task",
+      "workspace_root": "/workspace/task",
+      "enable_tools": true,
+      "enable_spawn": false,
+      "enable_teams": false,
+      "messages_path": "/workspace/task/.cline/sessions/cline-session-1/messages.jsonl"
+    },
+    "manifestPath": "/workspace/task/.cline/sessions/cline-session-1/manifest.json",
+    "messagesPath": "/workspace/task/.cline/sessions/cline-session-1/messages.jsonl"
+  },
+  "sessionRecord": {
+    "sessionId": "cline-session-1",
+    "isSubagent": false,
+    "pid": 4242,
+    "startedAt": "2026-01-02T03:04:05.678Z",
+    "endedAt": null,
+    "exitCode": null,
+    "source": "core",
+    "status": "running",
+    "interactive": true,
+    "provider": "provider-a",
+    "model": "model-a",
+    "cwd": "/workspace/task",
+    "workspaceRoot": "/workspace/task",
+    "enableTools": true,
+    "enableSpawn": false,
+    "enableTeams": false,
+    "messagesPath": "/workspace/task/.cline/sessions/cline-session-1/messages.jsonl",
+    "updatedAt": "2026-01-02T03:05:05.678Z",
+    "metadata": {
+      "title": "OpenOrc Producer session"
+    }
+  },
+  "usageSummary": {
+    "usage": {
+      "inputTokens": 100,
+      "outputTokens": 40,
+      "cacheReadTokens": 0,
+      "cacheWriteTokens": 0,
+      "totalCost": 0.02
+    },
+    "aggregateUsage": {
+      "inputTokens": 150,
+      "outputTokens": 60,
+      "cacheReadTokens": 5,
+      "cacheWriteTokens": 1,
+      "totalCost": 0.03
+    }
+  },
+  "agentUsageEvent": {
+    "type": "usage",
+    "inputTokens": 10,
+    "outputTokens": 20,
+    "cacheReadTokens": 5,
+    "cacheWriteTokens": 6,
+    "cost": 0.01,
+    "totalInputTokens": 100,
+    "totalOutputTokens": 200,
+    "totalCacheReadTokens": 50,
+    "totalCacheWriteTokens": 60,
+    "totalCost": 0.5
+  },
+  "providerCatalogReply": {
+    "providers": [
+      {
+        "id": "anthropic",
+        "name": "Anthropic",
+        "enabled": true,
+        "configured": true,
+        "models": 12,
+        "apiKey": "sk-ant-SECRET-VALUE",
+        "oauthAccessTokenPresent": true,
+        "configValues": {
+          "apiKey": "SECRET",
+          "baseUrl": "https://api.example"
+        },
+        "auth": {
+          "providerId": "anthropic"
+        },
+        "baseUrl": "https://api.anthropic.com",
+        "authDescription": "how auth works",
+        "baseUrlDescription": "where to reach it",
+        "configFields": [
+          {
+            "path": "apiKey",
+            "label": "API key",
+            "type": "password",
+            "secret": true
+          }
+        ],
+        "modelList": [
+          {
+            "id": "anthropic/claude-sonnet-4",
+            "name": "Claude Sonnet 4",
+            "description": "balanced model",
+            "operation": "language",
+            "contextWindow": 200000,
+            "supportsAttachments": true,
+            "supportsVision": true,
+            "supportsReasoning": true,
+            "operationModes": [
+              "streaming"
+            ],
+            "inputModalities": [
+              "text",
+              "image"
+            ],
+            "outputModalities": [
+              "text"
+            ],
+            "featured": {
+              "tier": "recommended",
+              "rank": 1,
+              "tags": [
+                "NEW"
+              ]
+            }
+          }
+        ],
+        "color": "#ff0000",
+        "letter": "A",
+        "family": "anthropic",
+        "protocol": "anthropic",
+        "client": "anthropic",
+        "capabilities": [
+          "streaming",
+          "vision"
+        ],
+        "modelTools": [
+          "web_search"
+        ]
+      }
+    ],
+    "settingsPath": "/home/user/.cline/settings.json",
+    "voiceInput": {
+      "providerId": "anthropic",
+      "modelId": "m"
+    }
+  },
+  "providerModelsReply": {
+    "providerId": "anthropic",
+    "models": [
+      {
+        "id": "anthropic/claude-sonnet-4",
+        "name": "Claude Sonnet 4",
+        "description": "balanced model",
+        "operation": "language",
+        "contextWindow": 200000,
+        "supportsAttachments": true,
+        "supportsVision": true,
+        "supportsReasoning": true,
+        "operationModes": [
+          "streaming"
+        ],
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "featured": {
+          "tier": "recommended",
+          "rank": 1,
+          "tags": [
+            "NEW"
+          ]
+        }
+      }
+    ]
+  }
+}

@@ -12,6 +12,7 @@ import {
   hubCommandTimeoutError,
   hubTransportError,
 } from "./helpers/fake-client.js";
+import { loadNativeFixturesJson } from "./helpers/native-fixtures-json.js";
 import { errorOf, eventsOf, fixedFactory, requestLine, resultOf, startTestBridge, until } from "./helpers/test-bridge.js";
 
 const CONNECT = { endpoint: "wss://hub.example/remote", client_identity: "openorc-core/test" };
@@ -206,12 +207,18 @@ describe("hub event envelopes (subscribe_hub)", () => {
     });
 
     // Terminal envelopes carry neither runId nor requestId; nothing is
-    // synthesized and the AgentResult passes through unchanged.
+    // synthesized and the AgentResult passes through unchanged. The result is
+    // the verified pinned AgentResult fixture (issue #443) with the reply text
+    // varied — a normal native run.completed terminal result.
+    const nativeResult = {
+      ...(loadNativeFixturesJson()["sendResult"] as Record<string, unknown>),
+      text: "done",
+    };
     fake.emitHub({
       event: "run.completed",
       sessionId: "s1",
       sequence: 8,
-      payload: { reason: "finished", result: { text: "done" }, snapshot: {} },
+      payload: { reason: "finished", result: nativeResult, snapshot: {} },
     });
     events = eventsOf(bridge.frames);
     expect(events[1]?.params).toEqual({
@@ -219,7 +226,7 @@ describe("hub event envelopes (subscribe_hub)", () => {
       session_id: "s1",
       kind: "run.completed",
       sequence: 8,
-      payload: { reason: "finished", result: { text: "done" }, snapshot: {} },
+      payload: { reason: "finished", result: nativeResult, snapshot: {} },
     });
   });
 
