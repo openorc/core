@@ -4375,7 +4375,13 @@ def test_recognized_hub_admission_refusals_classify_as_known_refusals() -> None:
 # --- the conversation-read capability (issue #339) ------------------------------
 
 
-def test_read_conversation_projects_the_runtime_messages_defensively() -> None:
+def test_read_conversation_projects_the_native_messages_defensively() -> None:
+    """The verified pinned message contract (``{role, content, ...metadata}``,
+    issue #419): the native ``role`` is the kind token, and only recognized
+    textual content is preserved — a string content value verbatim, or the
+    ``type: "text"`` blocks of a content array joined in order. Tool
+    payloads, blank content, message metadata, and unknown shapes are never
+    stringified or guessed into content."""
     from typing import cast
 
     from openorc.adapters.cline.values import JsonObject
@@ -4386,8 +4392,37 @@ def test_read_conversation_projects_the_runtime_messages_defensively() -> None:
         cast(
             list[JsonObject],
             [
-                {"type": "say", "text": "Reviewer message one."},
-                {"type": "ask", "unrelated": 1},
+                {"id": "m1", "role": "user", "content": "Reviewer message one.", "ts": 1},
+                {
+                    "id": "m2",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Reviewer message two."},
+                        {
+                            "type": "tool_use",
+                            "id": "t1",
+                            "name": "read_file",
+                            "input": {"path": "/workspace/task"},
+                        },
+                        {"type": "text", "text": "Trailing commentary."},
+                    ],
+                    "ts": 2,
+                    "metadata": {"internal": {"detail": 1}},
+                },
+                {
+                    "id": "m3",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t1",
+                            "name": "read_file",
+                            "content": "tool result body",
+                        },
+                    ],
+                    "ts": 3,
+                },
+                {"id": "m4", "role": "assistant", "content": "   ", "ts": 4},
                 "not-a-dict",
             ],
         ),
@@ -4396,9 +4431,13 @@ def test_read_conversation_projects_the_runtime_messages_defensively() -> None:
     projected = adapter.read_conversation(session_id)
 
     assert projected == [
-        ConversationMessage(index=0, kind="say", text="Reviewer message one."),
-        ConversationMessage(index=1, kind="ask", text=None),
-        ConversationMessage(index=2, kind=None, text=None),
+        ConversationMessage(index=0, kind="user", text="Reviewer message one."),
+        ConversationMessage(
+            index=1, kind="assistant", text="Reviewer message two.\n\nTrailing commentary."
+        ),
+        ConversationMessage(index=2, kind="assistant", text=None),
+        ConversationMessage(index=3, kind="assistant", text=None),
+        ConversationMessage(index=4, kind=None, text=None),
     ]
     # A pure observational read: the read itself sends nothing beyond the
     # construction-time readiness handshake.
