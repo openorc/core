@@ -15,6 +15,7 @@ import pytest
 
 from openorc.adapters.cline.runtime_config import (
     ClineRuntimeConfiguration,
+    ReasoningEffortPreference,
     RoleRuntimeConfiguration,
     cline_provider_model_pair,
     parse_cline_runtime_config,
@@ -103,7 +104,9 @@ def test_canonical_output_is_the_exact_jsonb_shape() -> None:
 
 
 @pytest.mark.parametrize("effort", ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
-def test_a_supported_reasoning_effort_round_trips_verbatim(effort: str) -> None:
+def test_a_supported_reasoning_effort_round_trips_verbatim(
+    effort: ReasoningEffortPreference,
+) -> None:
     value = {"cline": {"provider": "p", "model": "m", "reasoning_effort": effort}}
     canonical = validate_role_runtime_config(dict(value))
     assert canonical == value

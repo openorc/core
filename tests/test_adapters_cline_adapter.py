@@ -91,7 +91,10 @@ from openorc.adapters.cline.reconciliation import (
     ClineSessionEvidence,
     classify_session_evidence,
 )
-from openorc.adapters.cline.runtime_config import ClineRuntimeConfiguration
+from openorc.adapters.cline.runtime_config import (
+    ClineRuntimeConfiguration,
+    ReasoningEffortPreference,
+)
 from openorc.adapters.cline.values import (
     ClineResumeRequest,
     ClineResumeResult,
@@ -705,7 +708,7 @@ def test_reasoning_effort_preference_maps_onto_fresh_and_reconstructed_construct
     # existing typed selected-configuration path: the fresh start carries the
     # resolved neutral preference, and a legitimate same-ID reconstruction
     # resolves the CURRENT role configuration — never a historical snapshot.
-    def config(effort: str | None) -> ClineRuntimeConfiguration:
+    def config(effort: ReasoningEffortPreference | None) -> ClineRuntimeConfiguration:
         return ClineRuntimeConfiguration(
             provider="configured-provider", model="configured-model", reasoning_effort=effort
         )
