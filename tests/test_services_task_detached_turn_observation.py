@@ -1796,6 +1796,182 @@ def test_a_failed_usage_consultation_is_contained_best_effort(
     assert dispatches == []
 
 
+# --- the terminal cost checkpoint (issue #445) --------------------------------------
+
+
+@dataclass
+class _TypedClassifyRecorder:
+    """Records the status-classification deliveries and answers a fixed kind."""
+
+    kind: TurnStatusClassificationKind
+    calls: list[tuple[UUID, UUID, UUID, Any]] = field(default_factory=list)
+
+    def __call__(
+        self,
+        pool: DatabasePool,
+        *,
+        classifier: Any,
+        workspace_id: UUID,
+        task_id: UUID,
+        receipt_id: UUID,
+        status_evidence: Any,
+    ) -> TurnStatusClassification:
+        self.calls.append((workspace_id, task_id, receipt_id, status_evidence))
+        return TurnStatusClassification(kind=self.kind, receipt=None)
+
+
+def _terminal_checkpoint_observer(
+    monkeypatch: pytest.MonkeyPatch,
+    conn: ScriptedConnection,
+    *,
+    backends: list[FakeClineSdkBackend],
+    observations: list[dict[str, Any]],
+    events: list[str],
+    receipts: _ReceiptRow | None = None,
+) -> tuple[DetachedTurnObservationHost, list[Any]]:
+    """An observed session whose accounting and cleanup boundaries are recorded.
+
+    The accounting service records every ``observe_session_usage`` call and
+    appends ``checkpoint`` to ``events``; the cleanup boundary appends
+    ``cleanup``. The returned dispatch list records every composed Interrupt
+    dispatch — always empty for the checkpoint-only terminal evaluations.
+    """
+    dispatches: list[Any] = []
+    observer = _eligibility_observer(
+        monkeypatch,
+        conn,
+        backends=backends,
+        receipts=receipts,
+        cost_limit_interrupt_dispatch=lambda intent, session: dispatches.append((intent, session)),
+    )
+
+    def observe(pool: DatabasePool, **kwargs: Any) -> Any:
+        observations.append(kwargs)
+        events.append("checkpoint")
+        return SimpleNamespace(interrupt_dispatches=())
+
+    monkeypatch.setattr(task_cost_accounting, "observe_session_usage", observe)
+
+    original_cleanup = observer._cleanup_after_settlement
+
+    def cleanup(entry: Any, lease: int) -> None:
+        events.append("cleanup")
+        original_cleanup(entry, lease)
+
+    monkeypatch.setattr(observer, "_cleanup_after_settlement", cleanup)
+    return observer, dispatches
+
+
+@pytest.mark.parametrize(
+    ("outcome_kind", "expect_cleanup"),
+    [
+        (TurnSettlementKind.SETTLED_VALIDATED_RESULT, True),
+        (TurnSettlementKind.SETTLED_OBSERVED_FAILURE, True),
+        (TurnSettlementKind.SETTLED_RESULT_NOT_APPLIED, True),
+        (TurnSettlementKind.SETTLED_INTERRUPTED_TURN, True),
+        # A staged early completion is positively delivered and durably
+        # staged termination evidence: it checkpoints too, and the
+        # observation is retained for the acknowledgement attach.
+        (TurnSettlementKind.STAGED_PENDING_ACKNOWLEDGEMENT, False),
+    ],
+)
+def test_a_positively_terminating_settlement_checkpoints_only_before_release(
+    monkeypatch: pytest.MonkeyPatch,
+    outcome_kind: TurnSettlementKind,
+    expect_cleanup: bool,
+) -> None:
+    # The deliberate terminal-turn accounting boundary (issue #445): after a
+    # positively established termination the host attempts one explicit
+    # checkpoint-only cumulative evaluation through the still-composed cost
+    # driver — strictly after the settlement committed and strictly before
+    # the observation cleanup releases the capability. No eligibility
+    # evidence, no enforcement, no dispatch.
+    conn = ScriptedConnection()
+    backend = FakeClineSdkBackend()
+    observations: list[dict[str, Any]] = []
+    events: list[str] = []
+    observer, dispatches = _terminal_checkpoint_observer(
+        monkeypatch, conn, backends=[backend], observations=observations, events=events
+    )
+    settle = _SettleRecorder(outcome_kind=outcome_kind)
+    monkeypatch.setattr(observation_module, "settle_observed_turn_completion", settle, raising=True)
+    backend.queue_get_accumulated_usage(_EXTERNAL_SESSION, {"aggregateUsage": {"totalCost": 26.0}})
+
+    backend.emit_hub(_terminal_event())
+
+    assert len(settle.calls) == 1
+    assert len(observations) == 1
+    assert observations[0]["workspace_id"] == _WORKSPACE_ID
+    assert observations[0]["task_agent_session_id"] == _SESSION_ID
+    assert observations[0]["aggregate_total_cost"] == Decimal("26.0")
+    assert observations[0]["eligible_operation_receipt_id"] is None
+    assert dispatches == []
+    if expect_cleanup:
+        assert events == ["checkpoint", "cleanup"]
+        assert _SESSION_ID not in observer._sessions
+    else:
+        assert events == ["checkpoint"]
+        assert _SESSION_ID in observer._sessions
+
+
+def test_a_successor_operation_start_cannot_qualify_the_terminal_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Regression (issue #445 review): the terminal checkpoint is checkpoint-
+    # only independently of the mutable operation eligibility. A successor
+    # registration that renews the observation between the settlement and
+    # the checkpoint and positively attributes ITS OWN start can never turn
+    # the terminal checkpoint into a cost-limit enforcement trigger.
+    conn = ScriptedConnection()
+    backend = FakeClineSdkBackend()
+    receipts = _ReceiptRow(rows={_SESSION_ID: _admitted_receipt_row()})
+    observations: list[dict[str, Any]] = []
+    events: list[str] = []
+    observer, dispatches = _terminal_checkpoint_observer(
+        monkeypatch,
+        conn,
+        backends=[backend],
+        observations=observations,
+        events=events,
+        receipts=receipts,
+    )
+    registered_successor = False
+
+    def interleaving_settle(
+        pool: DatabasePool,
+        *,
+        classifier: Any,
+        workspace_id: UUID,
+        connection_id: UUID,
+        evidence: ObservedTurnEvidence,
+        retry_submission: Any = None,
+    ) -> Any:
+        nonlocal registered_successor
+        if not registered_successor:
+            registered_successor = True
+            receipts.rows[_SESSION_ID] = _receipt_row_for(
+                receipt_id=_RECEIPT_B_ID, run_reference=_RUN_B_ID
+            )
+            _register(observer)
+            backend.emit_hub(_started_event(sequence=5, request_id=_RUN_B_ID))
+            # The successor operation IS positively eligible at this exact
+            # moment: the condition that must never leak into the terminal
+            # checkpoint's accounting call.
+            assert _eligible_receipt(observer) == _RECEIPT_B_ID
+        return TurnSettlementOutcome(kind=TurnSettlementKind.SETTLED_VALIDATED_RESULT, receipt=None)
+
+    monkeypatch.setattr(observation_module, "settle_observed_turn_completion", interleaving_settle)
+    backend.queue_get_accumulated_usage(_EXTERNAL_SESSION, {"aggregateUsage": {"totalCost": 99.0}})
+
+    backend.emit_hub(_terminal_event())
+
+    assert registered_successor is True
+    assert len(observations) == 1
+    assert observations[0]["aggregate_total_cost"] == Decimal("99.0")
+    assert observations[0]["eligible_operation_receipt_id"] is None
+    assert dispatches == []
+
+
 def _ingest_foreign_pulse(
     observer: DetachedTurnObservationHost, family: TurnEvidenceFamily
 ) -> None:
@@ -1807,6 +1983,217 @@ def _ingest_foreign_pulse(
             native_evidence=source_module._ClineActivityPulseEvidence(),
         ),
     )
+
+
+def test_an_in_flight_usage_evaluation_cannot_discard_the_terminal_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Regression (issue #445 review): the terminal checkpoint does not ride
+    # the single-flight coalescing engine. A usage evaluation already in
+    # flight when the terminal arrives would otherwise only set a pending
+    # flag that the post-settlement cleanup's disposal silently discards —
+    # the explicit terminal read must still be attempted while the
+    # observation capability remains usable.
+    conn = ScriptedConnection()
+    backend = FakeClineSdkBackend()
+    observations: list[dict[str, Any]] = []
+    events: list[str] = []
+    real_consult = ClineHubTurnObservationSource.consult_session_usage
+    consult_calls: list[str] = []
+    first_read_started = threading.Event()
+    release = threading.Event()
+
+    def scripted_consult(source: Any, *, connection_id: UUID, external_session_id: str) -> Any:
+        consult_calls.append(external_session_id)
+        if len(consult_calls) == 1:
+            first_read_started.set()
+            assert release.wait(timeout=5)
+        return real_consult(
+            source, connection_id=connection_id, external_session_id=external_session_id
+        )
+
+    # The class-level patch must precede the observer's construction: the
+    # host captures the consultation seam once, at composition time.
+    monkeypatch.setattr(ClineHubTurnObservationSource, "consult_session_usage", scripted_consult)
+    observer, dispatches = _terminal_checkpoint_observer(
+        monkeypatch, conn, backends=[backend], observations=observations, events=events
+    )
+    settle = _SettleRecorder(outcome_kind=TurnSettlementKind.SETTLED_VALIDATED_RESULT)
+    monkeypatch.setattr(observation_module, "settle_observed_turn_completion", settle, raising=True)
+    # Queue order follows ACTUAL backend reads: the blocked first
+    # consultation has not consumed anything yet, so the terminal
+    # checkpoint's read (the first real one) gets 27.0 and the released
+    # live evaluation's read gets 26.0.
+    backend.queue_get_accumulated_usage(_EXTERNAL_SESSION, {"aggregateUsage": {"totalCost": 27.0}})
+    backend.queue_get_accumulated_usage(_EXTERNAL_SESSION, {"aggregateUsage": {"totalCost": 26.0}})
+
+    def run_live_evaluation() -> None:
+        backend.emit(_usage_pulse())  # blocks inside the first consultation
+
+    def deliver_terminal() -> None:
+        assert first_read_started.wait(timeout=5)
+        backend.emit_hub(_terminal_event())
+
+    live_worker = threading.Thread(target=run_live_evaluation)
+    terminal_worker = threading.Thread(target=deliver_terminal)
+    live_worker.start()
+    terminal_worker.start()
+    terminal_worker.join(timeout=5)
+
+    # The terminal checkpoint ran its own read while the live evaluation was
+    # still blocked, strictly before the cleanup disposed the driver.
+    assert len(consult_calls) == 2
+    assert len(observations) == 1
+    assert observations[0]["aggregate_total_cost"] == Decimal("27.0")
+    assert observations[0]["eligible_operation_receipt_id"] is None
+    assert events == ["checkpoint", "cleanup"]
+    assert dispatches == []
+
+    release.set()
+    live_worker.join(timeout=5)
+
+    # The blocked live evaluation then completes unchanged, with its own
+    # eligibility seam consultation.
+    assert len(consult_calls) == 2
+    assert len(observations) == 2
+    assert observations[1]["aggregate_total_cost"] == Decimal("26.0")
+    assert events == ["checkpoint", "cleanup", "checkpoint"]
+
+
+def test_a_failed_terminal_reading_never_affects_the_settlement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An unavailable terminal reading is contained best-effort: the
+    # settlement, its cleanup, and every continuation are fully independent
+    # of the checkpoint's outcome (issue #445).
+    conn = ScriptedConnection()
+    backend = FakeClineSdkBackend()
+    observations: list[dict[str, Any]] = []
+    events: list[str] = []
+    observer, dispatches = _terminal_checkpoint_observer(
+        monkeypatch, conn, backends=[backend], observations=observations, events=events
+    )
+    settle = _SettleRecorder(outcome_kind=TurnSettlementKind.SETTLED_VALIDATED_RESULT)
+    monkeypatch.setattr(observation_module, "settle_observed_turn_completion", settle, raising=True)
+    backend.queue_get_accumulated_usage(
+        _EXTERNAL_SESSION, ClineBackendUncertainOutcomeError("the hub attachment is unusable")
+    )
+
+    backend.emit_hub(_terminal_event())  # must not raise to the delivery thread
+
+    assert len(settle.calls) == 1
+    assert observations == []  # the unusable reading is unknown: nothing checkpointed
+    assert events == ["cleanup"]  # the settlement's own cleanup still ran
+    assert _SESSION_ID not in observer._sessions
+    assert dispatches == []
+
+
+@pytest.mark.parametrize(
+    "outcome_kind",
+    [
+        TurnSettlementKind.ADMITTED,
+        TurnSettlementKind.LEFT_UNRESOLVED,
+        TurnSettlementKind.NO_OUTSTANDING_RUN,
+        TurnSettlementKind.REJECTED_DUPLICATE,
+        TurnSettlementKind.REJECTED_STALE,
+    ],
+)
+def test_a_non_terminating_settlement_checkpoints_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    outcome_kind: TurnSettlementKind,
+) -> None:
+    # Only positively established terminations checkpoint (issue #445): an
+    # admitted, unresolved, no-outstanding-run, duplicate, or stale outcome
+    # establishes nothing and checkpoints nothing.
+    conn = ScriptedConnection()
+    backend = FakeClineSdkBackend()
+    observations: list[dict[str, Any]] = []
+    events: list[str] = []
+    observer, dispatches = _terminal_checkpoint_observer(
+        monkeypatch, conn, backends=[backend], observations=observations, events=events
+    )
+    settle = _SettleRecorder(outcome_kind=outcome_kind)
+    monkeypatch.setattr(observation_module, "settle_observed_turn_completion", settle, raising=True)
+
+    backend.emit_hub(_terminal_event())
+
+    assert len(settle.calls) == 1
+    assert observations == []
+    assert dispatches == []
+    if outcome_kind is TurnSettlementKind.NO_OUTSTANDING_RUN:
+        assert events == ["cleanup"]
+    else:
+        assert events == []
+
+
+@pytest.mark.parametrize(
+    "classification_kind",
+    [
+        TurnStatusClassificationKind.CLASSIFIED_FAILURE,
+        TurnStatusClassificationKind.RESULT_NOT_APPLIED,
+    ],
+)
+def test_a_positively_settling_status_reconciliation_checkpoints_only(
+    monkeypatch: pytest.MonkeyPatch,
+    classification_kind: TurnStatusClassificationKind,
+) -> None:
+    # The status-only reconciliation paths that positively settle the
+    # receipt's turn to terminal (issue #445) ride the same checkpoint-only
+    # terminal evaluation through the entry's still-live observation.
+    conn = ScriptedConnection()
+    backend = FakeClineSdkBackend()
+    receipts = _ReceiptRow(rows={_SESSION_ID: _admitted_receipt_row()})
+    observations: list[dict[str, Any]] = []
+    events: list[str] = []
+    observer, dispatches = _terminal_checkpoint_observer(
+        monkeypatch,
+        conn,
+        backends=[backend],
+        observations=observations,
+        events=events,
+        receipts=receipts,
+    )
+    entry = observer._sessions[_SESSION_ID]
+    classify = _TypedClassifyRecorder(kind=classification_kind)
+    monkeypatch.setattr(observation_module, "classify_acknowledged_turn_status", classify)
+    backend.queue_get_accumulated_usage(_EXTERNAL_SESSION, {"aggregateUsage": {"totalCost": 44.0}})
+
+    observer._reconcile_session_receipt(entry)
+
+    assert len(classify.calls) == 1
+    assert len(observations) == 1
+    assert observations[0]["aggregate_total_cost"] == Decimal("44.0")
+    assert observations[0]["eligible_operation_receipt_id"] is None
+    assert dispatches == []
+
+
+def test_an_unresolved_status_reconciliation_checkpoints_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An unresolved status-only classification establishes nothing and
+    # checkpoints nothing (issue #445).
+    conn = ScriptedConnection()
+    backend = FakeClineSdkBackend()
+    receipts = _ReceiptRow(rows={_SESSION_ID: _admitted_receipt_row()})
+    observations: list[dict[str, Any]] = []
+    events: list[str] = []
+    observer, dispatches = _terminal_checkpoint_observer(
+        monkeypatch,
+        conn,
+        backends=[backend],
+        observations=observations,
+        events=events,
+        receipts=receipts,
+    )
+    entry = observer._sessions[_SESSION_ID]
+    classify = _TypedClassifyRecorder(kind=TurnStatusClassificationKind.UNRESOLVED)
+    monkeypatch.setattr(observation_module, "classify_acknowledged_turn_status", classify)
+
+    observer._reconcile_session_receipt(entry)
+
+    assert len(classify.calls) == 1
+    assert observations == []
+    assert dispatches == []
 
 
 def _ingest_foreign_terminal(observer: DetachedTurnObservationHost) -> None:
