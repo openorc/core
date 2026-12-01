@@ -312,7 +312,6 @@ def _execution_row(
         _OBSERVED,
         _OBSERVED,
         implementation_result,
-        _OBSERVED,
         review_iteration_id,
     )
 

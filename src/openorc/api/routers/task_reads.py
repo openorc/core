@@ -483,7 +483,6 @@ def _execution_to_wire(facts: task_reads.TaskExecutionFacts) -> OpenOrcTaskExecu
         review_iteration_id=execution.review_iteration_id,
         created_at=execution.created_at,
         updated_at=execution.updated_at,
-        last_qualifying_activity_at=execution.last_qualifying_activity_at,
         result=_execution_result_to_wire(facts.result),
     )
 
@@ -742,7 +741,6 @@ def _history_collection_to_wire(collection: HistoryCollection) -> TaskHistoryCol
                     review_iteration_id=item.review_iteration_id,
                     created_at=item.created_at,
                     updated_at=item.updated_at,
-                    last_qualifying_activity_at=item.last_qualifying_activity_at,
                     result=(
                         None
                         if not isinstance(item.implementation_result, dict)

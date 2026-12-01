@@ -380,7 +380,6 @@ def _execution_row(
     number: int = 1,
     status: str = "queued",
     implementation_result: Any = None,
-    last_activity: Any = None,
 ) -> tuple[Any, ...]:
     return (
         execution_id,
@@ -392,7 +391,6 @@ def _execution_row(
         _OBSERVED,
         _OBSERVED,
         implementation_result,
-        last_activity,
         None,
     )
 
@@ -675,9 +673,7 @@ def _script_admission(
     conn.on(_EXECUTION_INSERT, _execution_row(execution_id=_RETRY_EXECUTION_ID, number=2))
     conn.on(
         _EXECUTION_CLAIM,
-        _execution_row(
-            execution_id=_RETRY_EXECUTION_ID, number=2, status="running", last_activity=_OBSERVED
-        ),
+        _execution_row(execution_id=_RETRY_EXECUTION_ID, number=2, status="running"),
     )
     conn.on(
         _BIND_UPDATE,
@@ -699,7 +695,6 @@ _COMPLETE_RESULT_ROW = _execution_row(
     number=2,
     status="succeeded",
     implementation_result=dict(_RESULT_CANDIDATE),
-    last_activity=_OBSERVED,
 )
 
 
@@ -975,7 +970,7 @@ def test_the_detached_retry_dispatch_records_registers_admits_and_attaches_exact
     )
     conn.on(_EARLY_COMPLETION_READ, None)
     conn.on(_TASK_READ, _task_row())
-    conn.on(_EXECUTION_READ, _execution_row(status="running", last_activity=_OBSERVED))
+    conn.on(_EXECUTION_READ, _execution_row(status="running"))
     pool, runtime, attachment = _arrange_retry_detached(conn)
     registrar = _RecordingRegistrar()
     handoff = _RecordingHandoff()

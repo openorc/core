@@ -117,11 +117,9 @@ class Execution:
     status: ExecutionStatus
     created_at: datetime
     updated_at: datetime
-    # Optional E6 facts (issue #81): the validated canonical implementation
-    # result attached to exactly one successful attempt, and the F5
-    # qualifying-activity marker advanced while the attempt was running.
+    # Optional E6 fact (issue #81): the validated canonical implementation
+    # result attached to exactly one successful attempt.
     implementation_result: Mapping[str, object] | None = None
-    last_qualifying_activity_at: datetime | None = None
     # Optional E9 fact (issue #84): the finalized CHANGES_REQUESTED
     # ReviewIteration whose remediation this attempt is. The database partial
     # unique index makes the association the durable one-shot remediation
@@ -152,14 +150,6 @@ class Execution:
         ):
             raise ExecutionDomainError(
                 "Execution.implementation_result must be a canonical JSON-object payload"
-            )
-        if self.last_qualifying_activity_at is not None and (
-            not isinstance(self.last_qualifying_activity_at, datetime)
-            or self.last_qualifying_activity_at.tzinfo is None
-        ):
-            raise ExecutionDomainError(
-                "Execution.last_qualifying_activity_at must be a timezone-aware "
-                "datetime when present"
             )
         if self.review_iteration_id is not None and not isinstance(self.review_iteration_id, UUID):
             raise ExecutionDomainError("Execution.review_iteration_id must be None or a UUID")

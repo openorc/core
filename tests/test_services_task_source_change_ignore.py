@@ -365,7 +365,6 @@ def _execution_row() -> tuple[Any, ...]:
         _OBSERVED,
         _RESULT_PAYLOAD,
         None,
-        None,
     )
 
 

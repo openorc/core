@@ -1837,7 +1837,6 @@ def test_the_complete_implementing_abort_settlement_path_cancels_with_terminal_a
         created_at=_OBSERVED,
         updated_at=_OBSERVED,
         implementation_result=None,
-        last_qualifying_activity_at=None,
         review_iteration_id=None,
     )
     transitions: list[tuple[Any, Any, Any]] = []
@@ -1958,7 +1957,6 @@ def _open_producer_execution(*, session_id: Any) -> Any:
         created_at=_OBSERVED,
         updated_at=_OBSERVED,
         implementation_result=None,
-        last_qualifying_activity_at=None,
         review_iteration_id=None,
     )
 
@@ -2108,7 +2106,6 @@ def test_a_concurrently_finalized_accounted_execution_is_a_truthful_no_op(
         created_at=_OBSERVED,
         updated_at=_OBSERVED,
         implementation_result=None,
-        last_qualifying_activity_at=None,
         review_iteration_id=None,
     )
     monkeypatch.setattr(

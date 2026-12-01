@@ -2,17 +2,16 @@
 
 The targeted real-Postgres checks the new seams own:
 
-- the additive ``openorc.executions`` columns round-trip: the validated
-  canonical ``implementation_result`` payload and the qualifying-activity
-  marker persist with the succeeded finalize, the payload CHECK rejects
-  non-object values, and the marker is born with the dispatch claim;
+- the additive ``openorc.executions`` round-trip: the validated canonical
+  ``implementation_result`` payload persists with the succeeded finalize and
+  the payload CHECK rejects non-object values;
 - the guarded one-shot primitives on real rows: the dispatch claim moves
-  ``queued → running`` and stamps the marker atomically (a second claim is
-  a rejected no-op), the completion persists the payload and stamps
-  ``succeeded`` in one statement (a duplicate or post-finalization
-  completion is a rejected no-op), and the activity marker advances only
-  while the row is running (late callbacks against finalized history are
-  dropped);
+  ``queued → running`` and stamps the dispatch instant atomically (a second
+  claim is a rejected no-op), and the completion persists the payload and
+  stamps ``succeeded`` in one statement (a duplicate or post-finalization
+  completion is a rejected no-op);
+- the retired qualifying-activity marker column (issue #420) is durably
+  absent from the ``openorc.executions`` projection;
 - the replayed E6 start against the durable attempt history refuses before
   any effect: the first attempt's row, status, and its Producer-attributed
   audit remain untouched, and no second attempt is ever reserved.
@@ -21,16 +20,16 @@ The single-attempt exclusivity the service enforces under the Task row lock
 is the same durable invariant this replay proves; the row-lock serialization
 itself is Postgres-native. The scripted deterministic suite owns
 classification and no-write refusal coverage; this suite owns only the new
-durable invariants and uses the deterministic fake Agent Runtime and a
-scripted runtime-neutral qualifying-pulse subscription for the service path
-(no live runtime, GitHub, or Supabase access). The suite consumes the explicitly supplied
+durable invariants and uses the deterministic fake Agent Runtime for the
+service path (no live runtime, GitHub, or Supabase access). The suite
+consumes the explicitly supplied
 non-production branch database per ``tests/integration/conftest.py``.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -427,31 +426,6 @@ class _ProducerAttachment:
         return False
 
 
-class _ScriptedActivitySubscription:
-    """Delivers scripted zero-argument qualifying pulses on establishment."""
-
-    def __init__(self, pulses: int = 0) -> None:
-        self._pulse_count = pulses
-        self.pulses: list[Callable[[], None]] = []
-
-    def __call__(
-        self,
-        _runtime: Any,  # noqa: ANN401
-        _session_id: str,
-        pulse: Callable[[], None],
-    ) -> AbstractContextManager[None]:
-        self.pulses.append(pulse)
-        return self
-
-    def __enter__(self) -> None:
-        for _ in range(self._pulse_count):
-            self.pulses[-1]()
-        return None
-
-    def __exit__(self, *_exc: object) -> bool:
-        return False
-
-
 def _prepared_runtime(facts: dict[str, Any]) -> FakeAgentRuntimeAdapter:
     adapter = FakeAgentRuntimeAdapter()
     adapter.queue_creation(session_ready_candidate())
@@ -475,12 +449,12 @@ def _prepared_runtime(facts: dict[str, Any]) -> FakeAgentRuntimeAdapter:
 # --- the guarded one-shot primitives on real rows ---------------------------------
 
 
-def test_the_claim_completion_and_marker_conditionals_hold_on_real_rows(
+def test_the_claim_and_completion_conditionals_hold_on_real_rows(
     conn: Connection[Any],
 ) -> None:
     """The dispatch claim is atomic and one-shot; the completion persists the
-    payload and stamps success atomically and one-shot; the activity marker
-    advances only while running and is born with the claim."""
+    payload and stamps success atomically and one-shot; the retired
+    qualifying-activity marker column is durably absent (issue #420)."""
     facts = _authorized_fixture(conn)
     pool = facts["pool"]
 
@@ -494,18 +468,9 @@ def test_the_claim_completion_and_marker_conditionals_hold_on_real_rows(
     claimed = execution_repositories.claim_execution_running(pool, execution_id=execution.id)
     assert claimed is not None
     assert claimed.status is ExecutionStatus.RUNNING
-    # The marker is born with the dispatch claim.
-    assert claimed.last_qualifying_activity_at is not None
-    claim_instant = claimed.last_qualifying_activity_at
 
     # A second claim is a rejected no-op.
     assert execution_repositories.claim_execution_running(pool, execution_id=execution.id) is None
-
-    # The marker advances with database time only while running.
-    advanced = execution_repositories.record_execution_activity(pool, execution_id=execution.id)
-    assert advanced is not None
-    assert advanced.last_qualifying_activity_at is not None
-    assert advanced.last_qualifying_activity_at >= claim_instant
 
     # The completion persists the payload and stamps success in one write.
     payload = dict(_RESULT_CANDIDATE)
@@ -516,18 +481,17 @@ def test_the_claim_completion_and_marker_conditionals_hold_on_real_rows(
     assert completed.status is ExecutionStatus.SUCCEEDED
     assert completed.implementation_result == payload
 
-    # Duplicate completion and post-finalization marker writes are rejected
-    # conditional no-ops: no row carries the caller's expected nonfinal
-    # status, so the guarded statements apply no row. A transition OUT of a
-    # terminal status is different in kind — the established lifecycle
-    # contract forbids it outright and rejects it before any SQL runs.
+    # A duplicate completion is a rejected conditional no-op: no row carries
+    # the caller's expected nonfinal status, so the guarded statement applies
+    # no row. A transition OUT of a terminal status is different in kind —
+    # the established lifecycle contract forbids it outright and rejects it
+    # before any SQL runs.
     assert (
         execution_repositories.complete_execution_with_result(
             pool, execution_id=execution.id, implementation_result=payload
         )
         is None
     )
-    assert execution_repositories.record_execution_activity(pool, execution_id=execution.id) is None
     with pytest.raises(ExecutionDomainError):
         execution_repositories.update_execution_status(
             pool,
@@ -539,6 +503,15 @@ def test_the_claim_completion_and_marker_conditionals_hold_on_real_rows(
     assert reread is not None
     assert reread.status is ExecutionStatus.SUCCEEDED
     assert reread.implementation_result == payload
+
+    # The retired qualifying-activity marker column is durably absent from
+    # the executions projection (issue #420).
+    retired = conn.execute(
+        "select 1 from information_schema.columns "
+        "where table_schema = 'openorc' and table_name = 'executions' "
+        "and column_name = 'last_qualifying_activity_at'"
+    ).fetchone()
+    assert retired is None
 
 
 def test_the_result_column_check_rejects_non_object_payloads(conn: Connection[Any]) -> None:

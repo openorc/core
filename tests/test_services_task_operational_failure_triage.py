@@ -172,7 +172,6 @@ def _execution(
         _OBSERVED,
         _OBSERVED,
         None,
-        None,
         review_iteration_id,
     )
 

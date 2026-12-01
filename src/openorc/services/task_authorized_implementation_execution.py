@@ -31,19 +31,17 @@ transaction spans an attachment or any runtime call):
    exists (concurrent/replayed starts, earlier successes, unresolved
    dispatches, and older failed attempts alike: retries belong to the later
    recovery layer). ``create_execution`` reserves attempt 1 and the focused
-   claim moves it ``queued → running`` with the F5 activity marker born in
-   the same statement, committing the dispatch claim before any effectful
-   ACT transition or send, with the safe Producer-attributed
+   claim moves it ``queued → running``, committing the dispatch claim before
+   any effectful ACT transition or send, with the safe Producer-attributed
    ``execution_started`` audit recorded atomically.
 2. **The authority-gated external effects** (no transaction open): the
    deferred Producer attachment is acquired first, then the exact authorized
    subject set is **revalidated** (R1) before the native ``ImplementInteraction``
    realization on the same external session ID — an authority change during
    attachment refuses reconstruction and finalizes the never-dispatched
-   attempt truthfully. After realization the optional runtime-neutral
-   qualifying-activity subscription (issue #246) is established, the exact
-   subject set is revalidated again (R2) immediately before the one send,
-   and the send carries the canonical accepted envelope with
+   attempt truthfully. After realization the exact subject set is
+   revalidated again (R2) immediately before the one send, and the send
+   carries the canonical accepted envelope with
    ``expected_family=IMPLEMENTATION_RESULT_FAMILY``,
    expecting exactly one typed ``ImplementationResult`` (whose schema pins
    ``status`` to ``COMPLETED``).
@@ -76,17 +74,10 @@ independently observed completion settles the attempt through the shared
 finalize, and the ONE post-commit completion handoff routes the
 continuation from committed state.
 
-The activity marker (issue #90's consumer) is advisory only: the caller's
-optional runtime-neutral qualifying-activity subscription (issue #246)
-delivers zero-argument pulses — the supplying runtime adapter enforces exact
-bound external-session identity and owns all vendor-specific qualification —
-and each pulse advances ``last_qualifying_activity_at`` monotonically with
-database time while the attempt is running through the coalescing conditional
-write. An absent, failing, or late subscription changes nothing; late
-callbacks cannot write finalized history. No watchdog, scheduler, second
-telemetry pipeline, or adapter-independent observation framework is built
-here, and no RuntimeRequest approval routing, abort engine, or retry engine
-is installed.
+No activity marker, watchdog, scheduler, second telemetry pipeline, or
+adapter-independent observation framework is built here, and no
+RuntimeRequest approval routing, abort engine, or retry engine is
+installed.
 """
 
 from __future__ import annotations
@@ -168,7 +159,6 @@ if TYPE_CHECKING:
     from openorc.services.task_detached_turn_correlation import TurnSettlementOutcome
 
 __all__ = [
-    "ActivitySubscriptionFactory",
     "AuthorizedImplementationExecution",
     "DispatchedImplementationExecution",
     "IMPLEMENTATION_SETTLEMENT_SUBJECT",
@@ -176,7 +166,6 @@ __all__ = [
     "OBSERVED_RUN_FAILURE_KIND",
     "ObservedExecutionSettlementSubject",
     "ProducerRuntimeAttachmentFactory",
-    "QualifyingActivityPulse",
     "REMEDIATION_SETTLEMENT_SUBJECT",
     "dispatch_authorized_implementation_detached",
     "finalize_observed_implementation_failure",
@@ -202,28 +191,9 @@ _ADMISSION_REFUSAL_KIND: Final[str] = "admission_refused"
 
 _DISPATCH_SPAN_NAME: Final[str] = "task_authorized_implementation_execution.dispatch_detached"
 
-# The qualifying-pulse marker write (issue #246) coalesces bursts of
-# content-free runtime-neutral pulses into a bounded write rate; the pulse
-# itself carries nothing, and the supplying runtime adapter owns the
-# vendor-specific qualification and exact-session enforcement.
-_ACTIVITY_WRITE_MIN_INTERVAL_SECONDS: Final[float] = 2.0
-
 # --- typed seams and outcomes -----------------------------------------------------
 
-# The runtime-neutral qualifying-activity pulse (issue #246): the smallest
-# content-free notification the shared service consumes from any runtime's
-# optional local observation capability. The pulse carries nothing — no
-# payload, text, event kind, or detail — and the supplying adapter enforces
-# exact bound external-session identity and all vendor-specific
-# qualification before firing it. The service owns only the coalesced,
-# conditional, RUNNING-only advisory marker write.
-QualifyingActivityPulse = Callable[[], None]
-
 ProducerRuntimeAttachmentFactory = Callable[[], AbstractContextManager[AgentRuntimeAdapter]]
-ActivitySubscriptionFactory = Callable[
-    [AgentRuntimeAdapter, str, QualifyingActivityPulse],
-    AbstractContextManager[None],
-]
 
 
 class ImplementationObservationRegistrar(Protocol):

@@ -2937,17 +2937,7 @@ def test_activity_subscriptions_do_not_cross_feed_between_bound_sessions() -> No
     assert reviewer_observations[0].session_id == other_session
 
 
-# --- E6 qualifying-activity pulse (issue #246) ---------------------------------------
-
-
-def _pulse_collector() -> tuple[list[tuple[object, ...]], Callable[[], None]]:
-    """A zero-argument pulse recorder that would capture any leaked content."""
-    calls: list[tuple[object, ...]] = []
-
-    def pulse(*args: object) -> None:
-        calls.append(args)
-
-    return calls, pulse
+# --- E6 qualifying-activity classification (issue #246) ------------------------------
 
 
 def test_the_qualifying_pulse_projection_admits_only_implementation_activity() -> None:
@@ -3028,41 +3018,6 @@ def test_the_qualifying_pulse_projection_admits_only_implementation_activity() -
 
     assert all(project_qualifying_pulse(observation) for observation in qualified)
     assert not any(project_qualifying_pulse(observation) for observation in passive)
-
-
-def test_subscribe_qualifying_activity_pulses_only_qualified_exact_session_events() -> None:
-    """The qualifying pulse subscription delivers a zero-argument pulse for
-    qualified observations of the exact bound session only — never for
-    passive kinds, never for foreign sessions — and no content crosses."""
-    adapter, backend, resolver, session_id = _bound_adapter()
-    calls, pulse = _pulse_collector()
-
-    subscription = adapter.subscribe_qualifying_activity(session_id, pulse)
-    backend.emit(_agent_event(session_id, {"type": "iteration_start", "iteration": 1}))
-    backend.emit(
-        _agent_event(session_id, {"type": "content_end", "contentType": "text", "text": "working"})
-    )
-    backend.emit(_status_event(session_id, "running"))
-    backend.emit(_ended_event(session_id, "disposed"))
-    backend.emit(_agent_event("another-session", {"type": "iteration_start", "iteration": 1}))
-
-    assert subscription.active is True
-    assert resolver.bound_queries == [session_id]
-    assert [call.operation for call in backend.calls()] == ["subscribe"]
-    # Two qualifying observations pulsed; passive status/ended and the
-    # foreign-session event never did — and the pulse carried no arguments.
-    assert calls == [(), ()]
-
-
-def test_subscribe_qualifying_activity_refuses_an_unbound_session_before_backend_effects() -> None:
-    adapter, backend, _resolver, _session_id = _bound_adapter()
-    calls, pulse = _pulse_collector()
-
-    with pytest.raises(AgentRuntimeConfigurationRejectedError):
-        adapter.subscribe_qualifying_activity("unbound-session", pulse)
-
-    assert backend.calls() == ()
-    assert calls == []
 
 
 def test_project_session_event_drops_events_addressed_to_another_session() -> None:
