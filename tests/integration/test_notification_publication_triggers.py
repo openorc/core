@@ -417,11 +417,13 @@ def test_retained_cost_checkpoints_publish_and_noops_do_not(
         retained_cost_usd=Decimal("1.25"),
     )
     assert checkpointed is not None
+    assert checkpointed.matched and checkpointed.updated
     hints = _hints(collector, count=1)
     assert hints == [_data_changed(workspace_id, NotificationResourceType.TASK, task_id)]
 
-    # The coalesced high-water path: an equal or lower observation matches no
-    # row and publishes nothing.
+    # The coalesced high-water path: an equal or lower reading is a valid
+    # observation of the exact row (issue #444) but advances nothing and
+    # publishes nothing.
     equal = session_repositories.checkpoint_task_agent_session_cost(
         pool,
         workspace_id=workspace_id,
@@ -430,7 +432,7 @@ def test_retained_cost_checkpoints_publish_and_noops_do_not(
         connection_id=connection_id,
         retained_cost_usd=Decimal("1.25"),
     )
-    assert equal is None
+    assert equal is not None and equal.matched and not equal.updated
     lower = session_repositories.checkpoint_task_agent_session_cost(
         pool,
         workspace_id=workspace_id,
@@ -439,7 +441,7 @@ def test_retained_cost_checkpoints_publish_and_noops_do_not(
         connection_id=connection_id,
         retained_cost_usd=Decimal("1.00"),
     )
-    assert lower is None
+    assert lower is not None and lower.matched and not lower.updated
     assert collector.quiesce(timeout=1.0) == []
 
 

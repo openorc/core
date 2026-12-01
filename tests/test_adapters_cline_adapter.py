@@ -75,7 +75,6 @@ from openorc.adapters.cline.activity import (
     ClineTurnFinishReason,
     ClineUsageActivity,
     aggregate_usage_cost_usd,
-    project_qualifying_pulse,
     project_session_event,
     project_usage_summary,
 )
@@ -2937,89 +2936,6 @@ def test_activity_subscriptions_do_not_cross_feed_between_bound_sessions() -> No
     assert reviewer_observations[0].session_id == other_session
 
 
-# --- E6 qualifying-activity classification (issue #246) ------------------------------
-
-
-def test_the_qualifying_pulse_projection_admits_only_implementation_activity() -> None:
-    """Exactly the implementation-activity vocabulary qualifies; passive
-    status/idle/ended/error/turn-finish and usage observations never do."""
-    session = "cline-session-1"
-    qualified = [
-        ClineActivityObservation(session_id=session, kind=ClineActivityKind.THINKING_STARTED),
-        ClineActivityObservation(session_id=session, kind=ClineActivityKind.THINKING_ENDED),
-        ClineActivityObservation(
-            session_id=session,
-            kind=ClineActivityKind.COMMENTARY,
-            detail=ClineCommentaryActivity(text="progress", truncated=False),
-        ),
-        ClineActivityObservation(
-            session_id=session,
-            kind=ClineActivityKind.TOOL_STARTED,
-            detail=ClineToolActivity(category=ClineToolCategory.OTHER, tool_name="apply_patch"),
-        ),
-        ClineActivityObservation(
-            session_id=session,
-            kind=ClineActivityKind.TOOL_PROGRESS,
-            detail=ClineToolActivity(category=ClineToolCategory.OTHER),
-        ),
-        ClineActivityObservation(
-            session_id=session,
-            kind=ClineActivityKind.TOOL_COMPLETED,
-            detail=ClineToolActivity(category=ClineToolCategory.OTHER),
-        ),
-        ClineActivityObservation(
-            session_id=session,
-            kind=ClineActivityKind.TOOL_FAILED,
-            detail=ClineToolActivity(category=ClineToolCategory.OTHER),
-        ),
-        ClineActivityObservation(
-            session_id=session,
-            kind=ClineActivityKind.ITERATION_STARTED,
-            detail=ClineIterationActivity(iteration=1),
-        ),
-        ClineActivityObservation(
-            session_id=session,
-            kind=ClineActivityKind.ITERATION_ENDED,
-            detail=ClineIterationActivity(iteration=1),
-        ),
-    ]
-    passive = [
-        ClineActivityObservation(
-            session_id=session,
-            kind=ClineActivityKind.NOTICE,
-            detail=ClineNoticeActivity(category=ClineNoticeCategory.STATUS),
-        ),
-        ClineActivityObservation(
-            session_id=session,
-            kind=ClineActivityKind.TURN_FINISHED,
-            detail=ClineFinishActivity(reason=ClineTurnFinishReason.COMPLETED),
-        ),
-        ClineActivityObservation(
-            session_id=session,
-            kind=ClineActivityKind.RUNTIME_ERROR,
-            detail=ClineRuntimeErrorActivity(recoverable=False),
-        ),
-        ClineActivityObservation(
-            session_id=session,
-            kind=ClineActivityKind.RUNTIME_STATUS,
-            detail=ClineRuntimeStatusActivity(status="running"),
-        ),
-        ClineActivityObservation(
-            session_id=session,
-            kind=ClineActivityKind.RUNTIME_ENDED,
-            detail=ClineRuntimeEndedActivity(reason="disposed"),
-        ),
-        ClineActivityObservation(
-            session_id=session,
-            kind=ClineActivityKind.USAGE_OBSERVED,
-            detail=ClineUsageActivity(input_tokens=10, output_tokens=5),
-        ),
-    ]
-
-    assert all(project_qualifying_pulse(observation) for observation in qualified)
-    assert not any(project_qualifying_pulse(observation) for observation in passive)
-
-
 def test_project_session_event_drops_events_addressed_to_another_session() -> None:
     event = _agent_event("cline-session-1", {"type": "iteration_start", "iteration": 1})
 
@@ -4060,86 +3976,6 @@ def test_activity_surface_validates_its_inputs() -> None:
         adapter.read_activity_snapshot("")
     with pytest.raises(ValueError):
         adapter.read_activity_snapshot("   ")
-
-
-# --- F8f: the autonomous-turn in-flight marker (issue #291) ---
-
-
-def test_a_formal_family_send_marks_the_autonomous_turn_in_flight_and_clears_it() -> None:
-    """The marker is set exactly around the blocking model turn and cleared the
-    moment the backend call returns — the turn's completion at Cline."""
-    adapter, backend, _, session_id = _ready_adapter()
-    plan_payload = json.dumps(
-        {"type": "plan_result", "schema_version": 1, "plan": "Plan the flow."}
-    )
-    backend.queue_send(session_id, _completed(plan_payload))
-    entered, release = threading.Event(), threading.Event()
-    backend.gate_operation("send", session_id, entered=entered, release=release)
-
-    send_thread, send_errors = _call_in_thread(
-        lambda: adapter.send(session_id, "long running turn", expected_family=PLAN_RESULT_FAMILY)
-    )
-    assert entered.wait(timeout=_EVENT_TIMEOUT_SECONDS)
-
-    # The turn is executing: the marker reads in-flight for the exact session.
-    assert adapter.has_send_in_flight(session_id) is True
-
-    release.set()
-    send_thread.join(timeout=_EVENT_TIMEOUT_SECONDS)
-    assert not send_thread.is_alive()
-    assert send_errors == []
-    # Turn completion clears the marker on the method's exit path.
-    assert adapter.has_send_in_flight(session_id) is False
-
-
-def test_a_plain_text_send_never_marks_the_autonomous_turn_in_flight() -> None:
-    """The Owner-reviewer discussion's family-less send is never an
-    autonomous enforcement trigger."""
-    adapter, backend, _, session_id = _ready_adapter()
-    backend.queue_send(session_id, _completed("ordinary prose"))
-    entered, release = threading.Event(), threading.Event()
-    backend.gate_operation("send", session_id, entered=entered, release=release)
-
-    send_thread, send_errors = _call_in_thread(lambda: adapter.send(session_id, "question"))
-    assert entered.wait(timeout=_EVENT_TIMEOUT_SECONDS)
-
-    assert adapter.has_send_in_flight(session_id) is False
-
-    release.set()
-    send_thread.join(timeout=_EVENT_TIMEOUT_SECONDS)
-    assert not send_thread.is_alive()
-    assert send_errors == []
-    assert adapter.has_send_in_flight(session_id) is False
-
-
-def test_a_resumption_send_marks_the_autonomous_turn_in_flight_and_clears_it() -> None:
-    """A resumed turn is by definition an autonomous model-backed
-    continuation, so its blocking send carries the marker too."""
-    adapter, backend, resolver, session_id = _ready_adapter()
-    _bind_checkout(resolver, session_id)
-    backend.queue_send(session_id, _completed("resumed commentary"))
-    entered, release = threading.Event(), threading.Event()
-    backend.gate_operation("send", session_id, entered=entered, release=release)
-
-    resume_thread, resume_errors = _call_in_thread(lambda: adapter.resume_activity(session_id))
-    assert entered.wait(timeout=_EVENT_TIMEOUT_SECONDS)
-
-    assert adapter.has_send_in_flight(session_id) is True
-
-    release.set()
-    resume_thread.join(timeout=_EVENT_TIMEOUT_SECONDS)
-    assert not resume_thread.is_alive()
-    assert resume_errors == []
-    assert adapter.has_send_in_flight(session_id) is False
-
-
-def test_a_session_this_instance_never_sent_reads_not_in_flight() -> None:
-    adapter, _, _, _ = _ready_adapter()
-
-    assert adapter.has_send_in_flight("cline-session-9") is False
-
-    with pytest.raises(ValueError):
-        adapter.has_send_in_flight("   ")
 
 
 # --- detached session establishment capability (issue #324) -------------------
