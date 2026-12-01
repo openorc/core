@@ -48,6 +48,20 @@ export type WireRemoteConfig = {
   remote_options?: JsonObject;
 };
 
+/** The runtime-neutral reasoning-effort preference vocabulary (issue #435).
+ * Mirrors the D2 schema's `REASONING_EFFORT_LEVELS`; "none" is the explicit
+ * off preference, distinct from an unset (absent) field. The bridge carries
+ * the neutral preference; the pinned SDK's native `thinking`/`reasoningEffort`
+ * expansion happens only in `sdk-client.ts` at the actual call boundary. */
+export type WireReasoningEffort =
+  | "none"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
+
 /** Wire shape of `ClineStartRequest` (start params, flattened). Fresh
  * construction only: same-ID reconstruction no longer re-uses `start` —
  * it is the native `resume` operation (issue #408). */
@@ -62,6 +76,7 @@ export type WireStartRequest = {
   enable_tools: boolean;
   interactive: boolean;
   tool_policies: JsonObject;
+  reasoning_effort?: WireReasoningEffort;
 };
 
 /** Wire shape of `ClineResumeRequest` (resume params, flattened). The
@@ -80,6 +95,7 @@ export type WireResumeRequest = {
   enable_tools: boolean;
   interactive: boolean;
   tool_policies: JsonObject;
+  reasoning_effort?: WireReasoningEffort;
 };
 
 /** Wire shape of the D2 `ClineResumeResult`: the verified exact session

@@ -32,6 +32,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+from openorc.adapters.cline.runtime_config import REASONING_EFFORT_LEVELS
+
 __all__ = [
     "ClineConstructionMode",
     "ClineHubEvent",
@@ -72,6 +74,18 @@ def _require_non_empty_string(owner: str, name: str, value: object) -> None:
 def _require_json_object(owner: str, name: str, value: object) -> None:
     if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
         raise ValueError(f"{owner}.{name} must be None or a JSON object")
+
+
+def _require_reasoning_effort(owner: str, value: object) -> None:
+    """Validate the optional neutral reasoning-effort preference (issue #435)."""
+    if value is None:
+        return
+    if not isinstance(value, str) or value not in REASONING_EFFORT_LEVELS:
+        raise ValueError(
+            f"{owner}.reasoning_effort must be None (no explicit override) or "
+            f"one of the supported reasoning effort levels: "
+            f"{', '.join(REASONING_EFFORT_LEVELS)}"
+        )
 
 
 @dataclass(frozen=True)
@@ -159,6 +173,7 @@ class ClineStartRequest:
     enable_tools: bool
     interactive: bool
     tool_policies: JsonObject
+    reasoning_effort: str | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_string("ClineStartRequest", "provider_id", self.provider_id)
@@ -177,6 +192,7 @@ class ClineStartRequest:
         if not isinstance(self.enable_tools, bool) or not isinstance(self.interactive, bool):
             raise ValueError("ClineStartRequest.enable_tools and .interactive must be booleans")
         _require_json_object("ClineStartRequest", "tool_policies", self.tool_policies)
+        _require_reasoning_effort("ClineStartRequest", self.reasoning_effort)
 
     def __repr__(self) -> str:
         return (
@@ -185,7 +201,8 @@ class ClineStartRequest:
             f"rules=<withheld>, system_prompt=<withheld>, "
             f"cwd={self.cwd!r}, workspace_root={self.workspace_root!r}, "
             f"enable_tools={self.enable_tools!r}, interactive={self.interactive!r}, "
-            f"tool_policies={self.tool_policies!r})"
+            f"tool_policies={self.tool_policies!r}, "
+            f"reasoning_effort={self.reasoning_effort!r})"
         )
 
 
@@ -229,6 +246,7 @@ class ClineResumeRequest:
     enable_tools: bool
     interactive: bool
     tool_policies: JsonObject
+    reasoning_effort: str | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_string("ClineResumeRequest", "session_id", self.session_id)
@@ -250,6 +268,7 @@ class ClineResumeRequest:
         if not isinstance(self.enable_tools, bool) or not isinstance(self.interactive, bool):
             raise ValueError("ClineResumeRequest.enable_tools and .interactive must be booleans")
         _require_json_object("ClineResumeRequest", "tool_policies", self.tool_policies)
+        _require_reasoning_effort("ClineResumeRequest", self.reasoning_effort)
 
     def __repr__(self) -> str:
         return (
@@ -258,7 +277,8 @@ class ClineResumeRequest:
             f"mode={self.mode!r}, rules=<withheld>, system_prompt=<withheld>, "
             f"cwd={self.cwd!r}, workspace_root={self.workspace_root!r}, "
             f"enable_tools={self.enable_tools!r}, interactive={self.interactive!r}, "
-            f"tool_policies={self.tool_policies!r})"
+            f"tool_policies={self.tool_policies!r}, "
+            f"reasoning_effort={self.reasoning_effort!r})"
         )
 
 

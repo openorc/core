@@ -12,9 +12,10 @@ layer share one definition instead of reimplementing field rules.
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_serializer
 
 from openorc.adapters.cline.runtime_config import RoleRuntimeConfiguration
 from openorc.domain.connections import WorkflowRole
@@ -56,3 +57,13 @@ class RoleBindingConfigurationRead(BaseModel):
     role_prompt_override: str | None
     created_at: datetime
     updated_at: datetime
+
+    @field_serializer("runtime_config", when_used="json")
+    def _serialize_runtime_config(
+        self, value: RoleRuntimeConfiguration | None
+    ) -> dict[str, Any] | None:
+        # Canonical wire form (issue #435): an unset reasoning effort is
+        # omitted, so a pair-only configuration reads back exactly as stored
+        # — never with an explicit null effort — and API/service
+        # canonicalization agrees.
+        return None if value is None else value.model_dump(exclude_none=True)

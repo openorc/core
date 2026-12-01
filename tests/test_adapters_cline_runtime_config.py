@@ -102,6 +102,51 @@ def test_canonical_output_is_the_exact_jsonb_shape() -> None:
     )
 
 
+@pytest.mark.parametrize("effort", ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+def test_a_supported_reasoning_effort_round_trips_verbatim(effort: str) -> None:
+    value = {"cline": {"provider": "p", "model": "m", "reasoning_effort": effort}}
+    canonical = validate_role_runtime_config(dict(value))
+    assert canonical == value
+    assert validate_role_runtime_config(canonical) == canonical
+    parsed = parse_cline_runtime_config(canonical)
+    assert parsed == ClineRuntimeConfiguration(provider="p", model="m", reasoning_effort=effort)
+    # The tolerant pair helper is unaffected by the optional preference.
+    assert cline_provider_model_pair(canonical) == ("p", "m")
+
+
+@pytest.mark.parametrize("unset", [None, "absent"])
+def test_an_unset_reasoning_effort_canonicalizes_to_omission(unset: object) -> None:
+    # Absent and null are equivalent and canonicalize to omission (issue
+    # #435): pair-only mappings and historical snapshots stay valid, and a
+    # same-value write stays a no-op.
+    if unset == "absent":
+        value = {"cline": {"provider": "p", "model": "m"}}
+    else:
+        value = {"cline": {"provider": "p", "model": "m", "reasoning_effort": None}}
+    # Both forms canonicalize to the exact pair-only shape.
+    assert validate_role_runtime_config(dict(value)) == {"cline": {"provider": "p", "model": "m"}}
+    parsed = parse_cline_runtime_config(dict(value))
+    assert parsed == ClineRuntimeConfiguration(provider="p", model="m")
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"cline": {"provider": "p", "model": "m", "reasoning_effort": "ultra"}},
+        {"cline": {"provider": "p", "model": "m", "reasoning_effort": "None"}},
+        {"cline": {"provider": "p", "model": "m", "reasoning_effort": ""}},
+        {"cline": {"provider": "p", "model": "m", "reasoning_effort": 1}},
+        {"cline": {"provider": "p", "model": "m", "reasoning_effort": True}},
+        {"cline": {"provider": "p", "model": "m", "reasoning_effort": ["high"]}},
+    ],
+)
+def test_representative_invalid_reasoning_efforts_are_rejected(invalid: object) -> None:
+    with pytest.raises(ValueError):
+        validate_role_runtime_config(invalid)
+    with pytest.raises(ValueError):
+        parse_cline_runtime_config(invalid)
+
+
 def test_saving_a_selection_requires_no_live_runtime_access() -> None:
     # The authoritative schema is a pure validation boundary: it touches no
     # runtime, performs no inventory membership check, and probes no

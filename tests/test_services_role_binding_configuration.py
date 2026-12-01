@@ -361,6 +361,116 @@ def test_set_role_binding_configuration_explicit_null_is_the_unconfigured_state(
     assert upsert_params[3] is None
 
 
+def test_set_role_binding_configuration_round_trips_independent_reasoning_effort() -> None:
+    # The optional reasoning-effort preference (issue #435) rides the same
+    # #433 whole-record flow: the effort round-trips with the pair, an unset
+    # (null) effort canonicalizes to the pair-only omission, and a same-value
+    # write with an explicit null effort stays a no-op against a pair-only
+    # stored configuration.
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    producer_config = {
+        "cline": {
+            "provider": "provider-id-1",
+            "model": "model-id-x",
+            "reasoning_effort": "high",
+        }
+    }
+    created = _binding_row(
+        workspace_id=workspace_id,
+        role="producer",
+        connection_id=connection_id,
+        runtime_config=dict(producer_config),
+    )
+    conn = ScriptedConnection(
+        [
+            _GUARD_OPERATIONAL_ROW,
+            _ws_row(profile_id),
+            _connection_row(workspace_id=workspace_id),
+            created,
+            _event_row(actor_id=str(profile_id)),
+        ]
+    )
+
+    result = role_binding_configuration.set_role_binding_configuration(
+        _pool(conn),
+        profile_id=profile_id,
+        workspace_id=workspace_id,
+        role=WorkflowRole.PRODUCER,
+        connection_id=connection_id,
+        runtime_config=dict(producer_config),
+        role_prompt_override=None,
+    )
+
+    assert result.changed is True
+    assert result.binding.runtime_config == producer_config
+    # The canonical mapping stores the selected effort with the pair.
+    _sql, upsert_params = conn.executed[3]
+    assert upsert_params is not None
+    assert upsert_params[3].obj == producer_config
+
+    # An identical re-write is the canonical no-op: same-value writes stay
+    # no-ops and no event is recorded.
+    replay = ScriptedConnection(
+        [
+            _GUARD_OPERATIONAL_ROW,
+            _ws_row(profile_id),
+            _connection_row(workspace_id=workspace_id),
+            None,  # suppressed upsert: the stored configuration is identical
+            created,
+        ]
+    )
+    replayed = role_binding_configuration.set_role_binding_configuration(
+        _pool(replay),
+        profile_id=profile_id,
+        workspace_id=workspace_id,
+        role=WorkflowRole.PRODUCER,
+        connection_id=connection_id,
+        runtime_config=dict(producer_config),
+        role_prompt_override=None,
+    )
+    assert replayed.changed is False
+    assert all("insert into openorc.workflow_events" not in sql for sql, _ in replay.executed)
+
+    # An explicit null effort over a pair-only stored configuration is also
+    # the canonical no-op: absent and null are equivalent (issue #435).
+    pair_only = _binding_row(
+        workspace_id=workspace_id,
+        role="producer",
+        connection_id=connection_id,
+        runtime_config={"cline": {"provider": "provider-id-1", "model": "model-id-x"}},
+    )
+    unset = ScriptedConnection(
+        [
+            _GUARD_OPERATIONAL_ROW,
+            _ws_row(profile_id),
+            _connection_row(workspace_id=workspace_id),
+            None,  # suppressed upsert: null canonicalizes to the stored omission
+            pair_only,
+        ]
+    )
+    cleared = role_binding_configuration.set_role_binding_configuration(
+        _pool(unset),
+        profile_id=profile_id,
+        workspace_id=workspace_id,
+        role=WorkflowRole.PRODUCER,
+        connection_id=connection_id,
+        runtime_config={
+            "cline": {
+                "provider": "provider-id-1",
+                "model": "model-id-x",
+                "reasoning_effort": None,
+            }
+        },
+        role_prompt_override=None,
+    )
+    assert cleared.changed is False
+    assert cleared.binding.runtime_config == {
+        "cline": {"provider": "provider-id-1", "model": "model-id-x"}
+    }
+
+
 def test_set_role_binding_configuration_identical_write_is_a_no_op() -> None:
     profile_id = uuid.uuid4()
     workspace_id = uuid.uuid4()
@@ -467,6 +577,8 @@ def test_set_role_binding_configuration_rejects_incompatible_adapter_configurati
         {"cline": {"provider": "   ", "model": "model-id-x"}},
         {"cline": {"provider": 1, "model": "model-id-x"}},
         {"cline": {"provider": "p", "model": "m", "extra": 1}},
+        {"cline": {"provider": "p", "model": "m", "reasoning_effort": "ultra"}},
+        {"cline": {"provider": "p", "model": "m", "reasoning_effort": 1}},
         {"cline": {"provider": "p", "model": "m"}, "unknown": {}},
         {"other": {"provider": "p", "model": "m"}},
         {},

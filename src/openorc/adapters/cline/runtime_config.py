@@ -16,14 +16,20 @@ reimplementing their field rules.
   represented by the whole value being ``None``/SQL NULL, never by an empty
   object or a null adapter entry.
 - ``ClineRuntimeConfiguration`` is the concrete Cline configuration: the
-  Owner-supplied opaque ``provider`` and ``model`` identifiers. They are
+  Owner-supplied opaque ``provider`` and ``model`` identifiers plus the
+  optional ``reasoning_effort`` preference (issue #435). The identifiers are
   nonblank strings preserved verbatim — no vocabulary, no enum, no catalog,
-  no normalization — and a complete pair is the only representable state
-  (there are no independent field defaults). Saving a selection never
+  no normalization — and a complete pair is the only representable
+  construction requirement (there are no independent field defaults). The
+  optional ``reasoning_effort`` is the reusable runtime-neutral preference
+  vocabulary (``none``, ``minimal``, ``low``, ``medium``, ``high``,
+  ``xhigh``, ``max``); absent and null are equivalent and canonicalize to
+  omission, so pair-only configurations and historical snapshots remain
+  valid and same-value writes remain no-ops. Saving a selection never
   requires live runtime access, native inventory membership, or inference
   readiness: the concrete Cline integration maps the typed value to the
-  qualified native ``providerId``/``modelId`` construction inputs at
-  construction time and fails closed there on an unconfigured binding.
+  qualified native construction inputs at construction time and fails
+  closed there on an unconfigured binding.
 
 Extensibility contract (issue #433): adding or changing a concrete adapter
 configuration field ordinarily requires only changes to this module's schema,
@@ -37,17 +43,29 @@ No raw credentials or secret-bearing settings belong in runtime configuration.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, ValidationError
 
 __all__ = [
+    "REASONING_EFFORT_LEVELS",
     "ClineRuntimeConfiguration",
+    "ReasoningEffortPreference",
     "RoleRuntimeConfiguration",
     "cline_provider_model_pair",
     "parse_cline_runtime_config",
     "validate_role_runtime_config",
 ]
+
+
+#: The runtime-neutral reasoning-effort preference vocabulary (issue #435).
+#: Defined once beside the authoritative schema it extends — a reusable
+#: preference vocabulary, never a required universal adapter field. Absent
+#: and null mean no explicit override; ``none`` is the explicit off
+#: preference, distinct from both.
+REASONING_EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+ReasoningEffortPreference = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
 
 def _require_nonblank_opaque(value: str) -> str:
@@ -63,15 +81,19 @@ OpaqueIdentifier = Annotated[str, AfterValidator(_require_nonblank_opaque)]
 class ClineRuntimeConfiguration(BaseModel):
     """The concrete Cline adapter's role runtime configuration.
 
-    Strict and closed: unknown fields are rejected, and both identifiers are
-    nonblank opaque strings preserved verbatim. A complete provider/model pair
-    is the only representable configured state.
+    Strict and closed: unknown fields are rejected, both identifiers are
+    nonblank opaque strings preserved verbatim, and the optional
+    ``reasoning_effort`` accepts only the neutral preference vocabulary.
+    A complete provider/model pair is the only representable construction
+    requirement; the effort preference is always optional and absent/null
+    canonicalize to omission.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     provider: OpaqueIdentifier
     model: OpaqueIdentifier
+    reasoning_effort: ReasoningEffortPreference | None = None
 
 
 class RoleRuntimeConfiguration(BaseModel):
@@ -97,7 +119,9 @@ def validate_role_runtime_config(value: object) -> Mapping[str, object] | None:
     is the valid unconfigured state. Any non-``None`` value that is not the
     exact nested Cline shape raises ``ValueError`` with a safe message — the
     raw value is never echoed. The returned mapping is exactly what jsonb
-    stores.
+    stores: an unset (absent or null) reasoning effort canonicalizes to
+    omission, so pair-only mappings, historical snapshots, and same-value
+    no-op writes stay byte-identical.
     """
     if value is None:
         return None
@@ -109,9 +133,10 @@ def validate_role_runtime_config(value: object) -> Mapping[str, object] | None:
         raise ValueError(
             "runtime_config must be null or the adapter-specific nested "
             "configuration shape (a complete, nonblank Cline provider/model "
-            "pair under the 'cline' key with no unknown fields)"
+            "pair under the 'cline' key with an optional supported "
+            "reasoning_effort level and no unknown fields)"
         ) from error
-    return parsed.model_dump()
+    return parsed.model_dump(exclude_none=True)
 
 
 def parse_cline_runtime_config(value: object) -> ClineRuntimeConfiguration | None:

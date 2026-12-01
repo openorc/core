@@ -2166,6 +2166,85 @@ def test_establish_pins_the_selected_runtime_config_agreeing_with_the_snapshot()
     assert conn.lifecycle == _PHASE1_LIFECYCLE + ["create_session"] + _FINALIZE_LIFECYCLE
 
 
+def test_establish_pins_the_selected_reasoning_effort_agreeing_with_the_snapshot() -> None:
+    """The optional reasoning-effort preference (issue #435) rides the same
+    captured-selection provenance contract: the READY snapshot records the
+    exact composition-selected runtime configuration including the effort,
+    never a second, independently timed durable route read. The preceding
+    pair-only regression above stands unchanged, so historical pair-only
+    snapshots still project exactly as stored."""
+    owner_profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    guidance = "Owner-authored guidance composed upstream into the initialization."
+    safe_config = {"repository_base": "/srv/selected/repositories"}
+    selected_runtime_config = {
+        "cline": {
+            "provider": "selected-provider",
+            "model": "selected-model",
+            "reasoning_effort": "high",
+        }
+    }
+    ready_row = _session_row(
+        workspace_id,
+        task_id,
+        "producer",
+        connection_id,
+        lifecycle_status="ready",
+        external_session_id="ext-1",
+        initialized_at=_OBSERVED,
+        snapshot={
+            "adapter": "cline",
+            "configuration": safe_config,
+            "runtime_config": selected_runtime_config,
+        },
+    )
+    conn = _establish_results(
+        workspace_id,
+        owner_profile_id,
+        task_id,
+        connection_id,
+        binding_row=_session_row(workspace_id, task_id, "producer", connection_id),
+        connection_row=_connection_row(workspace_id, connection_id, safe_config=safe_config),
+        guidance=guidance,
+        finalize_results=[_ws_row(workspace_id, owner_profile_id), _BARRIER_ROW, ready_row],
+    )
+    adapter = FakeAgentRuntimeAdapter(
+        reported_provider="fake-provider",
+        reported_model="fake-model",
+        reported_runtime_version="fake-1.2.3",
+        lifecycle=conn.lifecycle,
+    )
+    adapter.queue_creation(session_ready_candidate())
+
+    session = establish_task_agent_session(
+        _pool(conn),
+        adapter,
+        **_establish_kwargs(
+            workspace_id,
+            task_id,
+            effective_configuration=safe_config,
+            runtime_config=dict(selected_runtime_config),
+        ),
+    )
+
+    assert session.lifecycle_status is TaskSessionLifecycleStatus.READY
+    update_params = _initialize_updates(conn)[0][1]
+    assert update_params is not None
+    # The pinned READY snapshot records exactly the selected pair plus effort.
+    assert update_params[1].obj == {
+        "adapter": "cline",
+        "configuration": safe_config,
+        "runtime_config": selected_runtime_config,
+    }
+    # The mutable route is never read at establishment: the selection arrived
+    # as the composition selection shared with the construction context.
+    route_reads = [sql for sql, _ in conn.executed if "workflow_role_bindings" in sql]
+    assert route_reads == []
+    assert conn.lifecycle == _PHASE1_LIFECYCLE + ["create_session"] + _FINALIZE_LIFECYCLE
+
+
 def test_establish_records_an_unconfigured_route_as_an_absent_capture() -> None:
     """Unconfigured-route behavior (issue #433): an unconfigured workflow-role
     route honestly records no runtime configuration — never a zero-substituted

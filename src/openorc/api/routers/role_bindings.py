@@ -98,7 +98,12 @@ def update_role_binding_configuration(
         role=role,
         connection_id=payload.connection_id,
         runtime_config=(
-            None if payload.runtime_config is None else payload.runtime_config.model_dump()
+            None
+            if payload.runtime_config is None
+            # Canonical form (issue #435): an unset reasoning effort is
+            # omitted, so absent/null preferences never reach persistence as
+            # an explicit null and same-value writes remain no-ops.
+            else payload.runtime_config.model_dump(exclude_none=True)
         ),
         role_prompt_override=payload.role_prompt_override,
     )

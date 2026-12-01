@@ -53,6 +53,9 @@ import type {
   WireRunAdmission,
   WireSessionEventParams,
 } from "./types.js";
+import {
+  type WireReasoningEffort,
+} from "./types.js";
 import { isJsonObject, isNonEmptyString } from "./types.js";
 
 /** Notification method carrying asynchronous SDK session events. */
@@ -67,7 +70,11 @@ export const HUB_EVENT_NOTIFICATION_METHOD = "cline.hub_event";
  * `enableSpawnAgent` / `enableAgentTeams` are deliberately absent: the D2
  * contract forbids synthesizing them and the pinned 0.2.1 runtime treats
  * absent runtime-feature flags as disabled (its own remote session-creation
- * path omits them too).
+ * path omits them too). `reasoningEffort` (issue #435) is the runtime-neutral
+ * preference carried verbatim from the wire; the pinned SDK's native
+ * `thinking`/`reasoningEffort` expansion happens only in `sdk-client.ts` at
+ * the actual call boundary ("none" is the neutral explicit-off level, never
+ * a native `reasoningEffort` value).
  */
 export interface SdkStartConfigInput {
   providerId: string;
@@ -78,6 +85,7 @@ export interface SdkStartConfigInput {
   cwd: string;
   workspaceRoot: string;
   enableTools: boolean;
+  reasoningEffort?: WireReasoningEffort;
 }
 
 /** SDK start input mapped from the D2 `ClineStartRequest`. Fresh
@@ -105,6 +113,7 @@ export interface SdkResumeInput {
     workspaceRoot: string;
     enableTools: boolean;
     interactive: boolean;
+    reasoningEffort?: WireReasoningEffort;
   };
   toolPolicies: JsonObject;
 }
@@ -354,6 +363,9 @@ export class BridgeCore {
         cwd: request.cwd,
         workspaceRoot: request.workspace_root,
         enableTools: request.enable_tools,
+        ...(request.reasoning_effort === undefined
+          ? {}
+          : { reasoningEffort: request.reasoning_effort }),
       },
       interactive: request.interactive,
       toolPolicies: request.tool_policies,
@@ -388,6 +400,9 @@ export class BridgeCore {
         workspaceRoot: request.workspace_root,
         enableTools: request.enable_tools,
         interactive: request.interactive,
+        ...(request.reasoning_effort === undefined
+          ? {}
+          : { reasoningEffort: request.reasoning_effort }),
       },
       toolPolicies: request.tool_policies,
     };

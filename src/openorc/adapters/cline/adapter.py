@@ -320,6 +320,9 @@ def _build_start_request(
         enable_tools=True,
         interactive=True,
         tool_policies={"*": {"autoApprove": True}, "ask_question": {"enabled": False}},
+        reasoning_effort=(
+            context.runtime_config.reasoning_effort if context.runtime_config else None
+        ),
     )
 
 
@@ -351,6 +354,9 @@ def _build_resume_request(
         enable_tools=True,
         interactive=True,
         tool_policies={"*": {"autoApprove": True}, "ask_question": {"enabled": False}},
+        reasoning_effort=(
+            context.runtime_config.reasoning_effort if context.runtime_config else None
+        ),
     )
 
 

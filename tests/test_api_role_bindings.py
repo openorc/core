@@ -501,6 +501,8 @@ def test_an_invalid_runtime_config_shape_is_a_wire_validation_error(
         {"cline": {"provider": "provider-id-only"}},
         {"cline": {"provider": "   ", "model": "model-id-x"}},
         {"cline": {"provider": "p", "model": "m", "extra": 1}},
+        {"cline": {"provider": "p", "model": "m", "reasoning_effort": "ultra"}},
+        {"cline": {"provider": "p", "model": "m", "reasoning_effort": 1}},
         {"cline": {"provider": "p", "model": "m"}, "unknown": {}},
         {"other": {}},
         {},
@@ -516,3 +518,67 @@ def test_an_invalid_runtime_config_shape_is_a_wire_validation_error(
         assert response.status_code == 422
 
     assert seam.updates == []
+
+
+def test_reasoning_effort_round_trips_and_pair_only_projects_without_null(
+    service_seam, settings_factory, owner_profile
+) -> None:
+    # The optional reasoning-effort preference (issue #435) rides the same
+    # #433 wire schema: a supported level round-trips through the full-record
+    # PUT, an explicit null canonicalizes to the pair-only omission before the
+    # service, and a pair-only GET projects without an explicit null effort.
+    producer_config = {
+        "cline": {
+            "provider": "provider-id-1",
+            "model": "model-id-x",
+            "reasoning_effort": "high",
+        }
+    }
+    binding = _binding(role=WorkflowRole.PRODUCER, runtime_config=dict(producer_config))
+    seam = service_seam(
+        update_result=role_binding_configuration.RoleBindingConfigurationUpdate(
+            binding=binding, changed=True
+        )
+    )
+    client = _client(settings_factory(), owner_profile)
+
+    response = client.put(
+        f"/api/v1/workspaces/{binding.workspace_id}/role-bindings/producer",
+        json={
+            "connection_id": str(binding.connection_id),
+            "runtime_config": {
+                "cline": {
+                    "provider": "provider-id-1",
+                    "model": "model-id-x",
+                    "reasoning_effort": None,
+                }
+            },
+            "role_prompt_override": None,
+        },
+    )
+
+    assert response.status_code == 200
+    # An explicit null effort canonicalizes to omission at the transport
+    # boundary — the service never sees an explicit null preference.
+    assert seam.updates[0]["runtime_config"] == {
+        "cline": {"provider": "provider-id-1", "model": "model-id-x"}
+    }
+
+    service_seam(read_result=binding)
+    client = _client(settings_factory(), owner_profile)
+    response = client.get(f"/api/v1/workspaces/{binding.workspace_id}/role-bindings/producer")
+
+    assert response.status_code == 200
+    assert response.json()["runtime_config"] == producer_config
+
+    # A stored pair-only configuration projects without an explicit null.
+    pair_only = _binding(
+        role=WorkflowRole.REVIEWER,
+        runtime_config={"cline": {"provider": "p", "model": "m"}},
+    )
+    service_seam(read_result=pair_only)
+    client = _client(settings_factory(), owner_profile)
+    response = client.get(f"/api/v1/workspaces/{pair_only.workspace_id}/role-bindings/reviewer")
+
+    assert response.status_code == 200
+    assert response.json()["runtime_config"] == {"cline": {"provider": "p", "model": "m"}}
