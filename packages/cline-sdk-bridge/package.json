@@ -31,7 +31,7 @@
     "pretest": "npm run -s build"
   },
   "dependencies": {
-    "@cline/sdk": "0.2.1"
+    "@cline/sdk": "0.2.2"
   },
   "devDependencies": {
     "@types/node": "24.19.4",
