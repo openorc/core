@@ -15,11 +15,11 @@ Semantics implemented here (deterministic, race-safe, on-demand):
   claimable by a stale job), checks the active-overlap containment rules
   (a workspace-scope request conflicts with any active record in the
   Workspace; a repository-scope request conflicts with the Workspace-scope
-  active record or an active record for that Repository), trims the
-  bounded terminal-row retention, and inserts the ``accepted`` record. The
-  two partial unique indexes over the active statuses are the durable
-  backstop: a racing overlapping insert classifies from re-read durable
-  state as a conflict, never from the reported constraint name.
+  active record or an active record for that Repository), and inserts the
+  ``accepted`` record. The two partial unique indexes over the active
+  statuses are the durable backstop: a racing overlapping insert classifies
+  from re-read durable state as a conflict, never from the reported
+  constraint name.
 - :func:`claim_github_refresh` is the executing job's CAS
   (``accepted → running``), refused for an expired or already-recovered
   record: stale jobs never claim expired work.
@@ -65,7 +65,6 @@ from openorc.persistence.transactions import transaction
 __all__ = [
     "GITHUB_REFRESH_ADMISSION_LEASE_SECONDS",
     "GITHUB_REFRESH_EXECUTION_LEASE_SECONDS",
-    "GITHUB_REFRESH_RETENTION_SECONDS",
     "GitHubRefreshAdmissionOutcome",
     "admit_github_refresh",
     "claim_github_refresh",
@@ -83,10 +82,6 @@ GITHUB_REFRESH_ADMISSION_LEASE_SECONDS = 600
 # completion evidence lost. Bounded provider work per refresh keeps actual
 # executions comfortably inside this window.
 GITHUB_REFRESH_EXECUTION_LEASE_SECONDS = 1800
-# The bounded terminal-record retention: terminal rows older than this are
-# trimmed at admission time; nothing grows unboundedly, and Workspace
-# deletion removes the rest through its ownership cascade.
-GITHUB_REFRESH_RETENTION_SECONDS = 7 * 24 * 3600
 
 _REFRESH_COLUMNS = (
     "id, workspace_id, repository_id, status, requested_at, started_at, "
@@ -154,8 +149,8 @@ def admit_github_refresh(
 
     One short transaction: the Workspace row lock serializes the decision,
     the addressed scope's expired records recover to ``unknown``, the
-    active-overlap containment is checked, bounded retention is trimmed, and
-    the accepted record is inserted. A racing overlapping insert classifies
+    active-overlap containment is checked, and the accepted record is
+    inserted. A racing overlapping insert classifies
     from re-read durable state as a conflict.
     """
     if not isinstance(workspace_id, UUID):
@@ -231,19 +226,6 @@ def admit_github_refresh(
             ).fetchone()
         if active is not None:
             return GitHubRefreshAdmissionOutcome(record=None, conflict=True)
-        # Bounded retention: terminal rows older than the retention window
-        # are trimmed here — nothing grows unboundedly.
-        conn.execute(
-            "delete from openorc.github_refreshes "
-            "where workspace_id = %s and status not in (%s, %s) "
-            "and requested_at < now() - make_interval(secs => %s)",
-            (
-                workspace_id,
-                GitHubRefreshStatus.ACCEPTED.value,
-                GitHubRefreshStatus.RUNNING.value,
-                GITHUB_REFRESH_RETENTION_SECONDS,
-            ),
-        )
         try:
             with conn.transaction():
                 record = _insert_refresh(

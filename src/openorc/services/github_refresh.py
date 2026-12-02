@@ -10,7 +10,7 @@ service owns authorization and admission; routers stay thin transports.
   account-deletion attempt refuses admission and submission, composed
   atomically with the durable admission in one short Profile-first
   transaction), the atomic durable admission (the per-scope active-overlap
-  containment, expired-record recovery, bounded retention), and the F1
+  containment, expired-record recovery), and the F1
   execution submission strictly outside any database transaction. HTTP 202
   acknowledges authorization and established
   submission acceptance only: a F1 submission the operation boundary
