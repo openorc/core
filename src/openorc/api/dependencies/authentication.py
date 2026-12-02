@@ -30,11 +30,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
 from typing import Annotated
+from uuid import UUID
 
-from fastapi import Request, Security
+from fastapi import HTTPException, Request, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from openorc.adapters.supabase import SupabaseAccessTokenVerifier
+from openorc.api.rate_limiting import ProfileRequestRateLimited, ProfileRequestRateLimiter
 from openorc.config import Settings
 from openorc.domain.ownership import Profile
 from openorc.persistence.pool import get_database_pool
@@ -76,14 +78,17 @@ def authenticated_profile(
 
     The returned Profile is ordinary authenticated identity, never itself an
     authorization capability: Workspace ownership is established by the
-    application services each route composes.
+    application services each route composes. The request is charged to the
+    Profile's shared per-minute rate budget (issue #429) after verification.
     """
     settings: Settings = request.app.state.settings
-    return authenticate(
+    user = authenticate(
         get_database_pool(settings),
         _verifier_for(settings),
         token=_extract_bearer_token(credentials),
-    ).profile
+    )
+    _charge_request_rate_limit(request, user.profile.id)
+    return user.profile
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,7 +128,30 @@ def authenticated_session(
         _verifier_for(settings),
         token=_extract_bearer_token(credentials),
     )
+    _charge_request_rate_limit(request, user.profile.id)
     return AuthenticatedSession(profile=user.profile, expires_at=user.principal.expires_at)
+
+
+def _charge_request_rate_limit(request: Request, profile_id: UUID) -> None:
+    """Charge one authenticated request to its Profile's shared budget (issue #429).
+
+    Both authenticated dependency seams charge the same process-local limiter
+    bound at the application factory, so a request is accounted exactly once
+    no matter which seam resolved it, and SSE connection/reconnection
+    requests are charged like any other authenticated request. Rejection
+    happens here — before any route's effectful service — as the documented
+    HTTP 429 with the meaningful ``Retry-After`` delay; no caller-supplied
+    identity ever influences the accounting.
+    """
+    limiter: ProfileRequestRateLimiter = request.app.state.request_rate_limiter
+    try:
+        limiter.charge(profile_id)
+    except ProfileRequestRateLimited as limited:
+        raise HTTPException(
+            status_code=429,
+            headers={"Retry-After": str(limited.retry_after_seconds)},
+            detail=str(limited),
+        ) from None
 
 
 def _extract_bearer_token(credentials: HTTPAuthorizationCredentials | None) -> str:

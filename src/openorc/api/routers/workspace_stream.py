@@ -33,6 +33,15 @@ Transport rules owned here:
   projection, revalidation) runs off the event loop in short transactions —
   no transaction or pooled connection is held across the stream lifetime,
   and no thread or connection exists per event.
+- Concurrent-subscription capacity (issue #429): both configurable maxima —
+  per verified Profile across all Workspaces and per serving process — are
+  acquired atomically strictly before the listener consumer is registered
+  or any telemetry presentation resource is allocated (Profile exhaustion
+  is HTTP 429, process exhaustion HTTP 503), and the reservation is held
+  for the subscription lifetime and released through the stream's ONE
+  idempotent cleanup ownership boundary on every exit path — setup failure,
+  normal termination, client disconnect, cancellation, shutdown, and exits
+  before stream iteration starts.
 - Delivery is best-effort: no Last-Event-ID, cursor, sequence ID,
   acknowledgement, or subscriber state. Clients deduplicate
   ``workflow_event`` by the event UUID and treat durable reads as
@@ -59,8 +68,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Final
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from starlette.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from openorc.adapters.agent_runtime.telemetry import TelemetryUsage
 from openorc.api.dependencies.application_errors import (
@@ -81,6 +91,12 @@ from openorc.api.schemas.stream import (
     WorkspaceStreamTelemetrySessionRegistrationRead,
 )
 from openorc.api.schemas.tasks import TaskTelemetryUsageRead
+from openorc.api.stream_capacity import (
+    WorkspaceStreamCapacityRegistry,
+    WorkspaceStreamCapacityReservation,
+    WorkspaceStreamProcessCapacityExhausted,
+    WorkspaceStreamProfileCapacityExhausted,
+)
 from openorc.config import Settings
 from openorc.notifications.listener import NotificationConsumerRegistration
 from openorc.persistence.pool import get_database_pool
@@ -175,14 +191,112 @@ _STREAM_OK_200: dict[str, Any] = {
     "content": {"text/event-stream": {"schema": {"type": "string"}}},
 }
 
+# The documented per-Profile capacity refusal (issue #429): transport
+# capacity, never a workflow failure; the client closes an existing stream
+# or waits for one to end, then re-subscribes.
+_STREAM_CAPACITY_429: dict[str, Any] = {
+    "description": (
+        "The authenticated Profile's concurrent Workspace-stream subscription "
+        "maximum (issue #429, deployment-configurable) is already exhausted "
+        "across its Workspaces. Close an existing stream or wait for one to "
+        "end, then re-subscribe; a process-capacity exhaustion is the 503 "
+        "outcome instead. The refusal is a transport capacity outcome, never "
+        "a workflow failure."
+    ),
+    "content": {
+        "application/json": {
+            "example": {
+                "detail": (
+                    "the concurrent Workspace stream subscription limit is "
+                    "exhausted for this Profile"
+                )
+            }
+        }
+    },
+}
+
 _STREAM_RESPONSES: dict[int | str, dict[str, Any]] = {
     200: _STREAM_OK_200,
     401: DOCUMENTED_AUTH_401,
     404: DOCUMENTED_NOT_FOUND_404,
+    429: _STREAM_CAPACITY_429,
     503: DOCUMENTED_UNAVAILABLE_503,
 }
 
 _ScheduleWake = Callable[[], None]
+
+
+class _WorkspaceStreamResources:
+    """The stream's owned resource bundle with one idempotent release (issue #429).
+
+    Exactly ONE cleanup ownership boundary for one served subscription: the
+    capacity reservation, the listener consumer registration, the
+    subscription, and the optional telemetry engine. ``release`` is safe to
+    call from any partial-setup point and multiple times — each member is
+    cleaned only if it was actually acquired, in the established teardown
+    order (unregister the consumer, close the subscription, release the
+    telemetry engine non-blocking on its own worker) followed by the
+    capacity release. Event-loop confined: every release call happens on the
+    serving event loop (the route handler's setup-failure path or the
+    response wrapper's post-``__call__`` path), so no lock is needed.
+    """
+
+    def __init__(
+        self,
+        *,
+        reservation: WorkspaceStreamCapacityReservation,
+        listener: Any,
+    ) -> None:
+        self._reservation = reservation
+        self._listener = listener
+        self._registration: NotificationConsumerRegistration | None = None
+        self._subscription: WorkspaceStreamSubscription | None = None
+        self._engine: workspace_stream.WorkspaceStreamTelemetryEngine | None = None
+        self._released = False
+
+    def attach_subscription(self, subscription: WorkspaceStreamSubscription) -> None:
+        self._subscription = subscription
+
+    def attach_registration(self, registration: NotificationConsumerRegistration) -> None:
+        self._registration = registration
+
+    def attach_engine(self, engine: workspace_stream.WorkspaceStreamTelemetryEngine) -> None:
+        self._engine = engine
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        if self._registration is not None:
+            self._listener.unregister_consumer(self._registration)
+        if self._subscription is not None:
+            self._subscription.mark_closed()
+        if self._engine is not None:
+            # Non-blocking: handles are released on the engine's own worker.
+            self._engine.close()
+        self._reservation.release()
+
+
+class _BoundedStreamResponse(StreamingResponse):
+    """StreamingResponse whose cleanup boundary survives every exit path.
+
+    The resources are released in ``finally`` around the ASGI call — normal
+    termination, client disconnect, cancellation, shutdown, and exits
+    before stream iteration starts — so the capacity reservation can never
+    outlive the listener consumer, subscription, or telemetry resources it
+    admitted (issue #429). Idempotent, so a handler-side release from a
+    setup failure is never doubled.
+    """
+
+    def __init__(self, resources: _WorkspaceStreamResources, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._resources = resources
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._resources.release()
 
 
 def _utcnow() -> datetime:
@@ -349,11 +463,13 @@ async def stream_workspace_updates(
 
     One subscription covers every Task and Repository in the Workspace.
     Authorization is re-proved off the event loop before the response starts;
-    the consumer is registered and listener readiness is positively checked
-    before the initial readiness comment; and the stream ends no later than
-    the earlier of the verified credential expiry and the fixed maximum
-    lifetime. Termination is silent by design (the stream simply ends); the
-    client reconnects and reloads.
+    concurrent-subscription capacity is admitted atomically before the
+    listener consumer is registered or any telemetry resource is allocated
+    (issue #429); the consumer is registered and listener readiness is
+    positively checked before the initial readiness comment; and the stream
+    ends no later than the earlier of the verified credential expiry and the
+    fixed maximum lifetime. Termination is silent by design (the stream
+    simply ends); the client reconnects and reloads.
 
     With ``telemetry_task_id`` the stream additionally delivers the optional
     ``runtime_telemetry`` category for the addressed Task. The Task must be
@@ -364,6 +480,7 @@ async def stream_workspace_updates(
     settings: Settings = request.app.state.settings
     pool = get_database_pool(settings)
     listener = request.app.state.notification_listener
+    capacity: WorkspaceStreamCapacityRegistry = request.app.state.workspace_stream_capacity
     # The open-time preflight (off the event loop): the established
     # account-identity and Workspace-ownership checks re-proved before the
     # response starts; typed failures map to the documented HTTP errors.
@@ -384,62 +501,87 @@ async def stream_workspace_updates(
             workspace_id=workspace_id,
             task_id=telemetry_task_id,
         )
-    # Honest live-stream readiness: an unavailable listener fails closed
-    # instead of reporting a healthy live stream. Readiness is checked
-    # strictly before registration and the readiness comment.
-    if not listener.ready:
-        raise IntegrationNotConfiguredError(
-            "the live Workspace update stream is not available in this serving process"
+    # Concurrent-subscription capacity admission (issue #429): both
+    # configurable maxima are acquired atomically here — strictly before the
+    # listener consumer is registered and before any telemetry presentation
+    # resource is allocated. Profile exhaustion is the documented 429;
+    # process exhaustion the documented 503.
+    try:
+        reservation = capacity.acquire(profile_id=session.profile.id)
+    except WorkspaceStreamProcessCapacityExhausted as exhausted:
+        raise HTTPException(status_code=503, detail=str(exhausted)) from None
+    except WorkspaceStreamProfileCapacityExhausted as exhausted:
+        raise HTTPException(status_code=429, detail=str(exhausted)) from None
+    # From here every exit path releases through the ONE idempotent cleanup
+    # ownership boundary (issue #429): handler-side on any setup failure
+    # below, and — once the response is constructed — in the response
+    # wrapper's finally, covering normal termination, client disconnect,
+    # cancellation, shutdown, and exits before stream iteration starts.
+    resources = _WorkspaceStreamResources(reservation=reservation, listener=listener)
+    try:
+        # Honest live-stream readiness: an unavailable listener fails closed
+        # instead of reporting a healthy live stream. Readiness is checked
+        # strictly before registration and the readiness comment.
+        if not listener.ready:
+            raise IntegrationNotConfiguredError(
+                "the live Workspace update stream is not available in this serving process"
+            )
+        # The hard termination deadline: the earlier of the verified credential
+        # expiry and the fixed maximum stream lifetime (issue #399).
+        deadline = workspace_stream.stream_deadline(
+            session.expires_at,
+            now=_utcnow(),
+            max_lifetime_seconds=workspace_stream.STREAM_MAX_LIFETIME_SECONDS,
         )
-    # The hard termination deadline: the earlier of the verified credential
-    # expiry and the fixed maximum stream lifetime (issue #399).
-    deadline = workspace_stream.stream_deadline(
-        session.expires_at,
-        now=_utcnow(),
-        max_lifetime_seconds=workspace_stream.STREAM_MAX_LIFETIME_SECONDS,
-    )
-    wake = asyncio.Event()
-    subscription = WorkspaceStreamSubscription(
-        workspace_id=workspace_id,
-        schedule_wake=_bind_wake(wake),
-        current_generation=lambda: listener.generation,
-        staging_depth=workspace_stream.STREAM_STAGING_BUFFER_DEPTH,
-    )
-    # Registration precedes the response and the readiness comment: no
-    # healthy stream is ever reported without a live consumer.
-    registration: NotificationConsumerRegistration = listener.register_consumer(
-        subscription.on_listener_event
-    )
-    # The registration raced the listener's health: recheck readiness and the
-    # subscription's terminal facts before any readiness signal. A listener
-    # that lost readiness, or a subscription already invalidated between the
-    # registration and here (a loss or overflow landed first), fails closed
-    # as 503 — the readiness comment is never emitted for a dead stream and
-    # the consumer is cleaned up.
-    if not listener.ready or subscription.terminal is not None:
-        listener.unregister_consumer(registration)
-        subscription.mark_closed()
-        raise IntegrationNotConfiguredError(
-            "the live Workspace update stream is not available in this serving process"
-        )
-    # Optional telemetry engine (issue #422): the Task interest was already
-    # authorized above; the acquisition itself runs in the background on the
-    # engine's dedicated worker and is never awaited by the stream loop.
-    engine = None
-    if telemetry_task_id is not None:
-        host = getattr(request.app.state, "detached_turn_observer", None)
-        engine = workspace_stream.WorkspaceStreamTelemetryEngine(
-            host=host,
-            profile_id=session.profile.id,
+        wake = asyncio.Event()
+        subscription = WorkspaceStreamSubscription(
             workspace_id=workspace_id,
-            task_id=telemetry_task_id,
+            schedule_wake=_bind_wake(wake),
+            current_generation=lambda: listener.generation,
+            staging_depth=workspace_stream.STREAM_STAGING_BUFFER_DEPTH,
         )
-        engine.start_acquisition()
-    return StreamingResponse(
+        resources.attach_subscription(subscription)
+        # Registration precedes the response and the readiness comment: no
+        # healthy stream is ever reported without a live consumer.
+        registration: NotificationConsumerRegistration = listener.register_consumer(
+            subscription.on_listener_event
+        )
+        resources.attach_registration(registration)
+        # The registration raced the listener's health: recheck readiness and the
+        # subscription's terminal facts before any readiness signal. A listener
+        # that lost readiness, or a subscription already invalidated between the
+        # registration and here (a loss or overflow landed first), fails closed
+        # as 503 — the readiness comment is never emitted for a dead stream and
+        # the owned resources are released through the cleanup boundary.
+        if not listener.ready or subscription.terminal is not None:
+            raise IntegrationNotConfiguredError(
+                "the live Workspace update stream is not available in this serving process"
+            )
+        # Optional telemetry engine (issue #422): the Task interest was already
+        # authorized above; the acquisition itself runs in the background on the
+        # engine's dedicated worker and is never awaited by the stream loop.
+        engine = None
+        if telemetry_task_id is not None:
+            host = getattr(request.app.state, "detached_turn_observer", None)
+            engine = workspace_stream.WorkspaceStreamTelemetryEngine(
+                host=host,
+                profile_id=session.profile.id,
+                workspace_id=workspace_id,
+                task_id=telemetry_task_id,
+            )
+            resources.attach_engine(engine)
+            engine.start_acquisition()
+    except BaseException:
+        # Setup failed at any point after the capacity reservation: release
+        # the whole owned bundle idempotently and propagate the typed
+        # transport outcome (issue #429).
+        resources.release()
+        raise
+    return _BoundedStreamResponse(
+        resources,
         _stream_events(
             pool=pool,
             subscription=subscription,
-            registration=registration,
             listener=listener,
             profile_id=session.profile.id,
             workspace_id=workspace_id,
@@ -459,7 +601,6 @@ async def _stream_events(
     *,
     pool: Any,
     subscription: WorkspaceStreamSubscription,
-    registration: NotificationConsumerRegistration,
     listener: Any,
     profile_id: UUID,
     workspace_id: UUID,
@@ -486,9 +627,11 @@ async def _stream_events(
     telemetry can never stall G4 delivery or enforcement. Termination is the
     generator ending: the deadline (credential expiry or maximum lifetime), a
     listener-loss or overflow terminal fact, or any typed revalidation
-    failure. Cleanup unregisters the consumer, releases the buffer and closes
-    the telemetry engine (releasing all its handles) on every exit path,
-    including client disconnect and shutdown.
+    failure. Cleanup is NOT owned here: the ONE idempotent cleanup ownership
+    boundary (issue #429) releases the listener consumer, the subscription,
+    the telemetry engine, and the capacity reservation on every exit path —
+    including client disconnect, cancellation, shutdown, and exits before
+    stream iteration starts.
     """
     try:
         # Readiness is re-checked before the comment: an invalidated
@@ -630,13 +773,7 @@ async def _stream_events(
                 )
     except ApplicationError:
         # Access/identity loss and every other typed application failure
-        # terminate the affected stream only; the client reconnects.
+        # terminate the affected stream only; the client reconnects. The
+        # owned resource bundle is released by the ONE cleanup ownership
+        # boundary in the response wrapper (issue #429), never here.
         return
-    finally:
-        # Cleanup on every exit path: termination, client disconnect,
-        # cancellation, and shutdown. Late listener deliveries are dropped.
-        listener.unregister_consumer(registration)
-        subscription.mark_closed()
-        if engine is not None:
-            # Non-blocking: handles are released on the engine's own worker.
-            engine.close()
