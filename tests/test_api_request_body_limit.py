@@ -109,9 +109,7 @@ def test_fragmented_input_is_bounded_by_payload_bytes_not_message_count() -> Non
         {"type": "http.request", "body": b"0123456789", "more_body": True} for _ in range(50)
     ]
     # Empty intermediate messages add payload bytes, never buffer overhead.
-    chunks.extend(
-        {"type": "http.request", "body": b"", "more_body": True} for _ in range(20)
-    )
+    chunks.extend({"type": "http.request", "body": b"", "more_body": True} for _ in range(20))
     chunks.append({"type": "http.request", "body": b"0123456789", "more_body": False})
     chunks.append({"type": "http.disconnect"})
     sent: list[Message] = []
@@ -122,9 +120,7 @@ def test_fragmented_input_is_bounded_by_payload_bytes_not_message_count() -> Non
             _collecting_send(sent),
         )
     )
-    request_messages = [
-        message for message in received if message["type"] == "http.request"
-    ]
+    request_messages = [message for message in received if message["type"] == "http.request"]
     assert len(request_messages) == 1
     assert request_messages[0].get("body") == b"0123456789" * 51
     assert any(message["type"] == "http.disconnect" for message in received)
@@ -218,9 +214,7 @@ def _patch_refresh_seams(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
         calls.append((profile_id, workspace_id))
         raise NotFoundError("the addressed subject does not exist in this workspace")
 
-    monkeypatch.setattr(
-        github_refresh, "request_workspace_github_refresh_for_owner", _service
-    )
+    monkeypatch.setattr(github_refresh, "request_workspace_github_refresh_for_owner", _service)
     return calls
 
 
@@ -290,4 +284,3 @@ def test_health_is_served_unprotected_outside_the_versioned_namespace(
 ) -> None:
     client = TestClient(create_app(settings_factory()))
     assert client.get("/healthz").status_code == 200
-

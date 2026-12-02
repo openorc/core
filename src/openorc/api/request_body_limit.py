@@ -91,12 +91,9 @@ class RequestBodyLimitMiddleware:
         self._max_body_bytes = max_body_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if (
-            scope["type"] != "http"
-            or not _decode_path(scope.get("raw_path", scope.get("path", ""))).startswith(
-                _PROTECTED_PREFIX
-            )
-        ):
+        if scope["type"] != "http" or not _decode_path(
+            scope.get("raw_path", scope.get("path", ""))
+        ).startswith(_PROTECTED_PREFIX):
             await self._app(scope, receive, send)
             return
         if _declared_length_exceeds(scope, self._max_body_bytes):

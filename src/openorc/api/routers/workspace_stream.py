@@ -288,9 +288,7 @@ class _BoundedStreamResponse(StreamingResponse):
     setup failure is never doubled.
     """
 
-    def __init__(
-        self, resources: _WorkspaceStreamResources, *args: Any, **kwargs: Any
-    ) -> None:
+    def __init__(self, resources: _WorkspaceStreamResources, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._resources = resources
 

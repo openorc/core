@@ -139,12 +139,8 @@ CORS_ALLOWED_ORIGINS_VAR = "OPENORC_CORS_ALLOWED_ORIGINS"
 # like every other configuration error.
 API_RATE_LIMIT_PER_MINUTE_VAR = "OPENORC_API_RATE_LIMIT_PER_MINUTE"
 API_MAX_REQUEST_BODY_BYTES_VAR = "OPENORC_API_MAX_REQUEST_BODY_BYTES"
-API_MAX_SSE_SUBSCRIPTIONS_PER_PROFILE_VAR = (
-    "OPENORC_API_MAX_SSE_SUBSCRIPTIONS_PER_PROFILE"
-)
-API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS_VAR = (
-    "OPENORC_API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS"
-)
+API_MAX_SSE_SUBSCRIPTIONS_PER_PROFILE_VAR = "OPENORC_API_MAX_SSE_SUBSCRIPTIONS_PER_PROFILE"
+API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS_VAR = "OPENORC_API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS"
 
 DEFAULT_ENVIRONMENT = "development"
 PRODUCTION_ENVIRONMENT = "production"
@@ -462,16 +458,10 @@ class Settings:
     # the same API protection; there is deliberately no distributed
     # enforcement claim, no mandatory queue backend, and no new durable
     # state behind any of them.
-    api_rate_limit_requests_per_minute: int = (
-        DEFAULT_API_RATE_LIMIT_REQUESTS_PER_MINUTE
-    )
+    api_rate_limit_requests_per_minute: int = DEFAULT_API_RATE_LIMIT_REQUESTS_PER_MINUTE
     api_max_request_body_bytes: int = DEFAULT_API_MAX_REQUEST_BODY_BYTES
-    api_max_sse_subscriptions_per_profile: int = (
-        DEFAULT_API_MAX_SSE_SUBSCRIPTIONS_PER_PROFILE
-    )
-    api_max_sse_subscriptions_per_process: int = (
-        DEFAULT_API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS
-    )
+    api_max_sse_subscriptions_per_profile: int = DEFAULT_API_MAX_SSE_SUBSCRIPTIONS_PER_PROFILE
+    api_max_sse_subscriptions_per_process: int = DEFAULT_API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:

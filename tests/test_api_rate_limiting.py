@@ -234,9 +234,7 @@ def test_accounting_is_shared_across_both_authentication_seams(
     profile_id = uuid.uuid4()
     _install_auth_seam(monkeypatch, profile_id)
     app = create_app(settings)
-    request = Request(
-        {"type": "http", "app": app, "state": {}, "query_string": b"", "headers": []}
-    )
+    request = Request({"type": "http", "app": app, "state": {}, "query_string": b"", "headers": []})
     credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials="token")
 
     session = authentication_dependency.authenticated_session(request, credentials)

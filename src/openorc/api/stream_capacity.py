@@ -50,8 +50,7 @@ class WorkspaceStreamProfileCapacityExhausted(WorkspaceStreamCapacityExhausted):
 
     def __init__(self) -> None:
         super().__init__(
-            "the concurrent Workspace stream subscription limit is exhausted "
-            "for this Profile"
+            "the concurrent Workspace stream subscription limit is exhausted for this Profile"
         )
 
 
@@ -64,8 +63,7 @@ class WorkspaceStreamProcessCapacityExhausted(WorkspaceStreamCapacityExhausted):
 
     def __init__(self) -> None:
         super().__init__(
-            "the serving process has no concurrent Workspace stream "
-            "subscription capacity available"
+            "the serving process has no concurrent Workspace stream subscription capacity available"
         )
 
 

@@ -153,9 +153,7 @@ def test_profile_capacity_is_refused_before_any_listener_or_telemetry_allocation
         # stream terminates immediately on its already-expired credential.
         held.release()
         expired = _session(owner_profile, expires_at=_EXPIRED)
-        app.dependency_overrides[authentication_dependency.authenticated_session] = (
-            lambda: expired
-        )
+        app.dependency_overrides[authentication_dependency.authenticated_session] = lambda: expired
         recovered = client.get(f"/api/v1/workspaces/{workspace_id}/stream")
         assert recovered.status_code == 200
 
@@ -203,9 +201,7 @@ def test_the_raced_loss_setup_failure_releases_capacity(
     monkeypatch: pytest.MonkeyPatch, settings_factory: Any, owner_profile: Profile
 ) -> None:
     settings = settings_factory(api_max_sse_subscriptions_per_profile=1)
-    listener = FakeNotificationListener(
-        burst_on_register=[NotificationDeliveryLost(generation=1)]
-    )
+    listener = FakeNotificationListener(burst_on_register=[NotificationDeliveryLost(generation=1)])
     _revalidation_seam(monkeypatch)
     workspace_id = uuid.uuid4()
     with _stream_client(
@@ -280,9 +276,7 @@ def test_resources_are_released_when_stream_iteration_never_starts(
     )
 
     session = _session(owner_profile, expires_at=_LIVE)
-    request = Request(
-        {"type": "http", "app": app, "state": {}, "query_string": b"", "headers": []}
-    )
+    request = Request({"type": "http", "app": app, "state": {}, "query_string": b"", "headers": []})
     workspace_id = uuid.uuid4()
     task_id = uuid.uuid4()
 
@@ -327,4 +321,3 @@ def test_resources_are_released_when_stream_iteration_never_starts(
     registry = app.state.workspace_stream_capacity
     recovered = registry.acquire(owner_profile.id)
     recovered.release()
-

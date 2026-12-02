@@ -65,9 +65,7 @@ class ProfileRequestRateLimited(Exception):
     """
 
     def __init__(self, retry_after_seconds: int) -> None:
-        super().__init__(
-            "the authenticated request rate limit is exhausted for this Profile"
-        )
+        super().__init__("the authenticated request rate limit is exhausted for this Profile")
         self.retry_after_seconds = retry_after_seconds
 
 
