@@ -327,7 +327,7 @@ def test_whitespace_around_reported_version_is_normalized(
     # identity itself must still match exactly.
     result = run_tool(
         *BRANCH_ARGS,
-        env={**branch_env(), "SUPABASE_STUB_VERSION": "  3.5.0  "},
+        env={**branch_env(), "SUPABASE_STUB_VERSION": f"  {_PIN_VERSION}  "},
         with_migration=True,
     )
 
