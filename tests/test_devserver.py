@@ -767,7 +767,7 @@ def test_cli_pin_requires_non_empty_pin(tmp_path: Path) -> None:
 # Settle-window readiness gate (issue #105)
 # ---------------------------------------------------------------------------
 
-MIGRATION_PROBE_ARGV = ("supabase", "migration", "list", "--db-url", BRANCH_DB_URL)
+MIGRATION_PROBE_ARGV = ("supabase", "migration", "list", "--remote=" + BRANCH_DB_URL)
 
 
 def make_ready_branch_manager(
@@ -959,7 +959,7 @@ def test_readiness_timeout_fails_and_deletes_created_branch(tmp_path: Path) -> N
     created_name = harness.runner.create_calls[0].argv[3]
     assert created_name.startswith("openorc-e2e-")
     assert harness.runner.delete_calls[0].argv[3] == created_name
-    assert harness.runner.delete_calls[0].argv[4:] == ("--project-ref", REF_PARENT)
+    assert harness.runner.delete_calls[0].argv[4:] == ("--remote=" + REF_PARENT, "--yes")
 
 
 def test_auth_failure_fails_immediately_without_retry(tmp_path: Path) -> None:
@@ -993,14 +993,14 @@ def test_full_supabase_sequence_on_happy_path(tmp_path: Path) -> None:
     create = harness.runner.create_calls[0]
     branch_name = create.argv[3]
     assert branch_name.startswith("openorc-e2e-")
-    assert create.argv[4:] == ("--project-ref", REF_PARENT)
+    assert create.argv[4:] == ("--remote=" + REF_PARENT, "--yes")
 
     get_call = harness.runner.calls_with_prefix(("supabase", "branches", "get"))[0]
     assert get_call.argv[2:4] == ("get", branch_name)
     assert get_call.argv[-2:] == ("-o", "env")
 
     probe = harness.runner.calls_with_prefix(("supabase", "migration", "list"))[0]
-    assert probe.argv[-1] == BRANCH_DB_URL
+    assert probe.argv[-1] == "--remote=" + BRANCH_DB_URL
     # Readiness settles: the probe succeeded and the confirmation probe ran
     # after the settle window before migrations were applied.
     assert len(harness.runner.calls_with_prefix(("supabase", "migration", "list"))) == 2
@@ -1026,7 +1026,7 @@ def test_seed_applied_when_seed_sql_present(tmp_path: Path) -> None:
     assert harness.devserver.run() == 0
     push = harness.runner.calls_with_prefix(("supabase", "db", "push"))
     assert len(push) == 1
-    assert push[0].argv[3:] == ("--db-url", BRANCH_DB_URL, "--include-seed")
+    assert push[0].argv[3:] == ("--yes", "--remote=" + BRANCH_DB_URL, "--include-seed")
 
 
 def test_keep_supabase_preserves_branch(tmp_path: Path) -> None:
@@ -1351,7 +1351,7 @@ def test_env_file_supplies_parent_ref(tmp_path: Path) -> None:
     harness = make_harness(tmp_path, root=root, env={"OPENORC_SUPABASE_PROJECT_REF": None})
     (root / ".env").write_text(f"OPENORC_SUPABASE_PROJECT_REF={REF_PARENT}\n", encoding="utf-8")
     assert harness.devserver.run() == 0
-    assert harness.runner.create_calls[0].argv[5] == REF_PARENT
+    assert harness.runner.create_calls[0].argv[4] == "--remote=" + REF_PARENT
 
 
 def test_exported_parent_ref_wins_over_env_file(tmp_path: Path) -> None:
@@ -1359,7 +1359,7 @@ def test_exported_parent_ref_wins_over_env_file(tmp_path: Path) -> None:
     harness = make_harness(tmp_path, root=root)
     (root / ".env").write_text(f"OPENORC_SUPABASE_PROJECT_REF={'e' * 20}\n", encoding="utf-8")
     assert harness.devserver.run() == 0
-    assert harness.runner.create_calls[0].argv[5] == REF_PARENT
+    assert harness.runner.create_calls[0].argv[4] == "--remote=" + REF_PARENT
 
 
 def test_missing_venv_python_fails_with_setup_hint(tmp_path: Path) -> None:

@@ -22,7 +22,7 @@ never writes to production.
 ## Supabase CLI version pin (exact)
 
 The repository commits an **exact** supported Supabase CLI version in
-`supabase/cli-version` (currently `2.117.0`, the upstream stable release at
+`supabase/cli-version` (currently `3.5.0`, the upstream stable release at
 pin time; see the dependency policy in the root `AGENTS.md`). The CLI is not
 version-floored: `scripts/supabase-apply-migrations.sh` refuses to run unless
 `supabase --version` matches the pin exactly.
@@ -57,6 +57,20 @@ Always finish alignment with an explicit `supabase --version` check. The
 reported identity must match the pin exactly, including any prerelease or
 build suffix (a prerelease is refused even when its base numbers match the
 pin).
+
+Rolling back to the exact previous pin: if a qualification fails, restore
+the exact previous pinned version — not merely the latest release of the
+previous major. Homebrew carries only major-version formulas
+(`supabase/tap/supabase@2` is the latest v2, not the exact pin), so an
+exact-version rollback installs the official standalone release binary:
+
+1. `brew uninstall supabase` (the `supabase` and `supabase@2` Homebrew
+   formulas conflict).
+2. Download the official release archive for the exact previous version from
+   `github.com/supabase/cli/releases` (the pin before the CLI v3 adoption
+   was `2.117.0`; choose the archive matching your platform) and install the
+   extracted binary on PATH.
+3. Verify: `supabase --version` must print exactly the previous pin.
 
 Upgrade procedure: when a new stable release is adopted, update
 `supabase/cli-version` in the same change, align the machine-wide CLI using
@@ -150,6 +164,14 @@ baseline entry to make a mismatch disappear.
 
 ## Behavior notes
 
+- Database commands always select their target explicitly with
+  `--remote=<url>`; the Supabase CLI v3 default (the local stack) and
+  implicit linked-project defaults are never relied on.
+- Hosted mutations pass explicit `--yes` only after this tooling has itself
+  proven the target non-production (loopback construction or a verified
+  non-production project ref). The flag records that validated consent —
+  CLI v3 fails unattended hosted mutations without it — and never
+  substitutes for the production guard.
 - The script enforces the exact CLI pin before anything else, refuses
   ambiguous or missing targets, and never uses `--include-all` (history
   drift must fail hard, not be masked).
@@ -198,12 +220,12 @@ exercised by `scripts/devserver.sh` E2E:
 2. Export `OPENORC_SUPABASE_PROJECT_REF` and
    `OPENORC_SUPABASE_PRODUCTION_PROJECT_REF` in your environment or `.env`.
 3. Create a branch:
-   `supabase branches create <name> --project-ref $OPENORC_SUPABASE_PROJECT_REF`
+   `supabase branches create <name> --remote=$OPENORC_SUPABASE_PROJECT_REF --yes`
 4. `scripts/supabase-apply-migrations.sh --dry-run --branch <name>` — expect
    a clean dry run.
 5. `scripts/supabase-apply-migrations.sh --branch <name>`.
 6. Delete the branch:
-   `supabase branches delete <name> --project-ref $OPENORC_SUPABASE_PROJECT_REF`
+   `supabase branches delete <name> --remote=$OPENORC_SUPABASE_PROJECT_REF --yes`
 7. Negative checks: `--branch main` must refuse; parent ref equal to
    `OPENORC_SUPABASE_PRODUCTION_PROJECT_REF` must warn but proceed; a remote
    `--db-url` with the production guard unset must fail closed.
