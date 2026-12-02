@@ -6,7 +6,11 @@ import pytest
 
 from openorc.config import (
     API_HOST_VAR,
+    API_MAX_REQUEST_BODY_BYTES_VAR,
+    API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS_VAR,
+    API_MAX_SSE_SUBSCRIPTIONS_PER_PROFILE_VAR,
     API_PORT_VAR,
+    API_RATE_LIMIT_PER_MINUTE_VAR,
     API_RELOAD_VAR,
     CORS_ALLOWED_ORIGINS_VAR,
     DATABASE_URL_VAR,
@@ -50,6 +54,10 @@ def test_defaults_when_environment_is_empty() -> None:
     assert settings.api_reload is False
     assert settings.execution_mode is ExecutionMode.REGULAR
     assert settings.valkey_url is None
+    assert settings.api_rate_limit_requests_per_minute == 300
+    assert settings.api_max_request_body_bytes == 1024 * 1024
+    assert settings.api_max_sse_subscriptions_per_profile == 10
+    assert settings.api_max_sse_subscriptions_per_process == 100
 
 
 def test_environment_values_override_defaults() -> None:
@@ -221,6 +229,40 @@ def test_local_executor_capacity_overrides_from_the_environment() -> None:
 
     assert settings.local_executor_workers == 4
     assert settings.local_executor_pending == 16
+
+
+def test_admission_protection_values_override_defaults() -> None:
+    settings = Settings.from_env(
+        {
+            API_RATE_LIMIT_PER_MINUTE_VAR: "120",
+            API_MAX_REQUEST_BODY_BYTES_VAR: "262144",
+            API_MAX_SSE_SUBSCRIPTIONS_PER_PROFILE_VAR: "3",
+            API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS_VAR: "40",
+        }
+    )
+
+    assert settings.api_rate_limit_requests_per_minute == 120
+    assert settings.api_max_request_body_bytes == 262144
+    assert settings.api_max_sse_subscriptions_per_profile == 3
+    assert settings.api_max_sse_subscriptions_per_process == 40
+
+
+@pytest.mark.parametrize(
+    ("var", "raw"),
+    [
+        (API_RATE_LIMIT_PER_MINUTE_VAR, "0"),
+        (API_RATE_LIMIT_PER_MINUTE_VAR, "-1"),
+        (API_RATE_LIMIT_PER_MINUTE_VAR, "abc"),
+        (API_MAX_REQUEST_BODY_BYTES_VAR, "0"),
+        (API_MAX_REQUEST_BODY_BYTES_VAR, "1.5"),
+        (API_MAX_SSE_SUBSCRIPTIONS_PER_PROFILE_VAR, "0"),
+        (API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS_VAR, "-10"),
+        (API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS_VAR, "many"),
+    ],
+)
+def test_malformed_admission_protection_values_are_rejected(var: str, raw: str) -> None:
+    with pytest.raises(ConfigurationError):
+        Settings.from_env({var: raw})
 
 
 @pytest.mark.parametrize(

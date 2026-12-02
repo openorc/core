@@ -131,6 +131,21 @@ REVIEWER_NEUTRAL_DIRECTORY_VAR = "OPENORC_REVIEWER_NEUTRAL_DIRECTORY"
 # whose edge proxy already owns CORS simply leaves this unset.
 CORS_ALLOWED_ORIGINS_VAR = "OPENORC_CORS_ALLOWED_ORIGINS"
 
+# Baseline API resource protection (issue #429): the four positive transport
+# admission bounds. All are process-local (one serving API process; no
+# distributed enforcement claim, no shared durable state) and both execution
+# modes share the same API protection. Defaults are the documented baseline;
+# supplied values must be positive integers so misconfiguration fails startup
+# like every other configuration error.
+API_RATE_LIMIT_PER_MINUTE_VAR = "OPENORC_API_RATE_LIMIT_PER_MINUTE"
+API_MAX_REQUEST_BODY_BYTES_VAR = "OPENORC_API_MAX_REQUEST_BODY_BYTES"
+API_MAX_SSE_SUBSCRIPTIONS_PER_PROFILE_VAR = (
+    "OPENORC_API_MAX_SSE_SUBSCRIPTIONS_PER_PROFILE"
+)
+API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS_VAR = (
+    "OPENORC_API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS"
+)
+
 DEFAULT_ENVIRONMENT = "development"
 PRODUCTION_ENVIRONMENT = "production"
 DEFAULT_API_HOST = "127.0.0.1"
@@ -152,6 +167,16 @@ DEFAULT_SUPABASE_JWT_AUDIENCE = "authenticated"
 # configuration errors, never silently clamped.
 DEFAULT_LOCAL_EXECUTOR_WORKERS = 2
 DEFAULT_LOCAL_EXECUTOR_PENDING = 8
+# Baseline API resource-protection defaults (issue #429): the per-verified-
+# Profile authenticated request rate (one fixed per-minute window shared
+# across both authenticated dependency seams), the inbound /api/v1 request-
+# body bound enforced while receiving, and the concurrent authorized
+# Workspace SSE subscription maxima per Profile (across all Workspaces) and
+# per serving API process.
+DEFAULT_API_RATE_LIMIT_REQUESTS_PER_MINUTE = 300
+DEFAULT_API_MAX_REQUEST_BODY_BYTES = 1024 * 1024
+DEFAULT_API_MAX_SSE_SUBSCRIPTIONS_PER_PROFILE = 10
+DEFAULT_API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS = 100
 
 
 class ExecutionMode(StrEnum):
@@ -432,6 +457,21 @@ class Settings:
     # only. Empty means CORS is disabled (the default); parsed and validated
     # in from_env, never at request time.
     cors_allowed_origins: tuple[str, ...] = ()
+    # Baseline API resource protection (issue #429): the four positive,
+    # process-local transport admission bounds. Both execution modes share
+    # the same API protection; there is deliberately no distributed
+    # enforcement claim, no mandatory queue backend, and no new durable
+    # state behind any of them.
+    api_rate_limit_requests_per_minute: int = (
+        DEFAULT_API_RATE_LIMIT_REQUESTS_PER_MINUTE
+    )
+    api_max_request_body_bytes: int = DEFAULT_API_MAX_REQUEST_BODY_BYTES
+    api_max_sse_subscriptions_per_profile: int = (
+        DEFAULT_API_MAX_SSE_SUBSCRIPTIONS_PER_PROFILE
+    )
+    api_max_sse_subscriptions_per_process: int = (
+        DEFAULT_API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS
+    )
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -693,6 +733,34 @@ class Settings:
         # configuration error; an unset/blank value keeps CORS disabled.
         cors_allowed_origins = _parse_cors_allowed_origins(_read(source, CORS_ALLOWED_ORIGINS_VAR))
 
+        # Baseline API resource protection (issue #429): strictly positive
+        # bounds only; malformed or sub-minimum supplied values fail in every
+        # environment so misconfiguration never surfaces at runtime.
+        api_rate_limit_requests_per_minute = _read_int(
+            source,
+            API_RATE_LIMIT_PER_MINUTE_VAR,
+            minimum=1,
+            default=DEFAULT_API_RATE_LIMIT_REQUESTS_PER_MINUTE,
+        )
+        api_max_request_body_bytes = _read_int(
+            source,
+            API_MAX_REQUEST_BODY_BYTES_VAR,
+            minimum=1,
+            default=DEFAULT_API_MAX_REQUEST_BODY_BYTES,
+        )
+        api_max_sse_subscriptions_per_profile = _read_int(
+            source,
+            API_MAX_SSE_SUBSCRIPTIONS_PER_PROFILE_VAR,
+            minimum=1,
+            default=DEFAULT_API_MAX_SSE_SUBSCRIPTIONS_PER_PROFILE,
+        )
+        api_max_sse_subscriptions_per_process = _read_int(
+            source,
+            API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS_VAR,
+            minimum=1,
+            default=DEFAULT_API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS,
+        )
+
         return cls(
             environment=environment,
             api_host=_read(source, API_HOST_VAR) or DEFAULT_API_HOST,
@@ -720,4 +788,8 @@ class Settings:
             reviewer_neutral_directory=reviewer_neutral_directory,
             otlp_endpoint=otlp_endpoint,
             cors_allowed_origins=cors_allowed_origins,
+            api_rate_limit_requests_per_minute=api_rate_limit_requests_per_minute,
+            api_max_request_body_bytes=api_max_request_body_bytes,
+            api_max_sse_subscriptions_per_profile=api_max_sse_subscriptions_per_profile,
+            api_max_sse_subscriptions_per_process=api_max_sse_subscriptions_per_process,
         )

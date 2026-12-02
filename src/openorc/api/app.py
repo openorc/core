@@ -17,6 +17,8 @@ from openorc.adapters.cline import (
 )
 from openorc.adapters.cline.hub_observation import ClineHubTurnObservationSource
 from openorc.api.dependencies.application_errors import application_error_response
+from openorc.api.rate_limiting import ProfileRequestRateLimiter
+from openorc.api.request_body_limit import RequestBodyLimitMiddleware
 from openorc.api.request_correlation import (
     REQUEST_ID_HEADER,
     RequestCorrelationMiddleware,
@@ -47,6 +49,7 @@ from openorc.api.routers.tasks import router as tasks_router
 from openorc.api.routers.workspace_refresh import router as workspace_refresh_router
 from openorc.api.routers.workspace_stream import router as workspace_stream_router
 from openorc.api.routers.workspaces import router as workspaces_router
+from openorc.api.stream_capacity import WorkspaceStreamCapacityRegistry
 from openorc.config import ExecutionMode, Settings
 from openorc.notifications.listener import (
     PostgresNotificationListener,
@@ -94,7 +97,18 @@ API_DESCRIPTION = (
     "Bearer credential — publishable and secret Supabase keys are not user "
     "JWTs. Deterministic health (/healthz), provider webhook ingress "
     "(/api/github/webhooks), and private deployment infrastructure are "
-    "outside the versioned public namespace."
+    "outside the versioned public namespace. Every authenticated public "
+    "request is admitted through the baseline transport safeguards (issue "
+    "#429), process-local in the serving API and shared by both execution "
+    "modes: a per-verified-Profile per-minute request rate limit (HTTP 429 "
+    "with a meaningful Retry-After, shared across the Profile and session "
+    "authentication seams and charged for SSE connection/reconnection "
+    "requests, never for individual SSE frames), a maximum inbound "
+    "request-body size enforced while receiving on the versioned namespace "
+    "(HTTP 413), and concurrent Workspace-stream subscription maxima per "
+    "Profile across Workspaces (HTTP 429) and per serving process (HTTP "
+    "503). Admission refusal is a transport outcome, never a workflow "
+    "failure; deployment owns edge/IP protection beyond these bounds."
 )
 
 # OpenAPI tag metadata (issue #369): meaningful grouping/descriptions for the
@@ -479,6 +493,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ApplicationError: application_error_response,
         },
     )
+    app.add_middleware(
+        RequestBodyLimitMiddleware,
+        max_body_bytes=resolved.api_max_request_body_bytes,
+    )
     app.add_middleware(RequestCorrelationMiddleware)
     # The public client contract is versioned (issue #369): the public
     # application routers mount under /api/v1 while health, provider webhook
@@ -534,9 +552,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             allow_origins=list(resolved.cors_allowed_origins),
             allow_methods=["GET", "POST", "PUT", "DELETE"],
             allow_headers=["Authorization", "Content-Type"],
-            expose_headers=[REQUEST_ID_HEADER],
+            expose_headers=[REQUEST_ID_HEADER, "Retry-After"],
         )
     app.state.settings = resolved
+    # Baseline API resource protection (issue #429): the process-local
+    # admission state, bound beside the settings at factory construction —
+    # both are plain in-memory composition state with no external resources
+    # and no start/stop lifecycle (unlike the lifespan-owned executor,
+    # observer, and listener). One serving process owns one of each; there
+    # is deliberately no distributed enforcement claim behind either.
+    app.state.request_rate_limiter = ProfileRequestRateLimiter(
+        resolved.api_rate_limit_requests_per_minute
+    )
+    app.state.workspace_stream_capacity = WorkspaceStreamCapacityRegistry(
+        per_profile_limit=resolved.api_max_sse_subscriptions_per_profile,
+        process_limit=resolved.api_max_sse_subscriptions_per_process,
+    )
     return app
 
 
