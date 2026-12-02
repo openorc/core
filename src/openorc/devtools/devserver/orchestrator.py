@@ -299,8 +299,27 @@ class Devserver:
             self._log.log("Supabase automation disabled.")
             return
         manager = self._build_supabase_manager()
-        self._provision_supabase_branch(manager)
+        branch_environment = self._provision_supabase_branch(manager)
         manager.export_runtime_credentials(self._env)
+        # Issue #453: only API-serving invocations need the notification
+        # listener DSN; worker-only invocations run no listener, so listener
+        # derivation is never imposed on them. The branch-scoped session-
+        # capable DSN replaces any inherited listener endpoint so the API
+        # listener can never escape this invocation's branch environment.
+        # Derivation failure propagates before any process starts, so the
+        # single cleanup path still deletes the invocation-owned branch.
+        if self._config.include_api:
+            listener_url = branch_environment.listener_database_url
+            if not listener_url:  # fail closed even though readiness implies it
+                raise DevserverError(
+                    "Supabase branch did not publish database credentials; refusing to "
+                    "derive the API notification-listener DSN."
+                )
+            self._env["OPENORC_DB_LISTENER_URL"] = listener_url
+            self._log.log(
+                "Exported branch-scoped notification-listener DSN for the API "
+                f"process (database: {redact_url(listener_url)})."
+            )
         manager.apply_migrations()
         manager.apply_seed_if_present()
 

@@ -1413,6 +1413,121 @@ def test_secrets_never_logged_and_urls_host_only(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Branch-scoped notification-listener DSN (issue #453)
+# ---------------------------------------------------------------------------
+
+UNSUPPORTED_POOLER_DB_URL = (
+    "postgresql://postgres.bbbbbbbb:branchsecret@unexpected.example.com:6543/postgres"
+)
+STALE_LISTENER_DB_URL = "postgresql://stale:stale@other-host:5432/other"
+
+
+@pytest.mark.parametrize("config_argv", [[], ["--api-only"]])
+def test_api_serving_run_exports_branch_scoped_session_listener_dsn(
+    tmp_path: Path, config_argv: list[str]
+) -> None:
+    """The API-serving environment receives a session-capable branch listener DSN.
+
+    The listener DSN targets the same invocation-owned branch (the known
+    transaction-pooler URL is converted to the session port via the issue
+    #276 derivation) while the ordinary query DATABASE_URL keeps its
+    existing pooler-preferred semantics.
+    """
+    harness = make_harness(tmp_path, config=parse_args(config_argv))
+    assert harness.devserver.run() == 0
+
+    api = next(call for call in harness.runner.spawn_calls if call.label == "api")
+    assert api.env is not None
+    assert api.env["OPENORC_DB_LISTENER_URL"] == BRANCH_SESSION_DB_URL
+    assert api.env["DATABASE_URL"] == BRANCH_DB_URL
+
+
+def test_api_only_direct_fallback_listener_dsn_uses_direct_url(tmp_path: Path) -> None:
+    """Without a pooler URL, the direct non-pooling URL is session-capable as-is."""
+    harness = make_harness(
+        tmp_path,
+        config=parse_args(["--api-only"]),
+        get_output=branch_env_output(pooler_url=None, direct_url=BRANCH_DIRECT_DB_URL),
+    )
+    assert harness.devserver.run() == 0
+
+    api = harness.runner.spawn_calls[0]
+    assert api.env is not None
+    assert api.env["OPENORC_DB_LISTENER_URL"] == BRANCH_DIRECT_DB_URL
+    assert api.env["DATABASE_URL"] == BRANCH_DIRECT_DB_URL
+
+
+def test_preexisting_listener_dsn_cannot_escape_branch_scope(tmp_path: Path) -> None:
+    """A supplied listener DSN never redirects the API listener off the branch."""
+    harness = make_harness(
+        tmp_path,
+        config=parse_args(["--api-only"]),
+        env={"OPENORC_DB_LISTENER_URL": STALE_LISTENER_DB_URL},
+    )
+    assert harness.devserver.run() == 0
+
+    api = harness.runner.spawn_calls[0]
+    assert api.env is not None
+    assert api.env["OPENORC_DB_LISTENER_URL"] == BRANCH_SESSION_DB_URL
+
+
+def test_unsupported_listener_derivation_fails_closed_without_starting_the_api(
+    tmp_path: Path,
+) -> None:
+    """An unexpected pooler shape fails closed before the API starts; cleanup runs."""
+    harness = make_harness(
+        tmp_path,
+        config=parse_args(["--api-only"]),
+        get_output=branch_env_output(pooler_url=UNSUPPORTED_POOLER_DB_URL),
+    )
+    assert harness.devserver.run() == 1
+    assert harness.spawn_labels() == []
+    assert "session-capable" in harness.log.text()
+    # Migrations were never applied against a target the API could not use.
+    assert not [
+        call
+        for call in harness.runner.run_calls
+        if call.argv[0].endswith("supabase-apply-migrations.sh")
+    ]
+    # The invocation-owned branch is still deleted through the single cleanup path.
+    assert len(harness.runner.delete_calls) == 1
+
+
+def test_no_supabase_never_touches_listener_configuration(tmp_path: Path) -> None:
+    """--no-supabase leaves operator-provided listener configuration alone."""
+    harness = make_harness(
+        tmp_path,
+        config=parse_args(["--api-only", "--no-supabase"]),
+        env={"OPENORC_DB_LISTENER_URL": STALE_LISTENER_DB_URL},
+    )
+    assert harness.devserver.run() == 0
+
+    api = harness.runner.spawn_calls[0]
+    assert api.env is not None
+    assert api.env["OPENORC_DB_LISTENER_URL"] == STALE_LISTENER_DB_URL
+
+
+def test_worker_only_never_requires_listener_derivation(tmp_path: Path) -> None:
+    """Worker-only runs export credentials but never require the listener DSN.
+
+    Worker-only invocations provision Supabase and start no API notification
+    listener, so listener derivation is not imposed on them even when the
+    published pooler URL has an unsupported shape.
+    """
+    harness = make_harness(
+        tmp_path,
+        config=parse_args(["--worker-only"]),
+        get_output=branch_env_output(pooler_url=UNSUPPORTED_POOLER_DB_URL),
+    )
+    assert harness.devserver.run() == 0
+
+    worker = next(call for call in harness.runner.spawn_calls if call.label == "worker")
+    assert worker.env is not None
+    assert worker.env["DATABASE_URL"] == UNSUPPORTED_POOLER_DB_URL
+    assert "OPENORC_DB_LISTENER_URL" not in worker.env
+
+
+# ---------------------------------------------------------------------------
 # Signals: shutdown requests only; one idempotent cleanup path
 # ---------------------------------------------------------------------------
 
