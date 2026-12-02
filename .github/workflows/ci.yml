@@ -25,9 +25,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        # No `version:` input: the action reads [tool.uv] required-version from
-        # pyproject.toml and installs exactly the uv version the repository pins.
+        # [tool.uv] required-version is a minimum, not an exact pin, so the CI
+        # uv version is pinned explicitly here rather than derived from it.
+        # Lockfile operations (uv sync --locked below) must run under this
+        # version.
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.7"
 
       - name: Sync locked Python environment
         # --locked verifies the committed pyproject.toml/uv.lock pair is

@@ -50,6 +50,7 @@ Run the applicable deterministic tests and other affected-surface checks separat
 - Pin the selected direct dependency/tool version using the repository's established dependency and lockfile conventions.
 - Transitive dependencies must be captured by the repository lock convention; do not rely on floating environment resolution.
 - Avoid prerelease, nightly, RC, beta, or development versions unless the task explicitly requires one.
+- Exception: `[tool.uv] required-version` is a minimum supported version (`>=`), not an exact pin, so externally managed dependency automation (Dependabot) stays compatible with the uv version it supports. CI pins the exact uv version in the setup-uv step. This relaxation applies to the uv requirement only; do not generalize it to other tooling or dependency pins.
 
 ## Cross-cutting workflow invariants
 
