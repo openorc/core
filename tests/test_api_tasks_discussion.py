@@ -130,9 +130,6 @@ def discussion_seam(monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(tasks_router, "release_prepared_discussion_receipt", _release)
         monkeypatch.setattr(tasks_router, "get_owner_gate_discussion_status", _status)
         monkeypatch.setattr(tasks_router, "project_task_reviewer_conversation", _conversation)
-        monkeypatch.setattr(
-            tasks_router, "default_reviewer_neutral_directory_provider", lambda settings: "/tmp"
-        )
         return calls, _Submitter()
 
     return _make

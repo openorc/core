@@ -283,12 +283,29 @@ def _require_construction_inputs(context: ClineConstructionContext) -> None:
     never substitutions, and never a reason to probe the local filesystem
     for runtime-side paths. An unconfigured binding is valid configuration
     state but cannot construct a Cline session (issue #433).
+
+    The one deliberate exception is the Reviewer's intentional
+    native-workspace selection (issue #455): both ``cwd`` and
+    ``workspace_root`` together ``None`` on a Reviewer construction omit
+    both fields from the native payload, so Cline selects the neutral
+    runtime-side chat working context itself. A Producer always requires
+    the explicit workflow-selected path, any partially supplied pair fails
+    closed for both roles, and identity-only operations never reach
+    construction at all.
     """
     if context.runtime_config is None:
         raise AgentRuntimeConfigurationRejectedError(
             "the workflow role binding has no configured runtime configuration "
             "for cline session construction"
         )
+    if (
+        context.identity.role is WorkflowRole.REVIEWER
+        and context.cwd is None
+        and context.workspace_root is None
+    ):
+        # Intentional native-workspace selection (issue #455), not a missing
+        # construction input: the construction payload omits both fields.
+        return
     if context.cwd is None or context.workspace_root is None:
         raise AgentRuntimeConfigurationRejectedError(
             "no workflow-selected existing runtime-side working directory was "
@@ -323,8 +340,8 @@ def _build_start_request(
         mode=mode,
         rules=resolve_role_markdown(context.identity.role, context.role_prompt_override),
         system_prompt="",
-        cwd=context.cwd or "",
-        workspace_root=context.workspace_root or "",
+        cwd=context.cwd,
+        workspace_root=context.workspace_root,
         enable_tools=True,
         interactive=True,
         tool_policies={"*": {"autoApprove": True}, "ask_question": {"enabled": False}},
@@ -357,8 +374,8 @@ def _build_resume_request(
         mode=mode,
         rules=resolve_role_markdown(context.identity.role, context.role_prompt_override),
         system_prompt="",
-        cwd=context.cwd or "",
-        workspace_root=context.workspace_root or "",
+        cwd=context.cwd,
+        workspace_root=context.workspace_root,
         enable_tools=True,
         interactive=True,
         tool_policies={"*": {"autoApprove": True}, "ask_question": {"enabled": False}},

@@ -375,6 +375,56 @@ def test_reviewer_is_constructed_native_plan_at_a_neutral_directory() -> None:
     assert request.rules == _packaged_role_prompt("reviewer")
 
 
+def test_reviewer_construction_carries_the_intentional_native_workspace_omission() -> None:
+    # The intentional native-workspace selection (issue #455): a fresh
+    # Reviewer construction whose context supplies no working directory
+    # carries both path fields as None on the construction request — the
+    # native payload omits them and Cline selects its own neutral runtime
+    # -side chat working context — while every other authorized input rides
+    # verbatim and PLAN mode is preserved.
+    backend = FakeClineSdkBackend()
+    resolver = ScriptedResolver(
+        creation=_context(_identity(role=WorkflowRole.REVIEWER), cwd=None, workspace_root=None)
+    )
+    _script_ready_session(backend)
+    adapter = ClineAdapter(backend, resolver)
+
+    created = adapter.create_session(
+        _creation_request(role=WorkflowRole.REVIEWER, initialization="Reviewer init.")
+    )
+
+    assert created.external_session_id == "cline-session-1"
+    request = [c for c in backend.calls() if c.operation == "start"][0].request
+    assert request is not None
+    assert request.mode is ClineConstructionMode.PLAN
+    assert request.cwd is None
+    assert request.workspace_root is None
+    assert request.rules == _packaged_role_prompt("reviewer")
+
+
+def test_reviewer_reconstruction_keeps_the_intentional_native_workspace_omission() -> None:
+    # The legitimate same-ID native reconstruction (issue #408) of a Reviewer
+    # session re-selects the native neutral chat workspace (issue #455): the
+    # resume request carries both path fields as None and the exact session
+    # identity is preserved.
+    adapter, backend, resolver, session_id = _ready_adapter(
+        context=_context(_identity(role=WorkflowRole.REVIEWER), cwd=None, workspace_root=None)
+    )
+    resolver.set_bound(
+        session_id,
+        _context(_identity(role=WorkflowRole.REVIEWER), cwd=None, workspace_root=None),
+    )
+
+    adapter.reconstruct_session(session_id, target_mode=ClineConstructionMode.PLAN)
+
+    rebuild = backend.calls()[-1].request
+    assert isinstance(rebuild, ClineResumeRequest)
+    assert rebuild.session_id == session_id
+    assert rebuild.mode is ClineConstructionMode.PLAN
+    assert rebuild.cwd is None
+    assert rebuild.workspace_root is None
+
+
 def test_role_prompt_override_passes_verbatim_including_empty() -> None:
     for override in ("Owner verbatim role Markdown.", ""):
         backend = FakeClineSdkBackend()
@@ -401,6 +451,9 @@ def test_missing_provider_model_pair_fails_closed_before_start() -> None:
 
 
 def test_missing_working_directory_fails_closed_before_start() -> None:
+    # The intentional omission is Reviewer-only (issue #455): a Producer
+    # context without a working directory is a missing construction input
+    # and fails closed before any runtime effect.
     backend = FakeClineSdkBackend()
     resolver = ScriptedResolver(creation=_context(cwd=None, workspace_root=None))
     adapter = ClineAdapter(backend, resolver)

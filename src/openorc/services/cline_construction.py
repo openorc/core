@@ -27,10 +27,12 @@ Boundary and discipline:
   itself, is never applied to an existing Task (issue #433) — and the
   selected route's runtime configuration supplies the adapter-specific
   construction inputs and prompt override. The fresh Producer's working
-  directory is the
-  composition-selected bootstrap repository base and the fresh Reviewer's
-  is the composition-supplied neutral non-repository directory — both are
-  validated, never invented, and never substituted.
+  directory is the composition-selected bootstrap repository base, and the
+  fresh Reviewer deliberately supplies NO working directory (issue #455):
+  both construction path fields resolve as ``None`` so Cline selects the
+  Reviewer's neutral runtime-side chat working context natively. All
+  construction inputs are validated or intentionally omitted, never
+  invented, and never substituted.
 - ``resolve_bound_session_context`` (bound path) is the continuity-side
   resolution: the exact external session identity must resolve to exactly
   one durable READY binding, whose admitted Connection is an available,
@@ -39,8 +41,10 @@ Boundary and discipline:
   later Connection configuration edit never relocates the Task — and a
   supplied working directory is accepted only as that original base or the
   deterministic ``<original base>/<task id>`` checkout. A Reviewer session
-  never requires a repository base: it resolves with its supplied neutral
-  working directory verbatim. The current route supplies the bound
+  never requires a repository base and never resolves a construction path
+  (issue #455): both path fields resolve as ``None`` so identity-only
+  operations keep working and same-ID reconstruction re-selects the native
+  neutral chat workspace. The current route supplies the bound
   construction inputs only when it still points at the exact admitted
   Connection; a missing or rerouted route resolves the exact resident
   identity with unavailable construction inputs (issue #433), so otherwise
@@ -175,10 +179,12 @@ class DurableClineConstructionContextResolver(ClineConstructionContextResolver):
       selection. Required only for fresh Producer construction; a fresh
       Reviewer never uses it.
     - ``working_directory`` — the composition-supplied existing runtime-side
-      working directory for the authorized construction phase(s) this
-      instance serves (``None`` means the phase has not supplied one yet,
-      which passes through so identity-only adapter operations still resolve
-      while reconstruction fails closed adapter-side).
+      working directory for the authorized bound-Producer construction
+      phase(s) this instance serves (``None`` means the phase has not
+      supplied one yet, which passes through so identity-only adapter
+      operations still resolve while Producer reconstruction fails closed
+      adapter-side). A Reviewer never consumes it (issue #455): its
+      construction intentionally omits both path fields.
     - ``selected_role_route`` — the Workspace workflow-role binding route
       selected ONCE at the composition boundary and shared with the
       establishment service, so the adapter-specific runtime configuration
@@ -296,12 +302,12 @@ class DurableClineConstructionContextResolver(ClineConstructionContextResolver):
                 )
             cwd = workspace_root = self._bootstrap_repository_base
         else:
-            if self._working_directory is None:
-                raise AgentRuntimeConfigurationRejectedError(
-                    "no composition-supplied neutral working directory was supplied "
-                    "for the fresh Reviewer construction phase"
-                )
-            cwd = workspace_root = self._working_directory
+            # Intentional native-workspace selection (issue #455): a fresh
+            # Reviewer supplies NO working directory — both path fields
+            # resolve as None so the construction payload omits them and
+            # Cline selects its own neutral runtime-side chat working
+            # context. No path is ever guessed, defaulted, or substituted.
+            cwd = workspace_root = None
         return ClineConstructionContext(
             identity=ClineSessionIdentity(
                 workspace_id=workspace_id,
@@ -369,9 +375,12 @@ class DurableClineConstructionContextResolver(ClineConstructionContextResolver):
             else:
                 return None
         else:
-            # A Reviewer is constructed at its separately supplied neutral
-            # non-repository directory and never requires a repository base.
-            cwd = workspace_root = self._working_directory
+            # A Reviewer never resolves a construction path (issue #455):
+            # identity-only operations still resolve, and same-ID
+            # reconstruction intentionally omits both path fields so the
+            # native neutral chat workspace selection applies again — never
+            # a remembered or guessed runtime-side directory.
+            cwd = workspace_root = None
         identity = ClineSessionIdentity(
             workspace_id=binding.workspace_id,
             task_id=binding.task_id,

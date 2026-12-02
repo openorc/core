@@ -98,7 +98,7 @@ vi.mock("@cline/sdk", () => ({
 
 import { createRealClientFactory } from "../src/sdk-client.js";
 import type { SdkResumeInput } from "../src/bridge.js";
-import type { WireRemoteConfig } from "../src/types.js";
+import type { JsonObject, WireRemoteConfig } from "../src/types.js";
 
 const REMOTE: WireRemoteConfig = {
   endpoint: "wss://hub.example/remote",
@@ -223,6 +223,29 @@ describe("native session.resume call-site contract (issue #408)", () => {
     // The documented session-event wiring consultation addresses the
     // restored incarnation through the ordinary production surface.
     expect(sdkMock.pendingPromptsCalls).toEqual([{ sessionId: "exact-session-1" }]);
+  });
+
+  it("keeps the intentional native-workspace omission absent at the real session.resume call site (issue #455)", async () => {
+    // An omitted construction pair leaves both the top-level payload and
+    // the sessionConfig without `cwd`/`workspaceRoot`: the Hub selects the
+    // session's own neutral chat working context — no guessed path, no
+    // client-local default, no null transmission.
+    sdkMock.setCommandReply({ payload: { snapshot: { sessionId: "exact-session-1" } } });
+    const client = await createRealClientFactory()(REMOTE);
+    const construction = { ...RESUME_INPUT.construction };
+    delete (construction as Record<string, unknown>)["cwd"];
+    delete (construction as Record<string, unknown>)["workspaceRoot"];
+    await client.resume({ ...RESUME_INPUT, construction });
+
+    expect(sdkMock.commandCalls).toHaveLength(1);
+    const payload = sdkMock.commandCalls[0]!.payload as JsonObject;
+    expect(Object.hasOwn(payload, "cwd")).toBe(false);
+    expect(Object.hasOwn(payload, "workspaceRoot")).toBe(false);
+    const sessionConfig = payload["sessionConfig"] as JsonObject;
+    expect(Object.hasOwn(sessionConfig, "cwd")).toBe(false);
+    expect(Object.hasOwn(sessionConfig, "workspaceRoot")).toBe(false);
+    expect(sessionConfig["sessionId"]).toBe("exact-session-1");
+    expect(sessionConfig["providerId"]).toBe("provider-a");
   });
 
   it("accepts every pinned reply identity shape", async () => {

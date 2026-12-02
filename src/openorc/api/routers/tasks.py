@@ -187,7 +187,6 @@ from openorc.workers.invocation import (
 from openorc.workers.task_cleanup_operations import F1TerminalFinalizationSubmission
 from openorc.workers.task_workflow import (
     F1AuthorizedRetrySubmission,
-    default_reviewer_neutral_directory_provider,
     submit_authorized_implementation_after_approval,
     submit_pr_composition_after_approval,
     submit_task_session_resume_after_authorization,
@@ -352,12 +351,10 @@ def read_reviewer_conversation(
     """
     settings: Settings = request.app.state.settings
     pool = get_database_pool(settings)
-    working_directory = default_reviewer_neutral_directory_provider(settings)
     factory = build_cline_reviewer_conversation_factory(
         pool,
         workspace_id=workspace_id,
         task_id=task_id,
-        reviewer_working_directory=working_directory,
     )
     projection = project_task_reviewer_conversation(
         pool,

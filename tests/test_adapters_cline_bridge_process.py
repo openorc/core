@@ -619,6 +619,38 @@ def test_reasoning_effort_rides_the_construction_wire(tmp_path: Path) -> None:
         _resume_request("sess-x", reasoning_effort=1)
 
 
+def test_intentional_path_omission_stays_absent_on_the_construction_wire(tmp_path: Path) -> None:
+    # The intentional native-workspace selection (issue #455): a paired
+    # construction-path omission is conveyed by omitting both `cwd` and
+    # `workspace_root` from the start/resume wire payloads — never by
+    # transmitting nulls — while every other authorized input rides verbatim.
+    script = {"outcomes": {}}
+    command, child_env, record_path = _scripted_child(tmp_path, "omission", script)
+    backend = _make_backend(command, child_env)
+    backend.connect(_remote_config())
+    session_id = backend.start(_start_request(cwd=None, workspace_root=None)).session_id
+    backend.resume_session(_resume_request(session_id, cwd=None, workspace_root=None))
+    backend.dispose()
+
+    calls = _recorded_calls(record_path)
+    start_args = calls[1]["args"]
+    assert "cwd" not in start_args
+    assert "workspace_root" not in start_args
+    assert start_args["provider_id"] == "provider-x"
+    assert start_args["model_id"] == "model-y"
+    resumes = [call for call in calls if call["method"] == "resume"]
+    resume_args = resumes[0]["args"]
+    assert "cwd" not in resume_args
+    assert "workspace_root" not in resume_args
+
+    # A partial pair never leaves Python: the typed request validates the
+    # paired working context before dispatch.
+    with pytest.raises(ValueError, match="both be supplied or both be None"):
+        _start_request(cwd=None)
+    with pytest.raises(ValueError, match="both be supplied or both be None"):
+        _resume_request("sess-x", workspace_root=None)
+
+
 def test_independent_calls_progress_during_a_long_send(tmp_path: Path) -> None:
     script = {
         "outcomes": {

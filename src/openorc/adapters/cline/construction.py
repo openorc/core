@@ -104,11 +104,13 @@ class ClineConstructionContext:
     before any runtime effect). ``role_prompt_override``
     is ``None`` (use the current packaged default for the role) or the Owner's
     verbatim Markdown — including an empty non-NULL string. ``cwd`` and
-    ``workspace_root`` are the workflow-selected existing runtime-side working
-    directory for this authorized phase; ``None`` means the phase has not
-    supplied one yet, which the adapter fails closed on before any runtime
-    effect. The adapter never invents, provisions, or checks any of these
-    values against its own filesystem.
+    ``workspace_root`` are the paired workflow-selected existing runtime-side
+    working directory for this authorized phase, or both together ``None`` as
+    the intentional native-workspace selection (issue #455): the Reviewer's
+    neutral runtime-side chat working context is selected by Cline itself
+    when both fields are omitted from the construction payload. The adapter
+    fails closed on any partially supplied pair and never invents,
+    provisions, or checks any supplied value against its own filesystem.
     """
 
     identity: ClineSessionIdentity

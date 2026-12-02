@@ -82,8 +82,12 @@ export interface SdkStartConfigInput {
   mode: "plan" | "act";
   rules: string;
   systemPrompt: string;
-  cwd: string;
-  workspaceRoot: string;
+  /** The paired construction working context, or both absent together as
+   * the intentional native-workspace selection (issue #455): the pinned SDK
+   * selects the session's neutral chat working context when both fields are
+   * omitted from the construction payload. */
+  cwd?: string;
+  workspaceRoot?: string;
   enableTools: boolean;
   reasoningEffort?: WireReasoningEffort;
 }
@@ -109,8 +113,12 @@ export interface SdkResumeInput {
     mode: "plan" | "act";
     rules: string;
     systemPrompt: string;
-    cwd: string;
-    workspaceRoot: string;
+    /** The paired construction working context, or both absent together as
+     * the intentional native-workspace selection (issue #455): the pinned
+     * SDK selects the session's neutral chat working context when both
+     * fields are omitted from the reconstruction payload. */
+    cwd?: string;
+    workspaceRoot?: string;
     enableTools: boolean;
     interactive: boolean;
     reasoningEffort?: WireReasoningEffort;
@@ -360,8 +368,13 @@ export class BridgeCore {
         mode: request.mode,
         rules: request.rules,
         systemPrompt: request.system_prompt,
-        cwd: request.cwd,
-        workspaceRoot: request.workspace_root,
+        // Intentional native-workspace selection (issue #455): an omitted
+        // pair stays absent from the config so the pinned SDK selects the
+        // session's own neutral chat working context; an explicit pair is
+        // forwarded verbatim.
+        ...(request.cwd === undefined
+          ? {}
+          : { cwd: request.cwd, workspaceRoot: request.workspace_root }),
         enableTools: request.enable_tools,
         ...(request.reasoning_effort === undefined
           ? {}
@@ -396,8 +409,13 @@ export class BridgeCore {
         mode: request.mode,
         rules: request.rules,
         systemPrompt: request.system_prompt,
-        cwd: request.cwd,
-        workspaceRoot: request.workspace_root,
+        // Intentional native-workspace selection (issue #455): an omitted
+        // pair stays absent from the reconstruction bundle so the pinned
+        // SDK selects the session's own neutral chat working context; an
+        // explicit pair is forwarded verbatim.
+        ...(request.cwd === undefined
+          ? {}
+          : { cwd: request.cwd, workspaceRoot: request.workspace_root }),
         enableTools: request.enable_tools,
         interactive: request.interactive,
         ...(request.reasoning_effort === undefined

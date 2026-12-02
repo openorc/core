@@ -76,6 +76,25 @@ def _require_json_object(owner: str, name: str, value: object) -> None:
         raise ValueError(f"{owner}.{name} must be None or a JSON object")
 
 
+def _require_construction_paths(owner: str, cwd: object, workspace_root: object) -> None:
+    """Validate the paired construction working-context fields.
+
+    Both fields are supplied together verbatim as one working context, or
+    both are ``None`` together as the intentional native-workspace
+    selection (issue #455): Cline selects the Reviewer session's neutral
+    runtime-side chat working context when the construction payload omits
+    both fields. Any other combination — exactly one supplied, or a
+    present-but-empty/whitespace value — is a program error, never a
+    substituted or guessed path.
+    """
+    if cwd is None and workspace_root is None:
+        return
+    if cwd is None or workspace_root is None:
+        raise ValueError(f"{owner}.cwd and .workspace_root must both be supplied or both be None")
+    _require_non_empty_string(owner, "cwd", cwd)
+    _require_non_empty_string(owner, "workspace_root", workspace_root)
+
+
 def _require_reasoning_effort(owner: str, value: object) -> None:
     """Validate the optional neutral reasoning-effort preference (issue #435)."""
     if value is None:
@@ -146,7 +165,11 @@ class ClineStartRequest:
       session-source ``mode`` or a per-turn mode tag;
     - ``rules`` — role Markdown, and ``system_prompt`` — always explicitly
       present (the adapter supplies the required empty string);
-    - ``cwd``/``workspace_root`` — the per-role working context;
+    - ``cwd``/``workspace_root`` — the paired per-role working context, or
+      both together ``None`` as the intentional native-workspace selection
+      (issue #455): the Reviewer session runs in the neutral runtime-side
+      chat working context Cline itself selects when both fields are
+      omitted from the construction payload;
     - ``enable_tools``/``interactive`` — the v1 construction booleans;
     - ``tool_policies`` — the full per-session tool-policy JSON object.
 
@@ -168,8 +191,8 @@ class ClineStartRequest:
     mode: ClineConstructionMode
     rules: str
     system_prompt: str
-    cwd: str
-    workspace_root: str
+    cwd: str | None
+    workspace_root: str | None
     enable_tools: bool
     interactive: bool
     tool_policies: JsonObject
@@ -187,8 +210,7 @@ class ClineStartRequest:
                 "ClineStartRequest.system_prompt must be a string and is always "
                 "explicitly present (the adapter supplies the required empty string)"
             )
-        _require_non_empty_string("ClineStartRequest", "cwd", self.cwd)
-        _require_non_empty_string("ClineStartRequest", "workspace_root", self.workspace_root)
+        _require_construction_paths("ClineStartRequest", self.cwd, self.workspace_root)
         if not isinstance(self.enable_tools, bool) or not isinstance(self.interactive, bool):
             raise ValueError("ClineStartRequest.enable_tools and .interactive must be booleans")
         _require_json_object("ClineStartRequest", "tool_policies", self.tool_policies)
@@ -222,7 +244,11 @@ class ClineResumeRequest:
     - ``mode`` — the caller-authorized target construction mode;
     - ``rules`` — role Markdown, and ``system_prompt`` — always explicitly
       present (the adapter supplies the required empty string);
-    - ``cwd``/``workspace_root`` — the phase-selected working context;
+    - ``cwd``/``workspace_root`` — the paired phase-selected working context,
+      or both together ``None`` as the intentional native-workspace selection
+      (issue #455): the Reviewer session reconstructs in the same neutral
+      runtime-side chat working context Cline itself selects when both
+      fields are omitted from the reconstruction payload;
     - ``enable_tools``/``interactive`` — the v1 construction booleans;
     - ``tool_policies`` — the full per-session tool-policy JSON object.
 
@@ -241,8 +267,8 @@ class ClineResumeRequest:
     mode: ClineConstructionMode
     rules: str
     system_prompt: str
-    cwd: str
-    workspace_root: str
+    cwd: str | None
+    workspace_root: str | None
     enable_tools: bool
     interactive: bool
     tool_policies: JsonObject
@@ -263,8 +289,7 @@ class ClineResumeRequest:
                 "ClineResumeRequest.system_prompt must be a string and is always "
                 "explicitly present (the adapter supplies the required empty string)"
             )
-        _require_non_empty_string("ClineResumeRequest", "cwd", self.cwd)
-        _require_non_empty_string("ClineResumeRequest", "workspace_root", self.workspace_root)
+        _require_construction_paths("ClineResumeRequest", self.cwd, self.workspace_root)
         if not isinstance(self.enable_tools, bool) or not isinstance(self.interactive, bool):
             raise ValueError("ClineResumeRequest.enable_tools and .interactive must be booleans")
         _require_json_object("ClineResumeRequest", "tool_policies", self.tool_policies)

@@ -12,7 +12,11 @@ Boundary and discipline:
 - The invoking application service remains responsible for workflow
   authorization and currentness, for the earlier #68 admission that reserved
   the binding, and for the phase-selected runtime-side ``working_directory``
-  and effective mode; this composition never guesses them. D8b performs no
+  and effective mode; this composition never guesses them. ``None`` is a
+  valid phase selection (issue #455): a fresh or bound Reviewer supplies no
+  construction path and relies on the intentional native-workspace
+  selection, while a construction-bound Producer phase supplies its exact
+  authorized path. D8b performs no
   session effect: it never sends initialization, never creates or
   reconstructs sessions, never settles uncertain operations, never derives
   workflow modes, and never mutates Task/session state. Fresh establishment

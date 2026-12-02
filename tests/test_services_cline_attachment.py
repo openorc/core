@@ -87,7 +87,6 @@ _ROTATED_SECRET = "r0t4ted-credential-value"
 _ENDPOINT = "ws://hub.example.test:25463/hub"
 _SELECTED_BASE = "/srv/selected/repositories"
 _ORIGINAL_BASE = "/srv/original/repositories"
-_NEUTRAL_DIRECTORY = "/srv/neutral/review"
 
 # One canned statement outcome: a row tuple, a row list, None (empty result),
 # or an exception instance the seam raises instead of returning.
@@ -549,12 +548,16 @@ def test_bound_producer_attachment_keeps_the_snapshot_base_and_exact_identity() 
     assert connect_call.remote.auth_token == _SECRET
 
 
-def test_fresh_reviewer_attachment_uses_the_supplied_neutral_directory() -> None:
+def test_fresh_reviewer_attachment_resolves_the_intentional_native_workspace_omission() -> None:
     workspace_id = uuid.uuid4()
     task_id = uuid.uuid4()
     connection_id = uuid.uuid4()
     reference = _auth_reference(uuid.uuid4())
-    # A Reviewer Connection needs no repository base at all.
+    # A Reviewer Connection needs no repository base at all, and a fresh
+    # Reviewer attachment supplies no working directory (issue #455): both
+    # construction path fields resolve as None so the construction payload
+    # omits them and Cline selects its own neutral runtime-side chat
+    # working context.
     selected = {"control_endpoint": _ENDPOINT}
     conn = ScriptedConnection(
         [
@@ -592,7 +595,6 @@ def test_fresh_reviewer_attachment_uses_the_supplied_neutral_directory() -> None
             task_id,
             role=WorkflowRole.REVIEWER,
             phase=ClineAttachmentPhase.FRESH,
-            working_directory=_NEUTRAL_DIRECTORY,
             backend_factory=factory,
         ),
     ) as attached:
@@ -600,8 +602,8 @@ def test_fresh_reviewer_attachment_uses_the_supplied_neutral_directory() -> None
         context = attached.adapter._construction_contexts.resolve_construction_context(
             workspace_id, task_id, WorkflowRole.REVIEWER
         )
-        assert context.cwd == _NEUTRAL_DIRECTORY
-        assert context.workspace_root == _NEUTRAL_DIRECTORY
+        assert context.cwd is None
+        assert context.workspace_root is None
 
     (connect_call,) = [call for call in backend.calls() if call.operation == "connect"]
     assert connect_call.remote is not None

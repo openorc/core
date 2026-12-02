@@ -71,8 +71,12 @@ export type WireStartRequest = {
   mode: "plan" | "act";
   rules: string;
   system_prompt: string;
-  cwd: string;
-  workspace_root: string;
+  /** The paired construction working context, or both absent together as
+   * the intentional native-workspace selection (issue #455): the pinned SDK
+   * selects the session's neutral chat working context when both fields are
+   * omitted. Never null, never empty, never a partial pair. */
+  cwd?: string;
+  workspace_root?: string;
   enable_tools: boolean;
   interactive: boolean;
   tool_policies: JsonObject;
@@ -90,8 +94,12 @@ export type WireResumeRequest = {
   mode: "plan" | "act";
   rules: string;
   system_prompt: string;
-  cwd: string;
-  workspace_root: string;
+  /** The paired construction working context, or both absent together as
+   * the intentional native-workspace selection (issue #455): the pinned SDK
+   * selects the session's neutral chat working context when both fields are
+   * omitted. Never null, never empty, never a partial pair. */
+  cwd?: string;
+  workspace_root?: string;
   enable_tools: boolean;
   interactive: boolean;
   tool_policies: JsonObject;
