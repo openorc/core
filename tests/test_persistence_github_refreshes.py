@@ -6,7 +6,7 @@ tracking contract:
 
 - the atomic admission shape (the Workspace row lock, the on-demand
   expired-record recovery, the active-overlap containment across both
-  scopes, the bounded retention trim, and the accepted insert);
+  scopes, and the accepted insert);
 - the unique-violation race classification from re-read durable state;
 - the claim CAS (``accepted → running`` with lease extension) and its
   refusal of an expired record;
@@ -134,7 +134,6 @@ def test_a_workspace_scope_admission_serializes_recovers_and_inserts() -> None:
     conn.on("from openorc.workspaces", (_WORKSPACE_ID,))
     conn.on("update openorc.github_refreshes", None)  # expired-record recovery
     conn.on("from openorc.github_refreshes", None)  # no active overlap
-    conn.on("delete from openorc.github_refreshes", None)  # retention trim
     conn.on(
         "insert into openorc.github_refreshes",
         _refresh_row(status="accepted"),
@@ -171,7 +170,6 @@ def test_a_repository_scope_admission_containment_covers_both_scopes() -> None:
     conn.on("from openorc.workspaces", (_WORKSPACE_ID,))
     conn.on("update openorc.github_refreshes", None)
     conn.on("from openorc.github_refreshes", None)
-    conn.on("delete from openorc.github_refreshes", None)
     conn.on("insert into openorc.github_refreshes", _refresh_row(repository_id=_REPOSITORY_ID))
 
     outcome = admit_github_refresh(
@@ -204,7 +202,7 @@ def test_an_active_overlapping_record_conflicts_the_admission() -> None:
 
     assert outcome.record is None
     assert outcome.conflict is True
-    # Nothing was inserted and no retention trim ran after the conflict.
+    # Nothing was inserted after the conflict.
     assert not any("insert into" in sql.lower() for sql, _ in conn.executed)
 
 
@@ -213,7 +211,6 @@ def test_a_unique_violation_race_classifies_from_re_read_state_as_a_conflict() -
     conn.on("from openorc.workspaces", (_WORKSPACE_ID,))
     conn.on("update openorc.github_refreshes", None)
     conn.on("from openorc.github_refreshes", None)
-    conn.on("delete from openorc.github_refreshes", None)
     conn.on("insert into openorc.github_refreshes", UniqueViolation("duplicate key"))
 
     outcome = admit_github_refresh(_pool(conn), workspace_id=_WORKSPACE_ID, repository_id=None)
