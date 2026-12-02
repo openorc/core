@@ -35,6 +35,41 @@ TRANSACTION_POOLER_PORT = 6543
 SESSION_POOLER_PORT = 5432
 
 
+def _session_capable_database_url(pooler_url: str, direct_url: str) -> str:
+    """Derive a session-capable connection URL from branch credentials.
+
+    Supabase publishes POSTGRES_URL as the transaction pooler (port 6543);
+    the same pooler host serves session mode on 5432 (issue #276). Both
+    consumers of this derivation require a session-capable connection: the
+    migration-heavy --testdb fixture (issue #276) and the API serving
+    process's session-bound notification listener (issue #453). Only the
+    known Supabase pooler URL shape is converted; credentials, hostname,
+    database, and URL options are preserved. When no pooler URL is
+    published, the direct non-pooling URL is already a dedicated 5432
+    connection and is used as-is. Unexpected shapes fail closed rather than
+    guessing a conversion.
+    """
+    if not pooler_url:
+        return direct_url
+    parts = urlsplit(pooler_url)
+    host = parts.hostname or ""
+    if parts.scheme not in ("postgresql", "postgres") or not host.endswith(".pooler.supabase.com"):
+        raise DevserverError(
+            "Supabase branch pooler URL is not the known Supabase pooler shape; "
+            "refusing to derive a session-capable connection URL."
+        )
+    if parts.port in (None, SESSION_POOLER_PORT):
+        return pooler_url
+    if parts.port != TRANSACTION_POOLER_PORT:
+        raise DevserverError(
+            f"Unexpected Supabase branch pooler URL port {parts.port}; refusing "
+            "to derive a session-capable connection URL."
+        )
+    transaction_suffix = f":{TRANSACTION_POOLER_PORT}"
+    session_netloc = parts.netloc[: -len(transaction_suffix)] + f":{SESSION_POOLER_PORT}"
+    return urlunsplit(parts._replace(netloc=session_netloc))
+
+
 # ---------------------------------------------------------------------------
 # Supabase branch environment
 #
@@ -80,33 +115,24 @@ class BranchEnvironment:
         migrations on this connection, and the transaction pooler repeatedly
         severed those sessions (psycopg.errors.AdminShutdown), so the test
         connection uses the same pooler host's session port (5432) instead.
-        Only the known Supabase pooler URL shape is converted; credentials,
-        hostname, database, and URL options are preserved. When no pooler URL
-        is published, the direct non-pooling URL is already a dedicated 5432
-        connection and is used as-is. Unexpected shapes fail closed rather
+        The validated derivation is shared with the API notification-listener
+        DSN (issue #453) and fails closed on unexpected shapes.
+        """
+        return _session_capable_database_url(self.pooler_url, self.direct_url)
+
+    @property
+    def listener_database_url(self) -> str:
+        """Session-capable connection URL for the API notification listener (issue #453).
+
+        The API serving process owns a session-bound LISTEN connection that
+        refuses the known Supabase transaction-pooler port, so an API-serving
+        devserver invocation needs a listener DSN on this branch's session
+        port. The same validated derivation as the --testdb connection
+        applies, preserving credentials, host, database, and URL options and
+        falling back to the direct URL; unexpected shapes fail closed rather
         than guessing a conversion.
         """
-        if not self.pooler_url:
-            return self.direct_url
-        parts = urlsplit(self.pooler_url)
-        host = parts.hostname or ""
-        if parts.scheme not in ("postgresql", "postgres") or not host.endswith(
-            ".pooler.supabase.com"
-        ):
-            raise DevserverError(
-                "Supabase branch pooler URL is not the known Supabase pooler shape; "
-                "refusing to derive a session-pooler test connection."
-            )
-        if parts.port in (None, SESSION_POOLER_PORT):
-            return self.pooler_url
-        if parts.port != TRANSACTION_POOLER_PORT:
-            raise DevserverError(
-                f"Unexpected Supabase branch pooler URL port {parts.port}; refusing "
-                "to derive a session-pooler test connection."
-            )
-        transaction_suffix = f":{TRANSACTION_POOLER_PORT}"
-        session_netloc = parts.netloc[: -len(transaction_suffix)] + f":{SESSION_POOLER_PORT}"
-        return urlunsplit(parts._replace(netloc=session_netloc))
+        return _session_capable_database_url(self.pooler_url, self.direct_url)
 
     @property
     def runtime_overrides(self) -> dict[str, str]:
