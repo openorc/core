@@ -263,13 +263,15 @@ class TaskBootstrapRuntimeComposition(ABC):
         """Acquire one fresh-establishment runtime lease for the exact role.
 
         ``working_directory`` is the caller-authorized phase-selected
-        runtime-side path: ``None`` for the fresh Producer (whose bootstrap
-        base the composition selects with its configuration) and the
-        separately supplied existing neutral non-repository directory for the
-        fresh Reviewer. The yielded lease carries the adapter and the one
-        selected non-secret configuration the establishment pins into the
-        durable READY snapshot. Routing authority is the durable admitted
-        binding's Connection, never the mutable role-binding route.
+        runtime-side path: ``None`` for both fresh constructions (issue
+        #455) — the fresh Producer's bootstrap base the composition selects
+        with its configuration, and the fresh Reviewer's intentional
+        native-workspace selection where Cline picks its own neutral
+        runtime-side chat working context when both construction path
+        fields are omitted. The yielded lease carries the adapter and the
+        one selected non-secret configuration the establishment pins into
+        the durable READY snapshot. Routing authority is the durable
+        admitted binding's Connection, never the mutable role-binding route.
         """
 
     @abstractmethod
@@ -578,10 +580,13 @@ def _require_runtime_composition(value: object) -> TaskBootstrapRuntimeCompositi
 def _canonical_absolute_path_failure(value: object) -> str | None:
     """Return a safe failure description for a non-canonical absolute path.
 
-    The runtime-side repository base and the neutral Reviewer directory are
-    existing runtime-side absolute paths; Core validates their shape only and
-    never probes any filesystem. A canonical absolute path starts with ``/``
-    and carries no empty, ``.``, or ``..`` segments.
+    The runtime-side repository base and checkout directories are existing
+    runtime-side absolute paths; Core validates their shape only and never
+    probes any filesystem. A canonical absolute path starts with ``/`` and
+    carries no empty, ``.``, or ``..`` segments. The Reviewer supplies no
+    construction path at all (issue #455): its working context is the
+    native workspace Cline itself selects when both construction path
+    fields are omitted.
     """
     if not isinstance(value, str) or not value.strip():
         return "must be a non-empty absolute runtime-side path"
@@ -591,22 +596,6 @@ def _canonical_absolute_path_failure(value: object) -> str | None:
     if any(segment in ("", ".", "..") for segment in segments):
         return "must be canonical (no empty, '.', or '..' path segments)"
     return None
-
-
-def _require_reviewer_neutral_directory(value: object) -> str:
-    """Validate the separately supplied neutral Reviewer directory shape.
-
-    The directory is an existing runtime-side non-repository path supplied
-    separately from the Producer repository base; Core never probes the
-    runtime-side filesystem, so this is shape validation only and the value
-    is passed through verbatim, never invented or substituted.
-    """
-    if not isinstance(value, str):
-        raise InvalidCommandError("reviewer_neutral_directory must be a string")
-    failure = _canonical_absolute_path_failure(value)
-    if failure is not None:
-        raise InvalidCommandError(f"reviewer_neutral_directory {failure}")
-    return value
 
 
 def _require_scoped_binding(
@@ -807,7 +796,6 @@ def prepare_task_for_planning(
     task_id: UUID,
     profile_id: UUID,
     expected_state_token: UUID,
-    reviewer_neutral_directory: str,
     attempt_evidence: InvocationAttemptEvidence | None = None,
     observation_registrar: EstablishmentObservationRegistrar | None = None,
     completion_handoff: DetachedTurnCompletionHandoff | None = None,
@@ -848,7 +836,6 @@ def prepare_task_for_planning(
         _require_uuid_command(profile_id, "profile_id")
         _require_uuid_command(expected_state_token, "expected_state_token")
         runtime_composition = _require_runtime_composition(runtime)
-        reviewer_neutral_directory = _require_reviewer_neutral_directory(reviewer_neutral_directory)
         if observation_registrar is not None and not callable(
             getattr(observation_registrar, "register_establishment_session", None)
         ):
@@ -1039,9 +1026,12 @@ def prepare_task_for_planning(
             binding = bindings[role]
             if binding.lifecycle_status is TaskSessionLifecycleStatus.READY:
                 continue
-            working_directory = (
-                None if role is WorkflowRole.PRODUCER else reviewer_neutral_directory
-            )
+            # Neither fresh construction supplies a working directory here
+            # (issue #455): the fresh Producer's bootstrap base is selected
+            # with its configuration and the fresh Reviewer intentionally
+            # omits both construction path fields so Cline selects its own
+            # neutral runtime-side chat working context.
+            working_directory = None
             with runtime_composition.establishment_lease(
                 pool,
                 workspace_id=workspace_id,

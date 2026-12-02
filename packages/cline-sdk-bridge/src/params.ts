@@ -96,6 +96,23 @@ function requireSessionId(params: JsonObject): string {
   return requireNonEmptyString(params, "session_id");
 }
 
+/** The paired construction working-context fields (issue #455): both are
+ * supplied together verbatim, or both are absent together as the
+ * intentional native-workspace selection. A partially supplied pair, a
+ * null value, or a present-but-empty/whitespace value is invalid params —
+ * never a guessed or client-local default. */
+function optionalConstructionPaths(params: JsonObject): { cwd?: string; workspace_root?: string } {
+  const cwd = params["cwd"];
+  const workspaceRoot = params["workspace_root"];
+  if (cwd === undefined && workspaceRoot === undefined) {
+    return {};
+  }
+  if (!isNonEmptyString(cwd) || !isNonEmptyString(workspaceRoot)) {
+    throw invalidParams();
+  }
+  return { cwd, workspace_root: workspaceRoot };
+}
+
 /** `connect` params: the flattened D2 `ClineRemoteConfig`. */
 export function validateConnectParams(params: unknown): WireRemoteConfig {
   const object = requireObject(params);
@@ -139,11 +156,10 @@ export function validateStartParams(params: unknown): WireStartRequest {
     mode,
     rules: requireString(object, "rules"),
     system_prompt: requireString(object, "system_prompt"),
-    cwd: requireNonEmptyString(object, "cwd"),
-    workspace_root: requireNonEmptyString(object, "workspace_root"),
     enable_tools: requireBoolean(object, "enable_tools"),
     interactive: requireBoolean(object, "interactive"),
     tool_policies: toolPolicies,
+    ...optionalConstructionPaths(object),
   };
   const reasoningEffort = optionalReasoningEffort(object, "reasoning_effort");
   if (reasoningEffort !== undefined) {
@@ -172,11 +188,10 @@ export function validateResumeParams(params: unknown): WireResumeRequest {
     mode,
     rules: requireString(object, "rules"),
     system_prompt: requireString(object, "system_prompt"),
-    cwd: requireNonEmptyString(object, "cwd"),
-    workspace_root: requireNonEmptyString(object, "workspace_root"),
     enable_tools: requireBoolean(object, "enable_tools"),
     interactive: requireBoolean(object, "interactive"),
     tool_policies: toolPolicies,
+    ...optionalConstructionPaths(object),
   };
   const reasoningEffort = optionalReasoningEffort(object, "reasoning_effort");
   if (reasoningEffort !== undefined) {

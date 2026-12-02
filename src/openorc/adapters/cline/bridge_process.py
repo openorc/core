@@ -369,19 +369,23 @@ def _remote_params(remote: ClineRemoteConfig) -> JsonObject:
 def _start_params(request: ClineStartRequest) -> JsonObject:
     """Flatten the complete fresh-construction bundle verbatim; nothing
     synthesized. Same-ID reconstruction is the ``resume`` operation. An unset
-    reasoning-effort preference stays absent on the wire (issue #435)."""
+    reasoning-effort preference stays absent on the wire (issue #435), and a
+    paired construction-path omission stays absent on the wire (issue #455):
+    the intentional native-workspace selection is conveyed by omitting both
+    ``cwd`` and ``workspace_root``, never by transmitting nulls."""
     params: JsonObject = {
         "provider_id": request.provider_id,
         "model_id": request.model_id,
         "mode": request.mode.value,
         "rules": request.rules,
         "system_prompt": request.system_prompt,
-        "cwd": request.cwd,
-        "workspace_root": request.workspace_root,
         "enable_tools": request.enable_tools,
         "interactive": request.interactive,
         "tool_policies": request.tool_policies,
     }
+    if request.cwd is not None:
+        params["cwd"] = request.cwd
+        params["workspace_root"] = request.workspace_root
     if request.reasoning_effort is not None:
         params["reasoning_effort"] = request.reasoning_effort
     return params
@@ -391,7 +395,10 @@ def _resume_params(request: ClineResumeRequest) -> JsonObject:
     """Flatten the complete reconstruction bundle verbatim; nothing
     synthesized. The Hub performs the saved-history loading (issue #408) —
     no transcript is ever uploaded. An unset reasoning-effort preference
-    stays absent on the wire (issue #435)."""
+    stays absent on the wire (issue #435), and a paired construction-path
+    omission stays absent on the wire (issue #455): the intentional
+    native-workspace selection is conveyed by omitting both ``cwd`` and
+    ``workspace_root``, never by transmitting nulls."""
     params: JsonObject = {
         "session_id": request.session_id,
         "provider_id": request.provider_id,
@@ -399,12 +406,13 @@ def _resume_params(request: ClineResumeRequest) -> JsonObject:
         "mode": request.mode.value,
         "rules": request.rules,
         "system_prompt": request.system_prompt,
-        "cwd": request.cwd,
-        "workspace_root": request.workspace_root,
         "enable_tools": request.enable_tools,
         "interactive": request.interactive,
         "tool_policies": request.tool_policies,
     }
+    if request.cwd is not None:
+        params["cwd"] = request.cwd
+        params["workspace_root"] = request.workspace_root
     if request.reasoning_effort is not None:
         params["reasoning_effort"] = request.reasoning_effort
     return params

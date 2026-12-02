@@ -108,15 +108,16 @@ def build_cline_reviewer_conversation_factory(
     *,
     workspace_id: UUID,
     task_id: UUID,
-    reviewer_working_directory: str,
 ) -> ReviewerRuntimeAttachmentFactory:
     """Compose the production per-session Reviewer read attachment factory.
 
     The deferred-attachment seam the projection consumes: the service
     decides WHEN the adapter is acquired (strictly after its authorization),
-    and this composition owns HOW — the exact durable READY Reviewer binding
-    at the deployment's reviewer-neutral directory. Construction composes no
-    attachment and touches no runtime.
+    and this composition owns HOW — the exact durable READY Reviewer binding,
+    attached with no construction path (issue #455): a read-only Reviewer
+    read never reconstructs a session and never requires construction-only
+    path configuration. Construction composes no attachment and touches no
+    runtime.
     """
 
     def factory(session: TaskAgentSession) -> AbstractContextManager[AgentRuntimeAdapter]:
@@ -133,7 +134,6 @@ def build_cline_reviewer_conversation_factory(
                 role=WorkflowRole.REVIEWER,
                 phase=ClineAttachmentPhase.BOUND,
                 external_session_id=external_session_id,
-                working_directory=reviewer_working_directory,
             ) as attached:
                 yield attached.adapter
 

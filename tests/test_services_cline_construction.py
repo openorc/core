@@ -434,12 +434,47 @@ def test_fresh_producer_fails_closed_without_a_selected_role_route() -> None:
     assert conn.executed == []
 
 
-def test_fresh_reviewer_resolves_the_supplied_neutral_directory() -> None:
+def test_fresh_reviewer_resolves_the_intentional_native_workspace_omission() -> None:
     workspace_id = uuid.uuid4()
     task_id = uuid.uuid4()
     connection_id = uuid.uuid4()
     # The admitted Connection carries NO repository_base: a fresh Reviewer
-    # never requires one and runs at the supplied neutral directory.
+    # never requires one and intentionally supplies no construction path
+    # (issue #455) — both path fields resolve as None so the construction
+    # payload omits them and Cline selects its own neutral runtime-side
+    # chat working context. No supplied working directory is ever consumed.
+    conn = _fresh_results(
+        binding_row=_binding_row(workspace_id, task_id, connection_id, role="reviewer"),
+        connection_row=_connection_row(workspace_id, connection_id, safe_config={}),
+    )
+    resolver = DurableClineConstructionContextResolver(
+        _pool(conn),
+        selected_role_route=_route_binding(
+            workspace_id,
+            connection_id,
+            role=WorkflowRole.REVIEWER,
+            runtime_config={"cline": {"provider": "reviewer-provider", "model": "reviewer-model"}},
+        ),
+    )
+
+    context = resolver.resolve_construction_context(workspace_id, task_id, WorkflowRole.REVIEWER)
+
+    assert context.identity.role is WorkflowRole.REVIEWER
+    assert context.identity.connection_id == connection_id
+    assert context.runtime_config == ClineRuntimeConfiguration(
+        provider="reviewer-provider", model="reviewer-model"
+    )
+    assert context.cwd is None
+    assert context.workspace_root is None
+
+
+def test_fresh_reviewer_ignores_any_supplied_working_directory() -> None:
+    workspace_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    # Even when a phase supplies a working directory, a fresh Reviewer
+    # construction never consumes it (issue #455): the native workspace
+    # selection is intentional, never substituted with a runtime-side path.
     conn = _fresh_results(
         binding_row=_binding_row(workspace_id, task_id, connection_id, role="reviewer"),
         connection_row=_connection_row(workspace_id, connection_id, safe_config={}),
@@ -457,31 +492,8 @@ def test_fresh_reviewer_resolves_the_supplied_neutral_directory() -> None:
 
     context = resolver.resolve_construction_context(workspace_id, task_id, WorkflowRole.REVIEWER)
 
-    assert context.identity.role is WorkflowRole.REVIEWER
-    assert context.identity.connection_id == connection_id
-    assert context.runtime_config == ClineRuntimeConfiguration(
-        provider="reviewer-provider", model="reviewer-model"
-    )
-    assert context.cwd == "/srv/neutral/review"
-    assert context.workspace_root == "/srv/neutral/review"
-
-
-def test_fresh_reviewer_fails_closed_without_a_supplied_directory() -> None:
-    workspace_id = uuid.uuid4()
-    task_id = uuid.uuid4()
-    connection_id = uuid.uuid4()
-    conn = _fresh_results(
-        binding_row=_binding_row(workspace_id, task_id, connection_id, role="reviewer"),
-        connection_row=_connection_row(workspace_id, connection_id, safe_config={}),
-    )
-    resolver = DurableClineConstructionContextResolver(
-        _pool(conn),
-        selected_role_route=_route_binding(workspace_id, connection_id, role=WorkflowRole.REVIEWER),
-    )
-
-    with pytest.raises(AgentRuntimeConfigurationRejectedError):
-        resolver.resolve_construction_context(workspace_id, task_id, WorkflowRole.REVIEWER)
-    assert len(conn.executed) == 2
+    assert context.cwd is None
+    assert context.workspace_root is None
 
 
 # --- bound sessions ------------------------------------------------------
@@ -794,8 +806,10 @@ def test_bound_producer_fails_closed_on_a_missing_or_invalid_snapshot(snapshot: 
 def test_bound_reviewer_resolves_without_a_repository_base() -> None:
     """Regression (issue #189 review): a READY Reviewer binding whose admitted
     Connection and snapshot carry no ``repository_base`` resolves normally —
-    Reviewer sessions run at their separately supplied neutral non-repository
-    directory and never require a Producer base or checkout."""
+    Reviewer sessions never require a Producer base or checkout and resolve
+    the intentional native-workspace omission (issue #455): both construction
+    path fields resolve as None so identity-only operations keep working and
+    same-ID reconstruction re-selects the native neutral chat workspace."""
     workspace_id = uuid.uuid4()
     task_id = uuid.uuid4()
     connection_id = uuid.uuid4()
@@ -832,8 +846,44 @@ def test_bound_reviewer_resolves_without_a_repository_base() -> None:
         provider="reviewer-provider", model="reviewer-model"
     )
     assert context.role_prompt_override == "# Reviewer override"
-    assert context.cwd == "/srv/neutral/review"
-    assert context.workspace_root == "/srv/neutral/review"
+    assert context.cwd is None
+    assert context.workspace_root is None
+
+
+def test_bound_reviewer_resolves_the_omission_without_any_supplied_directory() -> None:
+    """The bound Reviewer context carries no construction path even when no
+    working directory was supplied at all (issue #455): read-only and
+    identity-only Reviewer attachments never need construction-only path
+    configuration."""
+    workspace_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    ready_row = _binding_row(
+        workspace_id,
+        task_id,
+        connection_id,
+        role="reviewer",
+        lifecycle_status="ready",
+        external_session_id="reviewer-session-1",
+        snapshot={"adapter": "cline", "configuration": {}},
+    )
+    conn = _bound_results(
+        rows=[ready_row],
+        connection_row=_connection_row(workspace_id, connection_id, safe_config={}),
+        route_row=_route_row(
+            workspace_id,
+            connection_id,
+            role="reviewer",
+            runtime_config={"cline": {"provider": "reviewer-provider", "model": "reviewer-model"}},
+        ),
+    )
+    resolver = DurableClineConstructionContextResolver(_pool(conn))
+
+    context = resolver.resolve_bound_session_context("reviewer-session-1")
+
+    assert context is not None
+    assert context.cwd is None
+    assert context.workspace_root is None
 
 
 @pytest.mark.parametrize(

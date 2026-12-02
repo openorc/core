@@ -226,14 +226,20 @@ class ClineCoreBridgeClient implements BridgeSdkClient {
     const hub = await this.requireHub();
     const construction = input.construction;
     const payload = {
-      workspaceRoot: construction.workspaceRoot,
-      cwd: construction.cwd,
+      // Intentional native-workspace selection (issue #455): an omitted
+      // pair stays absent from the native `session.resume` payload so the
+      // Hub selects the session's own neutral chat working context; an
+      // explicit pair is forwarded verbatim at both payload levels.
+      ...(construction.cwd === undefined
+        ? {}
+        : { workspaceRoot: construction.workspaceRoot, cwd: construction.cwd }),
       sessionConfig: {
         sessionId: input.sessionId,
         providerId: construction.providerId,
         modelId: construction.modelId,
-        cwd: construction.cwd,
-        workspaceRoot: construction.workspaceRoot,
+        ...(construction.cwd === undefined
+          ? {}
+          : { cwd: construction.cwd, workspaceRoot: construction.workspaceRoot }),
         systemPrompt: construction.systemPrompt,
         mode: construction.mode,
         rules: construction.rules,

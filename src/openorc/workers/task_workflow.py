@@ -295,11 +295,12 @@ def _reviewer_runtime_attachment_factory(
     """Compose the production session-addressed BOUND Reviewer factory (E9).
 
     The factory receives the service's resolved READY Reviewer binding and
-    attaches its exact external session identity at the deployment's
-    reviewer-neutral directory.
+    attaches its exact external session identity with no construction path
+    (issue #455): Reviewer identity-only operations and same-ID
+    reconstruction both rely on the intentional native-workspace selection,
+    never a deployment-configured directory.
     """
     pool = dependencies.database_pool()
-    neutral_directory = dependencies.reviewer_neutral_directory()
 
     def factory(session: TaskAgentSession) -> AbstractContextManager[AgentRuntimeAdapter]:
 
@@ -312,7 +313,6 @@ def _reviewer_runtime_attachment_factory(
                 role=WorkflowRole.REVIEWER,
                 phase=ClineAttachmentPhase.BOUND,
                 external_session_id=_require_external_session_id(session, "reviewer"),
-                working_directory=neutral_directory,
             ) as attached:
                 yield attached.adapter
 
@@ -1558,7 +1558,6 @@ def _compose_task_planning_bootstrap_and_initial_plan(
     pool = dependencies.database_pool()
     github = dependencies.github_client()
     runtime_composition = dependencies.task_bootstrap_runtime_composition()
-    reviewer_neutral_directory = dependencies.reviewer_neutral_directory()
     workspace_id = UUID(payload.task.workspace_id)
     task_id = UUID(payload.task.task_id)
     profile_id = UUID(payload.profile_id)
@@ -1578,7 +1577,6 @@ def _compose_task_planning_bootstrap_and_initial_plan(
         task_id=task_id,
         profile_id=profile_id,
         expected_state_token=expected_state_token,
-        reviewer_neutral_directory=reviewer_neutral_directory,
         attempt_evidence=attempt_evidence,
         observation_registrar=observation_registrar,
         completion_handoff=build_detached_completion_handoff(dependencies),
@@ -2266,21 +2264,3 @@ def default_user_token_resolver_provider(settings: Settings) -> ProfileUserAcces
             client_secret=settings.github_app_user_flow_client_secret,
         )
     )
-
-
-def default_reviewer_neutral_directory_provider(settings: Settings) -> str:
-    """The deployment's existing neutral non-repository Reviewer directory.
-
-    The planning bootstrap establishes the Reviewer session in this
-    pre-existing runtime-side directory and the workflow's Reviewer
-    attachments reconstruct there; it is deployment configuration, never
-    Workspace state, and it is required (fail-fast) when a Task-workflow
-    operation executes without it.
-    """
-    configured = settings.reviewer_neutral_directory
-    if configured is None or not configured.strip():
-        raise ConfigurationError(
-            "the reviewer-neutral directory is not configured; the planning "
-            "bootstrap cannot establish the Reviewer session"
-        )
-    return configured

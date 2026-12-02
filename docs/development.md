@@ -57,7 +57,7 @@ Lifecycle and cutover assumptions:
 
 ### Runtime workspaces
 
-`OPENORC_REVIEWER_NEUTRAL_DIRECTORY` names the deployment's existing runtime-side neutral non-repository directory the Reviewer session is constructed in (issue #253). The planning bootstrap establishes the Reviewer session there, and the workflow's Reviewer attachments reconstruct in it; it is required (fail-fast) when a Task-workflow operation executes without it and is deployment configuration, never Workspace state.
+Reviewer sessions run in Cline's native neutral chat workspace (issue #455): OpenOrc intentionally omits both the `cwd` and `workspaceRoot` construction fields on the supported SDK baseline, so Cline itself selects a neutral, non-repository runtime-side chat working context for the fresh promptless Reviewer construction, for its same-ID native `session.resume` reconstruction, and for the identity-only Reviewer attachments used by ordinary operations and read-only conversation reads. There is no deployment-side Reviewer directory configuration: a shared neutral context within a runtime is an accepted topology, and independent Task conversations do not require separate neutral directories. Producer construction keeps the explicit, composition-selected repository-base and Task-checkout paths unchanged.
 
 ### Queue backend (queue mode only)
 

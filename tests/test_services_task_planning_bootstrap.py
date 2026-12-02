@@ -82,7 +82,6 @@ _OBSERVED = datetime(2026, 10, 19, 12, 0, 0, tzinfo=UTC)
 _BARRIER_ROW = (None, None, None)  # account-operational barrier: no attempt state
 
 _REPOSITORY_BASE = "/srv/selected/repositories"
-_NEUTRAL_DIRECTORY = "/srv/neutral/review"
 _SELECTED_CONFIGURATION = {"repository_base": _REPOSITORY_BASE}
 _READY_SNAPSHOT = {"adapter": "cline", "configuration": _SELECTED_CONFIGURATION}
 
@@ -655,7 +654,6 @@ class _Bootstrap:
             task_id=self.task_id,
             profile_id=self.owner_profile_id,
             expected_state_token=expected_state_token,
-            reviewer_neutral_directory=_NEUTRAL_DIRECTORY,
         )
 
 
@@ -713,13 +711,15 @@ def test_successful_bootstrap_claims_once_establishes_prepares_and_transitions()
     session_updates = _statement_indices(conn, "update openorc.task_agent_sessions")
     assert len(session_updates) == 2
 
-    # The composition leases: the Producer fresh lease selects its
-    # configuration without a working directory; the Reviewer fresh lease
-    # uses the supplied neutral directory; the PREPARE interaction lease
-    # addresses the exact bound Producer; one planning transition.
+    # The composition leases: neither fresh lease supplies a working
+    # directory (issue #455) — the Producer's bootstrap base is selected
+    # with its configuration and the Reviewer intentionally omits both
+    # construction path fields so Cline selects its own neutral chat
+    # workspace; the PREPARE interaction lease addresses the exact bound
+    # Producer; one planning transition.
     assert runtime.establishment_leases == [
         (WorkflowRole.PRODUCER, None),
-        (WorkflowRole.REVIEWER, _NEUTRAL_DIRECTORY),
+        (WorkflowRole.REVIEWER, None),
     ]
     assert runtime.interaction_leases == [(WorkflowRole.PRODUCER, "fake-session-1")]
     assert runtime.transitions == [("fake-session-1", env.checkout_directory)]
@@ -1214,26 +1214,6 @@ def test_command_shape_fails_closed_before_any_read() -> None:
     conn = ScriptedConnection([])
     with pytest.raises(InvalidCommandError):
         env.run(conn, "not-a-composition")
-    with pytest.raises(InvalidCommandError):
-        prepare_task_for_planning(
-            _pool(conn),
-            env.runtime(),
-            workspace_id=env.workspace_id,
-            task_id=env.task_id,
-            profile_id=env.owner_profile_id,
-            expected_state_token=env.pre_claim_token,
-            reviewer_neutral_directory="relative/checkout",
-        )
-    with pytest.raises(InvalidCommandError):
-        prepare_task_for_planning(
-            _pool(conn),
-            env.runtime(),
-            workspace_id=env.workspace_id,
-            task_id=env.task_id,
-            profile_id=env.owner_profile_id,
-            expected_state_token=env.pre_claim_token,
-            reviewer_neutral_directory="/srv/../escape",
-        )
     assert conn.executed == []
 
 
@@ -1438,7 +1418,6 @@ def test_detached_bootstrap_dispatches_and_returns_without_waiting() -> None:
         task_id=env.task_id,
         profile_id=env.owner_profile_id,
         expected_state_token=env.pre_claim_token,
-        reviewer_neutral_directory=_NEUTRAL_DIRECTORY,
         observation_registrar=_RecordingRegistrar(),
         completion_handoff=handoff,
     )
@@ -1498,7 +1477,6 @@ def test_in_progress_replay_dispatches_nothing() -> None:
         task_id=env.task_id,
         profile_id=env.owner_profile_id,
         expected_state_token=env.post_claim_token,
-        reviewer_neutral_directory=_NEUTRAL_DIRECTORY,
         observation_registrar=_RecordingRegistrar(),
         completion_handoff=_RecordingCompletionHandoff(),
     )
@@ -1600,7 +1578,6 @@ def test_blocking_prepare_completes_the_bootstrap_without_a_registrar() -> None:
         task_id=env.task_id,
         profile_id=env.owner_profile_id,
         expected_state_token=env.post_claim_token,
-        reviewer_neutral_directory=_NEUTRAL_DIRECTORY,
     )
 
     # The blocking control completes the whole bootstrap: the durable
@@ -1710,7 +1687,6 @@ def test_readiness_resumed_continuation_dispatches_the_detached_prepare() -> Non
         task_id=env.task_id,
         profile_id=env.owner_profile_id,
         expected_state_token=env.post_claim_token,
-        reviewer_neutral_directory=_NEUTRAL_DIRECTORY,
         observation_registrar=registrar,
         completion_handoff=handoff,
     )
@@ -1789,7 +1765,6 @@ def test_prepare_dispatched_stage_replay_fails_closed() -> None:
             task_id=env.task_id,
             profile_id=env.owner_profile_id,
             expected_state_token=env.post_claim_token,
-            reviewer_neutral_directory=_NEUTRAL_DIRECTORY,
             observation_registrar=_RecordingRegistrar(),
             completion_handoff=_RecordingCompletionHandoff(),
         )
@@ -1836,7 +1811,6 @@ def test_prepare_dispatched_with_outstanding_receipt_replays_without_effect() ->
         task_id=env.task_id,
         profile_id=env.owner_profile_id,
         expected_state_token=env.post_claim_token,
-        reviewer_neutral_directory=_NEUTRAL_DIRECTORY,
         observation_registrar=_RecordingRegistrar(),
         completion_handoff=_RecordingCompletionHandoff(),
     )
@@ -1946,7 +1920,6 @@ def test_detached_prepare_registration_refusal_refuses_the_receipt() -> None:
             task_id=env.task_id,
             profile_id=env.owner_profile_id,
             expected_state_token=env.post_claim_token,
-            reviewer_neutral_directory=_NEUTRAL_DIRECTORY,
             observation_registrar=_RefusingRegistrar(),
             completion_handoff=_RecordingCompletionHandoff(),
         )
@@ -2032,7 +2005,6 @@ def test_detached_prepare_admission_refusal_refuses_the_receipt() -> None:
             task_id=env.task_id,
             profile_id=env.owner_profile_id,
             expected_state_token=env.post_claim_token,
-            reviewer_neutral_directory=_NEUTRAL_DIRECTORY,
             observation_registrar=_RecordingRegistrar(),
             completion_handoff=_RecordingCompletionHandoff(),
         )
@@ -2119,7 +2091,6 @@ def test_detached_prepare_uncertain_admission_keeps_the_receipt_claimed() -> Non
             task_id=env.task_id,
             profile_id=env.owner_profile_id,
             expected_state_token=env.post_claim_token,
-            reviewer_neutral_directory=_NEUTRAL_DIRECTORY,
             observation_registrar=_RecordingRegistrar(),
             completion_handoff=_RecordingCompletionHandoff(),
         )
@@ -2322,7 +2293,6 @@ def test_a_competing_continuation_fails_closed_at_an_already_dispatched_stage() 
             task_id=env.task_id,
             profile_id=env.owner_profile_id,
             expected_state_token=env.post_claim_token,
-            reviewer_neutral_directory=_NEUTRAL_DIRECTORY,
             observation_registrar=_RecordingRegistrar(),
             completion_handoff=_RecordingCompletionHandoff(),
         )

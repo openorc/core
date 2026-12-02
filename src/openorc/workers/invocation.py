@@ -1211,7 +1211,6 @@ DatabasePoolProvider = Callable[[Settings], DatabasePool]
 GitHubClientProvider = Callable[[Settings], GitHubAppClient]
 BootstrapRuntimeCompositionProvider = Callable[[Settings], "TaskBootstrapRuntimeComposition"]
 UserTokenResolverProvider = Callable[[Settings], "ProfileUserAccessTokenResolver"]
-ReviewerNeutralDirectoryProvider = Callable[[Settings], str]
 ContinuationSubmitterProvider = Callable[[Settings], "OperationSubmitter"]
 TerminalCleanupRuntimeProvider = Callable[[Settings], "TerminalCheckoutCleanupRuntime"]
 DetachedTurnObserverProvider = Callable[[Settings], "DetachedTurnObservationRegistrar"]
@@ -1310,13 +1309,12 @@ class OperationDependencies:
     boundary and the GitHub client is built from deployment configuration at
     the point of use. The F5a Task-workflow providers (issue #253) extend
     this object the same way: the bootstrap runtime composition, the
-    Owner-accountable Profile user-token resolver, the deployment's
-    reviewer-neutral directory, and the continuation submitter are all
-    resolved only inside the executing process — never before an RQ fork
-    and never in a submitting HTTP request. Tests inject recording fakes
-    through the provider fields. Dependencies carry no credentials, live
-    handles, or customer content, and no universal service locator exists:
-    every provider is an explicitly named seam.
+    Owner-accountable Profile user-token resolver, and the continuation
+    submitter are all resolved only inside the executing process — never
+    before an RQ fork and never in a submitting HTTP request. Tests inject
+    recording fakes through the provider fields. Dependencies carry no
+    credentials, live handles, or customer content, and no universal
+    service locator exists: every provider is an explicitly named seam.
     """
 
     settings: Settings
@@ -1324,7 +1322,6 @@ class OperationDependencies:
     github_client_provider: GitHubClientProvider | None = None
     bootstrap_runtime_composition_provider: BootstrapRuntimeCompositionProvider | None = None
     user_token_resolver_provider: UserTokenResolverProvider | None = None
-    reviewer_neutral_directory_provider: ReviewerNeutralDirectoryProvider | None = None
     continuation_submitter_provider: ContinuationSubmitterProvider | None = None
     terminal_cleanup_runtime_provider: TerminalCleanupRuntimeProvider | None = None
     detached_turn_observer_provider: DetachedTurnObserverProvider | None = None
@@ -1360,14 +1357,6 @@ class OperationDependencies:
                 "no user token resolver provider is configured for operation dependencies"
             )
         return self.user_token_resolver_provider(self.settings)
-
-    def reviewer_neutral_directory(self) -> str:
-        """Resolve the executing process's reviewer-neutral directory."""
-        if self.reviewer_neutral_directory_provider is None:
-            raise ExecutionModeDependencyError(
-                "no reviewer-neutral directory provider is configured for operation dependencies"
-            )
-        return self.reviewer_neutral_directory_provider(self.settings)
 
     def continuation_submitter(self) -> OperationSubmitter:
         """Resolve the executing process's continuation-operation submitter."""
@@ -1448,7 +1437,6 @@ def build_default_operation_dependencies(settings: Settings) -> OperationDepende
     )
     from openorc.workers.task_workflow import (
         default_bootstrap_runtime_composition_provider,
-        default_reviewer_neutral_directory_provider,
         default_user_token_resolver_provider,
     )
 
@@ -1470,7 +1458,6 @@ def build_default_operation_dependencies(settings: Settings) -> OperationDepende
         github_client_provider=HttpGitHubAppClient.from_settings,
         bootstrap_runtime_composition_provider=default_bootstrap_runtime_composition_provider,
         user_token_resolver_provider=default_user_token_resolver_provider,
-        reviewer_neutral_directory_provider=default_reviewer_neutral_directory_provider,
         continuation_submitter_provider=continuation_provider,
         terminal_cleanup_runtime_provider=default_terminal_cleanup_runtime_provider,
         detached_turn_observer_provider=detached_turn_observer_provider,

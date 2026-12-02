@@ -83,7 +83,6 @@ _OWNER_GATE_ID = UUID("0f1c2d3e-4a5b-6c7d-8e9f-000000000007")
 _PR_RECORD_ID = UUID("0f1c2d3e-4a5b-6c7d-8e9f-000000000008")
 _EXECUTION_ID = UUID("0f1c2d3e-4a5b-6c7d-8e9f-000000000009")
 
-_NEUTRAL_DIRECTORY = "/srv/neutral/review"
 _CHECKOUT_DIRECTORY = "/srv/base/repo/checkout"
 _PRODUCER_EXTERNAL_SESSION_ID = "producer-external-session"
 _REVIEWER_EXTERNAL_SESSION_ID = "reviewer-external-session"
@@ -169,7 +168,6 @@ def make_dependencies(
         "github_client_provider": lambda _settings: object(),
         "bootstrap_runtime_composition_provider": lambda _settings: object(),
         "user_token_resolver_provider": lambda _settings: object(),
-        "reviewer_neutral_directory_provider": lambda _settings: _NEUTRAL_DIRECTORY,
         "continuation_submitter_provider": lambda _settings: submitter,
         # The regular-mode hub-run observation host (issue #323): a inert
         # stand-in; the recorded service seams swallow the registrar and the
@@ -880,26 +878,14 @@ def test_regular_mode_dependencies_never_touch_the_queue_backend(
 
     # Constructing and resolving the process-local providers performs no
     # queue I/O in regular mode.
-    assert dependencies.reviewer_neutral_directory_provider is not None
     assert dependencies.task_bootstrap_runtime_composition() is not None
 
 
 def test_default_providers_fail_fast_on_missing_configuration(settings_factory: Any) -> None:
-    settings = settings_factory(reviewer_neutral_directory=None)
+    settings = settings_factory()
 
-    with pytest.raises(ConfigurationError, match="reviewer-neutral directory"):
-        task_workflow.default_reviewer_neutral_directory_provider(settings)
     with pytest.raises(ConfigurationError, match="user-flow credentials"):
         task_workflow.default_user_token_resolver_provider(settings)
-
-
-def test_default_reviewer_neutral_directory_provider_rejects_a_blank_value(
-    settings_factory: Any,
-) -> None:
-    with pytest.raises(ConfigurationError, match="reviewer-neutral directory"):
-        task_workflow.default_reviewer_neutral_directory_provider(
-            settings_factory(reviewer_neutral_directory="   ")
-        )
 
 
 def test_entrypoint_delivers_task_operations_through_the_production_table(
