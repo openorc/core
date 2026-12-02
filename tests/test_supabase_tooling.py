@@ -292,17 +292,17 @@ def test_prerelease_version_identity_rejected(
     run_tool: Callable[..., subprocess.CompletedProcess[str]], tmp_path: Path
 ) -> None:
     # Regression: a prerelease suffix is part of the reported version
-    # identity. The check must not truncate it (e.g. 2.117.0-beta.1 ->
-    # 2.117.0) into a false match against the pinned release.
+    # identity. The check must not truncate it (e.g. 3.5.0-beta.1 ->
+    # 3.5.0) into a false match against the pinned release.
     result = run_tool(
         *BRANCH_ARGS,
-        env={**branch_env(), "SUPABASE_STUB_VERSION": "2.117.0-beta.1"},
+        env={**branch_env(), "SUPABASE_STUB_VERSION": "3.5.0-beta.1"},
         with_migration=True,
     )
 
     assert result.returncode != 0
     assert "version mismatch" in result.stderr
-    assert "2.117.0-beta.1" in result.stderr
+    assert "3.5.0-beta.1" in result.stderr
     assert read_calls(tmp_path) == [["--version"]]
 
 
@@ -327,7 +327,7 @@ def test_whitespace_around_reported_version_is_normalized(
     # identity itself must still match exactly.
     result = run_tool(
         *BRANCH_ARGS,
-        env={**branch_env(), "SUPABASE_STUB_VERSION": "  2.117.0  "},
+        env={**branch_env(), "SUPABASE_STUB_VERSION": f"  {_PIN_VERSION}  "},
         with_migration=True,
     )
 
@@ -354,7 +354,7 @@ def test_branch_mode_with_cli_authenticated_state_proceeds_without_exported_toke
     assert result.returncode == 0, result.stderr
     assert "Migrations applied successfully." in result.stdout
     calls = read_calls(tmp_path)
-    assert ["branches", "get", "e2e", "--project-ref", REF_PARENT, "-o", "env"] in calls
+    assert ["branches", "get", "e2e", "--remote=" + REF_PARENT, "-o", "env"] in calls
 
 
 def test_branch_mode_with_cli_unauthenticated_state_fails_immediately(
@@ -374,7 +374,7 @@ def test_branch_mode_with_cli_unauthenticated_state_fails_immediately(
     # Fail immediately: exactly one branch lookup, no retries, no writes.
     assert read_calls(tmp_path) == [
         ["--version"],
-        ["branches", "get", "e2e", "--project-ref", REF_PARENT, "-o", "env"],
+        ["branches", "get", "e2e", "--remote=" + REF_PARENT, "-o", "env"],
     ]
 
 
@@ -528,10 +528,10 @@ def test_branch_mode_happy_path_applies_migrations(
     calls = read_calls(tmp_path)
     assert calls == [
         ["--version"],
-        ["branches", "get", "e2e", "--project-ref", REF_PARENT, "-o", "env"],
-        ["migration", "list", "--db-url", BRANCH_DB_URL],
-        ["migration", "list", "--db-url", BRANCH_DB_URL],
-        ["db", "push", "--db-url", BRANCH_DB_URL],
+        ["branches", "get", "e2e", "--remote=" + REF_PARENT, "-o", "env"],
+        ["migration", "list", "--remote=" + BRANCH_DB_URL],
+        ["migration", "list", "--remote=" + BRANCH_DB_URL],
+        ["db", "push", "--yes", "--remote=" + BRANCH_DB_URL],
     ]
     # The settle window ran once between the probe and its confirmation.
     assert result.stdout.count("allowing provisioning to settle") == 1
@@ -539,7 +539,10 @@ def test_branch_mode_happy_path_applies_migrations(
     assert not any("--include-all" in call for call in calls)
     # Pooler preference (live-verified): when both URLs are published, the
     # pooler URL is the apply target even though the direct URL was offered.
-    assert calls[-1] == ["db", "push", "--db-url", BRANCH_DB_URL]
+    assert calls[-1] == ["db", "push", "--yes", "--remote=" + BRANCH_DB_URL]
+    # Read-only readiness probes never carry the consent flag; only the
+    # already-validated hosted write does.
+    assert all("--yes" not in call for call in calls if call[:2] == ["migration", "list"])
     # Generated credentials never reach stdout/stderr.
     assert "branchsecret" not in result.stdout
     assert "branchsecret" not in result.stderr
@@ -555,8 +558,8 @@ def test_branch_mode_falls_back_to_direct_url_when_pooler_absent(
 
     assert result.returncode == 0, result.stderr
     calls = read_calls(tmp_path)
-    assert ["migration", "list", "--db-url", BRANCH_DIRECT_DB_URL] in calls
-    assert calls[-1] == ["db", "push", "--db-url", BRANCH_DIRECT_DB_URL]
+    assert ["migration", "list", "--remote=" + BRANCH_DIRECT_DB_URL] in calls
+    assert calls[-1] == ["db", "push", "--yes", "--remote=" + BRANCH_DIRECT_DB_URL]
 
 
 def test_dry_run_forwarded_to_db_push(
@@ -576,8 +579,8 @@ def test_dry_run_forwarded_to_db_push(
     assert calls[-1] == [
         "db",
         "push",
-        "--db-url",
-        "postgresql://u:p@127.0.0.1:54322/postgres",
+        "--yes",
+        "--remote=postgresql://u:p@127.0.0.1:54322/postgres",
         "--dry-run",
     ]
     assert result.stdout.count("u:p") == 0
@@ -639,7 +642,7 @@ def test_db_url_loopback_allowed(
 
     assert result.returncode == 0, result.stderr
     assert "Migrations applied successfully." in result.stdout
-    assert read_calls(tmp_path)[-1] == ["db", "push", "--db-url", url]
+    assert read_calls(tmp_path)[-1] == ["db", "push", "--yes", "--remote=" + url]
     assert "localpw" not in result.stdout
 
 
@@ -732,7 +735,7 @@ def test_env_file_supplies_branch_configuration(
 
     assert result.returncode == 0, result.stderr
     calls = read_calls(tmp_path)
-    assert calls[1] == ["branches", "get", "e2e", "--project-ref", REF_PARENT, "-o", "env"]
+    assert calls[1] == ["branches", "get", "e2e", "--remote=" + REF_PARENT, "-o", "env"]
 
 
 def test_exported_environment_wins_over_env_file(
@@ -750,4 +753,26 @@ def test_exported_environment_wins_over_env_file(
 
     assert result.returncode == 0
     calls = read_calls(tmp_path)
-    assert ["branches", "get", "e2e", "--project-ref", REF_PARENT, "-o", "env"] in calls
+    assert ["branches", "get", "e2e", "--remote=" + REF_PARENT, "-o", "env"] in calls
+
+
+# ---------------------------------------------------------------------------
+# CLI v3 target-selection contract
+# ---------------------------------------------------------------------------
+
+
+def test_cli_v3_deprecated_target_flags_never_used(
+    run_tool: Callable[..., subprocess.CompletedProcess[str]], tmp_path: Path
+) -> None:
+    # Supabase CLI v3 deprecated --db-url/--project-ref on hosted commands
+    # (removed in v4) and defaults database commands to the local stack. The
+    # tooling must select every target explicitly with --remote= so no
+    # implicit default is ever relied on.
+    result = run_tool(*BRANCH_ARGS, env=branch_env(), with_migration=True)
+
+    assert result.returncode == 0, result.stderr
+    calls = read_calls(tmp_path)
+    assert calls
+    assert not any("--db-url" in call or "--project-ref" in call for call in calls)
+    assert any("--remote=" + BRANCH_DB_URL in call for call in calls)
+    assert any("--remote=" + REF_PARENT in call for call in calls)

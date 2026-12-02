@@ -151,7 +151,7 @@ load_env_file
 #   - one fixed optional prefix is stripped (the binary's self-name
 #     "supabase"/"Supabase", or a leading "v").
 # The full semantic version identity — including prerelease/build suffixes
-# such as 2.117.0-beta.1 — must otherwise match the pin exactly, so a
+# such as 3.5.0-beta.1 — must otherwise match the pin exactly, so a
 # prerelease is never truncated into a matching release. A failing
 # `supabase --version` is a hard failure.
 # ---------------------------------------------------------------------------
@@ -411,10 +411,13 @@ require_non_production_db_url() {
 # ---------------------------------------------------------------------------
 # Branch target resolution
 #
-# Machine-readable CLI output only (`-o env`). The branch's database URL is
-# the write target; the branch's own project identity is checked against the
-# production guard. Generated branch credentials are consumed in-process and
-# are never printed or written anywhere.
+# Machine-readable CLI output only (`-o env`). The parent project is always
+# selected explicitly with `--remote=<parent-ref>` (CLI v3 deprecated
+# `--project-ref` on hosted commands; implicit linked-project defaults are
+# never used). The branch's database URL is the write target; the branch's
+# own project identity is checked against the production guard. Generated
+# branch credentials are consumed in-process and are never printed or
+# written anywhere.
 #
 # Readiness is verified with an actual database connection (`supabase
 # migration list`): publishing credentials alone is NOT sufficient - hosted
@@ -448,7 +451,7 @@ fetch_branch_environment() {
 
     err_file="$(mktemp "${TMPDIR:-/tmp}/openorc-branch-get.XXXXXX")"
     raw="$(supabase branches get "$branch_name" \
-        --project-ref "${OPENORC_SUPABASE_PROJECT_REF:-}" \
+        --remote="${OPENORC_SUPABASE_PROJECT_REF:-}" \
         -o env 2>"$err_file")" || status=$?
     BRANCH_GET_STDERR="$(sanitize_cli_error "$(cat "$err_file")")"
     rm -f "$err_file"
@@ -537,10 +540,10 @@ wait_for_branch_database() {
 
         case "$status" in
             0)
-                if supabase migration list --db-url "$BRANCH_POSTGRES_URL" >/dev/null 2>&1 </dev/null; then
+                if supabase migration list --remote="$BRANCH_POSTGRES_URL" >/dev/null 2>&1 </dev/null; then
                     log "Branch '$branch_name' is reachable; allowing provisioning to settle for ${BRANCH_SETTLE_SECONDS}s..."
                     sleep "$BRANCH_SETTLE_SECONDS"
-                    if supabase migration list --db-url "$BRANCH_POSTGRES_URL" >/dev/null 2>&1 </dev/null; then
+                    if supabase migration list --remote="$BRANCH_POSTGRES_URL" >/dev/null 2>&1 </dev/null; then
                         return 0
                     fi
                     reason="database stopped answering during settling"
@@ -599,6 +602,14 @@ resolve_branch_target() {
 # Migration application
 #
 # Strict `db push`:
+#   - the target is always selected explicitly with `--remote=<url>`; CLI v3
+#     defaults database commands to the local stack, and implicit
+#     linked-project defaults are never used;
+#   - explicit `--yes` records consent for a hosted mutation whose target has
+#     ALREADY been proven non-production above (loopback construction or a
+#     verified non-production project ref). CLI v3 fails unattended hosted
+#     mutations without consent; the flag never bypasses this script's own
+#     guards, which run before any push;
 #   - no --include-all (it would silently mask remote/local history drift);
 #   - stdin closed so interactive prompts fail instead of hanging;
 #   - an empty local migration set is a clean no-op (migration-first: the
@@ -628,7 +639,8 @@ apply_migrations() {
     # The guarded expansion keeps `set -u` happy on bash 3.2 (macOS default)
     # when the dry-run array is empty.
     if ! supabase db push \
-        --db-url "$target_url" \
+        --yes \
+        --remote="$target_url" \
         ${dry_run_flags[@]+"${dry_run_flags[@]}"} \
         </dev/null; then
         die "Migrations did not apply cleanly; failing hard (migration-first policy)."

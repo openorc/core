@@ -73,8 +73,9 @@ def _session_capable_database_url(pooler_url: str, direct_url: str) -> str:
 # ---------------------------------------------------------------------------
 # Supabase branch environment
 #
-# Pinned CLI v2.117.0 may expose modern or legacy API key names. The OpenOrc
-# runtime contract (see .env.example) always requires SUPABASE_PUBLISHABLE_KEY
+# The pinned CLI (supabase/cli-version) may expose modern or legacy API key
+# names. The OpenOrc runtime contract (see .env.example) always requires
+# SUPABASE_PUBLISHABLE_KEY
 # and SUPABASE_SECRET_KEY:
 #   - publishable: SUPABASE_PUBLISHABLE_KEY, else legacy SUPABASE_ANON_KEY;
 #   - secret: SUPABASE_DEFAULT_KEY, else legacy SUPABASE_SERVICE_ROLE_KEY.
@@ -277,7 +278,7 @@ class SupabaseManager:
         parent_ref = self._parent_ref()
         self._log.log(f"Creating ephemeral Supabase branch: {name}")
         result = self._runner.run(
-            ["supabase", "branches", "create", name, "--project-ref", parent_ref]
+            ["supabase", "branches", "create", name, "--remote=" + parent_ref, "--yes"]
         )
         if result.returncode != 0:
             raise DevserverError(f"Supabase branch creation failed for '{name}'.")
@@ -294,8 +295,7 @@ class SupabaseManager:
                 "branches",
                 "get",
                 branch_name,
-                "--project-ref",
-                self._parent_ref(),
+                "--remote=" + self._parent_ref(),
                 "-o",
                 "env",
             ]
@@ -331,7 +331,7 @@ class SupabaseManager:
             status, branch_environment, stderr = self._fetch_branch_environment()
             if status is _BranchFetchStatus.OK:
                 probe = self._runner.run(
-                    ["supabase", "migration", "list", "--db-url", branch_environment.database_url]
+                    ["supabase", "migration", "list", "--remote=" + branch_environment.database_url]
                 )
                 if probe.returncode == 0:
                     self._log.log(
@@ -344,8 +344,7 @@ class SupabaseManager:
                             "supabase",
                             "migration",
                             "list",
-                            "--db-url",
-                            branch_environment.database_url,
+                            "--remote=" + branch_environment.database_url,
                         ]
                     )
                     if confirm.returncode == 0:
@@ -452,14 +451,18 @@ class SupabaseManager:
         self._log.log("Applying Supabase development seed data...")
         # --include-seed applies the seed after the migration-history check;
         # migrations were already applied, so this is a migration no-op plus
-        # the seed. Fails hard on error (migration-first policy).
+        # the seed. The target is this invocation's own ephemeral branch and
+        # is selected explicitly with --remote=; --yes records consent for
+        # that already-validated non-production effect (CLI v3 fails
+        # unattended hosted mutations without consent). Fails hard on error
+        # (migration-first policy).
         result = self._runner.run(
             [
                 "supabase",
                 "db",
                 "push",
-                "--db-url",
-                branch_environment.database_url,
+                "--yes",
+                "--remote=" + branch_environment.database_url,
                 "--include-seed",
             ],
             capture=False,
@@ -490,8 +493,8 @@ class SupabaseManager:
                 "branches",
                 "delete",
                 self._branch_name,
-                "--project-ref",
-                self._parent_ref(),
+                "--remote=" + self._parent_ref(),
+                "--yes",
             ],
             capture=False,
         )
