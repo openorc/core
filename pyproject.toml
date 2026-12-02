@@ -51,7 +51,14 @@ path = "src/openorc/__init__.py"
 packages = ["src/openorc"]
 
 [tool.uv]
-required-version = "==0.10.9"
+# Minimum supported uv version, not an exact pin. Dependabot's dependency
+# automation is constrained to the uv version it supports (currently 0.13.7),
+# so the requirement deliberately expresses a floor for compatibility with
+# externally managed updates. CI pins the exact uv version in the setup-uv
+# step. This relaxation is scoped to uv only: direct application dependencies
+# remain exactly pinned, transitive dependencies remain lockfile-captured, and
+# other CI tooling remains explicitly version-pinned.
+required-version = ">=0.13.7"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

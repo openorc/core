@@ -11,12 +11,13 @@ The Python control plane targets Python 3.13. The repository commits a portable 
 - `pyproject.toml` — direct dependencies (exact-pinned) and tool configuration
 - `uv.lock` — the committed, solver-resolved transitive dependency graph
 - `.python-version` — the exact default interpreter version
-- uv itself is version-pinned through `[tool.uv] required-version`; environments running lock or build operations must use that uv version
+- uv itself is governed by `[tool.uv] required-version`, a **minimum** supported version (`>=0.13.7`) rather than an exact pin: the floor is what externally managed dependency automation (Dependabot) stays compatible with. CI pins the exact uv version explicitly in its setup-uv step, and lockfile operations must run under that version
 
 ### One-time setup
 
 ```bash
-# Install the uv version pinned by the repository (see [tool.uv] required-version).
+# Install a uv version satisfying the repository requirement
+# (see [tool.uv] required-version; CI pins 0.13.7 exactly).
 uv --version   # must satisfy the repository requirement
 uv sync        # creates or updates the local .venv from uv.lock (dev group included)
 ```
@@ -203,7 +204,7 @@ The `CI` GitHub Actions workflow (`.github/workflows/ci.yml`) runs the same cano
 
 The workflow has two jobs. Their display names are the stable names to configure as required status checks when branch protection is enabled:
 
-- **Python checks** (`python-checks`) — `uv sync --locked` (verifies the committed `pyproject.toml`/`uv.lock` pair is consistent rather than re-resolving it), then pytest, `ruff check`, `ruff format --check`, and pyright. The uv and Python versions come from the repository toolchain contract: the setup-uv action reads `[tool.uv] required-version` from `pyproject.toml`, and uv provisions the interpreter from `.python-version`.
+- **Python checks** (`python-checks`) — `uv sync --locked` (verifies the committed `pyproject.toml`/`uv.lock` pair is consistent rather than re-resolving it), then pytest, `ruff check`, `ruff format --check`, and pyright. The Python version comes from the repository toolchain contract (uv provisions the interpreter from `.python-version`). The uv version is pinned explicitly in the workflow (`version: 0.13.7` on the setup-uv step) because `[tool.uv] required-version` expresses a minimum supported version, not an exact pin.
 - **Frontend checks** (`frontend-checks`) — bootstraps the exact npm version declared in `apps/app/package.json` (`devEngines`) before any app-local npm command, runs `npm ci` from the committed lockfile, then `typecheck`, Vitest, and the production build. Node resolves from `apps/app/.node-version`.
 
 Third-party actions are pinned to the immutable commit SHA of their current stable release, with the release version noted in a comment. Dependency caches (uv/npm) accelerate runs but are never required for correctness: installation always verifies against the committed lockfiles.
