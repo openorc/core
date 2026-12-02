@@ -228,46 +228,102 @@ def test_the_raced_loss_setup_failure_releases_capacity(
 def test_resources_are_released_when_stream_iteration_never_starts(
     monkeypatch: pytest.MonkeyPatch, settings_factory: Any, owner_profile: Profile
 ) -> None:
-    """The ASGI call exits before body iteration: cleanup still runs."""
-    settings = settings_factory()
+    """The ASGI call exits before body iteration: every owned resource releases.
+
+    Per-Profile capacity is configured to ONE, so the post-scenario
+    acquisition genuinely proves the reservation was released (a leaked
+    reservation would refuse it). The optional telemetry engine is included,
+    and teardown is verified against the existing mechanisms: the listener
+    consumer unregistration, the subscription closure, and the engine's
+    non-blocking ``close``.
+    """
+    settings = settings_factory(api_max_sse_subscriptions_per_profile=1)
     listener = FakeNotificationListener()
     app = create_app(settings)
     app.state.notification_listener = listener
     monkeypatch.setattr(stream_router, "get_database_pool", lambda settings: object())
     _revalidation_seam(monkeypatch)
+
+    def _authorize(pool: Any, *, profile_id: Any, workspace_id: Any, task_id: Any) -> None:
+        return None
+
+    monkeypatch.setattr(
+        stream_router.workspace_stream, "authorize_workspace_stream_task", _authorize
+    )
+
+    # Observe teardown through the real classes: record the created
+    # subscription, its closure, and the engine's existing non-blocking close.
+    subscriptions: list[Any] = []
+    closures: list[bool] = []
+    real_subscription_cls = stream_router.WorkspaceStreamSubscription
+
+    class _RecordingSubscription(real_subscription_cls):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            subscriptions.append(self)
+
+        def mark_closed(self) -> None:
+            super().mark_closed()
+            closures.append(True)
+
+    engine_closes: list[bool] = []
+    real_engine_cls = stream_router.workspace_stream.WorkspaceStreamTelemetryEngine
+
+    class _RecordingEngine(real_engine_cls):
+        def close(self) -> None:
+            engine_closes.append(True)
+            super().close()
+
+    monkeypatch.setattr(stream_router, "WorkspaceStreamSubscription", _RecordingSubscription)
+    monkeypatch.setattr(
+        stream_router.workspace_stream, "WorkspaceStreamTelemetryEngine", _RecordingEngine
+    )
+
     session = _session(owner_profile, expires_at=_LIVE)
     request = Request(
         {"type": "http", "app": app, "state": {}, "query_string": b"", "headers": []}
     )
     workspace_id = uuid.uuid4()
+    task_id = uuid.uuid4()
 
     async def receive() -> dict[str, Any]:
-        # The client disconnects before the body iterator ever starts.
         return {"type": "http.disconnect"}
 
-    sent: list[Message] = []
-
     async def send(message: Message) -> None:
-        sent.append(message)
+        # Deterministically prevent body iteration: the ASGI send fails
+        # before the response body can ever start.
+        raise RuntimeError("simulated transport failure before iteration")
 
     async def scenario() -> None:
         response = await stream_router.stream_workspace_updates(
             request=request,
             session=session,
             workspace_id=workspace_id,
-            telemetry_task_id=None,
+            telemetry_task_id=task_id,
         )
-        await response(
-            {"type": "http", "method": "GET", "path": "/x", "headers": [], "query_string": b""},
-            receive,
-            send,
-        )
+        with pytest.raises(RuntimeError):
+            await response(
+                {
+                    "type": "http",
+                    "method": "GET",
+                    "path": "/x",
+                    "headers": [],
+                    "query_string": b"",
+                },
+                receive,
+                send,
+            )
 
     asyncio.run(scenario())
 
     # The full owned bundle was released despite no iteration: the listener
-    # consumer was unregistered and the capacity slot is recoverable.
+    # consumer was unregistered, the subscription was closed, the existing
+    # telemetry teardown mechanism ran, and — with per-Profile capacity of
+    # one — the reservation was genuinely released.
     assert len(listener.unregistered) == 1
+    assert len(subscriptions) == 1
+    assert closures == [True]
+    assert engine_closes == [True]
     registry = app.state.workspace_stream_capacity
     recovered = registry.acquire(owner_profile.id)
     recovered.release()

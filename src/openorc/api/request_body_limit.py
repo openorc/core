@@ -16,11 +16,13 @@ Admission completes before downstream execution:
   even for endpoints that never declare (and therefore never consume) a
   request body, such as the Workspace/Repository refresh POSTs.
 - An accepted body is replayed to the inner app through a wrapped
-  ``receive`` channel: the buffered ``http.request`` messages are delivered
-  in order first, then further ``receive`` calls delegate to the original
-  channel, so normal ASGI disconnect signaling is preserved. Buffering is
-  bounded at the configured limit plus one in-flight chunk — never
-  unbounded; the bound is what makes the pre-read safe.
+  ``receive`` channel: the complete accepted payload is delivered as ONE
+  ``http.request`` message, then further ``receive`` calls delegate to the
+  original channel, so normal ASGI disconnect signaling is preserved.
+  Buffering is a single bounded byte accumulator — memory is bounded by the
+  configured limit plus one in-flight chunk regardless of chunk
+  fragmentation or empty intermediate messages, never per-message retention.
+  The bound is what makes the pre-read safe.
 - Scope: only HTTP requests whose path starts with the versioned public
   namespace prefix are protected. Health, the provider webhook ingress
   (its own separate 25 MiB bounded reader and raw signature verification
@@ -101,32 +103,36 @@ class RequestBodyLimitMiddleware:
             await _send_payload_too_large(send)
             return
         # The bounded pre-read (issue #429): consume the actual request
-        # bytes BEFORE the inner app can run. The buffered receive messages
-        # are capped at the configured limit plus one in-flight chunk.
-        buffered: list[Message] = []
-        total = 0
+        # bytes BEFORE the inner app can run, accumulating the accepted
+        # payload into ONE bounded byte buffer — never a per-message list —
+        # so retained memory is bounded by the configured limit plus one
+        # in-flight chunk regardless of chunk fragmentation or empty
+        # intermediate messages.
+        buffer = bytearray()
         while True:
             message = await receive()
             if message["type"] == "http.disconnect":
                 # The client went away before admission completed; the ASGI
                 # server owns the connection outcome.
                 return
-            total += len(message.get("body") or b"")
-            if total > self._max_body_bytes:
+            buffer += message.get("body") or b""
+            if len(buffer) > self._max_body_bytes:
                 await _send_payload_too_large(send)
                 return
-            buffered.append(message)
             if not message.get("more_body", False):
                 break
-        # Replay the accepted body, then delegate further receives (e.g.
-        # ``http.disconnect``) to the original channel so normal ASGI
-        # disconnect signaling is preserved after the replay.
-        pending = buffered
+        # Replay the complete accepted body as ONE http.request message,
+        # then delegate further receives (e.g. ``http.disconnect``) to the
+        # original channel so normal ASGI disconnect signaling is preserved
+        # after the replay.
+        accepted_body = bytes(buffer)
+        replayed = False
 
         async def receive_with_replay() -> Message:
-            nonlocal pending
-            if pending:
-                return pending.pop(0)
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": accepted_body, "more_body": False}
             return await receive()
 
         await self._app(scope, receive_with_replay, send)

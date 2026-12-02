@@ -94,8 +94,39 @@ def test_an_accepted_chunked_body_is_replayed_intact_with_disconnect_signaling()
         )
     )
     bodies = [message.get("body", b"") for message in received if message["type"] == "http.request"]
-    assert bodies == [b"aaaa", b"bbbb"]
+    # The complete accepted payload is replayed as ONE http.request message.
+    assert bodies == [b"aaaabbbb"]
     # Normal ASGI disconnect signaling is preserved after the replay.
+    assert any(message["type"] == "http.disconnect" for message in received)
+    assert sent[0]["status"] == 200
+
+
+def test_fragmented_input_is_bounded_by_payload_bytes_not_message_count() -> None:
+    """Many small and empty chunks stay within the byte bound and replay as one."""
+    received: list[Message] = []
+    middleware = RequestBodyLimitMiddleware(_recording_downstream(received), max_body_bytes=1024)
+    chunks: list[Message] = [
+        {"type": "http.request", "body": b"0123456789", "more_body": True} for _ in range(50)
+    ]
+    # Empty intermediate messages add payload bytes, never buffer overhead.
+    chunks.extend(
+        {"type": "http.request", "body": b"", "more_body": True} for _ in range(20)
+    )
+    chunks.append({"type": "http.request", "body": b"0123456789", "more_body": False})
+    chunks.append({"type": "http.disconnect"})
+    sent: list[Message] = []
+    asyncio.run(
+        middleware(
+            _scope("/api/v1/workspaces/x/refresh"),
+            _scripted_receive(chunks),
+            _collecting_send(sent),
+        )
+    )
+    request_messages = [
+        message for message in received if message["type"] == "http.request"
+    ]
+    assert len(request_messages) == 1
+    assert request_messages[0].get("body") == b"0123456789" * 51
     assert any(message["type"] == "http.disconnect" for message in received)
     assert sent[0]["status"] == 200
 
