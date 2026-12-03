@@ -33,10 +33,10 @@ class RoleBindingConfigurationUpdate(BaseModel):
     wire-validation error, never a silent clear, so existing configuration
     can never be erased through omitted write arguments. Explicit ``null``
     is the only reset value: ``runtime_config=null`` is the explicit
-    unconfigured state (issue #433) and ``role_prompt_override=null`` is the
-    reset to the shipped default. The runtime configuration is the
-    adapter-specific nested shape owned by the concrete adapter's schema;
-    the service authorizes the addressed Connection and validates adapter
+    unconfigured state and ``role_prompt_override=null`` is the reset to
+    the shipped default. The runtime configuration is the adapter-specific
+    nested shape owned by the concrete adapter's schema; the service
+    authorizes the addressed Connection and validates adapter
     compatibility through the same authoritative contract.
     """
 
@@ -49,9 +49,9 @@ class RoleBindingConfigurationRead(BaseModel):
     """One role binding's durable configuration state.
 
     The ``runtime_config`` field keeps the authoritative typed
-    ``RoleRuntimeConfiguration`` schema in the published OpenAPI surface; an
-    unset reasoning effort is omitted from serialized responses by the nested
-    model's own canonical serializer (issue #435), never by a response-level
+    ``RoleRuntimeConfiguration`` schema in the published OpenAPI surface;
+    an unset reasoning effort is omitted from serialized responses by the
+    nested model's own canonical serializer, never by a response-level
     override that would degrade the typed schema.
     """
 

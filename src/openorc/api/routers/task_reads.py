@@ -385,7 +385,7 @@ def list_repository_issue_tasks(
         str | None, Query(description="The previous page's opaque next_cursor")
     ] = None,
 ) -> TaskListRead:
-    """List every attempt for one G2a issue projection.
+    """List every Task attempt recorded for one GitHub issue projection.
 
     Each Task is one attempt — there is no separate Attempt entity — and the
     list includes archived attempts by default. Bounded, deterministically
@@ -864,8 +864,8 @@ def get_task_history(
     Historical domain records, not reconstructed audit events: each selected
     collection is bounded independently and advanced by its own opaque
     per-collection ``next_cursor``; a cursor pages exactly its collection.
-    Historical gates carry no actionable menus. G2c (issue #377) owns the
-    WorkflowEvent audit/history surface.
+    Historical gates carry no actionable menus; the WorkflowEvent
+    audit/history surface is the separate events resource.
     """
     settings: Settings = request.app.state.settings
     selected = (

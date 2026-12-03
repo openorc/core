@@ -177,7 +177,7 @@ def bind_installation_route(
 ) -> RepositoryRead:
     """Bind or rebind the Repository's explicit installation route.
 
-    Delegates to the issue #57 route service: the addressed installation must
+    The addressed installation must
     be a record of the authorized Workspace — a route into another Workspace
     is the uniform not-found outcome and is unrepresentable durably. Binding
     changes the route configuration only and makes no claim about current
@@ -219,7 +219,7 @@ def unbind_installation_route(
 ) -> RepositoryRead:
     """Clear the Repository's installation route without deleting identity.
 
-    Delegates to the issue #57 route service: the route configuration is
+    Afterward the route configuration is
     simply absent and the Repository is not usable for GitHub operations
     until it is explicitly bound again. Deleting or disconnecting OpenOrc
     configuration never uninstalls the GitHub App.
@@ -257,7 +257,7 @@ def delete_repository(
     request: Request,
     profile: AuthenticatedProfile,
 ) -> RepositoryRead:
-    """Delete the Workspace's OpenOrc Repository mapping (issue #374).
+    """Delete the Workspace's OpenOrc Repository mapping.
 
     Removes OpenOrc's own persisted mapping for the external GitHub
     repository — never the GitHub repository, its issues, branches,

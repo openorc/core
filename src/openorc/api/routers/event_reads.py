@@ -145,9 +145,10 @@ def list_workspace_events(
     page includes the Workspace's Task-scoped events and its Workspace-level
     facts. Range boundaries: ``from`` is inclusive and ``to`` is exclusive.
     This is historical ordering over visible committed records — not a
-    frozen multi-request snapshot and not a commit-order/replay sequence;
-    G4 (issue #94) owns replay refinement, and these audit facts are not
-    client data-invalidation notifications.
+    frozen multi-request snapshot and not a commit-order/replay sequence.
+    These audit facts are an event-history read, not client
+    data-invalidation notifications; live delivery is the Workspace
+    stream's role.
     """
     settings: Settings = request.app.state.settings
     events, next_cursor = event_reads.list_workspace_events_for_owner(

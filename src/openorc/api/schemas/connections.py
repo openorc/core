@@ -72,8 +72,8 @@ class ConnectionReplace(BaseModel):
 class ConnectionCredentialValue(BaseModel):
     """The credential value for one Connection's control credential.
 
-    The value is opaque; the non-empty rule is the #55 service's, never a
-    wire duplicate. The value is never echoed back by any response.
+    The value is opaque and must be non-empty. The value is never echoed
+    back by any response.
     """
 
     credential: str

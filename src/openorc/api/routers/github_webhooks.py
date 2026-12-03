@@ -127,7 +127,7 @@ async def receive_github_webhook(
     x_github_event: Annotated[str | None, Header()] = None,
     x_github_delivery: Annotated[str | None, Header()] = None,
 ) -> Response:
-    """Intake one authenticated GitHub webhook delivery (issue #61)."""
+    """Intake one authenticated GitHub webhook delivery."""
     settings: Settings = request.app.state.settings
     # The serving lifespan owns the process's one active operation submitter
     # (regular mode: the bounded local executor; queue mode: the canonical

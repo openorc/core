@@ -221,7 +221,7 @@ def configure_credential(
     request: Request,
     profile: AuthenticatedProfile,
 ) -> ConnectionRead:
-    """Configure the Connection's control credential (issue #55 composition).
+    """Configure the Connection's trusted control credential.
 
     Configuring over an existing credential is a conflict: rotate instead.
     The credential value is never echoed back by any response, and the
@@ -258,7 +258,7 @@ def rotate_credential(
     request: Request,
     profile: AuthenticatedProfile,
 ) -> ConnectionRead:
-    """Rotate the Connection's control credential in place (issue #55 composition).
+    """Rotate the Connection's trusted control credential in place.
 
     Rotating without a configured credential is a conflict: set one up
     first. The credential value is never echoed back by any response, and
@@ -289,7 +289,7 @@ def disconnect_credential(
     request: Request,
     profile: AuthenticatedProfile,
 ) -> ConnectionRead:
-    """Disconnect the Connection's control credential (issue #374).
+    """Disconnect the Connection's trusted control credential.
 
     One atomic administrative composition: the account-wide Owner-mutation
     barrier, the Workspace ownership gate, the row-locked Connection read,

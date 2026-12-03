@@ -74,42 +74,75 @@ from openorc.workers.task_workflow import (
     build_detached_completion_handoff,
 )
 
-API_TITLE = "OpenOrc API"
+API_TITLE = "OpenOrc API v1"
+API_DESCRIPTION = (
+    "OpenOrc is an open, provider-neutral control plane for governed agentic "
+    "software development: it orchestrates engineering work from a GitHub "
+    "issue through planning, independent review, implementation, and human "
+    "approval to a reviewed pull request and Owner-controlled merge, while "
+    "Cline remains the coding runtime and owns model/provider configuration, "
+    "credentials, and tools.\n\n"
+    "## API versioning\n\n"
+    "The public client contract is the versioned `/api/v1` namespace — "
+    "Profile and Workspace management, Workspace Connection and GitHub "
+    "integration configuration, per-role runtime configuration, Task intake "
+    "and lifecycle, and the authorized Workspace live-update stream. The "
+    "URL-major `v1` is the API's contract major version. This document's "
+    "`info.version` is the OpenOrc Core software release version, "
+    "independent of the API major version and of the OpenAPI specification "
+    "version. Deterministic health (`/healthz`), provider webhook ingress "
+    "(`/api/github/webhooks`), and private deployment infrastructure are "
+    "outside the versioned public namespace.\n\n"
+    "## Authentication\n\n"
+    "Requests authenticate with a Supabase Auth session JWT obtained "
+    "through GitHub sign-in, supplied as an HTTP Bearer credential. "
+    "Publishable and secret Supabase API keys are not user JWTs, and there "
+    "is no separate OpenOrc login or token system. Workspace-scoped "
+    "operations require ownership of the addressed Workspace; "
+    "Owner-authorized actions additionally require the Workspace Owner "
+    "role.\n\n"
+    "## Command responses\n\n"
+    "Commands are synchronous HTTP operations. A command returns its "
+    "documented result — its committed authoritative result snapshot, "
+    "including, where it arranged follow-on work, the separately typed "
+    "delivery evidence for that submission (`accepted_for_delivery`, "
+    "`known_refused`, or `uncertain`, which never reverses the committed "
+    "result) — or a typed HTTP error. An error does not necessarily "
+    "establish that no side effects occurred. When an operation's outcome "
+    "is uncertain, consult the relevant status resource rather than "
+    "blindly repeating the command. Where a command admits "
+    "background work asynchronously, the `202 Accepted` response "
+    "acknowledges authorization and transport acceptance only — never "
+    "delivery, execution, or completion; poll the status resources for the "
+    "truthful lifecycle. Optimistic-concurrency `state_token` request "
+    "bodies guard the Owner-authorized commands that act on current "
+    "workflow state; other commands, such as Task creation, take none.\n\n"
+    "Read responses distinguish configured inventory from live runtime "
+    "observations, and durable state from best-effort live delivery.\n\n"
+    "## Live updates\n\n"
+    "The authorized Workspace SSE stream delivers live updates on a "
+    "best-effort basis with no replay: messages may be lost, duplicated, or "
+    "reordered. Clients reconnect with a fresh subscription and reload "
+    "current facts through the existing reads; durable reads are always "
+    "authoritative.\n\n"
+    "## Usage limits\n\n"
+    "Every authenticated public request is admitted through baseline "
+    "transport safeguards: a per-verified-Profile per-minute request rate "
+    "limit (HTTP 429 with a meaningful `Retry-After`; a request is charged "
+    "once across the Profile-level and session-level authentication paths, "
+    "and SSE connection and reconnection requests are charged while "
+    "individual SSE frames never are), a maximum inbound request-body size "
+    "enforced while receiving (HTTP 413), and concurrent Workspace-stream "
+    "subscription maxima per Profile (HTTP 429) and per serving process "
+    "(HTTP 503). Admission refusal is a transport outcome, never a workflow "
+    "failure; deployment owns edge/IP protection beyond these bounds."
+)
 
 # The v1 reference is the FastAPI-generated documentation (issue #369): the
 # public client contract lives under the URL-major ``/api/v1`` namespace while
 # the API package ``version`` stays the package release version — the two are
 # deliberately distinct. Health, provider webhook ingress, and private
 # deployment infrastructure stay outside the versioned public namespace.
-API_DESCRIPTION = (
-    "OpenOrc control-plane HTTP transport. The public client contract is the "
-    "versioned /api/v1 namespace: the Profile/Workspace discovery, creation "
-    "and configuration routes (issue #370), the Workspace Connection "
-    "administration and control-credential routes (issue #371), the "
-    "Workspace GitHub installation and Repository mapping routes (issue "
-    "#372), the Profile's GitHub user-authorization status/start/"
-    "reauthorization/revocation routes (issue #373), the safe administrative "
-    "disconnect/deletion and permanent account-deletion routes (issue #374), "
-    "the role-binding configuration routes (issue #162), the Task "
-    "discussion/conversation routes (issue #339), and the authorized "
-    "Workspace SSE live-update stream (issue #399), authenticated by a "
-    "Supabase Auth session JWT (GitHub-only sign-in) supplied as an HTTP "
-    "Bearer credential — publishable and secret Supabase keys are not user "
-    "JWTs. Deterministic health (/healthz), provider webhook ingress "
-    "(/api/github/webhooks), and private deployment infrastructure are "
-    "outside the versioned public namespace. Every authenticated public "
-    "request is admitted through the baseline transport safeguards (issue "
-    "#429), process-local in the serving API and shared by both execution "
-    "modes: a per-verified-Profile per-minute request rate limit (HTTP 429 "
-    "with a meaningful Retry-After, shared across the Profile and session "
-    "authentication seams and charged for SSE connection/reconnection "
-    "requests, never for individual SSE frames), a maximum inbound "
-    "request-body size enforced while receiving on the versioned namespace "
-    "(HTTP 413), and concurrent Workspace-stream subscription maxima per "
-    "Profile across Workspaces (HTTP 429) and per serving process (HTTP "
-    "503). Admission refusal is a transport outcome, never a workflow "
-    "failure; deployment owns edge/IP protection beyond these bounds."
-)
 
 # OpenAPI tag metadata (issue #369): meaningful grouping/descriptions for the
 # operations the published schema carries.
@@ -117,122 +150,118 @@ OPENAPI_TAG_METADATA = [
     {
         "name": "role-bindings",
         "description": (
-            "Per-role runtime-session configuration of a Workspace "
-            "(issue #162): the Owner-authorized read and full-record "
-            "replacement."
+            "Per-role runtime-session configuration of a Workspace: the "
+            "Owner-authorized read and full-record replacement."
         ),
     },
     {
         "name": "tasks",
         "description": (
-            "Task-scoped discussion, conversation, and archival transport "
-            "(issues #339, #374): the asynchronous Owner ↔ Reviewer "
-            "discussion admission, its durable receipt-status projection, "
-            "the transient Reviewer-conversation read, and the "
-            "administrative purge of an archived Task attempt."
+            "Task-scoped discussion, conversation, and archival operations: "
+            "the asynchronous Owner ↔ Reviewer discussion admission, its "
+            "durable receipt-status projection, the transient "
+            "Reviewer-conversation read, and the administrative purge of an "
+            "archived Task attempt."
         ),
     },
     {
         "name": "workspaces",
         "description": (
-            "Profile/Workspace discovery, creation and configuration "
-            "(issues #370, #374): the authenticated Profile's owned-Workspace "
-            "list and creation, the ownership-gated Workspace read model with "
-            "its first-class settings, the three Owner-authorized setting "
-            "updates (review-iteration limit, guidance prose, default Task "
-            "USD budget), and the issue #97 administrative Workspace deletion."
+            "Profile/Workspace discovery, creation and configuration: the "
+            "authenticated Profile's owned-Workspace list and creation, the "
+            "ownership-gated Workspace read model with its first-class "
+            "settings, the three Owner-authorized setting updates "
+            "(review-iteration limit, guidance prose, default Task USD "
+            "budget), and the administrative Workspace deletion."
         ),
     },
     {
         "name": "connections",
         "description": (
-            "Workspace Agent Runtime Connection administration (issues #371, "
-            "#374): the Owner-authorized configured-inventory list/create/"
-            "read/update with #188 safe-config validation, the trusted "
-            "control-credential setup/rotation over the issue #55 service, "
-            "and the issue #97 administrative credential disconnect and "
-            "unreferenced-record deletion. Exposed state is configured "
-            "inventory only — never runtime Hub health, session READY, or "
-            "active-run state."
+            "Workspace Agent Runtime Connection administration: the "
+            "Owner-authorized configured-inventory list/create/read/update, "
+            "the trusted control-credential setup/rotation, and the "
+            "administrative credential disconnect and unreferenced-record "
+            "deletion. Exposed state is configured inventory only — never "
+            "runtime Hub health, session READY, or active-run state."
         ),
     },
     {
         "name": "github-installations",
         "description": (
-            "Workspace GitHub App installation mapping (issue #372): the "
-            "Owner-authorized installation claim and its recorded status. A "
-            "claim is unverified Owner configuration persisted in claim "
-            "state; the observed block appears only once trusted GitHub "
-            "reconciliation has recorded facts. Recorded status is durable "
-            "evidence, never live GitHub freshness, and never implies access "
-            "or permission."
+            "Workspace GitHub App installation mapping: the Owner-authorized "
+            "installation claim and its recorded status. A claim is "
+            "unverified Owner configuration persisted in claim state; the "
+            "observed block appears only once trusted GitHub reconciliation "
+            "has recorded facts. Recorded status is durable evidence, never "
+            "live GitHub freshness, and never implies access or permission."
         ),
     },
     {
         "name": "projects",
         "description": (
-            "Workspace Project onboarding and administration (issues #372, "
-            "#374): the Owner-authorized deterministic list and creation of "
-            "Projects within an owned Workspace, and the issue #97 "
-            "administrative Project deletion. Project names are Owner-"
-            "authored configuration, never GitHub observations."
+            "Workspace Project onboarding and administration: the "
+            "Owner-authorized deterministic list and creation of Projects "
+            "within an owned Workspace, and the administrative Project "
+            "deletion. Project names are Owner-authored configuration, never "
+            "GitHub observations."
         ),
     },
     {
         "name": "repositories",
         "description": (
-            "Workspace Repository mapping (issues #372, #374): the "
-            "Owner-authorized stable-identity claim, its recorded "
-            "claim/observation status, the explicit installation route "
-            "binding, and the issue #97 administrative mapping deletion — "
-            "the external GitHub repository itself is never touched. Claims "
-            "and routes are configuration facts — never access or "
-            "permission, and never live GitHub freshness."
+            "Workspace Repository mapping: the Owner-authorized "
+            "stable-identity claim, its recorded claim/observation status, "
+            "the explicit installation route binding, and the administrative "
+            "mapping deletion — the external GitHub repository itself is "
+            "never touched. Claims and routes are configuration facts — "
+            "never access or permission, and never live GitHub freshness."
         ),
     },
     {
         "name": "github-user-authorization",
         "description": (
-            "The Profile's GitHub App user-to-server authorization (issue "
-            "#373): the Owner-authorized durable status read, the pending "
-            "OAuth flow start for authorization and reauthorization (the "
-            "response carries the documented GitHub authorize URL — the only "
-            "place correlation material is projected), and the Owner "
-            "revocation that invalidates pending flows and advances the "
-            "durable revocation fence. The OAuth provider callback ingress "
-            "is unauthenticated provider transport outside the versioned "
-            "public namespace and is not advertised here."
+            "The Profile's GitHub App user-to-server authorization: the "
+            "Owner-authorized durable status read, the pending OAuth flow "
+            "start for authorization and reauthorization (the response "
+            "carries the documented GitHub authorize URL — the only place "
+            "correlation material is projected), and the Owner revocation "
+            "that invalidates pending flows and advances the durable "
+            "revocation fence. The OAuth provider callback ingress is "
+            "unauthenticated provider transport outside the versioned public "
+            "namespace and is not advertised here."
         ),
     },
     {
         "name": "account",
         "description": (
-            "The authenticated Profile's own account lifecycle (issue #374): "
-            "the permanent account deletion composed over the issue #97 "
-            "account-lifecycle service — credential revocation and the "
-            "durable attempt claim in one short transaction, then the "
-            "supported Supabase Auth Admin delete with no transaction open. "
-            "Only the caller's own account is addressable; the truthful end "
-            "states, guarded conflicts, and honest known/unknown failures."
+            "The authenticated Profile's own account lifecycle: the permanent "
+            "account deletion — credential revocation and the durable "
+            "attempt claim in one short transaction, then the supported "
+            "Supabase Auth Admin delete with no transaction open. Only the "
+            "caller's own account is addressable; the truthful end states, "
+            "guarded conflicts, and honest known/unknown failures."
         ),
     },
     {
         "name": "workspace-stream",
         "description": (
-            "Authorized Workspace SSE live updates (issue #399): the one "
-            "Owner-authorized per-Workspace text/event-stream subscription "
-            "over the shared process-local notification listener. Exactly two "
-            "named application message kinds — workflow_event (the durable "
-            "audit fact in the exact G2c read shape, resolved per hint through "
-            "the focused authorized event read) and data_changed (the "
-            "identifier-only invalidation envelope over the closed resource "
-            "vocabulary, deletion-agnostic). One subscription covers every "
-            "Task and Repository in the Workspace; delivery is best-effort "
-            "with no replay — the stream ends no later than the earlier of "
-            "credential expiry and a fixed maximum lifetime, and on any lost "
-            "periodic access re-proof; clients reconnect with a fresh "
-            "subscription and reload through the existing reads. SSE comments "
-            "are transport-level readiness and heartbeats only."
+            "Authorized Workspace SSE live updates: the one Owner-authorized "
+            "per-Workspace text/event-stream subscription. Named application "
+            "message kinds: workflow_event (the durable audit fact, resolved "
+            "per hint through the focused authorized event read) and "
+            "data_changed (the identifier-only invalidation envelope over "
+            "the closed resource vocabulary, deletion-agnostic) — plus, "
+            "when the subscription addresses an authorized Task through the "
+            "optional telemetry interest, the runtime_telemetry category "
+            "with its discriminated registration, observation, and loss "
+            "payload variants. One subscription covers every Task and "
+            "Repository in the Workspace; delivery is best-effort with no "
+            "replay — the stream ends no later than the earlier of "
+            "credential expiry and a fixed maximum lifetime, and on any "
+            "lost periodic access re-proof; clients reconnect with a fresh "
+            "subscription and reload through the existing reads. SSE "
+            "comments are transport-level readiness and heartbeats only."
         ),
     },
     {

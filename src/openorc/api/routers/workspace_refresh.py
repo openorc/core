@@ -100,7 +100,7 @@ def request_workspace_refresh(
     """Request one authorized on-demand GitHub refresh of the whole Workspace.
 
     Admits the durable refresh record (with the per-scope active-overlap
-    containment) and submits its execution through F1. The 202 body is the
+    containment) and submits its execution for delivery. The 202 body is the
     accepted record: authorization and submission acceptance only — never
     delivery, execution, or completion. Poll the status resource for the
     truthful lifecycle.
@@ -131,7 +131,7 @@ def request_repository_refresh(
     """Request one authorized on-demand refresh of one Workspace Repository.
 
     The Repository-scope admission composes the same Owner authorization,
-    containment, and F1 submission semantics as the Workspace scope, bounded
+    containment, and submission semantics as the Workspace scope, bounded
     to the addressed Repository's durable aggregate.
     """
     settings: Settings = request.app.state.settings
