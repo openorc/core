@@ -519,7 +519,7 @@ def read_task_telemetry_snapshot(
     no presentation interest is registered, no second observer exists,
     nothing is recorded durably, and a session that cannot be read reports
     honestly unknown facts. Retained costs and configured provider/model
-    stay on the G2b Task read; the runtime-reported usage and provenance
+    stay on the Task read; the runtime-reported usage and provenance
     facts here are separate observations.
     """
     settings: Settings = request.app.state.settings
@@ -704,19 +704,18 @@ def approve_implementation_authorization(
     request: Request,
     profile: AuthenticatedProfile,
 ) -> ImplementationAuthorizationApprovalRead:
-    """Approve the exact current implementation-authorization gate (E5).
+    """Approve the exact current implementation-authorization gate.
 
-    One synchronous committed decision through the existing dedicated
-    service: the exact current pending gate bound to the review-cleared
-    PlanRevision resolves APPROVED with truthful OWNER provenance, the
-    planning loop closes, and the Task moves to ``implementing`` under a
-    rotated token — or a stale/conflicting command fails with its typed
-    HTTP outcome and applies nothing. The response is the committed
-    post-write snapshot plus the separately-typed E5→E6 continuation
-    delivery evidence the already-owned F1 continuation helper captured:
+    One synchronous committed decision through the dedicated service: the
+    exact current pending gate bound to the review-cleared plan revision
+    resolves APPROVED with truthful OWNER provenance, the planning loop
+    closes, and the Task moves to ``implementing`` under a rotated token —
+    or a stale/conflicting command fails with its typed HTTP outcome and
+    applies nothing. The response is the committed post-write snapshot plus
+    the separately-typed follow-on delivery evidence:
     ``accepted_for_delivery``, ``known_refused``, or ``uncertain`` — a
-    refused or uncertain continuation never fails or reverses the
-    committed approval. Approval never certifies implementation completion.
+    refused or uncertain continuation never fails or reverses the committed
+    approval. Approval never certifies implementation completion.
     """
     settings: Settings = request.app.state.settings
     authorization = task_implementation_authorization.approve_implementation_authorization(
@@ -753,18 +752,17 @@ def approve_pr_authorization(
     request: Request,
     profile: AuthenticatedProfile,
 ) -> PrAuthorizationApprovalRead:
-    """Approve publication of the exact gate head (E7).
+    """Approve publication of the exact gate head.
 
-    One synchronous committed decision through the existing dedicated
-    service: the exact current pending PR_AUTHORIZATION gate bound to the
-    authorized committed head (before a canonical PR exists) resolves
-    APPROVED with truthful OWNER provenance under a rotated token, while
-    the Task stays ``waiting_for_owner`` — this approval is neither a
-    transition nor a PR creation. The response is the committed post-write
-    snapshot plus the separately-typed E7→E8 PR-composition continuation
-    delivery evidence; a refused or uncertain continuation never fails or
-    reverses the committed approval. Approval never certifies PR
-    publication.
+    One synchronous committed decision through the dedicated service: the
+    exact current pending PR-authorization gate bound to the authorized
+    committed head (before a canonical PR exists) resolves APPROVED with
+    truthful OWNER provenance under a rotated token, while the Task stays
+    ``waiting_for_owner`` — this approval is neither a transition nor a PR
+    creation. The response is the committed post-write snapshot plus the
+    separately-typed PR-composition continuation delivery evidence; a
+    refused or uncertain continuation never fails or reverses the committed
+    approval. Approval never certifies PR publication.
     """
     settings: Settings = request.app.state.settings
     authorization = task_pr_authorization.approve_pr_authorization(
@@ -801,10 +799,10 @@ def approve_merge_decision(
     request: Request,
     profile: AuthenticatedProfile,
 ) -> MergeDecisionOutcomeRead:
-    """Approve the exact current merge decision gate and command its merge (E10).
+    """Approve the exact current merge decision gate and command its merge.
 
-    One synchronous Owner-accountable command through the ONE Owner merge
-    service: the exact current pending MERGE_DECISION gate bound to the
+    One synchronous Owner-accountable command through the dedicated merge
+    service: the exact current pending merge-decision gate bound to the
     canonical PR and the Reviewer-accepted head resolves APPROVED, the
     canonical PR is reconciled authoritatively and the source issue proven
     open, and the exact-head merge runs under the approving Profile's own
@@ -812,15 +810,15 @@ def approve_merge_decision(
     its typed HTTP outcome and applies nothing. The response maps the
     service's classified outcome kinds verbatim — every kind is a committed
     durable disposition, never blanket 202: ``completed`` confirms the
-    GitHub-confirmed merge (with the committed terminalization facts; the
-    mandatory archival is the F10 finalizer's follow-up, so ``archived_at``
-    can still be ``null``), ``retry_gate_installed`` installs the NEW
-    pending exact-head gate, ``retry_authorized`` documents the durably
-    authorized bounded retry, and the ``blocked_*`` kinds document the
-    applied blocking condition. ``merge_commit_sha`` stays ``null`` exactly
-    when the merge was confirmed through authoritative reconciliation
-    without that SHA. Approval alone does not certify the merge: an
-    uncertain outcome blocks.
+    GitHub-confirmed merge (with the committed terminalization facts;
+    the mandatory archival is the terminal finalizer's follow-up, so
+    ``archived_at`` can still be ``null``), ``retry_gate_installed`` installs
+    the NEW pending exact-head gate, ``retry_authorized`` documents the
+    durably authorized bounded retry, and the ``blocked_*`` kinds document
+    the applied blocking condition. ``merge_commit_sha`` stays ``null``
+    exactly when the merge was confirmed through authoritative
+    reconciliation without that SHA. Approval alone does not certify the
+    merge: an uncertain outcome blocks.
     """
     settings: Settings = request.app.state.settings
     submitter: OperationSubmitter = request.app.state.operation_submitter
@@ -894,20 +892,19 @@ def abort_task(
 ) -> TaskAbortOutcomeRead:
     """Abort the Task's authorized active workflow activity with an Interrupt.
 
-    One synchronous Owner-accountable command through the ONE Owner Abort
-    service: the exact current Task under its optimistic-concurrency token is
-    blocked by the atomic ``OWNER_ABORT`` blocking composition (the
-    ``owner_action_required`` TaskBlock, its pending Level 3-selected
-    ``OWNER_ABORT`` gate, and the one-shot exact-session Interrupt intents)
-    BEFORE any runtime I/O, and the service derives the interruption targets
-    from the durable admitted-operation evidence inside its establish
-    transaction — never a client-selected role list. The response projects
-    the committed post-write snapshot plus each exact target's
-    separately-typed dispatch facts: the committed Abort and the acknowledged
-    or uncertain follow-on submissions are distinct facts, an acknowledged
-    Interrupt is never settlement, and an already-``blocked`` Task aborts to
-    the typed unresolved-interruption conflict. Subsequent state comes from
-    the G2b Task reads.
+    One synchronous Owner-accountable command through the dedicated Owner
+    Abort service: the exact current Task under its optimistic-concurrency
+    token is blocked by the atomic ``OWNER_ABORT`` blocking composition (the
+    ``owner_action_required`` TaskBlock, its pending ``OWNER_ABORT`` gate,
+    and the one-shot exact-session Interrupt intents) BEFORE any runtime
+    I/O, and the service derives the interruption targets from the Task's
+    durable admitted-operation evidence — never a client-selected role
+    list. The response projects the committed post-write snapshot plus each
+    exact target's separately-typed dispatch facts: the
+    committed Abort and the acknowledged or uncertain follow-on submissions
+    are distinct facts, an acknowledged Interrupt is never settlement, and
+    an already-``blocked`` Task aborts to the typed unresolved-interruption
+    conflict. Subsequent state comes from the Task reads.
     """
     settings: Settings = request.app.state.settings
     pool = get_database_pool(settings)
@@ -944,23 +941,21 @@ def cancel_task(
 ) -> TaskCancellationOutcomeRead:
     """Cancel the Task from a current safely inactive state (the shared command).
 
-    One synchronous Owner-accountable command through the ONE unified Cancel
+    One synchronous Owner-accountable command through the unified Cancel
     service — the shared ``cancel_task`` command for both the Task-level
     offering and the current gate's menu, with no gate identifier: the
     service re-proves the exact current gate under the Task lock itself and
     the outstanding-work guards hold as established. The canonical PR facts
-    are established before any irreversible mutation, the guarded
+    are established before any irreversible mutation, and the guarded
     terminalization commits atomically (the exact current gate resolved with
     truthful OWNER provenance, the OPEN ReviewLoops closed, the one-shot
-    PR-close obligation recorded when applicable), and the GitHub App and
-    Profile user-token boundaries plus the F10 terminal-finalization seam are
-    composed per request. The response projects the committed post-write
-    snapshot verbatim: a committed terminalization can truthfully coexist
-    with a still ``null`` ``archived_at`` (the mandatory archival is the F10
-    finalizer's follow-up), and a canonical PR already confirmed merged
-    routes to the shared completion instead of an Owner ``CANCELLED`` claim.
-    Cancel does not mean Interrupt; subsequent state comes from the G2b Task
-    reads.
+    PR-close obligation recorded when applicable). The response projects the
+    committed post-write snapshot verbatim: a committed terminalization can
+    truthfully coexist with a still ``null`` ``archived_at`` (the mandatory
+    archival is the terminal finalizer's follow-up), and a canonical PR
+    already confirmed merged routes to the shared completion instead of an
+    Owner ``CANCELLED`` claim. Cancel does not mean Interrupt; subsequent
+    state comes from the Task reads.
     """
     settings: Settings = request.app.state.settings
     submitter: OperationSubmitter = request.app.state.operation_submitter
@@ -1049,24 +1044,22 @@ def ignore_github_source_change(
     request: Request,
     profile: AuthenticatedProfile,
 ) -> OwnerGateIgnoreRead:
-    """Ignore the exact observed GitHub issue change (the G2b ``ignore`` action).
+    """Ignore the exact observed GitHub issue change (the ``ignore`` action).
 
-    One synchronous Owner-accountable command mapping the G2b gate-scoped
-    ``ignore`` action for the exact current pending ``GITHUB_ISSUE_CHANGE``
-    gate to the ONE Owner Ignore service: the exact current gate and its sole
-    unresolved ``github_source_changed`` block resolve APPROVED with truthful
-    OWNER provenance, the Task's single source fingerprint is overwritten
-    with the exact observed value the block carries (freshly re-proven
-    against the authoritative GitHub issue by the service), and the
-    interrupted E5 implementation-authorization or E7 PR-authorization
+    One synchronous Owner-accountable command for the exact current pending
+    ``GITHUB_ISSUE_CHANGE`` gate: the exact current gate and its sole
+    unresolved ``github_source_changed`` block resolve APPROVED with
+    truthful OWNER provenance, the Task's single source fingerprint is
+    overwritten with the exact observed value the block carries (freshly
+    re-proven against the authoritative GitHub issue by the service), and
+    the interrupted implementation-authorization or PR-authorization
     approval boundary re-presents its existing approval gate in the same
-    all-or-nothing commit. The GitHub App boundary is composed per request;
-    the response projects the service's committed post-write facts verbatim,
-    and a refusal or failure applies nothing — the Task stays blocked at the
-    pending gate, safe for a re-issued Ignore or the shared Cancel command.
-    No continuation is submitted here: the re-presented approval gate is the
-    committed handoff the Owner addresses next through the ordinary decision
-    commands, and no event is ever emitted from HTTP.
+    all-or-nothing commit. The response projects the service's committed
+    post-write facts verbatim, and a refusal or failure applies nothing —
+    the Task stays blocked at the pending gate, safe for a re-issued Ignore
+    or the shared Cancel command. No continuation is submitted here: the
+    re-presented approval gate is the committed handoff the Owner addresses
+    next through the ordinary decision commands.
     """
     settings: Settings = request.app.state.settings
     outcome = task_source_change_ignore.ignore_github_source_change(
@@ -1102,23 +1095,21 @@ def continue_task_after_cost_limit(
     request: Request,
     profile: AuthenticatedProfile,
 ) -> OwnerGateContinueRead:
-    """Refresh the spending allowance and reauthorize the work (the G2b ``continue`` action).
+    """Refresh the spending allowance and reauthorize the work (the ``continue`` action).
 
-    One synchronous Owner-accountable command mapping the G2b gate-scoped
-    ``continue`` action for the exact current pending ``COST_LIMIT`` gate to
-    the ONE Owner Continue service: the exact current gate resolves APPROVED
-    with truthful OWNER provenance, its sole unresolved block resolves, and
-    the guarded pre-block status restores under a rotated token carrying the
-    refreshed effective cumulative spending threshold (latest retained known
-    spend plus the frozen original budget) in the same atomic commit. The
-    committed authorization then arranges the separately-typed one-shot
-    original-session continuation submission through the process's
-    operation-invocation seam: ``continuation_outcome`` is delivery evidence
-    only — a refused or uncertain submission never fails or reverses the
-    committed authorization — and the continuation's later outcome and
-    operation settlement are new episodes the G2b Task/pending-interaction
-    reads own. HTTP success never implies a model result, the settled gate
-    and block are never reopened, and no event is ever emitted from HTTP.
+    One synchronous Owner-accountable command for the exact current pending
+    ``COST_LIMIT`` gate: the exact current gate resolves APPROVED with
+    truthful OWNER provenance, its sole unresolved block resolves, and the
+    guarded pre-block status restores under a rotated token carrying the
+    refreshed effective cumulative spending threshold (latest retained
+    known spend plus the frozen original budget) in the same atomic commit.
+    The committed authorization then arranges the separately-typed one-shot
+    original-session continuation submission: ``continuation_outcome`` is
+    delivery evidence only — a refused or uncertain submission never fails
+    or reverses the committed authorization — and the continuation's later
+    outcome and operation settlement are new episodes the Task and
+    pending-interaction reads own. HTTP success never implies a model
+    result, and the settled gate and block are never reopened.
     """
     settings: Settings = request.app.state.settings
     outcome = task_owner_cost_continue.continue_task_after_cost_limit(
@@ -1156,25 +1147,23 @@ def resume_task_after_abort(
     request: Request,
     profile: AuthenticatedProfile,
 ) -> OwnerGateResumeRead:
-    """Reauthorize the aborted work on its original session (the G2b ``resume`` action).
+    """Reauthorize the aborted work on its original session (the ``resume`` action).
 
-    One synchronous Owner-accountable command mapping the G2b gate-scoped
-    ``resume`` action for the exact current pending ``OWNER_ABORT`` gate to
-    the ONE Owner Resume service: the exact current gate resolves APPROVED
-    with truthful OWNER provenance, its sole unresolved block resolves, and
-    the guarded pre-abort status restores under a rotated token — with the
+    One synchronous Owner-accountable command for the exact current pending
+    ``OWNER_ABORT`` gate: the exact current gate resolves APPROVED with
+    truthful OWNER provenance, its sole unresolved block resolves, and the
+    guarded pre-abort status restores under a rotated token — with the
     service independently proving the exact interrupted session identities,
     the positively settled Interrupts, the unique original operation/session
-    routing, and no independently outstanding or uncertain runtime work. The
-    committed authorization then arranges the separately-typed one-shot
-    original-session continuation submission through the process's
-    operation-invocation seam: ``continuation_outcome`` is delivery evidence
-    only — a refused or uncertain submission never fails or reverses the
-    committed authorization — and the continuation's later outcome and
-    operation settlement are NEW Level 1/2/3 episodes the G2b
-    Task/pending-interaction reads own: the original gate and block remain
-    resolved history and are never reopened, HTTP success never implies a
-    model result, and no event is ever emitted from HTTP.
+    routing, and no independently outstanding or uncertain runtime work.
+    The committed authorization then arranges the separately-typed one-shot
+    original-session continuation submission: ``continuation_outcome`` is
+    delivery evidence only — a refused or uncertain submission never fails
+    or reverses the committed authorization — and the continuation's later
+    outcome and operation settlement are new episodes the Task and
+    pending-interaction reads own: the original gate and block remain
+    resolved history and are never reopened, and HTTP success never implies
+    a model result.
     """
     settings: Settings = request.app.state.settings
     outcome = task_owner_resume.resume_task_after_abort(

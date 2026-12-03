@@ -425,7 +425,7 @@ def test_the_api_metadata_describes_the_versioned_contract(settings_factory) -> 
     schema = _openapi(settings_factory())
     info = schema["info"]
 
-    assert info["title"] == "OpenOrc API"
+    assert info["title"] == "OpenOrc API v1"
     assert "/api/v1" in info["description"]
     # API package version metadata is distinct from the URL-major v1.
     assert info["version"] == __version__

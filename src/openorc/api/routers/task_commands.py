@@ -158,11 +158,11 @@ def start_task(
     full GitHub eligibility, then commits ``ready_to_plan → queued`` with
     the frozen requirements fingerprint, the then-current Workspace Task
     budget, and the original queue-entry timestamp in the same guarded
-    write (the atomic Owner-attributed ``task_started`` audit fact is the
-    #377 implementation's, recorded in that same transaction). The response
+    write, and the atomic Owner-attributed ``task_started`` audit fact is
+    recorded in that same transaction). The response
     is the committed post-write snapshot even when FIFO admission advances
     the Task before it is written: successful Start means enqueue, never
-    FIFO admission, READY sessions, or completed planning — the ONE FIFO
+    FIFO admission, READY sessions, or completed planning — the FIFO
     processor owns every admission. ``queue_wake_outcome`` is the
     separately-typed post-commit queue-wake delivery evidence; a refused,
     uncertain, or unwired wake never fails or reverses the committed queue

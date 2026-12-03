@@ -180,10 +180,10 @@ class ReviewerConversationRead(BaseModel):
 class TaskTelemetryUsageRead(BaseModel):
     """One runtime-reported usage reading's supported token/cost amounts.
 
-    The G5a neutral usage values verbatim: each field is present exactly
-    when the runtime observed it — ``null`` is unknown, never zero, and a
-    genuinely observed zero serializes as ``0``. These are runtime-reported
-    observations, deliberately separate from the G2-owned retained costs.
+    Each field is present exactly when the runtime observed it — ``null``
+    is unknown, never zero, and a genuinely observed zero serializes as
+    ``0``. These are runtime-reported observations, deliberately separate
+    from the retained costs on the Task read.
     """
 
     input_tokens: StrictInt | StrictFloat | None
@@ -222,11 +222,11 @@ class TaskSessionTelemetryRead(BaseModel):
 
     Keyed by the internal TaskAgentSession identity with its explicit
     ``WorkflowRole`` and the binding's durable lifecycle status. Each fact
-    carries its own G5a availability/freshness envelope verbatim — absence
-    is unknown, unsupported, or unavailable, never a zero, an idle state,
-    or health; heartbeat freshness stays honestly unknown per the merged
-    G5a adapter limitation. No credentials, raw native data, prompts, or
-    content appear here, and no session is ever fabricated.
+    carries its own availability/freshness envelope verbatim — absence is
+    unknown, unsupported, or unavailable, never a zero, an idle state, or
+    health; heartbeat freshness stays honestly unknown. No credentials,
+    raw native data, prompts, or content appear here, and no session is
+    ever fabricated.
     """
 
     task_agent_session_id: UUID
@@ -251,7 +251,7 @@ class TaskTelemetrySnapshotRead(BaseModel):
     no presentation interest is registered, no second observer exists,
     nothing is recorded durably, and a session that cannot be read reports
     honestly unknown facts. Retained costs and configured provider/model
-    remain on the G2b Task read; the runtime-reported usage and provenance
+    remain on the Task read; the runtime-reported usage and provenance
     facts here are separate observations.
     """
 
@@ -260,7 +260,7 @@ class TaskTelemetrySnapshotRead(BaseModel):
 
 
 class ArchivedTaskPurge(BaseModel):
-    """The settled result of one archived-Task administrative purge (issue #374).
+    """The settled result of one archived-Task administrative purge.
 
     Identifies the purged archived attempt within its Workspace. Only
     archived (terminal) attempts are purgeable — a current Task is a typed
@@ -277,12 +277,13 @@ class ArchivedTaskPurge(BaseModel):
 
 
 class GitHubTaskIssueSummaryRead(BaseModel):
-    """The linked GitHub issue's selected G2a native-field summary (#376).
+    """The linked GitHub issue's selected native-field summary.
 
     GitHub-owned facts only, native names/types/nullability preserved: the
-    stable identity/number plus the presentation fields the G2a projection
-    has observed. An unprojected presentation field is ``null`` — never
-    fabricated. The full GitHub issue data remains available through G2a.
+    stable identity/number plus the presentation fields the GitHub issue
+    projection has observed. An unprojected presentation field is ``null``
+    — never fabricated. The full GitHub issue data remains available
+    through the GitHub issue read surface.
     """
 
     id: StrictInt
@@ -293,24 +294,24 @@ class GitHubTaskIssueSummaryRead(BaseModel):
 
 
 class GitHubTaskUserRefRead(BaseModel):
-    """The documented bounded PR author presentation subset (#376)."""
+    """The documented bounded PR author presentation subset."""
 
     id: StrictInt
     login: StrictStr
 
 
 class GitHubTaskPullRequestHeadRefRead(BaseModel):
-    """The documented PR head/base ref facts (#376)."""
+    """The documented PR head/base ref facts."""
 
     ref: StrictStr
     sha: StrictStr | None
 
 
 class GitHubTaskPullRequestRead(BaseModel):
-    """The canonical TaskPullRequest's observed native provider facts (#376).
+    """The canonical TaskPullRequest's observed native provider facts.
 
-    The richer documented PR object the #63/#376 reconciliation retains:
-    stable id/number, presentation facts, lifecycle instants, exact head
+    The richer documented PR object the reconciliation retains: stable
+    id/number, presentation facts, lifecycle instants, exact head
     association, and the head-bound mergeability observation context. A
     retained observation reports its own ``mergeable_observed_at`` and
     ``mergeable_head_sha`` — a stale result is never presented as the new
@@ -341,14 +342,14 @@ class GitHubTaskPullRequestRead(BaseModel):
 
 
 class GitHubTaskFactsRead(BaseModel):
-    """The ``github`` block of the ownership-separated Task read (#376)."""
+    """The ``github`` block of the ownership-separated Task read."""
 
     issue: GitHubTaskIssueSummaryRead | None
     pull_request: GitHubTaskPullRequestRead | None
 
 
 class OpenOrcTaskCostRead(BaseModel):
-    """The Task's derived expenditure block (issues #240/#291, #376).
+    """The Task's derived expenditure block.
 
     Decimal USD values serialize as exact decimal strings. ``null`` retained
     cost is unknown (never zero); ``is_partial`` marks a known subtotal. A
@@ -363,7 +364,7 @@ class OpenOrcTaskCostRead(BaseModel):
 
 
 class OpenOrcTaskGateSummaryRead(BaseModel):
-    """The exact current pending OwnerGate and its offered menu (#376)."""
+    """The exact current pending OwnerGate and its offered menu."""
 
     id: UUID
     gate_type: StrictStr
@@ -372,7 +373,7 @@ class OpenOrcTaskGateSummaryRead(BaseModel):
 
 
 class OpenOrcTaskBlockSummaryRead(BaseModel):
-    """The exact unresolved TaskBlock summary (#376)."""
+    """The exact unresolved TaskBlock summary."""
 
     id: UUID
     reason: StrictStr
@@ -380,7 +381,7 @@ class OpenOrcTaskBlockSummaryRead(BaseModel):
 
 
 class OpenOrcTaskTerminalizationRead(BaseModel):
-    """The Task's terminalization commitment (summary shape, #376)."""
+    """The Task's terminalization commitment (summary shape)."""
 
     outcome: StrictStr
     origin: StrictStr
@@ -388,14 +389,14 @@ class OpenOrcTaskTerminalizationRead(BaseModel):
 
 
 class OpenOrcTaskSummaryRead(BaseModel):
-    """The ``openorc`` block of the ownership-separated Task read (#376).
+    """The ``openorc`` block of the ownership-separated Task read.
 
     ``status`` is the canonical TaskStatus, lowercase, never a synthetic UI
     state. ``queue_position`` is the derived Workspace FIFO order context
-    when queued (no new position storage, no guaranteed execution rank);
-    ``terminal_cause`` is the canonical externally-established cancellation
-    cause of an archived attempt, deliberately distinct from an active
-    block. ``actions`` are the backend-generated Task-level command tokens;
+    when queued (no guaranteed execution rank); ``terminal_cause`` is the
+    canonical externally-established cancellation cause of an archived
+    attempt, deliberately distinct from an active block. ``actions`` are
+    the backend-generated Task-level command tokens;
     ``task_pull_request_id`` is the internal canonical PR identity.
     """
 
@@ -419,7 +420,7 @@ class OpenOrcTaskSummaryRead(BaseModel):
 
 
 class TaskListItemRead(BaseModel):
-    """The ownership-separated Task list item (issue #376)."""
+    """The ownership-separated Task list item."""
 
     github: GitHubTaskFactsRead
     openorc: OpenOrcTaskSummaryRead
@@ -433,11 +434,11 @@ class TaskListRead(BaseModel):
 
 
 class OpenOrcTaskGateDetailRead(OpenOrcTaskGateSummaryRead):
-    """The exact current gate's full subject binding (detail shape, #376).
+    """The exact current gate's full subject binding (detail shape).
 
-    The exact subject IDs/SHA the gate binds — the PlanRevision, the exact
+    The exact subject IDs/SHA the gate binds — the plan revision, the exact
     head SHA, the canonical TaskPullRequest, or the unresolved TaskBlock —
-    per the settled v1 subject rules, plus the decision stamps.
+    plus the decision stamps.
     """
 
     plan_revision_id: UUID | None
@@ -449,7 +450,7 @@ class OpenOrcTaskGateDetailRead(OpenOrcTaskGateSummaryRead):
 
 
 class OpenOrcTaskBlockDetailRead(OpenOrcTaskBlockSummaryRead):
-    """The unresolved TaskBlock's typed reason-specific context (#376).
+    """The unresolved TaskBlock's typed reason-specific context.
 
     ``context`` is the block's own reason-specific recovery/continuation
     context — the durable canonical context object, never an arbitrary JSON
@@ -473,7 +474,7 @@ class OpenOrcTaskTerminalizationDetailRead(OpenOrcTaskTerminalizationRead):
 
 
 class OpenOrcTaskPlanRead(BaseModel):
-    """The current immutable PlanRevision pointer target (#376).
+    """The current immutable plan-revision pointer target.
 
     Existence never implies Reviewer acceptance; the content is the exact
     immutable revision the pointer targets.
@@ -487,17 +488,17 @@ class OpenOrcTaskPlanRead(BaseModel):
 
 
 class OpenOrcTaskSessionRead(BaseModel):
-    """One Task/role session binding's authorized presentation facts (#376).
+    """One Task/role session binding's authorized presentation facts.
 
-    The role-array sessions carry the existing ``WorkflowRole`` values — no
-    fixed producer/reviewer keys, no fictitious sessions, and the existing
-    one-session-per-Task/role v1 invariant. Configured provider/model are
+    The role-array sessions carry the ``WorkflowRole`` values — no fixed
+    producer/reviewer keys, no fictitious sessions, and the
+    one-session-per-Task/role invariant. Configured provider/model are
     historical/observational facts — the effective adapter-specific
     configuration captured for that Task session at initialization,
-    interpreted through the adapter-specific contract (issue #433), never
-    configured role-binding authority; reported fields are runtime
-    observations. No raw configuration snapshot, prompt, secret, auth
-    reference, native run ID, or internal control endpoint is ever exposed.
+    interpreted through the adapter-specific contract, never configured
+    role-binding authority; reported fields are runtime observations. No
+    raw configuration snapshot, prompt, secret, auth reference, native run
+    ID, or internal control endpoint is ever exposed.
     """
 
     id: UUID
@@ -518,7 +519,7 @@ class OpenOrcTaskSessionRead(BaseModel):
 
 
 class OpenOrcTaskExecutionResultRead(BaseModel):
-    """The safe typed projection of one E6 validated execution result (#376)."""
+    """The safe typed projection of one validated execution result."""
 
     status: StrictStr | None
     branch: StrictStr | None
@@ -529,9 +530,9 @@ class OpenOrcTaskExecutionResultRead(BaseModel):
 
 
 class OpenOrcTaskExecutionRead(BaseModel):
-    """One relevant current/unsettled Execution's projection (#376).
+    """One relevant current/unsettled Execution's projection.
 
-    ``review_iteration_id`` is the durable one-shot E9 remediation claim;
+    ``review_iteration_id`` is the durable one-shot remediation claim;
     there is deliberately no singular current-Execution pointer — this is a
     collection of relevant current/unsettled attempts.
     """
@@ -547,9 +548,9 @@ class OpenOrcTaskExecutionRead(BaseModel):
 
 
 class OpenOrcTaskReviewIterationRead(BaseModel):
-    """One ReviewIteration's presentation facts (#376).
+    """One ReviewIteration's presentation facts.
 
-    The exact subject reviewed (the PlanRevision, or the TaskPullRequest
+    The exact subject reviewed (the plan revision, or the TaskPullRequest
     plus the exact reviewed head SHA) and, once finalized, the complete
     Reviewer result — outcome, summary, findings, decided_at. An
     unfinalized iteration carries all four ``None``.
@@ -569,16 +570,16 @@ class OpenOrcTaskReviewIterationRead(BaseModel):
 
 
 class OpenOrcTaskReviewLoopRead(BaseModel):
-    """One open/current ReviewLoop with its presented iterations (#376).
+    """One open/current ReviewLoop with its presented iterations.
 
     ``iteration_limit`` is the loop's durable autonomous-revision-budget
     snapshot — never a cap on total ReviewIterations: Owner-mediated
     evaluations can continue indefinitely within one open loop, so the
     always-present relevant current exact-subject iteration and the latest
-    finalized outcome/findings are presented first, additional iterations up
-    to the explicit bound, and ``iteration_total`` distinguishes a complete
-    presentation from a bounded one. The full history is on the paginated
-    history endpoint.
+    finalized outcome/findings are presented first, additional iterations
+    up to the explicit bound, and ``iteration_total`` distinguishes a
+    complete presentation from a bounded one. The full history is on the
+    paginated history endpoint.
     """
 
     id: UUID
@@ -593,7 +594,7 @@ class OpenOrcTaskReviewLoopRead(BaseModel):
 
 
 class OpenOrcTaskPendingInteractionRead(BaseModel):
-    """One current-operation fact from the pending-interaction projection (#376).
+    """One current-operation fact from the pending-interaction projection.
 
     Operation, role, session, safe typed subject, and the committed start
     instant. Start means QUEUED; PLANNING can still await session
@@ -609,7 +610,7 @@ class OpenOrcTaskPendingInteractionRead(BaseModel):
 
 
 class OpenOrcTaskOutstandingReceiptRead(BaseModel):
-    """One detached-turn receipt's safe outstanding evidence (#376).
+    """One detached-turn receipt's safe outstanding evidence.
 
     The claim/admission-attempt/admission/settlement/contradiction instants
     and the safe outcome label exactly as recorded — never raw staged result
@@ -630,7 +631,7 @@ class OpenOrcTaskOutstandingReceiptRead(BaseModel):
 
 
 class OpenOrcTaskOutstandingIntentRead(BaseModel):
-    """One outstanding intent record's safe evidence (#376)."""
+    """One outstanding intent record's safe evidence."""
 
     id: UUID
     kind: StrictStr
@@ -640,10 +641,10 @@ class OpenOrcTaskOutstandingIntentRead(BaseModel):
 
 
 class OpenOrcTaskRuntimeRequestRead(BaseModel):
-    """One pending RuntimeRequest's safe facts (#376).
+    """One pending RuntimeRequest's safe facts.
 
-    No invented native approval action exists (#93): this is the safe
-    pending-request fact set only.
+    This is the safe pending-request fact set only; no native approval
+    action exists here.
     """
 
     id: UUID
@@ -655,11 +656,11 @@ class OpenOrcTaskRuntimeRequestRead(BaseModel):
 
 
 class OpenOrcTaskDetailRead(BaseModel):
-    """The ownership-separated Task detail (issue #376).
+    """The ownership-separated Task detail.
 
     Extends the shared summary with the current typed records. History is
     separate; the detail includes current/relevant records only, bounded
-    explicitly with companion totals, never silently truncated. No G5 live
+    explicitly with companion totals, never silently truncated. No live
     runtime telemetry or transcript persistence exists behind this surface.
     """
 
@@ -668,7 +669,7 @@ class OpenOrcTaskDetailRead(BaseModel):
 
 
 class OpenOrcTaskDetailBlockRead(OpenOrcTaskSummaryRead):
-    """The detail extension of the ``openorc`` block (#376)."""
+    """The detail extension of the ``openorc`` block."""
 
     canonical_feature_branch: StrictStr | None
     current_owner_gate: OpenOrcTaskGateDetailRead | None
@@ -837,7 +838,7 @@ class TaskHistorySendClaimRead(BaseModel):
 
 
 class TaskHistoryCollectionRead(BaseModel):
-    """One bounded history collection with its opaque continuation (#376).
+    """One bounded history collection with its opaque continuation.
 
     ``total`` is the collection's full durable count where the composition
     counts it, so a client distinguishes a complete page from a bounded one;
@@ -852,12 +853,12 @@ class TaskHistoryCollectionRead(BaseModel):
 
 
 class TaskHistoryRead(BaseModel):
-    """The addressed Task's selected workflow history (issue #376).
+    """The addressed Task's selected workflow history.
 
     Historical domain records, not reconstructed audit events: separate
     typed collections with per-collection opaque continuation and documented
-    collection selection. G2c (issue #377) owns the WorkflowEvent
-    audit/history surface; no event sourcing, no new history store, no
+    collection selection. The WorkflowEvent audit/history surface is the
+    separate events resource; no event sourcing, no new history store, no
     transcript history, and no raw secrets, runtime payloads, prompts, or
     transcripts live behind this read.
     """
@@ -880,13 +881,13 @@ class TaskStartCommand(BaseModel):
 
 
 class TaskCommandSnapshotRead(BaseModel):
-    """The authoritative post-write Task facts of one command outcome (#378).
+    """The authoritative post-write Task facts of one command outcome.
 
     These are the committed facts exactly as the command's application
     service returned them — the snapshot the guarded write produced, not a
     current-state projection. Subsequent FIFO admission, workflow
     progression, or concurrent work can move the Task immediately after the
-    command commits; the current-state retrieval is the existing Task-read
+    command commits; the current-state retrieval is the Task-read
     resource's job, never a re-derivation behind this envelope and never a
     command-status ledger.
     """
@@ -903,7 +904,7 @@ class TaskCommandSnapshotRead(BaseModel):
 
 
 class TaskStartSnapshotRead(TaskCommandSnapshotRead):
-    """The Start command's committed ``queued`` snapshot facts (#378).
+    """The Start command's committed ``queued`` snapshot facts.
 
     ``queued_at`` is the original durable queue-entry timestamp; the frozen
     ``source_requirements_fingerprint`` and ``authorized_task_budget_usd``
@@ -917,7 +918,7 @@ class TaskStartSnapshotRead(TaskCommandSnapshotRead):
 
 
 class RepositoryIssueTaskCreatedRead(BaseModel):
-    """The intake command outcome for one addressed issue projection (#378).
+    """The intake command outcome for one addressed issue projection.
 
     ``task`` is the returned Task snapshot exactly as the intake service
     produced it — its ``status`` is the Task's actual returned status, never
@@ -925,8 +926,8 @@ class RepositoryIssueTaskCreatedRead(BaseModel):
     evidence: ``true`` exactly for the invocation whose insert won the
     current-Task invariant, ``false`` when a concurrent duplicate converged
     onto the existing current Task. A fresh Task carries no requirements
-    baseline and no budget (issue #233) — Owner Start, not intake, freezes
-    them — and successful intake never enqueues, never begins planning.
+    baseline and no budget — Owner Start, not intake, freezes them — and
+    successful intake never enqueues, never begins planning.
     """
 
     task: TaskCommandSnapshotRead
@@ -934,19 +935,18 @@ class RepositoryIssueTaskCreatedRead(BaseModel):
 
 
 class TaskStartedRead(BaseModel):
-    """The Start command outcome: the committed queue entry plus wake evidence (#378).
+    """The Start command outcome: the committed queue entry plus wake evidence.
 
     ``task`` is the post-write snapshot of the guarded ``queued`` write,
     even when FIFO admission advances the Task before this response is
     written — successful Start means enqueue, never FIFO admission, READY
     sessions, or completed planning. ``queue_wake_outcome`` is the actual
-    post-commit queue-wake delivery evidence the owning service captured
-    from the shared seam — ``accepted_for_delivery``, ``known_refused``, or
-    ``uncertain`` — with ``null`` for an unwired seam. Delivery evidence is
-    transport information only, kept deliberately separate from the
-    committed queue entry: a refused or uncertain wake never fails or
-    reverses the committed entry, and the durable ``queued`` facts own
-    recovery.
+    post-commit queue-wake delivery evidence the owning service captured —
+    ``accepted_for_delivery``, ``known_refused``, or ``uncertain`` — with
+    ``null`` when queue-wake delivery is not configured. Delivery evidence is transport
+    information only, kept deliberately separate from the committed queue
+    entry: a refused or uncertain wake never fails or reverses the
+    committed entry, and the durable ``queued`` facts own recovery.
     """
 
     task: TaskStartSnapshotRead
@@ -957,9 +957,9 @@ class TaskStartedRead(BaseModel):
 
 
 class OwnerGateDecisionCommand(BaseModel):
-    """The ordinary gate decision command body (#379).
+    """The ordinary gate decision command body.
 
-    The same single-input contract as the #378 Start command: the opaque
+    The same single-input contract as the Start command: the opaque
     ``state_token`` is the optimistic-concurrency token the guarded gate
     resolution is conditional on — a token that no longer matches the
     current Task is the typed stale outcome, never a second logical
@@ -974,31 +974,31 @@ class OwnerGateDecisionCommand(BaseModel):
 
 
 class OwnerGateDecisionSnapshotRead(TaskCommandSnapshotRead):
-    """The gate decision commands' authoritative post-write Task facts (#379).
+    """The gate decision commands' authoritative post-write Task facts.
 
-    The #378 command snapshot contract plus ``archived_at``: the merge
-    decision's ``completed`` outcome kind confirms the GitHub-confirmed
-    merge and commits the Task's terminalization, while the mandatory
-    archival belongs to the F10 terminal finalizer strictly after that
-    commitment — so a completed merge can truthfully coexist with a still
-    ``null`` ``archived_at``. The snapshot is the service's returned facts
-    verbatim and never claims archival the Task does not yet carry.
+    The command snapshot contract plus ``archived_at``: the merge decision's
+    ``completed`` outcome kind confirms the GitHub-confirmed merge and
+    commits the Task's terminalization, while the mandatory archival
+    belongs to the terminal finalizer strictly after that commitment — so a
+    completed merge can truthfully coexist with a still ``null``
+    ``archived_at``. The snapshot is the service's returned facts verbatim
+    and never claims archival the Task does not yet carry.
     """
 
     archived_at: datetime | None
 
 
 class OwnerGateResolutionRead(BaseModel):
-    """One OwnerGate's resolved or pending subject facts (#379).
+    """One OwnerGate's resolved or pending subject facts.
 
     The gate identity, type, status, ``decided_at``, and the exact bound
     subject form — ``plan_revision_id`` for the plan subject,
     ``subject_head_sha`` for pre-PR head subjects, and
     ``task_pull_request_id`` plus the exact ``subject_head_sha`` for PR
     subjects — verbatim from the service's returned OwnerGate. Deliberately
-    no action menu: menus are the G2b read surface's current-context
+    no action menu: menus are the Task read surface's current-context
     projection, never a command re-derivation; subsequent gate state comes
-    from the G2b reads.
+    from the Task reads.
     """
 
     id: UUID
@@ -1035,36 +1035,36 @@ class OwnerGateApprovalRead(BaseModel):
 
 
 class ImplementationAuthorizationApprovalRead(OwnerGateApprovalRead):
-    """The implementation-authorization approval outcome (E5 → E6, #379).
+    """The implementation-authorization approval outcome.
 
     The committed APPROVED resolution of the exact current
-    IMPLEMENTATION_AUTHORIZATION gate bound to the review-cleared
-    PlanRevision, the ``implementing`` Task with its rotated token, and the
-    separately-typed E5→E6 continuation delivery evidence.
+    IMPLEMENTATION_AUTHORIZATION gate bound to the review-cleared plan
+    revision, the ``implementing`` Task with its rotated token, and the
+    separately-typed follow-on continuation delivery evidence.
     """
 
 
 class PrAuthorizationApprovalRead(OwnerGateApprovalRead):
-    """The PR-authorization approval outcome (E7 → E8, #379).
+    """The PR-authorization approval outcome.
 
     The committed APPROVED resolution of the exact current
     PR_AUTHORIZATION gate bound to the authorized committed head (before a
     canonical PR exists), the still-``waiting_for_owner`` Task under its
-    rotated token, and the separately-typed E7→E8 PR-composition
-    continuation delivery evidence.
+    rotated token, and the separately-typed PR-composition continuation
+    delivery evidence.
     """
 
 
 class MergeRetryAttemptRead(BaseModel):
-    """The durably authorized automatic merge retry attempt (#379).
+    """The durably authorized automatic merge retry attempt.
 
     The classified ``retry_authorized`` outcome's committed facts: the
     exact authorized attempt identity, its 1..3 ``ordinal`` within the
     episode's bounded budget, the persisted exponential-backoff ``due``
     instant, and the typed ``error_code`` classification. The due-time
-    wakeup scheduling belongs to the F12 recovery machinery, never to this
-    envelope: the Task stays ``waiting_for_owner`` with no current gate and
-    the committed authorization row owns recovery.
+    wakeup scheduling happens backend-side and is not represented in this
+    envelope: the Task stays ``waiting_for_owner`` with no current gate and the committed
+    authorization row owns recovery.
     """
 
     id: UUID
@@ -1074,18 +1074,18 @@ class MergeRetryAttemptRead(BaseModel):
 
 
 class MergeDecisionOutcomeRead(BaseModel):
-    """The classified outcome of one Owner merge decision command (#379).
+    """The classified outcome of one Owner merge decision command.
 
     ``kind`` states which external effect actually occurred:
     ``completed`` — a GitHub-confirmed merge committed the Task's
     terminalization (the ``terminalization`` facts projected from the
-    returned Task; the mandatory archival is the F10 terminal finalizer's
+    returned Task; the mandatory archival is the terminal finalizer's
     follow-up, so a confirmed merge can be visible while
     ``task.archived_at`` is still ``null``); ``retry_gate_installed`` — a
     definitive no-merge outcome installed the NEW pending exact-head
     ``retry_gate`` (fresh Owner authorization required);
     ``retry_authorized`` — the merge send's own classified transient
-    transport failure received ONE durably authorized bounded retry
+    transport failure received exactly one durably authorized bounded retry
     (``retry_attempt``); and ``blocked_stale_operation`` /
     ``blocked_uncertain`` — the expected-head mismatch or unconfirmable
     outcome applied the ``task_block`` blocking condition. Every classified
@@ -1097,7 +1097,7 @@ class MergeDecisionOutcomeRead(BaseModel):
     confirmed through authoritative reconciliation without that SHA, never
     synthesized. Hard precondition failures are typed HTTP errors, never a
     classified outcome; approval alone does not certify the merge (an
-    uncertain outcome blocks) and subsequent state comes from the G2b
+    uncertain outcome blocks) and subsequent state comes from the Task
     reads.
     """
 
@@ -1115,32 +1115,31 @@ class MergeDecisionOutcomeRead(BaseModel):
 
 
 class TaskAbortCommand(BaseModel):
-    """The Task-level Owner Abort command body (#380).
+    """The Task-level Owner Abort command body.
 
-    The same single-input contract as the #378 Start command: the opaque
+    The same single-input contract as the Start command: the opaque
     ``state_token`` is the optimistic-concurrency token the guarded blocking
     composition is conditional on — a token that no longer matches the
     current Task is the typed stale outcome, never a second logical abort.
     No client-selected interruption targets exist: the application service
-    derives the exact targets from the durable admitted-operation evidence
-    inside its establish transaction, and no settlement evidence is an HTTP
-    input — the addressed Task and the caller's authenticated Profile carry
-    everything else.
+    derives the exact targets from the Task's durable admitted-operation
+    evidence, and no settlement evidence is an HTTP input — the addressed
+    Task and the caller's authenticated Profile carry everything else.
     """
 
     state_token: UUID
 
 
 class TaskAbortInterruptOutcomeRead(BaseModel):
-    """One exact-target Interrupt's durable post-dispatch facts (#380).
+    """One exact-target Interrupt's durable post-dispatch facts.
 
-    The safe classified outcome the shared E10b dispatch machinery recorded
-    on the durable one-shot intent, verbatim: the intent identity, the
-    targeted workflow role, the durable intent status (an acknowledgement
-    stays ``unsettled`` — an SDK acknowledgement proves request acceptance,
-    never quiescence), and the safe classified detail. These are separately
-    typed follow-on-submission facts, kept deliberately distinct from the
-    committed blocking composition.
+    The safe classified outcome recorded on the durable one-shot intent,
+    verbatim: the intent identity, the targeted workflow role, the durable
+    intent status (an acknowledgement stays ``unsettled`` — an SDK
+    acknowledgement proves request acceptance, never quiescence), and the
+    safe classified detail. These are separately typed follow-on-submission
+    facts, kept deliberately distinct from the committed blocking
+    composition.
     """
 
     task_interrupt_intent_id: UUID
@@ -1150,11 +1149,11 @@ class TaskAbortInterruptOutcomeRead(BaseModel):
 
 
 class TaskAbortOutcomeRead(BaseModel):
-    """The classified outcome of one Task-level Owner Abort command (#380).
+    """The classified outcome of one Task-level Owner Abort command.
 
     ``kind`` maps the service's classified outcome verbatim (the HTTP
     command's dispatch is ``interrupted``; the settlement kinds require
-    positive D6b evidence that is never an HTTP input, so an
+    positive observation evidence that is never an HTTP input, so an
     already-``blocked`` Task aborts to the typed unresolved-interruption
     conflict instead). ``task`` is the authoritative post-write snapshot of
     the committed blocking composition — the Task blocked under its rotated
@@ -1163,7 +1162,7 @@ class TaskAbortOutcomeRead(BaseModel):
     ``interrupt_outcomes`` carries each exact target's separately-typed
     dispatch facts: the committed Abort and the acknowledged or uncertain
     follow-on submissions are distinct facts, and an acknowledged Interrupt
-    is never settlement. Subsequent state comes from the G2b Task reads.
+    is never settlement. Subsequent state comes from the Task reads.
     """
 
     kind: StrictStr
@@ -1173,7 +1172,7 @@ class TaskAbortOutcomeRead(BaseModel):
 
 
 class TaskCancelCommand(BaseModel):
-    """The shared Owner Cancel Task command body (#380).
+    """The shared Owner Cancel Task command body.
 
     The same single-input contract as the Start and decision commands: the
     opaque ``state_token`` is the optimistic-concurrency token the guarded
@@ -1188,7 +1187,7 @@ class TaskCancelCommand(BaseModel):
 
 
 class TaskClosedReviewLoopRead(BaseModel):
-    """One ReviewLoop the Cancel command closed, as the service returned it (#380)."""
+    """One ReviewLoop the Cancel command closed, as the service returned it."""
 
     id: UUID
     purpose: StrictStr
@@ -1197,7 +1196,7 @@ class TaskClosedReviewLoopRead(BaseModel):
 
 
 class TaskCloseIntentRead(BaseModel):
-    """The cancellation's one-shot PR-close obligation facts (#380).
+    """The cancellation's one-shot PR-close obligation facts.
 
     The durable one-shot close intent recorded atomically with the
     terminalization exactly when the canonical open/unmerged pull request
@@ -1215,12 +1214,12 @@ class TaskCloseIntentRead(BaseModel):
 
 
 class TaskCancellationOutcomeRead(BaseModel):
-    """The classified outcome of one shared Owner Cancel Task command (#380).
+    """The classified outcome of one shared Owner Cancel Task command.
 
     ``kind`` states which committed disposition actually occurred, verbatim:
     ``cancelled`` — the exact-Task terminalization committed (the
     ``terminalization`` facts projected from the returned Task; the mandatory
-    archival is the F10 terminal finalizer's follow-up, so a committed
+    archival is the terminal finalizer's follow-up, so a committed
     terminalization can truthfully coexist with a still ``null``
     ``task.archived_at``); ``completed`` — the canonical PR was already
     authoritatively confirmed merged at the point of decision, so the command
@@ -1232,7 +1231,7 @@ class TaskCancellationOutcomeRead(BaseModel):
     ``close_intent`` the pending one-shot close obligation when applicable.
     Cancel does not mean Interrupt, and committed terminalization never
     implies archived or capacity-released status before the final archival
-    transaction; subsequent state comes from the G2b Task reads.
+    transaction; subsequent state comes from the Task reads.
     """
 
     kind: StrictStr
@@ -1245,7 +1244,7 @@ class TaskCancellationOutcomeRead(BaseModel):
 
 
 class OwnerGateActionCommand(BaseModel):
-    """The exceptional gate action command body (issue #381).
+    """The exceptional gate action command body.
 
     The same single-input contract as the Start, decision, Abort, and Cancel
     commands: the opaque ``state_token`` is the optimistic-concurrency token
@@ -1262,12 +1261,12 @@ class OwnerGateActionCommand(BaseModel):
 
 
 class PresentedApprovalGateRead(BaseModel):
-    """The interrupted approval boundary's re-presented gate (issue #381).
+    """The interrupted approval boundary's re-presented gate.
 
     ``owner_gate`` is the existing ordinary approval gate a successful Ignore
     re-presents in the same commit — the durable handoff the Owner addresses
     next — together with the boundary's exact bound subject facts: the bound
-    PlanRevision for the implementation-authorization boundary, or the
+    plan revision for the implementation-authorization boundary, or the
     verified canonical branch and the GitHub-observed head SHA for the
     PR-authorization boundary.
     """
@@ -1279,16 +1278,15 @@ class PresentedApprovalGateRead(BaseModel):
 
 
 class OwnerGateIgnoreRead(BaseModel):
-    """The committed outcome of one Owner Ignore command (issue #381).
+    """The committed outcome of one Owner Ignore command.
 
-    Maps the G2b gate-scoped ``ignore`` action (a pending
-    ``GITHUB_ISSUE_CHANGE`` gate) to the ONE Owner Ignore service. ``task``
-    is the authoritative post-presentation snapshot (the Task restored to the
-    interrupted boundary's approval gate under a rotated token),
-    ``owner_gate`` the exceptional gate resolved APPROVED with truthful OWNER
-    provenance, ``task_block`` the resolved blocking condition whose
-    fingerprint evidence stays retained untouched, ``boundary`` the
-    interrupted approval boundary the Ignore resumed, and
+    The gate-scoped ``ignore`` action for a pending ``GITHUB_ISSUE_CHANGE``
+    gate. ``task`` is the authoritative post-presentation snapshot (the
+    Task restored to the interrupted boundary's approval gate under a
+    rotated token), ``owner_gate`` the exceptional gate resolved APPROVED
+    with truthful OWNER provenance, ``task_block`` the resolved blocking
+    condition whose fingerprint evidence stays retained untouched,
+    ``boundary`` the interrupted approval boundary the Ignore resumed, and
     ``acknowledged_fingerprint`` the exact observed fingerprint the Task
     baseline was overwritten with. ``presented`` documents the re-presented
     approval gate committed in the same transaction. The service's fresh
@@ -1306,23 +1304,22 @@ class OwnerGateIgnoreRead(BaseModel):
 
 
 class OwnerGateContinueRead(BaseModel):
-    """The committed outcome of one Owner Continue command (issue #381).
+    """The committed outcome of one Owner Continue command.
 
-    Maps the G2b gate-scoped ``continue`` action (a pending ``COST_LIMIT``
-    gate) to the ONE Owner Continue service. ``task`` is the authoritative
-    post-write snapshot (the guarded pre-block status restored under a
-    rotated token carrying the refreshed allowance),
-    ``effective_cost_threshold_usd`` the committed refreshed cumulative
-    spending threshold (latest retained known spend plus the frozen original
-    budget) as canonical decimal text, ``owner_gate`` the exceptional gate
-    resolved APPROVED with truthful OWNER provenance, and ``task_block`` the
-    resolved blocking condition. ``continuation_outcome`` is the
-    separately-typed post-commit one-shot session-resume submission evidence
-    — ``accepted_for_delivery``, ``known_refused``, or ``uncertain`` — a
-    refused or uncertain submission never fails or reverses the committed
-    authorization, and the continuation's later outcome and operation
-    settlement are new episodes observed through the G2b reads, never a
-    result of HTTP success.
+    The gate-scoped ``continue`` action for a pending ``COST_LIMIT`` gate.
+    ``task`` is the authoritative post-write snapshot (the guarded
+    pre-block status restored under a rotated token carrying the refreshed
+    allowance), ``effective_cost_threshold_usd`` the committed refreshed
+    cumulative spending threshold (latest retained known spend plus the
+    frozen original budget) as canonical decimal text, ``owner_gate`` the
+    exceptional gate resolved APPROVED with truthful OWNER provenance, and
+    ``task_block`` the resolved blocking condition. ``continuation_outcome``
+    is the separately-typed post-commit one-shot session-resume submission
+    evidence — ``accepted_for_delivery``, ``known_refused``, or
+    ``uncertain`` — a refused or uncertain submission never fails or
+    reverses the committed authorization, and the continuation's later
+    outcome and operation settlement are new episodes observed through the
+    Task reads, never a result of HTTP success.
     """
 
     task: OwnerGateDecisionSnapshotRead
@@ -1333,21 +1330,21 @@ class OwnerGateContinueRead(BaseModel):
 
 
 class OwnerGateResumeRead(BaseModel):
-    """The committed outcome of one Owner Resume command (issue #381).
+    """The committed outcome of one Owner Resume command.
 
-    Maps the G2b gate-scoped ``resume`` action (a pending ``OWNER_ABORT``
-    gate) to the ONE Owner Resume service. ``task`` is the authoritative
-    post-write snapshot (the guarded pre-abort status restored under a
-    rotated token), ``owner_gate`` the exceptional gate resolved APPROVED
-    with truthful OWNER provenance, and ``task_block`` the resolved blocking
-    condition whose evidence stays retained untouched.
-    ``continuation_outcome`` is the separately-typed post-commit one-shot
-    session-resume submission evidence — ``accepted_for_delivery``,
-    ``known_refused``, or ``uncertain`` — a refused or uncertain submission
-    never fails or reverses the committed authorization, and the original
-    gate and block remain resolved history whatever later happens to the
-    runtime continuation: a failed Resume is a NEW operational episode
-    observed through the G2b reads, never a reopen.
+    The gate-scoped ``resume`` action for a pending ``OWNER_ABORT`` gate.
+    ``task`` is the authoritative post-write snapshot (the guarded
+    pre-abort status restored under a rotated token), ``owner_gate`` the
+    exceptional gate resolved APPROVED with truthful OWNER provenance, and
+    ``task_block`` the resolved blocking condition whose evidence stays
+    retained untouched. ``continuation_outcome`` is the separately-typed
+    post-commit one-shot session-resume submission evidence —
+    ``accepted_for_delivery``, ``known_refused``, or ``uncertain`` — a
+    refused or uncertain submission never fails or reverses the committed
+    authorization, and the original gate and block remain resolved history
+    whatever later happens to the runtime continuation: a failed Resume is
+    a new operational episode observed through the Task reads, never a
+    reopen.
     """
 
     task: OwnerGateDecisionSnapshotRead

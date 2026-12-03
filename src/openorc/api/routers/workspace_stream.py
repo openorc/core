@@ -117,7 +117,7 @@ TelemetryTaskInterest = Annotated[
     UUID | None,
     Query(
         description=(
-            "Optional Task interest (issue #422): adds the runtime_telemetry "
+            "Optional Task interest: adds the runtime_telemetry "
             "message category for this Task's sessions. One Task per "
             "subscription; changing interest requires a fresh connection."
         ),
@@ -147,26 +147,26 @@ _HEARTBEAT_COMMENT = ": heartbeat\n\n"
 
 _STREAM_OK_200: dict[str, Any] = {
     "description": (
-        "Authorized Workspace SSE live stream (issues #399, #422). One "
-        "subscription covers every Task and Repository in the Workspace and "
-        "carries the two named application message kinds of the G4 surface — "
-        "workflow_event (the durable WorkflowEvent audit fact in the exact G2c "
-        "WorkflowEventRead shape; deduplicate by id) and data_changed (the "
-        'identifier-only invalidation envelope {"workspace_id", '
-        '"resource_type", "resource_id"} over the closed vocabulary) — plus, '
-        "only when the optional telemetry_task_id query parameter addresses an "
-        "authorized Task, the runtime_telemetry category with three explicitly "
-        "discriminated payload variants (variant=registration | observation | "
-        "loss): the Task-scoped presentation registration outcome emitted "
-        "exactly once after the optional acquisition and before that "
-        "interest's observations (per-existing-session registered/unavailable "
-        "outcomes with safe machine reasons; the no-session case is an "
-        "available outcome with an empty session list), neutral per-session "
-        "observations (internal task/session identity, explicit role, the G5a "
-        "kind/freshness vocabulary, bounded commentary/tool/notice/error/usage "
-        "fields; no raw reasoning, transcript, formal result, credential, "
-        "native coordinate, or audit fact), and scoped loss/unavailable "
-        "outcomes (safe tokens: known_loss, invalidated, retired, overflow, "
+        "Authorized Workspace SSE live stream. One subscription covers every "
+        "Task and Repository in the Workspace and carries the two named "
+        "application message kinds — workflow_event (the durable WorkflowEvent "
+        "audit fact in the exact WorkflowEventRead shape; deduplicate by id) "
+        "and data_changed (the identifier-only invalidation envelope "
+        '{"workspace_id", "resource_type", "resource_id"} over the closed '
+        "vocabulary) — plus, only when the optional telemetry_task_id query "
+        "parameter addresses an authorized Task, the runtime_telemetry "
+        "category with three explicitly discriminated payload variants "
+        "(variant=registration | observation | loss): the Task-scoped "
+        "presentation registration outcome emitted exactly once after the "
+        "optional acquisition and before that interest's observations "
+        "(per-existing-session registered/unavailable outcomes with safe "
+        "machine reasons; the no-session case is an available outcome with an "
+        "empty session list), neutral per-session observations (internal "
+        "task/session identity, explicit role, the neutral kind/freshness "
+        "vocabulary, bounded commentary/tool/notice/error/usage fields; no "
+        "raw reasoning, transcript, formal result, credential, native "
+        "coordinate, or audit fact), and scoped loss/unavailable outcomes "
+        "(safe tokens: known_loss, invalidated, retired, overflow, "
         "task_unavailable) that discard the affected pending evidence. "
         "SSE comment lines are transport-level only: the initial ': openorc "
         "workspace stream ready' comment signals the live subscription's start "
@@ -197,7 +197,7 @@ _STREAM_OK_200: dict[str, Any] = {
 _STREAM_CAPACITY_429: dict[str, Any] = {
     "description": (
         "The authenticated Profile's concurrent Workspace-stream subscription "
-        "maximum (issue #429, deployment-configurable) is already exhausted "
+        "maximum (deployment-configurable) is already exhausted "
         "across its Workspaces. Close an existing stream or wait for one to "
         "end, then re-subscribe; a process-capacity exhaustion is the 503 "
         "outcome instead. The refusal is a transport capacity outcome, never "
@@ -459,13 +459,13 @@ async def stream_workspace_updates(
     workspace_id: UUID,
     telemetry_task_id: TelemetryTaskInterest = None,
 ) -> StreamingResponse:
-    """Subscribe to one Workspace's authorized live-update stream (issues #399, #422).
+    """Subscribe to one Workspace's authorized live-update stream.
 
     One subscription covers every Task and Repository in the Workspace.
     Authorization is re-proved off the event loop before the response starts;
     concurrent-subscription capacity is admitted atomically before the
-    listener consumer is registered or any telemetry resource is allocated
-    (issue #429); the consumer is registered and listener readiness is
+    listener consumer is registered or any telemetry resource is allocated;
+    the consumer is registered and listener readiness is
     positively checked before the initial readiness comment; and the stream
     ends no later than the earlier of the verified credential expiry and the
     fixed maximum lifetime. Termination is silent by design (the stream

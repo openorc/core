@@ -26,7 +26,7 @@ __all__ = [
 
 
 class WorkflowEventRead(BaseModel):
-    """The public WorkflowEvent audit record (issue #377).
+    """The public WorkflowEvent audit record.
 
     ``task_id`` is null for Workspace-level events; ``actor_id`` is the
     nullable opaque safe logical actor identity; ``subject_type``/

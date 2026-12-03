@@ -8,6 +8,10 @@ OpenOrc is an open, provider-neutral control plane for governed agentic software
 
 Supabase persistence/auth integration and the official v1 Cline adapter belong in core. Concrete OpenOrc Cloud deployment and Polar billing do not.
 
+## Release versioning
+
+OpenOrc Core uses semantic versioning. During 0.x development, patch releases cover fixes, documentation, and maintenance; minor releases mark significant capabilities or meaningful milestones. 1.0.0 is reserved for the first production-ready v1 product release. Software release versions are not mechanically tied to internal implementation phases or to the public API major version (`/api/v1`), and the OpenAPI specification version is independent of both. The canonical Core version lives in `src/openorc/__init__.py`; Python package metadata and the generated OpenAPI `info.version` derive from that single source. Frontend package version coordination waits until the product frontend is being released; do not synchronize unrelated package, SDK bridge, or Cloud release versions here.
+
 ## Mandatory pre-push validation
 
 For every Python implementation or remediation, run all three repository-wide checks from the root using the locked development environment:
