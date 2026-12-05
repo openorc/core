@@ -2,7 +2,7 @@
 
 ## Boundary
 
-Supabase/Postgres schema, migrations, persistence integration, and Supabase Auth integration are supported core product code. Concrete production Supabase project operations belong to `openorc/cloud`.
+Supabase/Postgres schema, migrations, persistence integration, and Supabase Auth integration are supported core product code. Concrete production Supabase project operations belong to the deployment operator. Standalone deployments use the committed release migration chain; the repository's developer tooling is non-production only. See `docs/self-hosting.md` for the operator procedure.
 
 ## Migration rules
 
