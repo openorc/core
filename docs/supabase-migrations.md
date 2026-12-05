@@ -16,8 +16,10 @@ this page describes how to execute it.
 
 Schema changes are authored in `supabase/migrations/` first, reviewed with the
 code change, and only then applied to deployed environments. Production
-application belongs to private `openorc/cloud`; this repository's tooling
-never writes to production.
+application is the responsibility of the deployment operator, using the
+committed migration chain from the selected release. This repository's
+**developer tooling** never writes to production. For standalone production
+migration procedure see the [self-hosting guide](self-hosting.md#apply-the-release-migrations).
 
 ## Supabase CLI version pin (exact)
 
@@ -148,7 +150,7 @@ by the tooling and are never printed, written to tracked files, or committed.
 
 ## Migration-history baseline
 
-The parent OpenOrc Cloud project's `supabase_migrations.schema_migrations`
+The original hosted development parent project's `supabase_migrations.schema_migrations`
 contains version `20260914035628` (name: `remote_schema`) — the platform
 recorded the base project's initialization state (Supabase default
 extensions and grants) when preview branches were first provisioned. No
@@ -158,7 +160,9 @@ all other schemas are platform-managed).
 `supabase/migrations/20260914035628_bootstrap_baseline.sql` is the
 repository-side counterpart of that lineage entry: a deliberate no-op
 baseline. Preview branches inherit the parent's history, so `db push` sees
-local and remote histories as aligned. All future schema changes must be
+local and remote histories as aligned. Independent fresh deployments apply
+the same committed baseline and subsequent migrations; they do not import
+another deployment's migration ledger. All future schema changes must be
 represented by later committed migrations; never delete or repair this
 baseline entry to make a mismatch disappear.
 
@@ -190,8 +194,9 @@ baseline entry to make a mismatch disappear.
 3. Validate against an ephemeral Supabase branch (or a local stack database)
    with the script above.
 4. Commit migrations together with the dependent code change; open the PR.
-5. Deployment to production happens through `openorc/cloud`'s supported
-   deployment path after merge — never first, never from this repository.
+5. Production deployments apply reviewed, committed release migrations
+   through an operator-controlled deployment path after merge — never first,
+   never through the developer tooling above.
 
 `scripts/devserver.sh` creates ephemeral preview branches for the manual
 local E2E stack, waits for genuine branch readiness, exports branch
@@ -232,7 +237,7 @@ exercised by `scripts/devserver.sh` E2E:
 
 ## Out of scope for this repository tooling
 
-- OpenOrc domain/persistence schema (Phase 1 work, not this tooling).
+- Authoring the OpenOrc domain/persistence schema itself.
 - Production migration deployment automation and production provisioning
-  (private `openorc/cloud`).
+  (owned by the deployment operator, not this developer tooling).
 - Supabase Auth application behavior.

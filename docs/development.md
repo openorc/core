@@ -1,6 +1,6 @@
 # OpenOrc developer guide
 
-This guide contains the development, configuration, testing, and local-stack reference for the current implementation. The product overview lives in [the repository README](../README.md).
+This guide contains the development, configuration, testing, and local-stack reference for the current implementation. The product overview lives in [the repository README](../README.md). For persistent standalone deployments, follow the [self-hosting guide](self-hosting.md), not the devserver or the developer migration workflow. Keep production credentials out of the development `.env`.
 
 **Execution-mode status:** Both execution modes are implemented over one shared operation-invocation boundary: `regular` (default) executes operations through the API process's bounded local executor and needs no Valkey or worker, and `queue` delivers the same operations through RQ/Valkey workers. The commands below describe the tooling that exists now.
 
@@ -33,7 +33,7 @@ uv sync        # creates or updates the local .venv from uv.lock (dev group incl
 .venv/bin/python apps/worker/main.py       # RQ worker process
 ```
 
-uv is the dependency/build tool, not a runtime dependency: environments that receive a prepared environment run the same entrypoints with their own interpreter (`python apps/api/main.py`). API and worker configuration comes from environment variables (see `.env.example`); neither process requires persistent local filesystem state.
+uv is the dependency/build tool, not a runtime dependency: environments that receive a prepared environment run the same entrypoints with their own interpreter (`python apps/api/main.py`). API and worker configuration comes from environment variables (see `.env.example`); the launchers do not load `.env` themselves. Neither process requires persistent local filesystem state.
 
 ### Execution modes
 

@@ -82,9 +82,13 @@ The backend offers two deployment choices over **one shared workflow implementat
 
 ## Project status
 
-**Core 0.2.0: the headless backend control plane is implemented; deployed real-system validation and subsequent client/product work are still outstanding.**
+**Core 0.2.0: the headless backend control plane is implemented and has passed production infrastructure and deployment-flow qualification. Full deployed issue-to-merge workflow validation and subsequent client/product work are still outstanding.**
 
 OpenOrc is under active development and is not yet a complete end-to-end product. The repository contains the source-available Core implementation: the domain and persistence foundations, the versioned HTTP/OpenAPI control plane, the GitHub integration, and the Cline runtime integration, covering the full issue-to-merge workflow. The managed ClineBox option is a planned OpenOrc Cloud capability, not yet generally available, and the web UI, CLI/SDK, and MCP clients shown in the architecture diagram are planned interfaces, not shipped capabilities.
+
+## Self-hosting
+
+Deploy the standalone Core backend with a Supabase project, a GitHub App, and an externally managed Cline Hub. Regular execution mode needs no separate queue service or worker. The **[self-hosting guide](docs/self-hosting.md)** covers the release build, runtime configuration, database migrations, authentication, integrations, and operational checks. No managed hosting service or private repository is required.
 
 ## Development
 
@@ -99,7 +103,7 @@ cp .env.example .env
 ./scripts/devserver.sh
 ```
 
-The devserver provisions an ephemeral Supabase branch for local verification and is the Owner-run local development smoke test — see the guide for its prerequisites, supported modes, and cleanup behavior. It is not a production installation path: complete self-hosted deployment instructions are not yet published.
+The devserver provisions an ephemeral Supabase branch for local verification and is the Owner-run local development smoke test — see the guide for its prerequisites, supported modes, and cleanup behavior. It is not a production installation path; use the [self-hosting guide](docs/self-hosting.md) for a persistent deployment.
 
 Additional references: [Supabase migrations](docs/supabase-migrations.md), [testing](tests/README.md), and [repository contributor guidance](AGENTS.md).
 
