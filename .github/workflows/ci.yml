@@ -153,3 +153,52 @@ jobs:
 
       - name: Production build (tsc)
         run: npm run build
+
+  persistence-integration-checks:
+    name: Persistence integration checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        # [tool.uv] required-version is a minimum, not an exact pin, so the CI
+        # uv version is pinned explicitly here rather than derived from it.
+        # Lockfile operations (uv sync --locked below) must run under this
+        # version.
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.7"
+
+      - name: Sync locked Python environment
+        # --locked verifies the committed pyproject.toml/uv.lock pair is
+        # consistent instead of re-resolving the lockfile. The devserver
+        # wrapper requires the repository virtualenv interpreter
+        # (.venv/bin/python), so this sync is a prerequisite for --testdb.
+        run: uv sync --locked
+
+      - name: Install Supabase CLI at the repository pin
+        # The exact CLI version is read from supabase/cli-version at run time
+        # (never duplicated here); the devserver's --testdb path fail-closes
+        # unless `supabase --version` exactly matches that pin. The official
+        # versioned release binary is used; no Docker and no hosted
+        # credentials are involved.
+        run: |
+          version="$(tr -d '[:space:]' < supabase/cli-version)"
+          echo "Installing Supabase CLI ${version} (repository pin: supabase/cli-version)"
+          mkdir -p "$RUNNER_TEMP/supabase-cli"
+          curl --fail --location --silent --show-error \
+            "https://github.com/supabase/cli/releases/download/v${version}/supabase_${version}_linux_amd64.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/supabase-cli"
+          echo "$RUNNER_TEMP/supabase-cli" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/supabase-cli/supabase" --version
+
+      - name: Run persistence integration suite (ephemeral native local stack)
+        # Canonical Owner command, run unchanged: it provisions a disposable
+        # Postgres-only native local Supabase stack (Docker-free, no hosted
+        # account), applies the committed migrations, runs every
+        # persistence integration suite under tests/integration, and
+        # destroys the stack on exit. Opt-in live suites skip cleanly; the
+        # persistence suites execute against the real database baseline.
+        run: ./scripts/devserver.sh --testdb
