@@ -5,10 +5,12 @@ over the #258 exceptional blocking foundation:
 
 - the unified ``cancel_task`` command resolves a safely settled ``BLOCKED``
   Task's exact current exceptional gate ``CANCELLED`` with its ``decided_at``
-  stamp, archives the Task terminal ``CANCELLED`` through the guarded
-  archival primitive on the post-resolution rotated token, clears the
-  current-gate pointer, and commits exactly the gate-resolution and
-  terminal audit events — all atomically;
+  stamp, commits the exact-Task terminalization commitment ``CANCELLED``
+  with its OWNER provenance on the post-resolution rotated token, clears
+  the current-gate pointer, and commits exactly the gate-resolution and
+  terminal audit events — all atomically; the returned Task is the
+  terminalization commitment carrier (issue #317) and the final archived
+  CANCELLED state is re-read from Postgres after the terminal finalization;
 - the gate's bound TaskBlock stays unresolved history and the archival
   never rewrites it;
 - a stale replay with the pre-cancellation token applies nothing;
@@ -34,7 +36,7 @@ from psycopg import Connection
 
 from openorc.domain.blocks import TaskBlockReason
 from openorc.domain.gates import OwnerGateStatus, OwnerGateType
-from openorc.domain.tasks import TaskStatus
+from openorc.domain.tasks import TaskStatus, TaskTerminalizationOrigin
 from openorc.persistence import tasks as task_repositories
 from openorc.persistence.blocks import list_task_blocks
 from openorc.persistence.gates import get_owner_gate
@@ -108,12 +110,31 @@ def test_the_owner_cancellation_resolves_the_exceptional_gate_and_archives_atomi
     )
 
     assert outcome.kind == "cancelled"
-    assert outcome.task.status is TaskStatus.CANCELLED
-    assert outcome.task.archived_at is not None
-    assert outcome.task.current_owner_gate_id is None
+    # The returned Task is the terminalization commitment carrier (issue
+    # #317): the set-once committed CANCELLED outcome with its OWNER
+    # provenance, established strictly before the finalizer's archival.
+    # The decision Task stays current BLOCKED on its rotated token.
+    assert outcome.task.terminalization_outcome is TaskStatus.CANCELLED
+    assert outcome.task.terminalization_origin is TaskTerminalizationOrigin.OWNER_CANCELLED
+    assert outcome.task.terminalization_established_at is not None
+    assert outcome.task.status is TaskStatus.BLOCKED
+    assert outcome.task.archived_at is None
     assert outcome.task.terminal_cause is None
-    # The post-resolution rotated token is what the archival consumed.
+    # The gate resolution cleared the current-gate pointer; the rotated
+    # token is what the terminalization commitment consumed.
+    assert outcome.task.current_owner_gate_id is None
     assert outcome.task.state_token != installation.task.state_token
+    # The terminal finalization archives exactly the committed outcome (the
+    # unwired submission seam's in-process archive-only fallback): the
+    # final CANCELLED state is re-read from Postgres.
+    final_task = task_repositories.get_task(pool, task_id)
+    assert final_task is not None
+    assert final_task.status is TaskStatus.CANCELLED
+    assert final_task.archived_at is not None
+    assert final_task.terminalization_outcome is TaskStatus.CANCELLED
+    assert final_task.terminalization_origin is TaskTerminalizationOrigin.OWNER_CANCELLED
+    assert final_task.terminal_cause is None
+    assert final_task.current_owner_gate_id is None
     assert outcome.owner_gate is not None
     assert outcome.owner_gate.status is OwnerGateStatus.CANCELLED
     assert outcome.owner_gate.decided_at is not None
@@ -153,11 +174,21 @@ def test_a_stale_replay_after_the_cancellation_applies_nothing(
         expected_state_token=installation.task.state_token,
         github=_NoGithub(),
     )
-    assert first.task.status is TaskStatus.CANCELLED
+    assert first.kind == "cancelled"
+    # The commitment carrier stays the pre-archival decision Task (issue
+    # #317); the committed terminalization reached archival through the
+    # unwired seam's in-process fallback, re-read from Postgres.
+    assert first.task.terminalization_outcome is TaskStatus.CANCELLED
+    assert first.task.status is TaskStatus.BLOCKED
+    assert first.task.archived_at is None
+    archived = task_repositories.get_task(pool, task_id)
+    assert archived is not None
+    assert archived.status is TaskStatus.CANCELLED
+    assert archived.archived_at is not None
 
-    # A replay with the pre-archival token is stale history: the archived
-    # Task never mutates, the gate never re-resolves, and no event is
-    # appended.
+    # A replay with the pre-cancellation token is stale history: the
+    # archived Task never mutates, the gate never re-resolves, and no
+    # event is appended.
     with pytest.raises(StaleOperationError):
         _cancel(
             pool,
@@ -169,7 +200,8 @@ def test_a_stale_replay_after_the_cancellation_applies_nothing(
     task = task_repositories.get_task(pool, task_id)
     assert task is not None
     assert task.status is TaskStatus.CANCELLED
-    assert task.state_token == first.task.state_token
+    assert task.archived_at is not None
+    assert task.state_token == archived.state_token
     gate = get_owner_gate(pool, owner_gate_id=installation.owner_gate.id)
     assert gate is not None
     assert gate.status is OwnerGateStatus.CANCELLED
