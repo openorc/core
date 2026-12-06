@@ -1,8 +1,8 @@
 """Durable universal BLOCKED Task invariant enforcement (issue #282, F7c).
 
 The targeted real-Postgres checks the cutover owns, run against the fully
-migrated schema (the shared session fixture applies every committed
-migration):
+migrated schema (the supplied database must already be migrated; the invoking
+tooling applies every committed migration):
 
 - the F3 installer's atomic multitable composition satisfies the committed-
   state invariant: its deferred trigger events validate the final blocked

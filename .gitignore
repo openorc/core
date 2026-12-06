@@ -47,3 +47,8 @@ tmp/
 # Supabase CLI internal state (never commit link/branch state)
 supabase/.temp/
 supabase/.branches/
+supabase/supabase.lock
+supabase/.gitignore
+
+# Devserver single-environment exclusivity claim (issue #469)
+.openorc-devserver-supabase.lock

@@ -6,7 +6,7 @@ lives here so it is importable and deterministically testable.
 
 IMPORTANT:
 - This is Owner/developer manual E2E tooling. Agents do not run the real
-  hosted flow during ordinary implementation work.
+  devserver during ordinary implementation work.
 - Ordinary tests substitute the process-runner and Supabase command
   boundaries at the Python level; they never build fake executable trees.
 
@@ -17,15 +17,16 @@ Module layout (one responsibility per module):
 - ``environment``  optional .env loading and typed environment parsing;
 - ``cli``          RunConfig, usage text, and argument parsing;
 - ``processes``    subprocess mechanics and process supervision;
-- ``supabase``     ephemeral hosted Supabase preview-branch lifecycle;
+- ``native``       ephemeral native local Supabase stack lifecycle;
 - ``valkey``       local queue-backend ownership and guarded logical-DB reset;
 - ``orchestrator`` high-level lifecycle, signal coordination, and entrypoint.
 
 Responsibilities (issue #10 semantics):
 
-- ephemeral Supabase preview branch lifecycle (create, bounded readiness
-  wait, credential resolution, delegated migrations, optional seed, and
-  deletion of only the branch created by this invocation);
+- ephemeral native local Supabase stack lifecycle (single-environment
+  exclusivity claim, explicit-native start with service exclusions, bounded
+  readiness, credential resolution, local migrations, optional seed, and
+  destruction of only the stack created by this invocation);
 - local Redis-compatible queue backend ownership (start/stop only what this
   process owns, never ``brew services``) and guarded logical-DB reset
   (flush only the explicitly selected localhost-shaped development DB);
@@ -55,6 +56,13 @@ from openorc.devtools.devserver.logging import (
     redact_url,
     sanitize_cli_error,
 )
+from openorc.devtools.devserver.native import (
+    CLAIM_FILE_NAME,
+    STACK_NAME_PREFIX,
+    NativeSupabaseManager,
+    StackEnvironment,
+    parse_stack_start_output,
+)
 from openorc.devtools.devserver.orchestrator import (
     NGROK_LOG_PATH,
     Devserver,
@@ -70,11 +78,6 @@ from openorc.devtools.devserver.processes import (
     SubprocessRunner,
     stop_child,
 )
-from openorc.devtools.devserver.supabase import (
-    BranchEnvironment,
-    SupabaseManager,
-    parse_branch_environment,
-)
 from openorc.devtools.devserver.valkey import (
     QueueClient,
     ValkeyManager,
@@ -86,7 +89,10 @@ __all__ = [
     "DEFAULT_TESTDB_COMMAND",
     "LOG_PREFIX",
     "NGROK_LOG_PATH",
-    "BranchEnvironment",
+    "CLAIM_FILE_NAME",
+    "STACK_NAME_PREFIX",
+    "NativeSupabaseManager",
+    "StackEnvironment",
     "ChildProcess",
     "CommandResolver",
     "Devserver",
@@ -101,7 +107,6 @@ __all__ = [
     "ShutdownRequested",
     "StreamLogger",
     "SubprocessRunner",
-    "SupabaseManager",
     "USAGE",
     "UsageError",
     "ValkeyManager",
@@ -110,7 +115,7 @@ __all__ = [
     "load_env_file",
     "main",
     "parse_args",
-    "parse_branch_environment",
+    "parse_stack_start_output",
     "resolve_execution_mode",
     "redact_url",
     "sanitize_cli_error",

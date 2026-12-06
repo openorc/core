@@ -15,10 +15,10 @@ Run explicitly when a target has been made available:
     OPENORC_TEST_DATABASE_URL=<supplied non-production branch database URL> \
       .venv/bin/python -m pytest -m integration tests/integration/test_deletion_persistence.py
 
-The suite consumes the database it is given and never provisions one; the
-shared session fixture in ``tests/integration/conftest.py`` resets the
-``openorc`` schema and replays the committed migrations once per pytest
-session. Per-test transaction rollback keeps every deletion isolated.
+The suite consumes the database it is given and never provisions, resets, or
+migrates one: the supplied database must already be migrated (the invoking
+tooling applies the committed migrations). Per-test transaction rollback
+keeps every deletion isolated.
 
 Deletion must never touch external systems: every scenario here is pure
 OpenOrc-database work. Deleting an OpenOrc Repository mapping never deletes

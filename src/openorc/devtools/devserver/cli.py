@@ -26,9 +26,9 @@ class RunConfig:
     auto_valkey: bool = True
     auto_ngrok: bool = True
     auto_supabase: bool = True
-    keep_supabase: bool = False
     # When set, --testdb mode: run this command against a freshly provisioned
-    # ephemeral Supabase branch instead of starting the application stack.
+    # disposable Postgres-only local Supabase environment instead of starting
+    # the application stack.
     testdb_command: tuple[str, ...] | None = None
 
     @property
@@ -48,7 +48,8 @@ USAGE = """Usage: ./devserver.sh [options]
 Default:
   Start the local OpenOrc manual E2E stack in the configured execution mode
   (OPENORC_EXECUTION_MODE from the environment or .env; default regular):
-    - ephemeral hosted Supabase branch (current-checkout migrations)
+    - ephemeral native local Supabase environment (current-checkout
+      migrations; no Docker daemon, no hosted Supabase account)
     - regular mode (default): local API + local Vue app (foreground); no RQ
       worker and no queue backend are started
     - queue mode: local API + RQ worker + local Redis-compatible queue
@@ -78,22 +79,20 @@ Options:
       Do not start ngrok.
 
   --no-supabase
-      Do not create an ephemeral Supabase branch.
+      Do not provision the local native Supabase environment.
       Useful only when explicitly pointing the stack at another safe
       non-production environment.
 
-  --keep-supabase
-      Debug escape hatch: do not delete the ephemeral Supabase branch on exit.
-
-      This should NOT be the normal workflow.
-      Leaving branches running incurs compute cost.
-
-  --testdb [--keep-supabase] [-- <command> [args...]]
-      Provision an ephemeral hosted Supabase branch, apply the current
-      checkout's committed migrations (never seed data), run every
-      persistence integration suite under tests/integration with
-      OPENORC_TEST_DATABASE_URL pointing at the branch database, and delete
-      the branch on exit (including failure or Ctrl-C).
+  --testdb [-- <command> [args...]]
+      Provision a disposable Postgres-only native local Supabase
+      environment — the real Supabase database baseline including the Auth
+      schema, roles/grants, Vault, and required extensions, with no Auth,
+      REST, Studio, Storage, Realtime, pooler, or other application
+      services — apply the current checkout's committed migrations (never
+      seed data), run every persistence integration suite under
+      tests/integration with OPENORC_TEST_DATABASE_URL pointing at the
+      local database, and destroy the environment on exit (including
+      failure or Ctrl-C).
 
       Bare --testdb runs the canonical suite:
 
@@ -109,17 +108,28 @@ Options:
       Nothing else starts in this mode: no app, API, worker, queue
       backend, or ngrok. Surface-selection flags (--app-only,
       --api-only, --worker-only, --no-worker, --no-valkey, --no-ngrok,
-      --no-supabase) cannot be combined with --testdb. --keep-supabase
-      keeps the branch after the run (debug escape hatch; incurs
-      compute cost). The branch database URL is injected into the child
-      environment only; it is never logged or written to files.
+      --no-supabase) cannot be combined with --testdb. The database URL is
+      injected into the child environment only; it is never logged or
+      written to files.
 
   -h, --help
       Show this help.
 
 Notes:
-  - The default Supabase environment is ephemeral; the branch created by a run
-    is deleted on exit (including on failure) unless --keep-supabase is given.
+  - One disposable devserver Supabase environment is supported at a time.
+    A claim file (.openorc-devserver-supabase.lock) at the repository root
+    guards the whole lifecycle; a competing automatic-provisioning run is
+    rejected before any provisioning. Runs that bypass automatic Supabase
+    provisioning (--no-supabase, --app-only) never touch the claim.
+  - If a run crashes or cleanup fails, the claim file (and possibly a
+    residual stack) remain: destroy the named stack with
+    `supabase stack destroy --stack <name> --yes`, remove the claim file,
+    and run again. Residual data is never reused between runs.
+  - Normal auto-provisioned runs require no Docker daemon, hosted Supabase
+    login, project ref, management access token, linked project, or hosted
+    DB credentials. The pinned Supabase CLI downloads its native service
+    artifacts into its local cache on first use and reuses them.
+  - Native runtime platforms: Apple Silicon macOS and Linux x64/arm64.
   - The production Supabase project must never be used as a development target.
   - In queue mode, a queue server already responding at VALKEY_URL is reused
     and left running on exit; the explicitly selected local DB is still
@@ -129,7 +139,7 @@ Notes:
     persistence disabled and is stopped on exit (never via brew services).
   - API/worker processes run from the repository .venv (uv sync); there is no
     PATH python3 fallback.
-  - --testdb provisions only the branch database: committed migrations are
+  - --testdb provisions only the local database: committed migrations are
     applied, seed data is not, and the integration suite (or the command
     supplied after '--') is the only process started; the built-in suite
     replaces the ordinary pytest marker defaults so integration tests are
@@ -216,7 +226,12 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
         elif arg == "--no-supabase":
             config.auto_supabase = False
         elif arg == "--keep-supabase":
-            config.keep_supabase = True
+            raise UsageError(
+                "--keep-supabase is not supported: the local native Supabase "
+                "environment is disposable and retention is rejected before "
+                "provisioning (one disposable devserver environment is supported "
+                "at a time)."
+            )
         elif arg in {"-h", "--help"}:
             raise HelpRequested
         else:
@@ -241,7 +256,11 @@ def _parse_testdb_command(config: RunConfig, rest: Sequence[str]) -> tuple[str, 
         if arg in {"-h", "--help"}:
             raise HelpRequested
         if arg == "--keep-supabase":
-            config.keep_supabase = True
+            raise UsageError(
+                "--keep-supabase is not supported with --testdb: the local native "
+                "Supabase environment is disposable and retention is rejected before "
+                "provisioning."
+            )
         elif arg in _TESTDB_INCOMPATIBLE_FLAGS:
             raise UsageError(f"{arg} cannot be combined with --testdb.")
         elif arg.startswith("-"):
@@ -249,6 +268,6 @@ def _parse_testdb_command(config: RunConfig, rest: Sequence[str]) -> tuple[str, 
         else:
             raise UsageError(
                 f"Expected '--' before the testdb command; got {arg!r}. "
-                "Use: --testdb [--keep-supabase] -- <command> [args...]"
+                "Use: --testdb -- <command> [args...]"
             )
     return DEFAULT_TESTDB_COMMAND

@@ -17,10 +17,10 @@ Run explicitly when a target has been made available:
       .venv/bin/python -m pytest -m integration \\
       tests/integration/test_task_terminalization_persistence.py
 
-The suite consumes the database it is given and never provisions one; the
-session fixture resets the ``openorc`` schema and applies the committed
-migrations from scratch within the supplied database, and the suite skips
-cleanly when ``OPENORC_TEST_DATABASE_URL`` is absent.
+The suite consumes the database it is given and never provisions, resets, or
+migrates one: the supplied database must already be migrated (the invoking
+tooling applies the committed migrations), and the suite skips cleanly when
+``OPENORC_TEST_DATABASE_URL`` is absent.
 """
 
 from __future__ import annotations
