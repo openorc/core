@@ -25,7 +25,7 @@
 #                                     (operations execute through the
 #                                      bounded API-local executor; no RQ
 #                                      worker and no queue backend start)
-#                          API -> Supabase preview branch (ephemeral)
+#                          API -> native local Supabase stack (ephemeral)
 #
 #   Queue execution mode (OPENORC_EXECUTION_MODE=queue):
 #     Browser -> Vue app (foreground) -> FastAPI API -> RQ worker
@@ -33,18 +33,21 @@
 #                                                      queue backend at the
 #                                                      exact VALKEY_URL you
 #                                                      supply (no default)
-#                          API/worker -> Supabase preview branch (ephemeral)
+#                          API/worker -> native local Supabase stack (ephemeral)
 #
-# ./scripts/devserver.sh --testdb [-- <command> [args...]] provisions an
-# ephemeral branch, applies committed migrations, runs the persistence
-# integration suite (or the supplied <command>) with
-# OPENORC_TEST_DATABASE_URL, and deletes the branch on exit.
+# ./scripts/devserver.sh --testdb [-- <command> [args...]] provisions a
+# disposable Postgres-only native local Supabase environment, applies
+# committed migrations, runs the persistence integration suite (or the
+# supplied <command>) with OPENORC_TEST_DATABASE_URL, and destroys the
+# environment on exit.
 #
-# The Supabase branch created by a run is deleted on exit (including Ctrl-C
-# and failure) unless --keep-supabase is given. Signals only request
-# shutdown; the Python orchestrator performs exactly one dependency-aware
-# cleanup sequence (children first, devserver-owned queue server next,
-# Supabase branch deletion last of all).
+# The native local Supabase stack created by a run is destroyed on exit
+# (including Ctrl-C and failure). One disposable devserver environment is
+# supported at a time: a claim file guards the lifecycle, and a competing
+# automatic-provisioning run is rejected before any provisioning. Signals
+# only request shutdown; the Python orchestrator performs exactly one
+# dependency-aware cleanup sequence (children first, devserver-owned queue
+# server next, native Supabase stack destroy and claim release last of all).
 
 set -euo pipefail
 

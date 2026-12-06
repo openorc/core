@@ -198,17 +198,19 @@ baseline entry to make a mismatch disappear.
    through an operator-controlled deployment path after merge — never first,
    never through the developer tooling above.
 
-`scripts/devserver.sh` creates ephemeral preview branches for the manual
-local E2E stack, waits for genuine branch readiness, exports branch
-credentials to the local stack process tree, invokes this tooling to apply
-current-checkout migrations, and deletes the branch on exit. Branch
-creation/deletion is not this script's job.
+`scripts/devserver.sh` does not use this hosted tooling for its own local
+provisioning (issue #469): it manages a disposable native local Supabase
+environment through the CLI's experimental stack backend, applies
+current-checkout migrations with the CLI's supported local `db push` path,
+and destroys the environment on exit. The hosted branch helper above remains
+independently useful for hosted preview-branch workflows and is untouched.
 
-Branch readiness means stability, not just reachability: both the devserver
-and this tooling require published credentials, a reachable database, and a
-successful confirmation probe after a fixed settle window
-(`OPENORC_SUPABASE_BRANCH_SETTLE_SECONDS`, default 10 seconds) before
-applying migrations. The overall wait remains bounded.
+Local provisioning is exclusively local: automatic devserver runs require no
+hosted login, project ref, access token, or Docker daemon, never issue hosted
+management/migration operations, and never fall back to an inherited hosted
+database. Local readiness is bounded: `stack start` returns only when the
+stack is ready, and the devserver confirms the database answers through a
+bounded CLI probe before applying migrations or starting consumers.
 
 `supabase/seed.sql` is reserved for future representative non-production
 seed data. The tooling skips seeding while the file is absent; do not invent

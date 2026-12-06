@@ -41,7 +41,7 @@ Planned coverage layers include:
 
 `tests/integration/` holds suites that require real infrastructure. They are excluded from the ordinary deterministic baseline by the default pytest configuration and must be invoked explicitly.
 
-The Owner-run command for these suites is the devserver's `--testdb` mode. It reuses the canonical ephemeral Supabase branch lifecycle: provision a non-production branch, apply the committed migrations, run every persistence integration suite under `tests/integration` (or an explicitly supplied command) with `OPENORC_TEST_DATABASE_URL` pointing at the branch database's session-pooled connection (port 5432), and delete the branch on exit:
+The Owner-run command for these suites is the devserver's `--testdb` mode. It reuses the canonical disposable local-environment lifecycle: provision a Postgres-only native local Supabase environment (the real Supabase database baseline — Auth schema, roles/grants, Vault, required extensions — with every application service disabled), apply the committed migrations, run every persistence integration suite under `tests/integration` (or an explicitly supplied command) with `OPENORC_TEST_DATABASE_URL` pointing at the local stack's direct loopback database connection, and destroy the environment on exit:
 
 ```bash
 ./scripts/devserver.sh --testdb
@@ -62,7 +62,7 @@ OPENORC_TEST_DATABASE_URL=<supplied non-production Supabase branch database URL>
   .venv/bin/python -m pytest -m integration tests/integration
 ```
 
-- Integration tests **consume** the explicitly supplied non-production Supabase branch database; they **never provision** one. Provisioning, starting, and tearing down the target sits outside the test suite and outside agent responsibility: `--testdb` owns branch provisioning and cleanup, and nothing in the suite creates a database, starts a server, or creates or deletes a Supabase branch. The shared session fixture in `tests/integration/conftest.py` resets the `openorc` schema and applies the committed migrations from scratch within the supplied database once per pytest session (running any individual integration module directly still works), and the function-scoped `conn` fixture keeps per-test transaction rollback/isolation. Transient hosted-infra connection terminations during that bootstrap (for example `psycopg.errors.AdminShutdown`) are retried from scratch — a fresh connection and complete schema reset — a bounded number of times; migration SQL failures are never retried. Because `openorc.profiles.id` references `auth.users (id) ON DELETE CASCADE` (issue #27), Profile setup in these suites also inserts the backing Auth user row inside the test transaction.
+- Integration tests **consume** the explicitly supplied non-production Supabase branch database; they **never provision** one. Provisioning, starting, and tearing down the target sits outside the test suite and outside agent responsibility: `--testdb` owns local-environment provisioning and cleanup, and nothing in the suite creates a database, starts a server, or provisions or destroys a Supabase environment. The shared session fixture in `tests/integration/conftest.py` resets the `openorc` schema and applies the committed migrations from scratch within the supplied database once per pytest session (running any individual integration module directly still works), and the function-scoped `conn` fixture keeps per-test transaction rollback/isolation. Transient hosted-infra connection terminations during that bootstrap (for example `psycopg.errors.AdminShutdown`) are retried from scratch — a fresh connection and complete schema reset — a bounded number of times; migration SQL failures are never retried. Because `openorc.profiles.id` references `auth.users (id) ON DELETE CASCADE` (issue #27), Profile setup in these suites also inserts the backing Auth user row inside the test transaction.
 - The test process's only contract with provisioning is the `OPENORC_TEST_DATABASE_URL` environment variable; it never learns how the database was provisioned.
 - The suite skips cleanly when `OPENORC_TEST_DATABASE_URL` is absent. Ordinary deterministic tests never require the variable and never touch a database.
 - `scripts/devserver.sh` (including `--testdb`) is Owner-only manual tooling; agents never invoke it — to run these tests or for any other purpose — and never provision infrastructure for them. Live integration execution is an explicit Owner-controlled validation step.
@@ -71,7 +71,7 @@ OPENORC_TEST_DATABASE_URL=<supplied non-production Supabase branch database URL>
 
 `tests/integration/test_cline_live_runtime.py` (issues #149, #407) drives the assembled production Cline path — `attach_cline_runtime` with the real `ClineBridgeProcessBackend` and Node D3 bridge, the durable construction-context resolver, and the `ClineAdapter` — against a ready managed ClineBox. It is a bounded compatibility/integration check for the frozen supported trio `cline 3.0.75` / `@cline/core 0.2.1` / `@cline/sdk 0.2.1` (the SDK1/SDK2a-qualified baseline, openorc/cloud#57), not a certification framework; it is never part of CI and never runs in the ordinary deterministic baseline.
 
-Owner run command (the Box must already be READY and reachable; `devserver.sh` provisions the disposable branch database):
+Owner run command (the Box must already be READY and reachable; `devserver.sh` provisions the disposable local database):
 
 ```bash
 OPENORC_CLINE_LIVE=1 \
@@ -125,6 +125,6 @@ Behavior notes:
 - A post-restart accumulated-usage reset is observational only; it is never session-loss evidence and never invalidates the durable binding.
 - The test-only support helpers (`tests/integration/cline_live_support.py`) carry the fixture-subject validation and head-movement rules as pure, network-free logic, pinned by `tests/test_integration_cline_live_support.py` in the ordinary deterministic suite.
 - Actual live verification of this suite is performed manually by the Owner after both this suite (openorc/core#149) and the Cloud operator runner (openorc/cloud#54) are in place; nothing here runs live inference in CI or ordinary deterministic runs.
-- Evidence: run with `-rP` (or `-s`) to capture the `D7 LIVE EVIDENCE SUMMARY` printed at teardown — safe identifiers, attested versions, and per-scenario EXECUTED/OBSERVED classifications only. Record it on the PR. Durable test rows are removed through the Auth-root cascade at teardown unless the handoff mode preserves them; the branch database itself is deleted by `--testdb` on exit.
+- Evidence: run with `-rP` (or `-s`) to capture the `D7 LIVE EVIDENCE SUMMARY` printed at teardown — safe identifiers, attested versions, and per-scenario EXECUTED/OBSERVED classifications only. Record it on the PR. Durable test rows are removed through the Auth-root cascade at teardown unless the handoff mode preserves them; the local database environment itself is destroyed by `--testdb` on exit.
 
 

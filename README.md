@@ -99,11 +99,12 @@ A typical backend setup starts with:
 ```bash
 uv sync
 cp .env.example .env
-# Configure the required Supabase/development environment values.
+# Configure the development environment values (no hosted Supabase
+# configuration is required by the devserver).
 ./scripts/devserver.sh
 ```
 
-The devserver provisions an ephemeral Supabase branch for local verification and is the Owner-run local development smoke test — see the guide for its prerequisites, supported modes, and cleanup behavior. It is not a production installation path; use the [self-hosting guide](docs/self-hosting.md) for a persistent deployment.
+The devserver provisions a disposable Docker-free native local Supabase environment for local verification and is the Owner-run local development smoke test — see the guide for its prerequisites, supported modes, and cleanup behavior. It is not a production installation path; use the [self-hosting guide](docs/self-hosting.md) for a persistent deployment.
 
 Additional references: [Supabase migrations](docs/supabase-migrations.md), [testing](tests/README.md), and [repository contributor guidance](AGENTS.md).
 

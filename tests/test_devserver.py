@@ -10,11 +10,12 @@ the real subprocess supervision primitives (session isolation, process-group
 signals, reaping) by a small number of real-subprocess tests.
 
 The real Owner-run manual E2E remains authoritative for live interaction
-(Supabase branches, Ctrl-C against the real stack, Vite/API/worker startup).
+(native Supabase stacks, Ctrl-C against the real stack, Vite/API/worker startup).
 """
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import signal
@@ -30,21 +31,23 @@ from typing import Any
 import pytest
 
 from openorc.devtools.devserver import (
+    CLAIM_FILE_NAME,
     DEFAULT_TESTDB_COMMAND,
     NGROK_LOG_PATH,
+    STACK_NAME_PREFIX,
     Devserver,
     DevserverError,
     HelpRequested,
+    NativeSupabaseManager,
     ProcessSupervisor,
     RunConfig,
     RunResult,
     SubprocessRunner,
-    SupabaseManager,
     UsageError,
     is_local_valkey_url,
     load_env_file,
     parse_args,
-    parse_branch_environment,
+    parse_stack_start_output,
     redact_url,
     resolve_execution_mode,
 )
@@ -54,28 +57,22 @@ WRAPPER_PATH = REPO_ROOT / "scripts" / "devserver.sh"
 MIGRATIONS_TOOL_PATH = REPO_ROOT / "scripts" / "supabase-apply-migrations.sh"
 PIN_VERSION = (REPO_ROOT / "supabase" / "cli-version").read_text(encoding="utf-8").strip()
 
-REF_PARENT = "a" * 20
-REF_PRODUCTION = "c" * 20
-
 # The developer-supplied queue URL every queue-mode harness run uses (issue
 # #86: the devserver selects no VALKEY_URL default, so tests supply one
 # explicitly — a local /2 URL keeps working when a developer provides it).
 QUEUE_MODE_VALKEY_URL = "redis://127.0.0.1:6379/2"
 
-BRANCH_DB_URL = (
-    "postgresql://postgres.bbbbbbbb:branchsecret@aws-0-us-east-1.pooler.supabase.com:6543/postgres"
-)
-# The --testdb test connection uses the same pooler host's session port
-# (issue #276).
-BRANCH_SESSION_DB_URL = (
-    "postgresql://postgres.bbbbbbbb:branchsecret@aws-0-us-east-1.pooler.supabase.com:5432/postgres"
-)
-BRANCH_DIRECT_DB_URL = "postgresql://postgres:branchsecret@db.bbbbbbbb.supabase.co:5432/postgres"
-BRANCH_API_URL = "https://bbbbbbbb.supabase.co"
+NATIVE_API_URL = "http://127.0.0.1:54321"
+NATIVE_DB_URL = "postgresql://postgres:localdbsecret@127.0.0.1:54322/postgres"
+FOREIGN_HOST_DB_URL = "postgresql://postgres:localdbsecret@10.1.2.3:54322/postgres"
 PUBLISHABLE_KEY = "sb_publishable_test-key"
 DEFAULT_SECRET_KEY = "sb_secret_test-key"
-ANON_KEY = "legacy-anon-key"
-SERVICE_ROLE_KEY = "legacy-service-role-key"
+
+# The normal-mode service exclusions (everything except Postgres + Auth +
+# the shared API gateway) and the Postgres-only --testdb exclusions, as
+# joined by the manager into the single --exclude value.
+NORMAL_EXCLUSIONS = "realtime,storage,functions,studio,mail,analytics,pooler"
+TESTDB_EXCLUSIONS = NORMAL_EXCLUSIONS + ",rest,auth"
 
 
 # ---------------------------------------------------------------------------
@@ -173,6 +170,10 @@ class FakeRunner:
         # One-shot FIFO results consumed in call order before the static
         # results; lets tests script differing outcomes for identical argv.
         self.run_once_results: dict[tuple[str, ...], list[RunResult]] = {}
+        # One-shot FIFO prefix results consumed in call order before the
+        # static prefix results; lets tests script differing outcomes for
+        # argv containing dynamic values (per-invocation stack names).
+        self.run_once_prefix_results: list[tuple[tuple[str, ...], RunResult]] = []
         self.default_result = RunResult(returncode=0, stdout="", stderr="")
         self.spawn_children: dict[str, FakeChild] = {}
         self.default_child_exit_after_polls: int | None = None
@@ -183,12 +184,16 @@ class FakeRunner:
         return [call for call in self.run_calls if call.argv[: len(prefix)] == prefix]
 
     @property
-    def create_calls(self) -> list[RunCall]:
-        return self.calls_with_prefix(("supabase", "branches", "create"))
+    def start_calls(self) -> list[RunCall]:
+        return self.calls_with_prefix(("supabase", "stack", "start"))
 
     @property
-    def delete_calls(self) -> list[RunCall]:
-        return self.calls_with_prefix(("supabase", "branches", "delete"))
+    def destroy_calls(self) -> list[RunCall]:
+        return self.calls_with_prefix(("supabase", "stack", "destroy"))
+
+    @property
+    def push_calls(self) -> list[RunCall]:
+        return self.calls_with_prefix(("supabase", "db", "push"))
 
     def run(
         self,
@@ -211,6 +216,10 @@ class FakeRunner:
         once = self.run_once_results.get(key)
         if once:
             return once.pop(0)
+        for prefix, result in list(self.run_once_prefix_results):
+            if key[: len(prefix)] == prefix:
+                self.run_once_prefix_results.remove((prefix, result))
+                return result
         if key in self.run_results:
             return self.run_results[key]
         for prefix, result in self.run_prefix_results:
@@ -283,27 +292,38 @@ class FakeQueueClient:
 # ---------------------------------------------------------------------------
 
 
-def branch_env_output(
+def stack_start_output(
     *,
-    api_url: str = BRANCH_API_URL,
-    pooler_url: str | None = BRANCH_DB_URL,
-    direct_url: str | None = None,
+    api_url: str = NATIVE_API_URL,
+    db_url: str = NATIVE_DB_URL,
+    runtime: str = "native",
+    address: str = "127.0.0.1",
     publishable: str | None = PUBLISHABLE_KEY,
-    default_key: str | None = DEFAULT_SECRET_KEY,
-    extra: dict[str, str] | None = None,
+    secret: str | None = DEFAULT_SECRET_KEY,
 ) -> str:
-    lines = [f"SUPABASE_URL={api_url}"]
-    if pooler_url is not None:
-        lines.append(f"POSTGRES_URL={pooler_url}")
-    if direct_url is not None:
-        lines.append(f"POSTGRES_URL_NON_POOLING={direct_url}")
+    """Machine-readable `supabase stack start --output-format json` payload."""
+    env_map: dict[str, str] = {"API_URL": api_url, "DB_URL": db_url}
     if publishable is not None:
-        lines.append(f"SUPABASE_PUBLISHABLE_KEY={publishable}")
-    if default_key is not None:
-        lines.append(f"SUPABASE_DEFAULT_KEY={default_key}")
-    if extra:
-        lines.extend(f"{key}={value}" for key, value in extra.items())
-    return "\n".join(lines) + "\n"
+        env_map["PUBLISHABLE_KEY"] = publishable
+    if secret is not None:
+        env_map["SECRET_KEY"] = secret
+    return json.dumps(
+        {
+            "id": "0123456789abcdef",
+            "runtime": runtime,
+            "endpoints": {
+                "database.sql": {
+                    "protocol": "tcp",
+                    "address": address,
+                    "port": 54322,
+                    "url": f"tcp://{address}:54322",
+                }
+            },
+            "lazy_services": [],
+            "env": env_map,
+            "message": "",
+        }
+    )
 
 
 @dataclass
@@ -331,10 +351,14 @@ def make_harness(
     root: Path | None = None,
     env: dict[str, str | None] | None = None,
     seed_sql: bool = False,
-    get_output: str | None = None,
-    get_returncode: int = 0,
-    get_stderr: str = "",
-    create_returncode: int = 0,
+    stack_list_output: str = "[]",
+    stack_list_returncode: int = 0,
+    start_output: str | None = None,
+    start_returncode: int = 0,
+    start_stderr: str = "",
+    migration_probe_failures: int = 0,
+    push_returncode: int = 0,
+    destroy_returncode: int = 0,
     queue_responding: bool = False,
     queue_respond_after_pings: int | None = 2,
     foreground_exit_after_polls: int | None = 3,
@@ -356,27 +380,41 @@ def make_harness(
     runner.default_child_exit_after_polls = foreground_exit_after_polls
     runner.default_child_exit_code = foreground_exit_code
     runner.run_results[("supabase", "--version")] = RunResult(0, PIN_VERSION + "\n", "")
-    runner.run_prefix_results.append(
-        (
-            ("supabase", "branches", "create"),
-            RunResult(
-                create_returncode,
-                "",
-                "stub: branch create failed" if create_returncode else "",
+    runner.run_prefix_results.extend(
+        [
+            (
+                ("supabase", "stack", "list"),
+                RunResult(stack_list_returncode, stack_list_output, "stub: stack list failed"),
             ),
-        )
-    )
-    runner.run_prefix_results.append(
-        (
-            ("supabase", "branches", "get"),
-            RunResult(
-                get_returncode,
-                get_output if get_output is not None else branch_env_output(),
-                get_stderr,
+            (
+                ("supabase", "stack", "status"),
+                RunResult(1, "", "stub: stack not registered"),
             ),
-        )
+            (
+                ("supabase", "stack", "start"),
+                RunResult(
+                    start_returncode,
+                    start_output if start_output is not None else stack_start_output(),
+                    start_stderr,
+                ),
+            ),
+            # Bounded readiness probe: scripted failures first (they are
+            # consumed in list order), then the default success.
+            *[
+                (("supabase", "migration", "list"), RunResult(1, "", "database not answering"))
+                for _ in range(migration_probe_failures)
+            ],
+            (("supabase", "migration", "list"), RunResult(0, "", "")),
+            (
+                ("supabase", "db", "push"),
+                RunResult(push_returncode, "", "stub: db push failed"),
+            ),
+            (
+                ("supabase", "stack", "destroy"),
+                RunResult(destroy_returncode, "", "stub: stack destroy failed"),
+            ),
+        ]
     )
-    runner.run_prefix_results.append((("supabase", "migration", "list"), RunResult(0, "", "")))
 
     queue = FakeQueueClient(
         responding=queue_responding, respond_after_pings=queue_respond_after_pings
@@ -386,11 +424,6 @@ def make_harness(
 
     run_config = config if config is not None else RunConfig()
     run_env = {
-        "OPENORC_SUPABASE_PROJECT_REF": REF_PARENT,
-        "OPENORC_SUPABASE_PRODUCTION_PROJECT_REF": REF_PRODUCTION,
-        "OPENORC_SUPABASE_BRANCH_WAIT_MAX_ATTEMPTS": "2",
-        "OPENORC_SUPABASE_BRANCH_WAIT_SLEEP_SECONDS": "0",
-        "OPENORC_SUPABASE_BRANCH_SETTLE_SECONDS": "0",
         # Queue-mode harness default: the existing lifecycle tests exercise
         # the RQ worker/queue-backend path with an explicitly supplied URL.
         "OPENORC_EXECUTION_MODE": "queue",
@@ -534,14 +567,22 @@ def test_worker_only_keeps_valkey_and_supabase() -> None:
 
 
 def test_no_flags_disable_individual_automation() -> None:
-    config = parse_args(
-        ["--no-worker", "--no-valkey", "--no-ngrok", "--no-supabase", "--keep-supabase"]
-    )
+    config = parse_args(["--no-worker", "--no-valkey", "--no-ngrok", "--no-supabase"])
     assert config.include_worker is False
     assert config.auto_valkey is False
     assert config.auto_ngrok is False
     assert config.auto_supabase is False
-    assert config.keep_supabase is True
+
+
+def test_keep_supabase_is_rejected() -> None:
+    """Retention is rejected before any provisioning (issue #469 scope exception)."""
+    with pytest.raises(UsageError, match="--keep-supabase is not supported"):
+        parse_args(["--keep-supabase"])
+
+
+def test_testdb_keep_supabase_is_rejected() -> None:
+    with pytest.raises(UsageError, match="--keep-supabase is not supported"):
+        parse_args(["--testdb", "--keep-supabase", "--", "true"])
 
 
 @pytest.mark.parametrize("flag", ["-h", "--help"])
@@ -624,62 +665,52 @@ def test_load_env_file_missing_file_is_a_noop(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Branch environment parsing and key normalization
+# Native stack output parsing and loopback guard
 # ---------------------------------------------------------------------------
 
 
-def test_branch_environment_modern_keys() -> None:
-    parsed = parse_branch_environment(branch_env_output())
-    assert parsed.api_url == BRANCH_API_URL
+def test_stack_start_output_parses_connection_facts() -> None:
+    parsed = parse_stack_start_output(stack_start_output())
+    assert parsed.api_url == NATIVE_API_URL
+    assert parsed.database_url == NATIVE_DB_URL
     assert parsed.publishable_key == PUBLISHABLE_KEY
     assert parsed.secret_key == DEFAULT_SECRET_KEY
-    assert parsed.database_url == BRANCH_DB_URL
-    assert parsed.database_credentials_published
+    assert parsed.listener_database_url == NATIVE_DB_URL
+    assert parsed.runtime_overrides == {
+        "SUPABASE_URL": NATIVE_API_URL,
+        "DATABASE_URL": NATIVE_DB_URL,
+        "SUPABASE_PUBLISHABLE_KEY": PUBLISHABLE_KEY,
+        "SUPABASE_SECRET_KEY": DEFAULT_SECRET_KEY,
+    }
 
 
-def test_branch_environment_legacy_key_fallback() -> None:
-    parsed = parse_branch_environment(
-        branch_env_output(
-            publishable=None,
-            default_key=None,
-            extra={"SUPABASE_ANON_KEY": ANON_KEY, "SUPABASE_SERVICE_ROLE_KEY": SERVICE_ROLE_KEY},
-        )
-    )
-    assert parsed.publishable_key == ANON_KEY
-    assert parsed.secret_key == SERVICE_ROLE_KEY
+def test_stack_start_output_non_native_runtime_fails_closed() -> None:
+    with pytest.raises(DevserverError, match="non-native runtime"):
+        parse_stack_start_output(stack_start_output(runtime="docker"))
 
 
-def test_branch_environment_mixed_key_generations() -> None:
-    parsed = parse_branch_environment(
-        branch_env_output(publishable=None, extra={"SUPABASE_ANON_KEY": ANON_KEY})
-    )
-    assert parsed.publishable_key == ANON_KEY
-    assert parsed.secret_key == DEFAULT_SECRET_KEY
+def test_stack_start_output_non_loopback_endpoint_fails_closed() -> None:
+    with pytest.raises(DevserverError, match="not loopback-only"):
+        parse_stack_start_output(stack_start_output(db_url=FOREIGN_HOST_DB_URL, address="10.1.2.3"))
 
 
-def test_branch_environment_modern_keys_win_over_legacy() -> None:
-    parsed = parse_branch_environment(
-        branch_env_output(
-            extra={"SUPABASE_ANON_KEY": ANON_KEY, "SUPABASE_SERVICE_ROLE_KEY": SERVICE_ROLE_KEY}
-        )
-    )
-    assert parsed.publishable_key == PUBLISHABLE_KEY
-    assert parsed.secret_key == DEFAULT_SECRET_KEY
+@pytest.mark.parametrize("missing", ["publishable", "secret"])
+def test_stack_start_output_missing_key_fails_closed(missing: str) -> None:
+    kwargs: dict[str, str | None] = {missing: None}
+    with pytest.raises(DevserverError, match=missing.upper()):
+        parse_stack_start_output(stack_start_output(**kwargs))  # type: ignore[arg-type]
 
 
-def test_branch_environment_prefers_pooler_url_with_direct_fallback() -> None:
-    both = parse_branch_environment(branch_env_output(direct_url=BRANCH_DIRECT_DB_URL))
-    assert both.database_url == BRANCH_DB_URL
-    direct_only = parse_branch_environment(
-        branch_env_output(pooler_url=None, direct_url=BRANCH_DIRECT_DB_URL)
-    )
-    assert direct_only.database_url == BRANCH_DIRECT_DB_URL
-    assert direct_only.database_credentials_published
+def test_stack_start_output_missing_database_url_fails_closed() -> None:
+    output = json.loads(stack_start_output())
+    del output["env"]["DB_URL"]
+    with pytest.raises(DevserverError, match="DB_URL"):
+        parse_stack_start_output(json.dumps(output))
 
 
-def test_branch_environment_without_database_credentials() -> None:
-    parsed = parse_branch_environment(branch_env_output(pooler_url=None))
-    assert not parsed.database_credentials_published
+def test_stack_start_output_unparseable_fails_closed() -> None:
+    with pytest.raises(DevserverError, match="machine-readable JSON"):
+        parse_stack_start_output("not json at all")
 
 
 # ---------------------------------------------------------------------------
@@ -695,7 +726,7 @@ def make_supabase_manager(
     with_pin_file: bool = True,
     pin_content: str | None = None,
     sleep_log: list[float] | None = None,
-) -> tuple[SupabaseManager, RecordingLogger]:
+) -> tuple[NativeSupabaseManager, RecordingLogger]:
     root = tmp_path / "repo"
     (root / "supabase").mkdir(parents=True, exist_ok=True)
     if with_pin_file:
@@ -704,16 +735,292 @@ def make_supabase_manager(
             encoding="utf-8",
         )
     log = RecordingLogger()
-    manager = SupabaseManager(
+    manager = NativeSupabaseManager(
         runner=runner,
         root=root,
         env=env if env is not None else {},
         log=log,
         sleep=(sleep_log.append if sleep_log is not None else (lambda seconds: None)),
-        max_attempts=2,
-        sleep_seconds=0.0,
     )
     return manager, log
+
+
+def make_provisioned_manager(
+    tmp_path: Path,
+    runner: FakeRunner,
+    *,
+    env: dict[str, str] | None = None,
+    sleep_log: list[float] | None = None,
+    postgres_only: bool = False,
+) -> tuple[NativeSupabaseManager, RecordingLogger]:
+    """Manager driven through a full successful provision() (claim+scan+start+probe)."""
+    runner.run_results[("supabase", "--version")] = RunResult(0, PIN_VERSION + "\n", "")
+    runner.run_prefix_results.extend(
+        [
+            (("supabase", "stack", "list"), RunResult(0, "[]", "")),
+            (("supabase", "stack", "status"), RunResult(1, "", "stub: not registered")),
+            (("supabase", "stack", "start"), RunResult(0, stack_start_output(), "")),
+            (("supabase", "migration", "list"), RunResult(0, "", "")),
+        ]
+    )
+    merged_env = {"USER": "owner"}
+    if env:
+        merged_env.update(env)
+    manager, log = make_supabase_manager(tmp_path, runner, env=merged_env, sleep_log=sleep_log)
+    manager.provision(postgres_only=postgres_only)
+    return manager, log
+
+
+# ---------------------------------------------------------------------------
+# Bounded readiness probe and manager lifecycle
+# ---------------------------------------------------------------------------
+
+
+def test_ready_probe_passes_after_start(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+    runner = FakeRunner([])
+    manager, log = make_provisioned_manager(tmp_path, runner, sleep_log=sleeps)
+
+    environment = manager.stack_name
+    assert environment is not None and environment.startswith(STACK_NAME_PREFIX + "-")
+    probes = runner.calls_with_prefix(("supabase", "migration", "list"))
+    assert len(probes) == 1
+    assert probes[0].argv == ("supabase", "migration", "list", "--stack", environment)
+    assert sleeps == []
+    assert any("Native local stack is ready" in message for message in log.messages_of("log"))
+
+
+def test_ready_probe_retries_then_succeeds(tmp_path: Path) -> None:
+    """One failed probe is retried within the bounded budget, then passes."""
+    sleeps: list[float] = []
+    runner = FakeRunner([])
+    runner.run_once_prefix_results.append(
+        (("supabase", "migration", "list"), RunResult(1, "", "database not answering"))
+    )
+    runner.run_prefix_results.extend(
+        [
+            (("supabase", "stack", "list"), RunResult(0, "[]", "")),
+            (("supabase", "stack", "status"), RunResult(1, "", "stub: not registered")),
+            (("supabase", "stack", "start"), RunResult(0, stack_start_output(), "")),
+            (("supabase", "migration", "list"), RunResult(0, "", "")),
+        ]
+    )
+    runner.run_results[("supabase", "--version")] = RunResult(0, PIN_VERSION + "\n", "")
+    manager, _ = make_supabase_manager(tmp_path, runner, env={"USER": "owner"}, sleep_log=sleeps)
+
+    manager.provision(postgres_only=False)
+
+    assert len(runner.calls_with_prefix(("supabase", "migration", "list"))) == 2
+    assert sleeps == [2.0]
+
+
+def test_ready_probe_repeated_failures_fail_closed(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+    runner = FakeRunner([])
+    runner.run_prefix_results.extend(
+        [
+            (("supabase", "migration", "list"), RunResult(1, "", "database not answering")),
+            (("supabase", "migration", "list"), RunResult(1, "", "database not answering")),
+            (("supabase", "migration", "list"), RunResult(1, "", "database not answering")),
+            (("supabase", "stack", "list"), RunResult(0, "[]", "")),
+            (("supabase", "stack", "status"), RunResult(1, "", "stub: not registered")),
+            (("supabase", "stack", "start"), RunResult(0, stack_start_output(), "")),
+        ]
+    )
+    runner.run_results[("supabase", "--version")] = RunResult(0, PIN_VERSION + "\n", "")
+    manager, _ = make_supabase_manager(tmp_path, runner, env={"USER": "owner"}, sleep_log=sleeps)
+
+    with pytest.raises(DevserverError, match="did not answer within"):
+        manager.provision(postgres_only=False)
+
+    assert len(runner.calls_with_prefix(("supabase", "migration", "list"))) == 3
+    assert sleeps == [2.0, 2.0]
+
+
+def test_provision_argv_selects_explicit_native_runtime_and_services(
+    tmp_path: Path,
+) -> None:
+    runner = FakeRunner([])
+    manager, _ = make_provisioned_manager(tmp_path, runner)
+
+    start = runner.start_calls[0]
+    assert start.argv[:3] == ("supabase", "stack", "start")
+    name_index = start.argv.index("--stack")
+    assert start.argv[name_index + 1] == manager.stack_name
+    assert start.argv[name_index + 2 :] == (
+        "--runtime",
+        "native",
+        "--exclude",
+        NORMAL_EXCLUSIONS,
+        "--output-format",
+        "json",
+    )
+    # The experimental stack backend flag is scoped to the CLI subprocess.
+    assert start.env is not None
+    assert start.env["SUPABASE_EXPERIMENTAL_STACK"] == "1"
+
+
+def test_testdb_provision_excludes_every_application_service(tmp_path: Path) -> None:
+    runner = FakeRunner([])
+    manager, _ = make_provisioned_manager(tmp_path, runner, postgres_only=True)
+
+    start = runner.start_calls[0]
+    exclude_index = start.argv.index("--exclude")
+    assert start.argv[exclude_index + 1] == TESTDB_EXCLUSIONS
+
+
+def test_provision_starts_before_consuming_output(tmp_path: Path) -> None:
+    """A created stack is always recorded, so parse failures still destroy it."""
+    runner = FakeRunner([])
+    runner.run_prefix_results.extend(
+        [
+            (("supabase", "stack", "list"), RunResult(0, "[]", "")),
+            (("supabase", "stack", "status"), RunResult(1, "", "stub: not registered")),
+            (("supabase", "stack", "start"), RunResult(0, "garbage", "")),
+        ]
+    )
+    runner.run_results[("supabase", "--version")] = RunResult(0, PIN_VERSION + "\n", "")
+    manager, _ = make_supabase_manager(tmp_path, runner, env={"USER": "owner"})
+
+    with pytest.raises(DevserverError, match="machine-readable JSON"):
+        manager.provision(postgres_only=False)
+
+    # The cleanup path destroys the created stack despite the parse failure.
+    runner.run_prefix_results.append((("supabase", "stack", "destroy"), RunResult(0, "", "")))
+    manager.destroy_if_created()
+    assert len(runner.destroy_calls) == 1
+
+
+def test_destroy_releases_claim(tmp_path: Path) -> None:
+    runner = FakeRunner([])
+    manager, log = make_provisioned_manager(tmp_path, runner)
+    claim_file = (tmp_path / "repo") / CLAIM_FILE_NAME
+    assert claim_file.is_file()
+
+    manager.destroy_if_created()
+
+    destroy = runner.destroy_calls[0]
+    assert destroy.argv == (
+        "supabase",
+        "stack",
+        "destroy",
+        "--stack",
+        manager.stack_name,
+        "--yes",
+    )
+    assert not claim_file.exists()
+    assert any(
+        "Destroying ephemeral native local Supabase stack" in m for m in log.messages_of("log")
+    )
+
+
+def test_destroy_failure_retains_claim_and_warns(tmp_path: Path) -> None:
+    runner = FakeRunner([])
+    manager, log = make_provisioned_manager(tmp_path, runner)
+    runner.run_prefix_results.append((("supabase", "stack", "destroy"), RunResult(1, "", "boom")))
+    claim_file = (tmp_path / "repo") / CLAIM_FILE_NAME
+
+    manager.destroy_if_created()
+
+    warnings = log.messages_of("warn")
+    assert any("Failed to destroy native local Supabase stack" in message for message in warnings)
+    assert any("claim file is retained" in message for message in warnings)
+    assert any("supabase stack destroy --stack" in message for message in warnings)
+    assert claim_file.is_file()
+
+
+# ---------------------------------------------------------------------------
+# Manager-level exclusivity guard
+# ---------------------------------------------------------------------------
+
+
+def test_claim_conflict_fails_closed_before_provisioning(tmp_path: Path) -> None:
+    runner = FakeRunner([])
+    runner.run_results[("supabase", "--version")] = RunResult(0, PIN_VERSION + "\n", "")
+    manager, _ = make_supabase_manager(tmp_path, runner, env={"USER": "owner"})
+    claim_file = (tmp_path / "repo") / CLAIM_FILE_NAME
+    claim_file.write_text("pid=999999\nstack=openorc-dev-existing\n", encoding="utf-8")
+
+    with pytest.raises(DevserverError, match="One disposable devserver environment"):
+        manager.provision(postgres_only=False)
+
+    # No stack was started and the foreign claim was left untouched.
+    assert runner.start_calls == []
+    assert claim_file.read_text(encoding="utf-8").startswith("pid=999999")
+
+
+def test_residual_devserver_stack_is_reported_not_adopted(tmp_path: Path) -> None:
+    runner = FakeRunner([])
+    runner.run_prefix_results.extend(
+        [
+            (("supabase", "stack", "list"), RunResult(0, '[{"name": "openorc-dev-stale-1"}]', "")),
+        ]
+    )
+    runner.run_results[("supabase", "--version")] = RunResult(0, PIN_VERSION + "\n", "")
+    manager, _ = make_supabase_manager(tmp_path, runner, env={"USER": "owner"})
+
+    with pytest.raises(DevserverError, match="Residual devserver-owned local Supabase stack"):
+        manager.provision(postgres_only=False)
+
+    # Residual stacks are never adopted or destroyed automatically.
+    assert runner.start_calls == []
+    assert runner.destroy_calls == []
+
+
+def test_foreign_local_stacks_do_not_block_provisioning(tmp_path: Path) -> None:
+    runner = FakeRunner([])
+    runner.run_prefix_results.extend(
+        [
+            (("supabase", "stack", "list"), RunResult(0, '[{"name": "my-own-stack"}]', "")),
+            (("supabase", "stack", "status"), RunResult(1, "", "stub: not registered")),
+            (("supabase", "stack", "start"), RunResult(0, stack_start_output(), "")),
+            (("supabase", "migration", "list"), RunResult(0, "", "")),
+        ]
+    )
+    runner.run_results[("supabase", "--version")] = RunResult(0, PIN_VERSION + "\n", "")
+    manager, _ = make_supabase_manager(tmp_path, runner, env={"USER": "owner"})
+
+    manager.provision(postgres_only=False)
+    assert len(runner.start_calls) == 1
+
+
+def test_existing_target_stack_is_never_attached(tmp_path: Path) -> None:
+    runner = FakeRunner([])
+    runner.run_prefix_results.extend(
+        [
+            (("supabase", "stack", "list"), RunResult(0, "[]", "")),
+            # A stack with the exact target name already responds: refuse.
+            (("supabase", "stack", "status"), RunResult(0, "", "")),
+        ]
+    )
+    runner.run_results[("supabase", "--version")] = RunResult(0, PIN_VERSION + "\n", "")
+    manager, _ = make_supabase_manager(tmp_path, runner, env={"USER": "owner"})
+
+    with pytest.raises(DevserverError, match="already exists; refusing to attach"):
+        manager.provision(postgres_only=False)
+
+    assert runner.start_calls == []
+
+
+def test_stack_list_failure_fails_closed(tmp_path: Path) -> None:
+    runner = FakeRunner([])
+    runner.run_prefix_results.extend(
+        [
+            (("supabase", "stack", "list"), RunResult(1, "", "registry unreadable")),
+        ]
+    )
+    runner.run_results[("supabase", "--version")] = RunResult(0, PIN_VERSION + "\n", "")
+    manager, _ = make_supabase_manager(tmp_path, runner, env={"USER": "owner"})
+
+    with pytest.raises(DevserverError, match="Could not list local Supabase stacks"):
+        manager.provision(postgres_only=False)
+
+    assert runner.start_calls == []
+
+
+# ---------------------------------------------------------------------------
+# Supabase CLI pin enforcement
+# ---------------------------------------------------------------------------
 
 
 def version_runner(stdout: str, returncode: int = 0) -> FakeRunner:
@@ -764,302 +1071,138 @@ def test_cli_pin_requires_non_empty_pin(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Settle-window readiness gate (issue #105)
-# ---------------------------------------------------------------------------
-
-MIGRATION_PROBE_ARGV = ("supabase", "migration", "list", "--remote=" + BRANCH_DB_URL)
-
-
-def make_ready_branch_manager(
-    tmp_path: Path,
-    runner: FakeRunner,
-    *,
-    env: dict[str, str] | None = None,
-    sleep_log: list[float] | None = None,
-) -> tuple[SupabaseManager, RecordingLogger]:
-    """Manager with a created branch whose `branches get` publishes credentials."""
-    merged_env = {"OPENORC_SUPABASE_PROJECT_REF": REF_PARENT}
-    if env:
-        merged_env.update(env)
-    runner.run_prefix_results.append(
-        (("supabase", "branches", "get"), RunResult(0, branch_env_output(), ""))
-    )
-    manager, log = make_supabase_manager(tmp_path, runner, env=merged_env, sleep_log=sleep_log)
-    manager.create_branch()
-    return manager, log
-
-
-def test_settle_ready_after_first_confirmation(tmp_path: Path) -> None:
-    """Probe success -> settle window -> confirmation success declares ready
-    exactly once."""
-    sleeps: list[float] = []
-    runner = FakeRunner([])
-    manager, log = make_ready_branch_manager(tmp_path, runner, sleep_log=sleeps)
-
-    environment = manager.wait_until_ready()
-
-    assert environment.database_url == BRANCH_DB_URL
-    probes = runner.calls_with_prefix(("supabase", "migration", "list"))
-    assert len(probes) == 2
-    assert all(call.argv == MIGRATION_PROBE_ARGV for call in probes)
-    # Only the settle window is slept (the poll sleep is 0 in this manager).
-    assert [seconds for seconds in sleeps if seconds > 0] == [10.0]
-    logs = log.messages_of("log")
-    assert sum("allowing provisioning to settle for 10s" in message for message in logs) == 1
-    assert sum("Supabase branch is ready." in message for message in logs) == 1
-
-
-def test_failed_settle_confirmation_requires_another_cycle(tmp_path: Path) -> None:
-    """A branch that stops answering during settling returns to the bounded
-    loop and must settle and confirm AGAIN on the next successful probe
-    before becoming ready."""
-    sleeps: list[float] = []
-    runner = FakeRunner([])
-    runner.run_once_results[MIGRATION_PROBE_ARGV] = [
-        RunResult(0, "", ""),  # attempt 1: probe
-        RunResult(1, "", "connection lost"),  # attempt 1: confirmation fails
-        RunResult(0, "", ""),  # attempt 2: probe
-        # attempt 2 confirmation falls through to the static success result.
-    ]
-    manager, log = make_ready_branch_manager(tmp_path, runner, sleep_log=sleeps)
-
-    environment = manager.wait_until_ready()
-
-    assert environment.database_url == BRANCH_DB_URL
-    assert len(runner.calls_with_prefix(("supabase", "migration", "list"))) == 4
-    # The settle window ran once per successful probe: re-settled, not skipped.
-    assert [seconds for seconds in sleeps if seconds > 0] == [10.0, 10.0]
-    assert log.text().count("allowing provisioning to settle") == 2
-    assert "database stopped answering during settling" in log.text()
-    assert sum("Supabase branch is ready." in message for message in log.messages_of("log")) == 1
-
-
-def test_repeated_settle_confirmation_failures_time_out(tmp_path: Path) -> None:
-    """Exhausted attempts after repeated failed confirmations fail cleanly."""
-    runner = FakeRunner([])
-    runner.run_once_results[MIGRATION_PROBE_ARGV] = [
-        RunResult(0, "", ""),
-        RunResult(1, "", "connection lost"),
-        RunResult(0, "", ""),
-        RunResult(1, "", "connection lost"),
-    ]
-    manager, log = make_ready_branch_manager(tmp_path, runner)
-
-    with pytest.raises(DevserverError, match="did not become ready"):
-        manager.wait_until_ready()
-
-    assert len(runner.calls_with_prefix(("supabase", "migration", "list"))) == 4
-    assert "database stopped answering during settling" in log.text()
-    assert sum("Supabase branch is ready." in message for message in log.messages_of("log")) == 0
-
-
-def test_credentials_never_published_never_probes_or_settles(tmp_path: Path) -> None:
-    """Without published credentials there is no probe and no settle sleep."""
-    sleeps: list[float] = []
-    runner = FakeRunner([])
-    runner.run_prefix_results.append(
-        (
-            ("supabase", "branches", "get"),
-            RunResult(
-                0,
-                branch_env_output(pooler_url=None, publishable=None, default_key=None),
-                "",
-            ),
-        )
-    )
-    manager, log = make_ready_branch_manager(tmp_path, runner, sleep_log=sleeps)
-
-    with pytest.raises(DevserverError, match="did not become ready"):
-        manager.wait_until_ready()
-
-    assert runner.calls_with_prefix(("supabase", "migration", "list")) == []
-    assert [seconds for seconds in sleeps if seconds > 0] == []
-    assert "database credentials not published yet" in log.text()
-
-
-# ---------------------------------------------------------------------------
-# Supabase configuration guards
-# ---------------------------------------------------------------------------
-
-
-def test_missing_parent_ref_fails_closed(tmp_path: Path) -> None:
-    manager, _ = make_supabase_manager(tmp_path, FakeRunner([]))
-    with pytest.raises(DevserverError, match="OPENORC_SUPABASE_PROJECT_REF"):
-        manager.verify_configuration()
-
-
-def test_parent_equal_to_production_warns_but_proceeds(tmp_path: Path) -> None:
-    manager, log = make_supabase_manager(
-        tmp_path,
-        FakeRunner([]),
-        env={
-            "OPENORC_SUPABASE_PROJECT_REF": REF_PARENT,
-            "OPENORC_SUPABASE_PRODUCTION_PROJECT_REF": REF_PARENT,
-        },
-    )
-    manager.verify_configuration()
-    warnings = log.messages_of("warn")
-    assert any("equals the configured production project ref" in message for message in warnings)
-    assert any("writes still target only the branch database" in message for message in warnings)
-
-
-def test_parent_differing_from_production_does_not_warn(tmp_path: Path) -> None:
-    manager, log = make_supabase_manager(
-        tmp_path,
-        FakeRunner([]),
-        env={
-            "OPENORC_SUPABASE_PROJECT_REF": REF_PARENT,
-            "OPENORC_SUPABASE_PRODUCTION_PROJECT_REF": REF_PRODUCTION,
-        },
-    )
-    manager.verify_configuration()
-    assert log.messages_of("warn") == []
-
-
-# ---------------------------------------------------------------------------
 # Supabase orchestration (through Devserver)
 # ---------------------------------------------------------------------------
 
 
-def test_devserver_level_pin_mismatch_fails_before_branch_creation(tmp_path: Path) -> None:
+def test_devserver_level_pin_mismatch_fails_before_stack_start(tmp_path: Path) -> None:
     harness = make_harness(tmp_path)
     harness.runner.run_results[("supabase", "--version")] = RunResult(0, "9.9.9", "")
     assert harness.devserver.run() == 1
-    assert not harness.runner.create_calls
+    assert not harness.runner.start_calls
+    assert not (harness.root / CLAIM_FILE_NAME).exists()
     assert any("version mismatch" in message for message in harness.log.messages_of("error"))
 
 
-def test_missing_parent_ref_fails_at_devserver_level(tmp_path: Path) -> None:
-    harness = make_harness(tmp_path, env={"OPENORC_SUPABASE_PROJECT_REF": ""})
+def test_stack_start_failure_does_not_attempt_destroy(tmp_path: Path) -> None:
+    harness = make_harness(tmp_path, start_returncode=1)
     assert harness.devserver.run() == 1
-    assert not harness.runner.create_calls
+    assert harness.runner.destroy_calls == []
+    assert any("stack start failed" in message for message in harness.log.messages_of("error"))
+    # Nothing was created, so the claim acquired for the attempt is released.
+    assert not (harness.root / CLAIM_FILE_NAME).exists()
+
+
+def test_readiness_probe_failures_fail_and_destroy_created_stack(tmp_path: Path) -> None:
+    harness = make_harness(tmp_path, migration_probe_failures=3)
+    assert harness.devserver.run() == 1
+    assert any("did not answer within" in message for message in harness.log.messages_of("error"))
+    # The bounded probe performed exactly its full attempt budget.
+    assert len(harness.runner.calls_with_prefix(("supabase", "migration", "list"))) == 3
+    assert len(harness.runner.destroy_calls) == 1
+    started_name = harness.runner.start_calls[0].argv[4]
+    assert started_name.startswith("openorc-dev-")
+    assert harness.runner.destroy_calls[0].argv == (
+        "supabase",
+        "stack",
+        "destroy",
+        "--stack",
+        started_name,
+        "--yes",
+    )
+    # The claim is released after the successful destroy.
+    assert not (harness.root / CLAIM_FILE_NAME).exists()
+
+
+def test_migration_failure_fails_hard_and_destroys_stack(tmp_path: Path) -> None:
+    harness = make_harness(tmp_path, push_returncode=1)
+    assert harness.devserver.run() == 1
     assert any(
-        "OPENORC_SUPABASE_PROJECT_REF is required" in message
-        for message in harness.log.messages_of("error")
+        "Migration application failed" in message for message in harness.log.messages_of("error")
     )
-
-
-def test_branch_create_failure_does_not_attempt_delete(tmp_path: Path) -> None:
-    harness = make_harness(tmp_path, create_returncode=1)
-    assert harness.devserver.run() == 1
-    assert harness.runner.delete_calls == []
-    assert any("creation failed" in message for message in harness.log.messages_of("error"))
-
-
-def test_readiness_timeout_fails_and_deletes_created_branch(tmp_path: Path) -> None:
-    harness = make_harness(
-        tmp_path,
-        get_output=branch_env_output(pooler_url=None, publishable=None, default_key=None),
-    )
-    assert harness.devserver.run() == 1
-    assert any("did not become ready" in message for message in harness.log.messages_of("error"))
-    # The bounded wait performed exactly max_attempts attempts.
-    assert len(harness.runner.calls_with_prefix(("supabase", "branches", "get"))) == 2
-    assert len(harness.runner.delete_calls) == 1
-    created_name = harness.runner.create_calls[0].argv[3]
-    assert created_name.startswith("openorc-e2e-")
-    assert harness.runner.delete_calls[0].argv[3] == created_name
-    assert harness.runner.delete_calls[0].argv[4:] == ("--remote=" + REF_PARENT, "--yes")
-
-
-def test_auth_failure_fails_immediately_without_retry(tmp_path: Path) -> None:
-    harness = make_harness(
-        tmp_path, get_returncode=1, get_stderr="error: invalid access token (401)"
-    )
-    assert harness.devserver.run() == 1
-    assert len(harness.runner.calls_with_prefix(("supabase", "branches", "get"))) == 1
-    assert any(
-        "authentication/authorization" in message for message in harness.log.messages_of("error")
-    )
-    assert len(harness.runner.delete_calls) == 1
-
-
-def test_migration_failure_fails_hard_and_deletes_branch(tmp_path: Path) -> None:
-    harness = make_harness(tmp_path)
-    migrations_prefix = (str(harness.root / "scripts" / "supabase-apply-migrations.sh"),)
-    harness.runner.run_prefix_results.append(
-        (migrations_prefix, RunResult(1, "", "migration tool refused"))
-    )
-    assert harness.devserver.run() == 1
-    assert any("migration" in message.lower() for message in harness.log.messages_of("error"))
-    assert len(harness.runner.delete_calls) == 1
+    assert len(harness.runner.destroy_calls) == 1
 
 
 def test_full_supabase_sequence_on_happy_path(tmp_path: Path) -> None:
     harness = make_harness(tmp_path, config=parse_args(["--api-only"]))
     assert harness.devserver.run() == 0
 
-    argvs = [call.argv for call in harness.runner.run_calls]
-    create = harness.runner.create_calls[0]
-    branch_name = create.argv[3]
-    assert branch_name.startswith("openorc-e2e-")
-    assert create.argv[4:] == ("--remote=" + REF_PARENT, "--yes")
+    start = harness.runner.start_calls[0]
+    stack_name = start.argv[4]
+    assert stack_name.startswith("openorc-dev-")
+    assert start.argv[5:] == (
+        "--runtime",
+        "native",
+        "--exclude",
+        NORMAL_EXCLUSIONS,
+        "--output-format",
+        "json",
+    )
+    assert start.env is not None
+    assert start.env["SUPABASE_EXPERIMENTAL_STACK"] == "1"
 
-    get_call = harness.runner.calls_with_prefix(("supabase", "branches", "get"))[0]
-    assert get_call.argv[2:4] == ("get", branch_name)
-    assert get_call.argv[-2:] == ("-o", "env")
-
+    # Bounded readiness probe targeted at this invocation's exact stack.
     probe = harness.runner.calls_with_prefix(("supabase", "migration", "list"))[0]
-    assert probe.argv[-1] == "--remote=" + BRANCH_DB_URL
-    # Readiness settles: the probe succeeded and the confirmation probe ran
-    # after the settle window before migrations were applied.
-    assert len(harness.runner.calls_with_prefix(("supabase", "migration", "list"))) == 2
+    assert probe.argv == ("supabase", "migration", "list", "--stack", stack_name)
 
-    migrations = [
-        call
-        for call in harness.runner.run_calls
-        if call.argv[0].endswith("supabase-apply-migrations.sh")
-    ]
-    assert migrations[0].argv[1:] == ("--branch", branch_name)
+    # Local migrations via the CLI's supported db push path (no seed).
+    push = harness.runner.push_calls[0]
+    assert push.argv == ("supabase", "db", "push", "--stack", stack_name, "--yes")
+    assert "--include-seed" not in push.argv
 
-    # No seed.sql exists: the seed step is skipped entirely.
-    assert harness.runner.calls_with_prefix(("supabase", "db", "push")) == []
+    destroy = harness.runner.destroy_calls
+    assert len(destroy) == 1
+    assert destroy[0].argv == ("supabase", "stack", "destroy", "--stack", stack_name, "--yes")
 
-    delete = harness.runner.delete_calls
-    assert len(delete) == 1
-    assert delete[0].argv[3] == branch_name
-    assert argvs.index(delete[0].argv) > argvs.index(migrations[0].argv)
+    # Ordering: start -> probe/push -> destroy, exactly once, last of all.
+    argvs = [call.argv for call in harness.runner.run_calls]
+    assert argvs.index(start.argv) < argvs.index(push.argv) < argvs.index(destroy[0].argv)
+
+    # The claim file is released after the successful destroy.
+    assert not (harness.root / CLAIM_FILE_NAME).exists()
 
 
 def test_seed_applied_when_seed_sql_present(tmp_path: Path) -> None:
     harness = make_harness(tmp_path, seed_sql=True, config=parse_args(["--api-only"]))
     assert harness.devserver.run() == 0
-    push = harness.runner.calls_with_prefix(("supabase", "db", "push"))
-    assert len(push) == 1
-    assert push[0].argv[3:] == ("--yes", "--remote=" + BRANCH_DB_URL, "--include-seed")
-
-
-def test_keep_supabase_preserves_branch(tmp_path: Path) -> None:
-    harness = make_harness(tmp_path, config=parse_args(["--api-only", "--keep-supabase"]))
-    assert harness.devserver.run() == 0
-    assert harness.runner.delete_calls == []
-    warnings = harness.log.messages_of("warn")
-    assert any("--keep-supabase" in message for message in warnings)
-    assert any("DELETE IT MANUALLY" in message for message in warnings)
+    pushes = harness.runner.push_calls
+    assert len(pushes) == 2
+    # First push applies migrations; the second is the migration no-op plus
+    # the seed against this invocation's own local stack.
+    assert "--include-seed" not in pushes[0].argv
+    assert pushes[1].argv == (
+        "supabase",
+        "db",
+        "push",
+        "--stack",
+        pushes[0].argv[4],
+        "--yes",
+        "--include-seed",
+    )
 
 
 def test_no_supabase_never_invokes_cli(tmp_path: Path) -> None:
     harness = make_harness(tmp_path, config=parse_args(["--api-only", "--no-supabase"]))
     assert harness.devserver.run() == 0
     assert not [call for call in harness.runner.run_calls if call.argv[:1] == ("supabase",)]
+    # Bypassing runs never claim the single devserver environment.
+    assert not (harness.root / CLAIM_FILE_NAME).exists()
 
 
 def test_unresolvable_publishable_key_fails_closed(tmp_path: Path) -> None:
-    harness = make_harness(tmp_path, get_output=branch_env_output(publishable=None))
+    harness = make_harness(tmp_path, start_output=stack_start_output(publishable=None))
     assert harness.devserver.run() == 1
     errors = harness.log.messages_of("error")
-    assert any("SUPABASE_PUBLISHABLE_KEY" in message for message in errors)
-    assert any("SUPABASE_ANON_KEY" in message for message in errors)
-    assert len(harness.runner.delete_calls) == 1
+    assert any("PUBLISHABLE_KEY" in message for message in errors)
+    assert len(harness.runner.destroy_calls) == 1
 
 
 def test_unresolvable_secret_key_fails_closed(tmp_path: Path) -> None:
-    harness = make_harness(tmp_path, get_output=branch_env_output(default_key=None))
+    harness = make_harness(tmp_path, start_output=stack_start_output(secret=None))
     assert harness.devserver.run() == 1
     errors = harness.log.messages_of("error")
-    assert any("SUPABASE_DEFAULT_KEY" in message for message in errors)
-    assert any("SUPABASE_SERVICE_ROLE_KEY" in message for message in errors)
-    assert len(harness.runner.delete_calls) == 1
+    assert any("SECRET_KEY" in message for message in errors)
+    assert len(harness.runner.destroy_calls) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1129,8 +1272,8 @@ def test_valkey_port_theft_guard_fails_closed(tmp_path: Path) -> None:
     assert any("will not adopt" in message for message in errors)
     assert harness.queue.flushes == 0
     assert "queue-backend" not in harness.signal_labels()
-    # The Supabase branch was created before the failure and is still deleted.
-    assert len(harness.runner.delete_calls) == 1
+    # The Supabase stack was created before the failure and is still destroyed.
+    assert len(harness.runner.destroy_calls) == 1
 
 
 def test_nonlocal_valkey_url_never_started_flushed_or_stopped(tmp_path: Path) -> None:
@@ -1265,16 +1408,16 @@ def test_full_lifecycle_stop_order_and_supabase_deletion_last(tmp_path: Path) ->
     backend_signal = harness.events.index(("signal", "queue-backend", signal.SIGTERM))
     assert worker_wait < backend_signal
 
-    # The Supabase branch deletion is the very last action of the run.
-    delete_events = [event for event in harness.events if "branches delete" in event[1]]
-    assert len(delete_events) == 1
-    assert harness.events.index(delete_events[0]) == len(harness.events) - 1
+    # The Supabase stack destroy is the very last action of the run.
+    destroy_events = [event for event in harness.events if "stack destroy" in event[1]]
+    assert len(destroy_events) == 1
+    assert harness.events.index(destroy_events[0]) == len(harness.events) - 1
 
 
 def test_foreground_exit_code_propagates(tmp_path: Path) -> None:
     harness = make_harness(tmp_path, foreground_exit_after_polls=2, foreground_exit_code=7)
     assert harness.devserver.run() == 7
-    assert len(harness.runner.delete_calls) == 1
+    assert len(harness.runner.destroy_calls) == 1
 
 
 def test_worker_only_runs_worker_foreground_without_app_or_api(tmp_path: Path) -> None:
@@ -1346,29 +1489,13 @@ def test_vite_api_base_url_defaulted_only_when_absent(tmp_path: Path) -> None:
     assert app2.env["VITE_API_BASE_URL"] == "https://api.example.test"
 
 
-def test_env_file_supplies_parent_ref(tmp_path: Path) -> None:
-    root = tmp_path / "repo"
-    harness = make_harness(tmp_path, root=root, env={"OPENORC_SUPABASE_PROJECT_REF": None})
-    (root / ".env").write_text(f"OPENORC_SUPABASE_PROJECT_REF={REF_PARENT}\n", encoding="utf-8")
-    assert harness.devserver.run() == 0
-    assert harness.runner.create_calls[0].argv[4] == "--remote=" + REF_PARENT
-
-
-def test_exported_parent_ref_wins_over_env_file(tmp_path: Path) -> None:
-    root = tmp_path / "repo"
-    harness = make_harness(tmp_path, root=root)
-    (root / ".env").write_text(f"OPENORC_SUPABASE_PROJECT_REF={'e' * 20}\n", encoding="utf-8")
-    assert harness.devserver.run() == 0
-    assert harness.runner.create_calls[0].argv[4] == "--remote=" + REF_PARENT
-
-
 def test_missing_venv_python_fails_with_setup_hint(tmp_path: Path) -> None:
     harness = make_harness(tmp_path)
     (harness.root / ".venv" / "bin" / "python").unlink()
     assert harness.devserver.run() == 1
     assert any("uv sync" in message for message in harness.log.messages_of("error"))
     # Base tool checks precede any Supabase operation.
-    assert harness.runner.create_calls == []
+    assert harness.runner.start_calls == []
 
 
 def test_nothing_selected_to_run_is_rejected(tmp_path: Path) -> None:
@@ -1389,15 +1516,17 @@ def test_credentials_exported_to_children_never_env_file(tmp_path: Path) -> None
     worker = next(call for call in harness.runner.spawn_calls if call.label == "worker")
     for call in (api, worker):
         env = call.env or {}
-        assert env["SUPABASE_URL"] == BRANCH_API_URL
+        assert env["SUPABASE_URL"] == NATIVE_API_URL
         assert env["SUPABASE_PUBLISHABLE_KEY"] == PUBLISHABLE_KEY
         assert env["SUPABASE_SECRET_KEY"] == DEFAULT_SECRET_KEY
-        assert env["DATABASE_URL"] == BRANCH_DB_URL
+        assert env["DATABASE_URL"] == NATIVE_DB_URL
         assert env["OPENORC_ENV"] == "development"
+        # The scoped CLI flag never reaches the application child environment.
+        assert "SUPABASE_EXPERIMENTAL_STACK" not in env
     assert api.env is not None and api.env["OPENORC_API_PORT"] == "3000"
     assert worker.env is not None and worker.env["VALKEY_URL"] == QUEUE_MODE_VALKEY_URL
 
-    # Generated branch credentials never reach tracked/generated repo files.
+    # Generated stack credentials never reach tracked/generated repo files.
     assert (harness.root / ".env").read_text(encoding="utf-8") == "NOTE=untouched\n"
 
 
@@ -1407,58 +1536,40 @@ def test_secrets_never_logged_and_urls_host_only(tmp_path: Path) -> None:
     text = harness.log.text()
     assert PUBLISHABLE_KEY not in text
     assert DEFAULT_SECRET_KEY not in text
-    assert "branchsecret" not in text
-    assert BRANCH_DB_URL not in text
-    assert "postgresql://aws-0-us-east-1.pooler.supabase.com" in text
+    assert "localdbsecret" not in text
+    assert NATIVE_DB_URL not in text
+    assert "postgresql://127.0.0.1" in text
 
 
 # ---------------------------------------------------------------------------
 # Branch-scoped notification-listener DSN (issue #453)
 # ---------------------------------------------------------------------------
 
-UNSUPPORTED_POOLER_DB_URL = (
-    "postgresql://postgres.bbbbbbbb:branchsecret@unexpected.example.com:6543/postgres"
-)
 STALE_LISTENER_DB_URL = "postgresql://stale:stale@other-host:5432/other"
 
 
 @pytest.mark.parametrize("config_argv", [[], ["--api-only"]])
-def test_api_serving_run_exports_branch_scoped_session_listener_dsn(
+def test_api_serving_run_exports_local_stack_listener_dsn(
     tmp_path: Path, config_argv: list[str]
 ) -> None:
-    """The API-serving environment receives a session-capable branch listener DSN.
+    """The API-serving environment receives the local stack's listener DSN.
 
-    The listener DSN targets the same invocation-owned branch (the known
-    transaction-pooler URL is converted to the session port via the issue
-    #276 derivation) while the ordinary query DATABASE_URL keeps its
-    existing pooler-preferred semantics.
+    The native stack's direct loopback database connection is inherently
+    session-capable (no pooler exists), so the listener DSN is the same
+    direct connection as DATABASE_URL and always targets this invocation's
+    own local stack.
     """
     harness = make_harness(tmp_path, config=parse_args(config_argv))
     assert harness.devserver.run() == 0
 
     api = next(call for call in harness.runner.spawn_calls if call.label == "api")
     assert api.env is not None
-    assert api.env["OPENORC_DB_LISTENER_URL"] == BRANCH_SESSION_DB_URL
-    assert api.env["DATABASE_URL"] == BRANCH_DB_URL
+    assert api.env["OPENORC_DB_LISTENER_URL"] == NATIVE_DB_URL
+    assert api.env["DATABASE_URL"] == NATIVE_DB_URL
 
 
-def test_api_only_direct_fallback_listener_dsn_uses_direct_url(tmp_path: Path) -> None:
-    """Without a pooler URL, the direct non-pooling URL is session-capable as-is."""
-    harness = make_harness(
-        tmp_path,
-        config=parse_args(["--api-only"]),
-        get_output=branch_env_output(pooler_url=None, direct_url=BRANCH_DIRECT_DB_URL),
-    )
-    assert harness.devserver.run() == 0
-
-    api = harness.runner.spawn_calls[0]
-    assert api.env is not None
-    assert api.env["OPENORC_DB_LISTENER_URL"] == BRANCH_DIRECT_DB_URL
-    assert api.env["DATABASE_URL"] == BRANCH_DIRECT_DB_URL
-
-
-def test_preexisting_listener_dsn_cannot_escape_branch_scope(tmp_path: Path) -> None:
-    """A supplied listener DSN never redirects the API listener off the branch."""
+def test_preexisting_listener_dsn_cannot_escape_local_stack_scope(tmp_path: Path) -> None:
+    """A supplied listener DSN never redirects the API listener off the local stack."""
     harness = make_harness(
         tmp_path,
         config=parse_args(["--api-only"]),
@@ -1468,29 +1579,27 @@ def test_preexisting_listener_dsn_cannot_escape_branch_scope(tmp_path: Path) -> 
 
     api = harness.runner.spawn_calls[0]
     assert api.env is not None
-    assert api.env["OPENORC_DB_LISTENER_URL"] == BRANCH_SESSION_DB_URL
+    assert api.env["OPENORC_DB_LISTENER_URL"] == NATIVE_DB_URL
 
 
-def test_unsupported_listener_derivation_fails_closed_without_starting_the_api(
+def test_missing_database_url_fails_closed_without_starting_the_api(
     tmp_path: Path,
 ) -> None:
-    """An unexpected pooler shape fails closed before the API starts; cleanup runs."""
+    """An incomplete stack report fails closed before the API starts; cleanup runs."""
+    output = json.loads(stack_start_output())
+    del output["env"]["DB_URL"]
     harness = make_harness(
         tmp_path,
         config=parse_args(["--api-only"]),
-        get_output=branch_env_output(pooler_url=UNSUPPORTED_POOLER_DB_URL),
+        start_output=json.dumps(output),
     )
     assert harness.devserver.run() == 1
     assert harness.spawn_labels() == []
-    assert "session-capable" in harness.log.text()
+    assert "DB_URL" in harness.log.text()
     # Migrations were never applied against a target the API could not use.
-    assert not [
-        call
-        for call in harness.runner.run_calls
-        if call.argv[0].endswith("supabase-apply-migrations.sh")
-    ]
-    # The invocation-owned branch is still deleted through the single cleanup path.
-    assert len(harness.runner.delete_calls) == 1
+    assert harness.runner.push_calls == []
+    # The invocation-owned stack is still destroyed through the single cleanup path.
+    assert len(harness.runner.destroy_calls) == 1
 
 
 def test_no_supabase_never_touches_listener_configuration(tmp_path: Path) -> None:
@@ -1511,19 +1620,14 @@ def test_worker_only_never_requires_listener_derivation(tmp_path: Path) -> None:
     """Worker-only runs export credentials but never require the listener DSN.
 
     Worker-only invocations provision Supabase and start no API notification
-    listener, so listener derivation is not imposed on them even when the
-    published pooler URL has an unsupported shape.
+    listener, so listener derivation is not imposed on them.
     """
-    harness = make_harness(
-        tmp_path,
-        config=parse_args(["--worker-only"]),
-        get_output=branch_env_output(pooler_url=UNSUPPORTED_POOLER_DB_URL),
-    )
+    harness = make_harness(tmp_path, config=parse_args(["--worker-only"]))
     assert harness.devserver.run() == 0
 
     worker = next(call for call in harness.runner.spawn_calls if call.label == "worker")
     assert worker.env is not None
-    assert worker.env["DATABASE_URL"] == UNSUPPORTED_POOLER_DB_URL
+    assert worker.env["DATABASE_URL"] == NATIVE_DB_URL
     assert "OPENORC_DB_LISTENER_URL" not in worker.env
 
 
@@ -1558,12 +1662,12 @@ def test_sigint_requests_shutdown_returns_130_and_cleans_up_once(tmp_path: Path)
     assert results == [130]
 
     # The single cleanup path stopped the still-running foreground app first,
-    # then worker and API, then the owned queue backend, and deleted the
-    # branch exactly once as the final action.
+    # then worker and API, then the owned queue backend, and destroyed the
+    # stack exactly once as the final action.
     assert harness.signal_labels() == ["app", "worker", "api", "queue-backend"]
-    assert len(harness.runner.delete_calls) == 1
-    delete_events = [event for event in harness.events if "branches delete" in event[1]]
-    assert harness.events.index(delete_events[0]) == len(harness.events) - 1
+    assert len(harness.runner.destroy_calls) == 1
+    destroy_events = [event for event in harness.events if "stack destroy" in event[1]]
+    assert harness.events.index(destroy_events[0]) == len(harness.events) - 1
 
 
 def test_sigterm_requests_shutdown_returns_143(tmp_path: Path) -> None:
@@ -1643,14 +1747,14 @@ def test_real_child_ignoring_sigterm_is_killed(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # Regression: owned queue backend is recorded immediately after spawn
 #
-# Startup failure after branch creation must still invoke cleanup: if the
-# ownership guard or readiness wait fails while the spawned child is alive,
+# Startup failure after stack creation must still invoke cleanup: if the
+# ownership guard or readiness probe fails while the spawned child is alive,
 # the canonical cleanup path must stop/reap it, remove its temp dir, and
-# still delete the invocation-created Supabase branch.
+# still destroy the invocation-created native Supabase stack.
 # ---------------------------------------------------------------------------
 
 
-def test_readiness_failure_stops_owned_redis_removes_temp_dir_and_deletes_branch(
+def test_readiness_failure_stops_owned_redis_removes_temp_dir_and_destroys_stack(
     tmp_path: Path,
 ) -> None:
     # The queue backend never becomes ready; the spawned child stays alive.
@@ -1669,16 +1773,16 @@ def test_readiness_failure_stops_owned_redis_removes_temp_dir_and_deletes_branch
     assert ("wait", "queue-backend", "wait") in harness.events
     assert not tmp_dir.exists()
 
-    # The branch created before the failure is still deleted.
-    assert len(harness.runner.delete_calls) == 1
+    # The stack created before the failure is still destroyed.
+    assert len(harness.runner.destroy_calls) == 1
 
 
 # ---------------------------------------------------------------------------
-# Regression: cleanup stages are best-effort and deletion is always last
+# Regression: cleanup stages are best-effort and destroy is always last
 # ---------------------------------------------------------------------------
 
 
-def test_cleanup_stage_failure_does_not_block_branch_deletion(tmp_path: Path) -> None:
+def test_cleanup_stage_failure_does_not_block_stack_destroy(tmp_path: Path) -> None:
     harness = make_harness(tmp_path)
     # Poison one application child (per-child resilience inside stage 1) and
     # the owned queue-backend child (stage-level guard around stage 2).
@@ -1703,11 +1807,11 @@ def test_cleanup_stage_failure_does_not_block_branch_deletion(tmp_path: Path) ->
     assert ("signal", "queue-backend", signal.SIGTERM) in harness.events
     assert not tmp_dir.exists()
 
-    # Supabase deletion was attempted exactly once and remains the last
+    # Supabase destroy was attempted exactly once and remains the last
     # action; the cleanup failure did not mask the run result.
-    assert len(harness.runner.delete_calls) == 1
-    delete_events = [event for event in harness.events if "branches delete" in event[1]]
-    assert harness.events.index(delete_events[0]) == len(harness.events) - 1
+    assert len(harness.runner.destroy_calls) == 1
+    destroy_events = [event for event in harness.events if "stack destroy" in event[1]]
+    assert harness.events.index(destroy_events[0]) == len(harness.events) - 1
 
 
 # ---------------------------------------------------------------------------
@@ -1725,7 +1829,7 @@ def test_missing_supabase_cli_fails_closed(tmp_path: Path) -> None:
         "Required command not found on PATH: supabase" in message
         for message in harness.log.messages_of("error")
     )
-    assert harness.runner.create_calls == []
+    assert harness.runner.start_calls == []
 
 
 def test_missing_npm_fails_closed_when_app_included(tmp_path: Path) -> None:
@@ -1738,7 +1842,7 @@ def test_missing_npm_fails_closed_when_app_included(tmp_path: Path) -> None:
         "Required command not found on PATH: npm" in message
         for message in harness.log.messages_of("error")
     )
-    assert harness.runner.create_calls == []
+    assert harness.runner.start_calls == []
 
 
 def test_missing_redis_server_fails_closed(tmp_path: Path) -> None:
@@ -1751,8 +1855,8 @@ def test_missing_redis_server_fails_closed(tmp_path: Path) -> None:
     assert any("redis-server is not on PATH" in message for message in errors)
     # The binary check precedes any spawn attempt.
     assert not [call for call in harness.runner.spawn_calls if call.label == "queue-backend"]
-    # The branch created before the failure is still deleted.
-    assert len(harness.runner.delete_calls) == 1
+    # The stack created before the failure is still destroyed.
+    assert len(harness.runner.destroy_calls) == 1
 
 
 def test_ngrok_binary_missing_warns_and_skips(tmp_path: Path) -> None:
@@ -1775,13 +1879,6 @@ def test_ngrok_binary_missing_warns_and_skips(tmp_path: Path) -> None:
 def test_testdb_parses_command_after_separator() -> None:
     config = parse_args(["--testdb", "--", ".venv/bin/python", "-m", "pytest"])
     assert config.testdb_command == (".venv/bin/python", "-m", "pytest")
-    assert config.keep_supabase is False
-
-
-def test_testdb_composes_with_keep_supabase_before_separator() -> None:
-    config = parse_args(["--testdb", "--keep-supabase", "--", "echo", "hi"])
-    assert config.testdb_command == ("echo", "hi")
-    assert config.keep_supabase is True
 
 
 def test_testdb_flags_after_separator_belong_to_the_command() -> None:
@@ -1812,12 +1909,6 @@ def test_testdb_without_command_runs_canonical_suite(argv: list[str]) -> None:
     assert config.testdb_command == DEFAULT_TESTDB_COMMAND
 
 
-def test_testdb_keep_supabase_without_command_uses_default_suite() -> None:
-    config = parse_args(["--testdb", "--keep-supabase"])
-    assert config.testdb_command == DEFAULT_TESTDB_COMMAND
-    assert config.keep_supabase is True
-
-
 def test_testdb_command_without_separator_is_a_usage_error() -> None:
     with pytest.raises(UsageError, match="Expected '--'"):
         parse_args(["--testdb", "pytest", "-m", "integration"])
@@ -1828,7 +1919,7 @@ def test_testdb_unknown_option_is_a_usage_error() -> None:
         parse_args(["--testdb", "--bogus", "--", "true"])
 
 
-def test_testdb_provisions_branch_runs_command_and_deletes_branch(tmp_path: Path) -> None:
+def test_testdb_provisions_local_stack_runs_command_and_destroys_it(tmp_path: Path) -> None:
     harness = make_harness(
         tmp_path,
         config=parse_args(
@@ -1844,62 +1935,71 @@ def test_testdb_provisions_branch_runs_command_and_deletes_branch(tmp_path: Path
     assert harness.queue.flushes == 0
     assert harness.queue_factory_urls == []
 
-    create = harness.runner.create_calls[0]
-    branch_name = create.argv[3]
-    migrations = [
-        call
-        for call in harness.runner.run_calls
-        if call.argv[0].endswith("supabase-apply-migrations.sh")
-    ]
-    assert migrations[0].argv[1:] == ("--branch", branch_name)
+    start = harness.runner.start_calls[0]
+    stack_name = start.argv[4]
+    assert stack_name.startswith("openorc-dev-")
+    # Postgres-only: every application service is excluded, migrations are
+    # applied locally, and no seed data is ever applied.
+    exclude_index = start.argv.index("--exclude")
+    assert start.argv[exclude_index + 1] == TESTDB_EXCLUSIONS
+    push = harness.runner.push_calls[0]
+    assert push.argv == ("supabase", "db", "push", "--stack", stack_name, "--yes")
+    assert "--include-seed" not in push.argv
 
     child = harness.runner.spawn_calls[0]
     assert child.argv == (".venv/bin/python", "-m", "pytest", "-m", "integration")
     assert child.inherit_stdin is True
     assert child.env is not None
-    # The test connection uses the branch's session-pooler port (issue #276).
-    assert child.env["OPENORC_TEST_DATABASE_URL"] == BRANCH_SESSION_DB_URL
-    # Only the testdb contract variable is injected: the branch URL is never
+    # The test connection targets the local stack's direct loopback database.
+    assert child.env["OPENORC_TEST_DATABASE_URL"] == NATIVE_DB_URL
+    # Only the testdb contract variable is injected: the local URL is never
     # mapped onto application DATABASE_URL or the stack service environment.
     assert "DATABASE_URL" not in child.env
     assert "SUPABASE_URL" not in child.env
     assert "OPENORC_ENV" not in child.env
     assert "VITE_API_BASE_URL" not in child.env
 
-    # Ordering: provisioning+migrations -> child command -> branch deletion,
+    # Ordering: provisioning+migrations -> child command -> stack destroy,
     # exactly once, last of all.
     kinds = [(event[0], event[1]) for event in harness.events]
-    migration_index = next(
-        index
-        for index, (kind, name) in enumerate(kinds)
-        if kind == "run" and "supabase-apply-migrations" in name
+    push_index = next(
+        index for index, (kind, name) in enumerate(kinds) if kind == "run" and "db push" in name
     )
     spawn_index = next(
         index
         for index, (kind, name) in enumerate(kinds)
         if kind == "spawn" and name == "testdb-command"
     )
-    delete_index = next(
+    destroy_index = next(
         index
         for index, (kind, name) in enumerate(kinds)
-        if kind == "run" and "branches delete" in name
+        if kind == "run" and "stack destroy" in name
     )
-    assert migration_index < spawn_index < delete_index
-    assert len(harness.runner.delete_calls) == 1
-    assert harness.runner.delete_calls[0].argv[3] == branch_name
+    assert push_index < spawn_index < destroy_index
+    assert len(harness.runner.destroy_calls) == 1
+    assert harness.runner.destroy_calls[0].argv == (
+        "supabase",
+        "stack",
+        "destroy",
+        "--stack",
+        stack_name,
+        "--yes",
+    )
+    # The claim file is released after the successful destroy.
+    assert not (harness.root / CLAIM_FILE_NAME).exists()
 
 
 def test_testdb_bare_form_runs_canonical_suite(tmp_path: Path) -> None:
     harness = make_harness(tmp_path, config=parse_args(["--testdb"]))
     assert harness.devserver.run() == 0
     # The default child command is the canonical persistence suite, run
-    # against the branch database; the branch is deleted exactly once.
+    # against the local database; the stack is destroyed exactly once.
     assert harness.spawn_labels() == ["testdb-command"]
     child = harness.runner.spawn_calls[0]
     assert child.argv == DEFAULT_TESTDB_COMMAND
     assert child.env is not None
-    assert child.env["OPENORC_TEST_DATABASE_URL"] == BRANCH_SESSION_DB_URL
-    assert len(harness.runner.delete_calls) == 1
+    assert child.env["OPENORC_TEST_DATABASE_URL"] == NATIVE_DB_URL
+    assert len(harness.runner.destroy_calls) == 1
 
 
 def test_testdb_default_command_overrides_marker_exclusion() -> None:
@@ -1960,7 +2060,7 @@ def test_ordinary_pytest_defaults_still_exclude_integration_tests() -> None:
     assert returncode != 0  # nothing selected under the repository default
 
 
-def test_testdb_branch_url_overrides_existing_export(tmp_path: Path) -> None:
+def test_testdb_database_url_overrides_existing_export(tmp_path: Path) -> None:
     harness = make_harness(
         tmp_path,
         config=parse_args(["--testdb", "--", "env"]),
@@ -1969,20 +2069,20 @@ def test_testdb_branch_url_overrides_existing_export(tmp_path: Path) -> None:
     assert harness.devserver.run() == 0
     child = harness.runner.spawn_calls[0]
     assert child.env is not None
-    # The generated branch URL always wins for the child process.
-    assert child.env["OPENORC_TEST_DATABASE_URL"] == BRANCH_SESSION_DB_URL
+    # The generated local stack URL always wins for the child process.
+    assert child.env["OPENORC_TEST_DATABASE_URL"] == NATIVE_DB_URL
 
 
 def test_testdb_logs_never_contain_credentials_or_full_database_url(tmp_path: Path) -> None:
     harness = make_harness(tmp_path, config=parse_args(["--testdb", "--", "true"]))
     assert harness.devserver.run() == 0
     text = harness.log.text()
-    assert "branchsecret" not in text
-    assert BRANCH_DB_URL not in text
+    assert "localdbsecret" not in text
+    assert NATIVE_DB_URL not in text
     assert PUBLISHABLE_KEY not in text
     assert DEFAULT_SECRET_KEY not in text
     # Host-oriented redaction is the only database reference logged.
-    assert "postgresql://aws-0-us-east-1.pooler.supabase.com" in text
+    assert "postgresql://127.0.0.1" in text
 
 
 def test_testdb_child_exit_status_propagates(tmp_path: Path) -> None:
@@ -1990,51 +2090,57 @@ def test_testdb_child_exit_status_propagates(tmp_path: Path) -> None:
         tmp_path, config=parse_args(["--testdb", "--", "false"]), foreground_exit_code=7
     )
     assert harness.devserver.run() == 7
-    # Child failure still deletes the created branch exactly once.
-    assert len(harness.runner.delete_calls) == 1
+    # Child failure still destroys the created stack exactly once.
+    assert len(harness.runner.destroy_calls) == 1
 
 
 def test_testdb_migration_failure_fails_closed_and_cleans_up(tmp_path: Path) -> None:
-    harness = make_harness(tmp_path, config=parse_args(["--testdb", "--", "true"]))
-    harness.runner.run_prefix_results.append(
-        ((str(harness.root / "scripts" / "supabase-apply-migrations.sh"),), RunResult(1, "", ""))
+    harness = make_harness(
+        tmp_path, config=parse_args(["--testdb", "--", "true"]), push_returncode=1
     )
     assert harness.devserver.run() == 1
-    # Ownership was acquired (branch created) before the failure, so the
-    # single cleanup path still deletes exactly that branch; the child
+    # Ownership was acquired (stack started) before the failure, so the
+    # single cleanup path still destroys exactly that stack; the child
     # command never runs.
-    assert len(harness.runner.create_calls) == 1
-    assert len(harness.runner.delete_calls) == 1
+    assert len(harness.runner.start_calls) == 1
+    assert len(harness.runner.destroy_calls) == 1
     assert harness.spawn_labels() == []
     assert any(
-        "migration application failed" in message for message in harness.log.messages_of("error")
+        "Migration application failed" in message for message in harness.log.messages_of("error")
     )
 
 
-def test_testdb_branch_create_failure_never_deletes_any_branch(tmp_path: Path) -> None:
+def test_testdb_start_failure_never_destroys_any_stack(tmp_path: Path) -> None:
     harness = make_harness(
-        tmp_path, config=parse_args(["--testdb", "--", "true"]), create_returncode=1
+        tmp_path, config=parse_args(["--testdb", "--", "true"]), start_returncode=1
     )
     assert harness.devserver.run() == 1
-    # No branch was created by this invocation, so cleanup deletes nothing.
-    assert harness.runner.delete_calls == []
+    # No stack was created by this invocation, so cleanup destroys nothing;
+    # the claim acquired for the attempt is released.
+    assert harness.runner.destroy_calls == []
     assert harness.spawn_labels() == []
+    assert not (harness.root / CLAIM_FILE_NAME).exists()
 
 
 def test_testdb_seed_is_never_applied(tmp_path: Path) -> None:
     harness = make_harness(tmp_path, config=parse_args(["--testdb", "--", "true"]), seed_sql=True)
     assert harness.devserver.run() == 0
     # --testdb applies migrations only; seeding stays an ordinary-mode step.
-    assert harness.runner.calls_with_prefix(("supabase", "db", "push")) == []
+    assert all("--include-seed" not in call.argv for call in harness.runner.push_calls)
 
 
-def test_testdb_keep_supabase_preserves_created_branch(tmp_path: Path) -> None:
-    harness = make_harness(
-        tmp_path, config=parse_args(["--testdb", "--keep-supabase", "--", "true"])
+def test_testdb_competing_claim_is_rejected_before_provisioning(tmp_path: Path) -> None:
+    harness = make_harness(tmp_path, config=parse_args(["--testdb", "--", "true"]))
+    (harness.root / CLAIM_FILE_NAME).write_text(
+        "pid=999999\nstack=openorc-dev-existing\n", encoding="utf-8"
     )
-    assert harness.devserver.run() == 0
-    assert harness.runner.delete_calls == []
-    assert any("--keep-supabase" in message for message in harness.log.messages_of("warn"))
+    assert harness.devserver.run() == 1
+    assert harness.runner.start_calls == []
+    assert harness.spawn_labels() == []
+    assert any(
+        "One disposable devserver environment" in message
+        for message in harness.log.messages_of("error")
+    )
 
 
 def test_testdb_requires_supabase_binary_but_not_stack_tools(tmp_path: Path) -> None:
@@ -2049,7 +2155,7 @@ def test_testdb_requires_supabase_binary_but_not_stack_tools(tmp_path: Path) -> 
         for message in harness.log.messages_of("error")
     )
     # The binary check precedes any Supabase operation.
-    assert harness.runner.create_calls == []
+    assert harness.runner.start_calls == []
 
 
 def wait_for_testdb_spawn(harness: Harness) -> None:
@@ -2078,9 +2184,9 @@ def test_testdb_child_stopped_and_branch_deleted_on_sigint(tmp_path: Path) -> No
 
     assert not thread.is_alive()
     assert results == [130]
-    # The single cleanup path stops the child first, then deletes the branch
+    # The single cleanup path stops the child first, then destroys the stack
     # created by this invocation exactly once, last of all.
     assert harness.signal_labels() == ["testdb-command"]
-    assert len(harness.runner.delete_calls) == 1
-    delete_events = [event for event in harness.events if "branches delete" in event[1]]
-    assert harness.events.index(delete_events[0]) == len(harness.events) - 1
+    assert len(harness.runner.destroy_calls) == 1
+    destroy_events = [event for event in harness.events if "stack destroy" in event[1]]
+    assert harness.events.index(destroy_events[0]) == len(harness.events) - 1

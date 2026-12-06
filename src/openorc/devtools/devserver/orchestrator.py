@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from openorc.devtools.devserver.cli import USAGE, RunConfig, parse_args
-from openorc.devtools.devserver.environment import _env_float, _env_int, load_env_file
+from openorc.devtools.devserver.environment import load_env_file
 from openorc.devtools.devserver.errors import (
     DevserverError,
     HelpRequested,
@@ -29,22 +29,13 @@ from openorc.devtools.devserver.errors import (
     UsageError,
 )
 from openorc.devtools.devserver.logging import LOG_PREFIX, Logger, StreamLogger, redact_url
+from openorc.devtools.devserver.native import NativeSupabaseManager
 from openorc.devtools.devserver.processes import (
     STOP_TERM_TIMEOUT_SECONDS,
     CommandResolver,
     ProcessRunner,
     ProcessSupervisor,
     SubprocessRunner,
-)
-from openorc.devtools.devserver.supabase import (
-    BRANCH_SETTLE_SECONDS_DEFAULT,
-    BRANCH_SETTLE_SECONDS_ENV,
-    BRANCH_WAIT_MAX_ATTEMPTS_DEFAULT,
-    BRANCH_WAIT_MAX_ATTEMPTS_ENV,
-    BRANCH_WAIT_SLEEP_SECONDS_DEFAULT,
-    BRANCH_WAIT_SLEEP_SECONDS_ENV,
-    BranchEnvironment,
-    SupabaseManager,
 )
 from openorc.devtools.devserver.valkey import (
     QueueClient,
@@ -87,15 +78,15 @@ NGROK_LOG_PATH = Path("/tmp/openorc-ngrok.log")
 # Exactly one cleanup path exists: run() installs signal handlers that only
 # REQUEST shutdown, executes the stack, and performs the entire teardown once
 # in a finally block — whether the run ends naturally, with an error, or via
-# a shutdown signal. Handlers never terminate children, stop Redis, or delete
-# branches themselves.
+# a shutdown signal. Handlers never terminate children, stop Redis, or destroy
+# the native Supabase stack themselves.
 #
 # Cleanup order (dependencies, not registration order):
 #   1. app/API/worker/ngrok children (reverse start order: the foreground
 #      service stops first and the worker is fully reaped — RQ teardown —
 #      while the queue backend is still alive);
 #   2. the devserver-owned queue server, then this invocation's temp dir;
-#   3. the ephemeral Supabase branch, last.
+#   3. the ephemeral native Supabase stack (and the claim release), last.
 # ---------------------------------------------------------------------------
 
 
@@ -134,7 +125,7 @@ class Devserver:
         self._supervisor = ProcessSupervisor(
             self._log, sleep=self._sleep, stop_term_timeout_seconds=stop_term_timeout_seconds
         )
-        self._supabase: SupabaseManager | None = None
+        self._supabase: NativeSupabaseManager | None = None
         self._valkey: ValkeyManager | None = None
         self._execution_mode: str = DEFAULT_EXECUTION_MODE
         self._shutdown_signum: int | None = None
@@ -212,9 +203,9 @@ class Devserver:
         """The single, idempotent cleanup path (see module ordering notes).
 
         Stages are best-effort: a failure in one stage is logged and must
-        never short-circuit later stages, so the invocation-owned Supabase
-        branch deletion is always attempted last and no cleanup error masks
-        the original run result.
+        never short-circuit later stages, so the invocation-owned native
+        stack destroy (and the claim release) is always attempted last and
+        no cleanup error masks the original run result.
         """
         if self._cleanup_done:
             return
@@ -230,14 +221,12 @@ class Devserver:
                 self._attempt_cleanup_stage("queue temp cleanup", valkey.remove_temp_dir)
             supabase = self._supabase
             if supabase is not None:
-                keep = self._config.keep_supabase
-
-                def delete_branch() -> None:
-                    supabase.delete_branch_if_created(keep=keep)
-
-                # Always attempted last; deletion failure is reported by the
-                # manager as a loud warning identifying the branch.
-                self._attempt_cleanup_stage("supabase branch deletion", delete_branch)
+                # Always attempted last; destroy failure is reported by the
+                # manager as a loud warning naming the residual stack and
+                # retaining the exclusivity claim file.
+                self._attempt_cleanup_stage(
+                    "native supabase stack destroy", supabase.destroy_if_created
+                )
         finally:
             self._restore_signal_handlers()
 
@@ -299,70 +288,41 @@ class Devserver:
             self._log.log("Supabase automation disabled.")
             return
         manager = self._build_supabase_manager()
-        branch_environment = self._provision_supabase_branch(manager)
+        stack_environment = manager.provision(postgres_only=False)
         manager.export_runtime_credentials(self._env)
         # Issue #453: only API-serving invocations need the notification
         # listener DSN; worker-only invocations run no listener, so listener
-        # derivation is never imposed on them. The branch-scoped session-
-        # capable DSN replaces any inherited listener endpoint so the API
-        # listener can never escape this invocation's branch environment.
+        # derivation is never imposed on them. The local stack's direct
+        # loopback database URL replaces any inherited listener endpoint so
+        # the API listener can never escape this invocation's environment.
         # Derivation failure propagates before any process starts, so the
-        # single cleanup path still deletes the invocation-owned branch.
+        # single cleanup path still destroys the invocation-owned stack.
         if self._config.include_api:
-            listener_url = branch_environment.listener_database_url
+            listener_url = stack_environment.listener_database_url
             if not listener_url:  # fail closed even though readiness implies it
                 raise DevserverError(
-                    "Supabase branch did not publish database credentials; refusing to "
+                    "Native local stack did not report a database URL; refusing to "
                     "derive the API notification-listener DSN."
                 )
             self._env["OPENORC_DB_LISTENER_URL"] = listener_url
             self._log.log(
-                "Exported branch-scoped notification-listener DSN for the API "
+                "Exported local-stack notification-listener DSN for the API "
                 f"process (database: {redact_url(listener_url)})."
             )
         manager.apply_migrations()
         manager.apply_seed_if_present()
 
-    def _build_supabase_manager(self) -> SupabaseManager:
-        """Construct the branch manager; recorded for the single cleanup path."""
-        manager = SupabaseManager(
+    def _build_supabase_manager(self) -> NativeSupabaseManager:
+        """Construct the native stack manager; recorded for the single cleanup path."""
+        manager = NativeSupabaseManager(
             runner=self._runner,
             root=self._root,
             env=self._env,
             log=self._log,
             sleep=self._interruptible_sleep,
-            max_attempts=_env_int(
-                self._env,
-                BRANCH_WAIT_MAX_ATTEMPTS_ENV,
-                BRANCH_WAIT_MAX_ATTEMPTS_DEFAULT,
-                self._log,
-            ),
-            sleep_seconds=_env_float(
-                self._env,
-                BRANCH_WAIT_SLEEP_SECONDS_ENV,
-                BRANCH_WAIT_SLEEP_SECONDS_DEFAULT,
-                self._log,
-            ),
-            settle_seconds=_env_float(
-                self._env,
-                BRANCH_SETTLE_SECONDS_ENV,
-                BRANCH_SETTLE_SECONDS_DEFAULT,
-                self._log,
-            ),
         )
         self._supabase = manager
         return manager
-
-    def _provision_supabase_branch(self, manager: SupabaseManager) -> BranchEnvironment:
-        """Run the canonical branch lifecycle through bounded readiness.
-
-        Shared by ordinary stack startup and --testdb. Credentials are
-        resolved into the manager and returned; they are never logged.
-        """
-        manager.verify_configuration()
-        manager.verify_cli_pin()
-        manager.create_branch()
-        return manager.wait_until_ready()
 
     def _prepare_valkey(self) -> None:
         if self._execution_mode != EXECUTION_MODE_QUEUE:
@@ -506,15 +466,15 @@ class Devserver:
             raise DevserverError("Required command not found on PATH: supabase")
 
     def _execute_testdb(self) -> int:
-        """Run one Owner command against a freshly provisioned branch.
+        """Run one Owner command against a freshly provisioned local database.
 
-        --testdb provisions the canonical ephemeral Supabase branch, applies
-        the current checkout's committed migrations (seed data is not
-        applied), runs the command supplied after '--' with
-        OPENORC_TEST_DATABASE_URL pointed at the branch's session-pooler
-        database connection (issue #276), and deletes the branch on exit via
-        the single cleanup path. Nothing else is started: no app, API,
-        worker, queue backend, or ngrok.
+        --testdb provisions the disposable Postgres-only native local
+        Supabase environment, applies the current checkout's committed
+        migrations (seed data is not applied), runs the command supplied
+        after '--' with OPENORC_TEST_DATABASE_URL pointed at the local
+        database, and destroys the environment on exit via the single
+        cleanup path. Nothing else is started: no app, API, worker, queue
+        backend, or ngrok.
         """
         command = list(self._config.testdb_command or ())
         if not command:  # unreachable: parse_args enforces a non-empty command
@@ -522,21 +482,20 @@ class Devserver:
         self._require_testdb_tools()
         load_env_file(self._root / ".env", self._env, self._log)
         manager = self._build_supabase_manager()
-        branch_environment = self._provision_supabase_branch(manager)
+        stack_environment = manager.provision(postgres_only=True)
         manager.apply_migrations()
 
-        database_url = branch_environment.testdb_database_url
+        database_url = stack_environment.database_url
         if not database_url:  # fail closed even though readiness implies it
-            raise DevserverError("Supabase branch did not publish database credentials.")
+            raise DevserverError("Native local stack did not report a database URL.")
         child_env = dict(self._env)
         # The integration contract is specifically OPENORC_TEST_DATABASE_URL;
-        # the branch URL is never mapped onto application DATABASE_URL here.
-        # The test connection uses the branch's session-pooler port 5432
-        # (issue #276): the transaction pooler repeatedly severed the
-        # migration-heavy fixture's sessions (psycopg.errors.AdminShutdown).
+        # the local database URL is never mapped onto application DATABASE_URL
+        # here, and the direct loopback connection is inherently session-
+        # capable (no pooler is involved on the native stack).
         child_env["OPENORC_TEST_DATABASE_URL"] = database_url
         self._log.log(
-            f"Running testdb command against branch '{manager.branch_name}' "
+            f"Running testdb command against stack '{manager.stack_name}' "
             f"(database: {redact_url(database_url)})."
         )
         child = self._supervisor.start(
