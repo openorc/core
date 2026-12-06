@@ -41,6 +41,11 @@ Planned coverage layers include:
 
 `tests/integration/` holds suites that require real infrastructure. They are excluded from the ordinary deterministic baseline by the default pytest configuration and must be invoked explicitly.
 
+There are two tiers of real-database persistence validation:
+
+- **Automatic isolated persistence CI** (issue #473): the CI workflow's **Persistence integration checks** job runs `./scripts/devserver.sh --testdb` unchanged on every PR, against a disposable Docker-free native local Supabase stack on a GitHub-hosted Linux runner, with the Supabase CLI version read from `supabase/cli-version`. Agents never run this command locally; they rely on the CI check for real-Postgres persistence validation.
+- **Owner-operated local validation**: the manual command below is Owner-only and remains the canonical local lifecycle for authoring/qualifying persistence changes and live E2E. Agents do not invoke it.
+
 The Owner-run command for these suites is the devserver's `--testdb` mode. It reuses the canonical disposable local-environment lifecycle: provision a Postgres-only native local Supabase environment (the real Supabase database baseline — Auth schema, roles/grants, Vault, required extensions — with every application service disabled), apply the committed migrations, run every persistence integration suite under `tests/integration` (or an explicitly supplied command) with `OPENORC_TEST_DATABASE_URL` pointing at the local stack's direct loopback database connection, and destroy the environment on exit:
 
 ```bash

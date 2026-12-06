@@ -24,7 +24,7 @@ For every Python implementation or remediation, run all three repository-wide ch
 
 Lint, formatting, and type checking are independent mandatory checks. Passing lint does not imply passing formatting. Fix failures and rerun all three after the final changes, before pushing a PR branch or reporting completion. Report each check's actual result separately; do not claim an unrun check passed.
 
-Run the applicable deterministic tests and other affected-surface checks separately, following `tests/AGENTS.md`, `tests/README.md`, the nearest subsystem guide, and `.github/workflows/ci.yml`. Live infrastructure validation and `scripts/devserver.sh` (including `--testdb`) are Owner-only.
+Run the applicable deterministic tests and other affected-surface checks separately, following `tests/AGENTS.md`, `tests/README.md`, the nearest subsystem guide, and `.github/workflows/ci.yml`. The deterministic baseline stays DB-free. Real-Postgres persistence validation is covered automatically by the CI workflow's **Persistence integration checks** job on every PR (issue #473); agents rely on that check and never run live infrastructure validation or `scripts/devserver.sh` (including `--testdb`), which remain Owner-only.
 
 ## Sources of truth
 

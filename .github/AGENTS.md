@@ -15,6 +15,12 @@ It does not own OpenOrc Cloud production deployment.
 - Prefer clean repository-wide quality gates over legacy changed-files-only exceptions.
 - Do not invent label or release taxonomies merely because another repository has them.
 
+## Persistence integration check (issue #473)
+
+- The CI workflow's fourth job, **Persistence integration checks** (`persistence-integration-checks`), runs the canonical `./scripts/devserver.sh --testdb` unchanged on every PR against a Docker-free ephemeral native local Supabase stack on a GitHub-hosted Linux runner. It requires no secrets and no hosted Supabase account; the Supabase CLI version is read from `supabase/cli-version` and is never duplicated in the workflow.
+- `main` is governed by the active ruleset `protect-main`, which currently requires the `Python checks` and `Frontend checks` contexts (GitHub Actions integration). Making the persistence check required is an Owner-operated cutover step, performed only after a real green hosted run.
+- The Supabase GitHub integration's `Supabase Preview` check is not a required check. Disconnecting that integration for Core (including automatic preview branches) and confirming that no obsolete Supabase-integration required checks remain is Owner-operated; this subtree owns none of it. Automatic production migration deployment was already disabled.
+
 ## Merge/update policy
 
 The actual GitHub repository settings are authoritative. Until governance is configured and documented here, do not assume a merge method or branch-update strategy.
