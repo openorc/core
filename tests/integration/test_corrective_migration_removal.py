@@ -1,7 +1,8 @@
 """Integration-marked staged-upgrade test for the corrective removal migration (#100).
 
-The ordinary suite cannot execute Postgres, and the shared session fixture
-applies every committed migration in one pass. This module instead proves the
+The ordinary suite cannot execute Postgres, and the supplied database arrives
+already migrated to the current checkout (the invoking tooling applies the
+committed migrations). This module instead proves the
 corrective migration's upgrade path against a PRE-correction schema: inside
 one rolled-back transaction it resets the ``openorc`` schema, applies the
 committed migrations chronologically up to — but not including — the
@@ -60,8 +61,8 @@ def conn(database_url: str) -> Iterator[Connection[Any]]:
 
     Deliberately keyed on the raw ``database_url`` (not the session
     ``migrated_database`` fixture): the staged test rebuilds the schema
-    itself, so the shared once-per-session migration application is neither
-    needed nor wanted here. The rollback restores the session fixture's
+    itself, so the supplied database's already-migrated state is neither
+    consulted nor modified. The rollback restores the supplied database's
     committed schema state for any other module running in the same session.
     """
     with connect(database_url) as connection:
@@ -79,8 +80,8 @@ def _pre_correction_migrations(corrective_path: Path) -> list[Path]:
     """Committed migrations strictly before the corrective migration.
 
     Migration filenames carry fixed-width UTC timestamps, so name order is
-    the committed apply order (the same order the shared session fixture
-    applies). Everything dated after the corrective migration is deliberately
+    the committed apply order. Everything dated after the corrective
+    migration is deliberately
     excluded: its schema and vocabulary must not retroactively define what
     this migration's predecessor looked like.
     """

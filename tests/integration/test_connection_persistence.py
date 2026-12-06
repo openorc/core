@@ -20,9 +20,9 @@ Provisioning and teardown of the target sit outside the test suite and outside
 agent responsibility: in the normal Owner local-development flow the target is
 the ephemeral non-production Supabase branch that the Owner-only
 ``devserver.sh`` command creates and later deletes (agents never invoke it).
-The session fixture merely resets the ``openorc`` schema and applies the
-committed migrations from scratch within the supplied database, and the suite
-skips cleanly when ``OPENORC_TEST_DATABASE_URL`` is absent.
+The supplied database must already be migrated (the invoking tooling applies
+the committed migrations); the session fixture only validates that, and the
+suite skips cleanly when ``OPENORC_TEST_DATABASE_URL`` is absent.
 """
 
 from __future__ import annotations

@@ -19,9 +19,10 @@ Run explicitly when a target has been made available:
       .venv/bin/python -m pytest -m integration \\
       tests/integration/test_task_plan_production_persistence.py
 
-The suite consumes the database it is given and never provisions one; the
-session fixture resets the ``openorc`` schema and applies the committed
-migrations from scratch. External systems (Agent Runtime, GitHub) are the
+The suite consumes the database it is given and never provisions, resets, or
+migrates one: the supplied database must already be migrated (the invoking
+tooling applies the committed migrations). External systems (Agent Runtime,
+GitHub) are the
 deterministic fakes — this suite proves the durable composition, not the
 external boundaries (those are the ordinary suite's subject).
 """

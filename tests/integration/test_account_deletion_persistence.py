@@ -1,14 +1,15 @@
 """Integration-marked tests for the account-deletion persistence surface (#97).
 
-These tests apply the committed Supabase migrations within the explicitly
-supplied non-production Supabase branch database and prove the durable
-invariants the deterministic suite cannot: the composite CHECK that makes
-impossible attempt-state tuples unrepresentable, the Workspace-root lock that
-keeps a child Connection from entering the aggregate after the cleanup set is
-established, the account-deletion Profile lock serializing guarded Owner
-mutations, the attempt-state claim/clear lifecycle, and the Auth-root cascade
-removing the attempt state together with the Profile. They are excluded from
-the ordinary deterministic baseline by the repository pytest configuration.
+These tests run against the already-migrated explicitly supplied
+non-production database (the invoking tooling applies the committed
+migrations) and prove the durable invariants the deterministic suite cannot:
+the composite CHECK that makes impossible attempt-state tuples
+unrepresentable, the Workspace-root lock that keeps a child Connection from
+entering the aggregate after the cleanup set is established, the
+account-deletion Profile lock serializing guarded Owner mutations, the
+attempt-state claim/clear lifecycle, and the Auth-root cascade removing the
+attempt state together with the Profile. They are excluded from the ordinary
+deterministic baseline by the repository pytest configuration.
 
 Run explicitly when a target has been made available (see tests/README.md).
 The suite consumes the database it is given and never provisions one; it
