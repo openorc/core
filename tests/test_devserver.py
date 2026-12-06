@@ -166,14 +166,21 @@ class FakeRunner:
         self.run_calls: list[RunCall] = []
         self.spawn_calls: list[SpawnCall] = []
         self.run_results: dict[tuple[str, ...], RunResult] = {}
-        self.run_prefix_results: list[tuple[tuple[str, ...], RunResult]] = []
+        # Static prefix results; a callable entry receives the recorded
+        # RunCall and returns the RunResult, scripting outcomes for argv
+        # containing dynamic values (per-invocation stack names).
+        self.run_prefix_results: list[
+            tuple[tuple[str, ...], RunResult | Callable[[RunCall], RunResult]]
+        ] = []
         # One-shot FIFO results consumed in call order before the static
         # results; lets tests script differing outcomes for identical argv.
         self.run_once_results: dict[tuple[str, ...], list[RunResult]] = {}
         # One-shot FIFO prefix results consumed in call order before the
         # static prefix results; lets tests script differing outcomes for
         # argv containing dynamic values (per-invocation stack names).
-        self.run_once_prefix_results: list[tuple[tuple[str, ...], RunResult]] = []
+        self.run_once_prefix_results: list[
+            tuple[tuple[str, ...], RunResult | Callable[[RunCall], RunResult]]
+        ] = []
         self.default_result = RunResult(returncode=0, stdout="", stderr="")
         self.spawn_children: dict[str, FakeChild] = {}
         self.default_child_exit_after_polls: int | None = None
@@ -203,14 +210,13 @@ class FakeRunner:
         cwd: Any = None,
         capture: bool = True,
     ) -> RunResult:
-        self.run_calls.append(
-            RunCall(
-                argv=tuple(argv),
-                env=dict(env) if env is not None else None,
-                cwd=cwd,
-                capture=capture,
-            )
+        call = RunCall(
+            argv=tuple(argv),
+            env=dict(env) if env is not None else None,
+            cwd=cwd,
+            capture=capture,
         )
+        self.run_calls.append(call)
         self.events.append(("run", " ".join(str(part) for part in argv[:3]), "run"))
         key = tuple(argv)
         once = self.run_once_results.get(key)
@@ -219,12 +225,12 @@ class FakeRunner:
         for prefix, result in list(self.run_once_prefix_results):
             if key[: len(prefix)] == prefix:
                 self.run_once_prefix_results.remove((prefix, result))
-                return result
+                return result(call) if callable(result) else result
         if key in self.run_results:
             return self.run_results[key]
         for prefix, result in self.run_prefix_results:
             if key[: len(prefix)] == prefix:
-                return result
+                return result(call) if callable(result) else result
         return self.default_result
 
     def spawn(
@@ -295,30 +301,48 @@ class FakeQueueClient:
 def stack_start_output(
     *,
     api_url: str = NATIVE_API_URL,
-    db_url: str = NATIVE_DB_URL,
+    db_url: str | None = None,
+    db_port: int = 54322,
     runtime: str = "native",
     address: str = "127.0.0.1",
     publishable: str | None = PUBLISHABLE_KEY,
     secret: str | None = DEFAULT_SECRET_KEY,
+    postgres_only: bool = False,
 ) -> str:
-    """Machine-readable `supabase stack start --output-format json` payload."""
-    env_map: dict[str, str] = {"API_URL": api_url, "DB_URL": db_url}
-    if publishable is not None:
-        env_map["PUBLISHABLE_KEY"] = publishable
-    if secret is not None:
-        env_map["SECRET_KEY"] = secret
+    """Machine-readable `supabase stack start --output-format json` payload.
+
+    The Postgres-only variant mirrors the pinned CLI contract: disabled
+    application services publish no URLs or API keys, so only the database
+    connection facts and endpoint appear.
+    """
+    if db_url is None:
+        db_url = f"postgresql://postgres:localdbsecret@{address}:{db_port}/postgres"
+    endpoints: dict[str, dict[str, object]] = {
+        "database.sql": {
+            "protocol": "tcp",
+            "address": address,
+            "port": db_port,
+            "url": f"tcp://{address}:{db_port}",
+        }
+    }
+    env_map: dict[str, str] = {"DB_URL": db_url}
+    if not postgres_only:
+        env_map["API_URL"] = api_url
+        if publishable is not None:
+            env_map["PUBLISHABLE_KEY"] = publishable
+        if secret is not None:
+            env_map["SECRET_KEY"] = secret
+        endpoints["api.gateway"] = {
+            "protocol": "http",
+            "address": address,
+            "port": 54321,
+            "url": f"http://{address}:54321",
+        }
     return json.dumps(
         {
             "id": "0123456789abcdef",
             "runtime": runtime,
-            "endpoints": {
-                "database.sql": {
-                    "protocol": "tcp",
-                    "address": address,
-                    "port": 54322,
-                    "url": f"tcp://{address}:54322",
-                }
-            },
+            "endpoints": endpoints,
             "lazy_services": [],
             "env": env_map,
             "message": "",
@@ -713,6 +737,49 @@ def test_stack_start_output_unparseable_fails_closed() -> None:
         parse_stack_start_output("not json at all")
 
 
+def test_stack_start_output_postgres_only_parses_database_facts_only() -> None:
+    """A Postgres-only stack publishes no application-service facts (pinned CLI
+    omits values for disabled members); only the database facts are required."""
+    parsed = parse_stack_start_output(stack_start_output(postgres_only=True), postgres_only=True)
+    assert parsed.api_url == ""
+    assert parsed.publishable_key == ""
+    assert parsed.secret_key == ""
+    assert parsed.database_url == NATIVE_DB_URL
+    assert parsed.listener_database_url == NATIVE_DB_URL
+
+
+def test_postgres_only_output_fails_normal_application_provisioning() -> None:
+    with pytest.raises(DevserverError, match="API_URL"):
+        parse_stack_start_output(stack_start_output(postgres_only=True))
+
+
+def test_database_url_must_match_verified_endpoint() -> None:
+    """The exported DB_URL is validated against the endpoint inventory, not
+    merely accepted from the variable map."""
+    with pytest.raises(DevserverError, match="does not match any verified local"):
+        parse_stack_start_output(
+            stack_start_output(db_url="postgresql://postgres:pw@127.0.0.1:59999/postgres")
+        )
+    with pytest.raises(DevserverError, match="does not match any verified local"):
+        parse_stack_start_output(
+            stack_start_output(
+                db_url="postgresql://postgres:pw@127.0.0.1:59999/postgres",
+                postgres_only=True,
+            ),
+            postgres_only=True,
+        )
+
+
+def test_database_url_foreign_host_fails_even_with_loopback_endpoints() -> None:
+    with pytest.raises(DevserverError, match="does not target a verified loopback"):
+        parse_stack_start_output(stack_start_output(db_url=FOREIGN_HOST_DB_URL))
+
+
+def test_api_url_must_match_verified_endpoint() -> None:
+    with pytest.raises(DevserverError, match="does not match any verified local"):
+        parse_stack_start_output(stack_start_output(api_url="http://127.0.0.1:59999"))
+
+
 # ---------------------------------------------------------------------------
 # Supabase CLI pin enforcement
 # ---------------------------------------------------------------------------
@@ -1084,12 +1151,14 @@ def test_devserver_level_pin_mismatch_fails_before_stack_start(tmp_path: Path) -
     assert any("version mismatch" in message for message in harness.log.messages_of("error"))
 
 
-def test_stack_start_failure_does_not_attempt_destroy(tmp_path: Path) -> None:
+def test_failed_start_without_stack_state_releases_claim(tmp_path: Path) -> None:
+    """A failed start whose exact stack name is definitively absent from the
+    registry created nothing; the claim is released after reconciliation."""
     harness = make_harness(tmp_path, start_returncode=1)
     assert harness.devserver.run() == 1
     assert harness.runner.destroy_calls == []
     assert any("stack start failed" in message for message in harness.log.messages_of("error"))
-    # Nothing was created, so the claim acquired for the attempt is released.
+    assert any("left no stack" in message for message in harness.log.messages_of("log"))
     assert not (harness.root / CLAIM_FILE_NAME).exists()
 
 
@@ -1989,6 +2058,21 @@ def test_testdb_provisions_local_stack_runs_command_and_destroys_it(tmp_path: Pa
     assert not (harness.root / CLAIM_FILE_NAME).exists()
 
 
+def test_testdb_provisions_with_postgres_only_stack_output(tmp_path: Path) -> None:
+    """Representative Postgres-only response: no application-service URLs or
+    keys are published, and the run still succeeds on database facts alone."""
+    harness = make_harness(
+        tmp_path,
+        config=parse_args(["--testdb", "--", "true"]),
+        start_output=stack_start_output(postgres_only=True),
+    )
+    assert harness.devserver.run() == 0
+    child = harness.runner.spawn_calls[0]
+    assert child.env is not None
+    assert child.env["OPENORC_TEST_DATABASE_URL"] == NATIVE_DB_URL
+    assert len(harness.runner.destroy_calls) == 1
+
+
 def test_testdb_bare_form_runs_canonical_suite(tmp_path: Path) -> None:
     harness = make_harness(tmp_path, config=parse_args(["--testdb"]))
     assert harness.devserver.run() == 0
@@ -2110,16 +2194,79 @@ def test_testdb_migration_failure_fails_closed_and_cleans_up(tmp_path: Path) -> 
     )
 
 
-def test_testdb_start_failure_never_destroys_any_stack(tmp_path: Path) -> None:
+def test_testdb_start_failure_without_stack_state_releases_claim(tmp_path: Path) -> None:
     harness = make_harness(
         tmp_path, config=parse_args(["--testdb", "--", "true"]), start_returncode=1
     )
     assert harness.devserver.run() == 1
-    # No stack was created by this invocation, so cleanup destroys nothing;
-    # the claim acquired for the attempt is released.
+    # Reconciliation proved no stack was created by this invocation, so
+    # cleanup destroys nothing and releases the claim.
     assert harness.runner.destroy_calls == []
     assert harness.spawn_labels() == []
     assert not (harness.root / CLAIM_FILE_NAME).exists()
+
+
+def _registered_stack_list_factory(harness: Harness) -> Callable[[RunCall], RunResult]:
+    """Dynamic `stack list` result: reports the invocation's own failed-start
+    stack as registered once a start call was attempted (the pre-start
+    residual scan still sees an empty registry)."""
+
+    def factory(call: RunCall) -> RunResult:
+        if not harness.runner.start_calls:
+            return RunResult(0, "[]", "")
+        name = harness.runner.start_calls[0].argv[4]
+        return RunResult(0, json.dumps([{"name": name}]), "")
+
+    return factory
+
+
+def test_failed_start_reconciles_and_destroys_created_stack(tmp_path: Path) -> None:
+    """A failed start that left the invocation-owned stack registered is
+    reconciled by exact name and destroyed through the cleanup path."""
+    harness = make_harness(tmp_path, start_returncode=1)
+    # Registered ahead of the static defaults so both the pre-start residual
+    # scan (empty registry) and the post-failure reconciliation (registered)
+    # observe the stateful registry through the same factory.
+    harness.runner.run_prefix_results.insert(
+        0, (("supabase", "stack", "list"), _registered_stack_list_factory(harness))
+    )
+    assert harness.devserver.run() == 1
+
+    warnings = harness.log.messages_of("warn")
+    assert any("Failed stack start left stack" in message for message in warnings)
+    assert len(harness.runner.destroy_calls) == 1
+    started_name = harness.runner.start_calls[0].argv[4]
+    assert harness.runner.destroy_calls[0].argv == (
+        "supabase",
+        "stack",
+        "destroy",
+        "--stack",
+        started_name,
+        "--yes",
+    )
+    # Ownership was established and the destroy succeeded: claim released.
+    assert not (harness.root / CLAIM_FILE_NAME).exists()
+
+
+def test_failed_start_with_unresolvable_registry_retains_claim(tmp_path: Path) -> None:
+    """When the registry cannot resolve ownership after a failed start, the
+    claim is retained and manual recovery is reported instead of guessing."""
+    harness = make_harness(tmp_path, start_returncode=1)
+    # Call 1 (pre-start residual scan) succeeds; call 2 (reconciliation) fails.
+    harness.runner.run_once_prefix_results.extend(
+        [
+            (("supabase", "stack", "list"), RunResult(0, "[]", "")),
+            (("supabase", "stack", "list"), RunResult(1, "", "registry unreadable")),
+        ]
+    )
+    assert harness.devserver.run() == 1
+
+    assert harness.runner.destroy_calls == []
+    warnings = harness.log.messages_of("warn")
+    assert any("stack registry could not be read" in message for message in warnings)
+    assert any("claim file is retained" in message for message in warnings)
+    assert any("supabase stack destroy --stack" in message for message in warnings)
+    assert (harness.root / CLAIM_FILE_NAME).is_file()
 
 
 def test_testdb_seed_is_never_applied(tmp_path: Path) -> None:

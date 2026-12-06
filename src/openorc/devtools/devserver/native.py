@@ -22,6 +22,7 @@ from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from openorc.devtools.devserver.errors import DevserverError
 from openorc.devtools.devserver.logging import Logger, redact_url, sanitize_cli_error
@@ -62,6 +63,8 @@ READY_PROBE_MAX_ATTEMPTS = 3
 READY_PROBE_SLEEP_SECONDS = 2.0
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_POSTGRES_SCHEMES = frozenset({"postgres", "postgresql"})
+_HTTP_SCHEMES = frozenset({"http", "https"})
 
 
 def _make_stack_name(env: Mapping[str, str]) -> str:
@@ -84,6 +87,46 @@ def _collect_strings(value: object) -> set[str]:
         for item in value:
             found |= _collect_strings(item)
     return found
+
+
+def _validate_url_against_endpoints(
+    url: str,
+    endpoint_pairs: set[tuple[str, int | None]],
+    schemes: frozenset[str],
+    kind: str,
+) -> None:
+    """Require an exported connection URL to target a verified endpoint.
+
+    The endpoint inventory is the CLI-verified set of loopback listeners; an
+    exported URL is only trusted when it actually points at one of them
+    (explicit port must match an endpoint's address+port, a portless URL
+    must at least target a verified address). The URL value itself is never
+    included in diagnostics.
+    """
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError as error:
+        raise DevserverError(
+            f"{kind} is not a parseable URL; refusing an unverified connection target ({error})."
+        ) from error
+    host = parts.hostname or ""
+    if parts.scheme not in schemes or host not in _LOOPBACK_HOSTS:
+        raise DevserverError(
+            f"{kind} ({redact_url(url)}) does not target a verified loopback "
+            "endpoint; refusing an unverified connection target."
+        )
+    if port is not None:
+        if (host, port) not in endpoint_pairs:
+            raise DevserverError(
+                f"{kind} ({redact_url(url)}) does not match any verified local "
+                "stack endpoint; refusing an unverified connection target."
+            )
+    elif not any(address == host for address, _ in endpoint_pairs):
+        raise DevserverError(
+            f"{kind} ({redact_url(url)}) does not match any verified local "
+            "stack endpoint; refusing an unverified connection target."
+        )
 
 
 @dataclass(frozen=True)
@@ -115,13 +158,21 @@ class StackEnvironment:
         }
 
 
-def parse_stack_start_output(raw: str) -> StackEnvironment:
+def parse_stack_start_output(raw: str, *, postgres_only: bool = False) -> StackEnvironment:
     """Parse `supabase stack start --output-format json` output.
 
     Fails closed on unexpected output, a non-native runtime report, any
     non-loopback endpoint, or missing connection facts. The native stack is
     a loopback-only development target; anything else is refused rather
     than guessed at.
+
+    Postgres-only stacks (the --testdb path) publish no application-service
+    URLs or API keys — the pinned CLI omits values for disabled members — so
+    only the database connection facts are required there. Normal
+    application provisioning additionally requires the API URL and the
+    publishable/secret key contract. Every exported connection URL is
+    validated against the verified endpoint inventory, not merely accepted
+    from the variable map.
     """
     try:
         payload = json.loads(raw)
@@ -150,6 +201,7 @@ def parse_stack_start_output(raw: str) -> StackEnvironment:
             "Supabase stack start reported no service endpoints; refusing to "
             "use an unverified local stack target."
         )
+    endpoint_pairs: set[tuple[str, int | None]] = set()
     for endpoint_name, endpoint in sorted(endpoints.items()):
         address = endpoint.get("address") if isinstance(endpoint, dict) else None
         if address not in _LOOPBACK_HOSTS:
@@ -157,6 +209,8 @@ def parse_stack_start_output(raw: str) -> StackEnvironment:
                 f"Supabase stack endpoint {endpoint_name!r} is not loopback-only "
                 f"(address: {address!r}); refusing to use a non-loopback local stack."
             )
+        port = endpoint.get("port") if isinstance(endpoint, dict) else None
+        endpoint_pairs.add((address, port if isinstance(port, int) else None))
 
     values = payload.get("env")
     if not isinstance(values, dict):
@@ -174,9 +228,16 @@ def parse_stack_start_output(raw: str) -> StackEnvironment:
             )
         return value
 
+    database_url = required("DB_URL")
+    _validate_url_against_endpoints(database_url, endpoint_pairs, _POSTGRES_SCHEMES, "DB_URL")
+    if postgres_only:
+        return StackEnvironment(database_url=database_url)
+
+    api_url = required("API_URL")
+    _validate_url_against_endpoints(api_url, endpoint_pairs, _HTTP_SCHEMES, "API_URL")
     return StackEnvironment(
-        api_url=required("API_URL"),
-        database_url=required("DB_URL"),
+        api_url=api_url,
+        database_url=database_url,
         publishable_key=required("PUBLISHABLE_KEY"),
         secret_key=required("SECRET_KEY"),
     )
@@ -202,6 +263,7 @@ class NativeSupabaseManager:
         self._stack_name: str | None = None
         self._claimed = False
         self._created = False
+        self._start_failed = False
         self._environment: StackEnvironment | None = None
 
     # -- CLI plumbing -------------------------------------------------------
@@ -393,6 +455,11 @@ class NativeSupabaseManager:
             ]
         )
         if result.returncode != 0:
+            # Ownership is uncertain: the CLI may have created persistent stack
+            # state under this invocation's exact name before failing. The
+            # cleanup path reconciles that exact name (see
+            # _reconcile_failed_start); it is never assumed destroyed here.
+            self._start_failed = True
             raise DevserverError(
                 "Supabase native stack start failed; refusing to continue without a "
                 "verified local environment. CLI diagnostic: "
@@ -401,7 +468,7 @@ class NativeSupabaseManager:
         # The stack now exists, so the single cleanup path must destroy it even
         # when the output parsing below fails closed.
         self._created = True
-        environment = parse_stack_start_output(result.stdout)
+        environment = parse_stack_start_output(result.stdout, postgres_only=postgres_only)
         self._environment = environment
         self._log.log(
             f"Native local stack is up (database: {redact_url(environment.database_url)})."
@@ -518,6 +585,54 @@ class NativeSupabaseManager:
 
     # -- cleanup ------------------------------------------------------------
 
+    def _reconcile_failed_start(self) -> bool:
+        """Reconcile stack state after a failed start; False when uncertain.
+
+        The exact attempted stack name is looked up in the registry: a
+        registered stack is this invocation's own (the name is unique per
+        invocation and was claimed by this run), so it is marked created and
+        destroyed by the caller; a definitively absent stack means nothing
+        was created and the claim can be released. A registry that cannot be
+        resolved keeps the outcome uncertain: the claim is retained and
+        manual recovery is reported rather than guessed.
+        """
+        stack_name = self._stack_name or ""
+        result = self._run_cli(["stack", "list", "--output-format", "json"])
+        if result.returncode != 0:
+            self._log.warn(
+                f"Native stack start failed and the stack registry could not be read "
+                f"to reconcile stack '{stack_name}'. The devserver claim file is "
+                "retained so no other run can start against a possibly residual "
+                "environment. Recover manually: check `supabase stack list`, destroy "
+                "the stack if present with `supabase stack destroy --stack "
+                f"{stack_name} --yes`, then remove {self._claim_file()} and run again."
+            )
+            return False
+        try:
+            payload = json.loads(result.stdout)
+        except json.JSONDecodeError as error:
+            self._log.warn(
+                f"Native stack start failed and the stack registry returned unexpected "
+                f"output ({error}); ownership of stack '{stack_name}' could not be "
+                "reconciled. The devserver claim file is retained so no other run can "
+                "start against a possibly residual environment. Recover manually: "
+                "check `supabase stack list`, destroy the stack if present with "
+                f"`supabase stack destroy --stack {stack_name} --yes`, then remove "
+                f"{self._claim_file()} and run again."
+            )
+            return False
+        if stack_name not in _collect_strings(payload):
+            self._log.log(
+                f"Failed stack start left no stack '{stack_name}' behind; releasing the claim."
+            )
+            return True
+        self._log.warn(
+            f"Failed stack start left stack '{stack_name}' behind; destroying "
+            "this invocation-owned stack."
+        )
+        self._created = True
+        return True
+
     def destroy_if_created(self) -> None:
         """Destroy only this invocation's stack; then release the claim.
 
@@ -526,8 +641,21 @@ class NativeSupabaseManager:
         fails, the claim is deliberately retained so no competing run can
         start against the residual environment; the warning names the exact
         stack and the manual recovery steps.
+
+        A failed `stack start` is ownership-uncertain: the CLI may have left
+        persistent stack state under this invocation's exact name. The exact
+        name is reconciled through the stack registry before the claim is
+        released (see _reconcile_failed_start); an unresolvable outcome
+        retains the claim and reports manual recovery.
         """
         destroyed = True
+        if (
+            not self._created
+            and self._start_failed
+            and self._stack_name is not None
+            and not self._reconcile_failed_start()
+        ):
+            return  # uncertain ownership: claim retained, recovery reported
         if self._created and self._stack_name is not None:
             self._log.log(f"Destroying ephemeral native local Supabase stack: {self._stack_name}")
             result = self._run_cli(
