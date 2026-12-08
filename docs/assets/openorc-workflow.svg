@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="920" viewBox="0 0 720 920" role="img" aria-labelledby="title desc">
+  <title id="title">OpenOrc: Agents iterate. Humans decide.</title>
+  <desc id="desc">A GitHub issue enters an autonomous planning loop between Producer and Reviewer. After acceptance the Owner authorizes implementation. The Producer implements and pushes code, the Owner authorizes pull request publication, and OpenOrc publishes it. An autonomous pull request review loop repeats remediation and review until acceptance or human escalation. The Owner decides whether to merge, and GitHub confirms the merge.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#64748b"/></marker>
+    <marker id="blue" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#4779b5"/></marker>
+    <style>
+      text {font-family: system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;fill:#17263b;text-anchor:middle}
+      .heading {font-size:17px;font-weight:700;letter-spacing:1.25px;fill:#315f96}
+      .role {font-size:22px;font-weight:700}
+      .detail {font-size:15px;fill:#43536a}
+      .small {font-size:13px;fill:#53657b}
+      .gate-label {font-size:11px;font-weight:750;letter-spacing:1.7px;fill:#53657b}
+      .gate-text {font-size:19px;font-weight:650}
+      .step {font-size:19px;font-weight:600}
+      .flow {stroke:#64748b;stroke-width:1.8;fill:none;marker-end:url(#arrow)}
+      .review {stroke:#4779b5;stroke-width:2;fill:none;marker-end:url(#blue)}
+    </style>
+  </defs>
+  <rect x="1" y="1" width="718" height="918" rx="20" fill="#fff" stroke="#dce3ec" stroke-width="2"/>
+  <rect x="220" y="23" width="280" height="43" rx="9" fill="#f3f6fa" stroke="#a6b4c5"/>
+  <text x="360" y="50" class="step">GitHub issue</text>
+  <path d="M360 66V87" class="flow"/>
+  <g>
+    <rect x="30" y="92" width="660" height="190" rx="15" fill="#f6f9fd" stroke="#7099c6" stroke-width="1.6" stroke-dasharray="7 5"/>
+    <text x="360" y="118" class="heading">AUTONOMOUS PLANNING LOOP</text>
+    <rect x="53" y="137" width="248" height="66" rx="10" fill="#e7f0fc" stroke="#7099c6"/>
+    <text x="177" y="164" class="role">Producer</text><text x="177" y="186" class="detail">Prepare and revise plan</text>
+    <rect x="419" y="137" width="248" height="66" rx="10" fill="#fff3e1" stroke="#c09b62"/>
+    <text x="543" y="164" class="role">Reviewer</text><text x="543" y="186" class="detail">Challenge and evaluate</text>
+    <path d="M301 169H419" class="review"/><text x="360" y="156" class="small">Plan</text>
+    <path d="M543 203V232H177V203" class="review"/><text x="360" y="225" class="small">Review findings</text>
+    <text x="360" y="256" font-size="16" font-weight="650">Revise, challenge, repeat</text>
+    <text x="360" y="273" class="small">Bounded loop; escalate unresolved findings to Owner</text>
+  </g>
+  <path d="M360 282V317" class="flow"/><text x="432" y="303" class="small">Plan accepted</text>
+  <rect x="180" y="321" width="360" height="54" rx="9" fill="#eef1f5" stroke="#8798ac"/>
+  <text x="360" y="339" class="gate-label">OWNER DECISION</text><text x="360" y="360" class="gate-text">Authorize implementation</text>
+  <path d="M360 375V391" class="flow"/>
+  <rect x="200" y="395" width="320" height="43" rx="9" fill="#f3f6fa" stroke="#a6b4c5"/>
+  <text x="360" y="422" class="step">Implement and validate</text>
+  <path d="M360 438V454" class="flow"/>
+  <rect x="180" y="458" width="360" height="54" rx="9" fill="#eef1f5" stroke="#8798ac"/>
+  <text x="360" y="476" class="gate-label">OWNER DECISION</text><text x="360" y="497" class="gate-text">Authorize PR publication</text>
+  <path d="M360 512V528" class="flow"/>
+  <rect x="200" y="532" width="320" height="43" rx="9" fill="#f3f6fa" stroke="#a6b4c5"/>
+  <text x="360" y="559" class="step">OpenOrc publishes PR</text>
+  <path d="M360 575V591" class="flow"/>
+  <g transform="translate(0 504)">
+    <rect x="30" y="92" width="660" height="190" rx="15" fill="#f6f9fd" stroke="#7099c6" stroke-width="1.6" stroke-dasharray="7 5"/>
+    <text x="360" y="118" class="heading">AUTONOMOUS PR REVIEW LOOP</text>
+    <rect x="53" y="137" width="248" height="66" rx="10" fill="#e7f0fc" stroke="#7099c6"/>
+    <text x="177" y="164" class="role">Producer</text><text x="177" y="186" class="detail">Remediate and commit</text>
+    <rect x="419" y="137" width="248" height="66" rx="10" fill="#fff3e1" stroke="#c09b62"/>
+    <text x="543" y="164" class="role">Reviewer</text><text x="543" y="186" class="detail">Evaluate exact PR head</text>
+    <path d="M301 169H419" class="review"/><text x="360" y="156" class="small">Code</text>
+    <path d="M543 203V232H177V203" class="review"/><text x="360" y="225" class="small">Review findings</text>
+    <text x="360" y="256" font-size="16" font-weight="650">Remediate, challenge, repeat</text>
+    <text x="360" y="273" class="small">Bounded loop; escalate unresolved findings to Owner</text>
+  </g>
+  <path d="M360 786V812" class="flow"/><text x="435" y="804" class="small">PR head accepted</text>
+  <rect x="180" y="816" width="360" height="50" rx="9" fill="#eef1f5" stroke="#8798ac"/>
+  <text x="360" y="833" class="gate-label">OWNER DECISION</text><text x="360" y="854" class="gate-text">Authorize merge</text>
+  <path d="M360 866V879" class="flow"/>
+  <text x="360" y="902" class="step">GitHub confirms merge</text>
+</svg>
