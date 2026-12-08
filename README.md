@@ -2,112 +2,258 @@
 
 **Turn Cline into a persistent, governed software factory.**
 
-OpenOrc coordinates Cline-powered engineering work from GitHub issue through planning, independent review, implementation, and human approval to a reviewed pull request and Owner-controlled merge. It handles the handoffs, durable workflow state, and recovery so you can delegate substantial work without manually managing the Producer/Reviewer loop.
+[Website](https://openorc.dev) · [Engineering Notes](https://openorc.dev/notes/)
 
-**Keep your runtime, models, and tools.** Cline remains the coding runtime and owns model/provider configuration, credentials, tools, and execution. GitHub remains the durable engineering record. OpenOrc governs the workflow between them. It is Cline-first in v1, with runtime-neutral architecture boundaries for future integrations.
+OpenOrc is a source-available AI software factory that orchestrates engineering work from GitHub issue to independently reviewed, human-authorized merge.
 
-## From issue to merge
+Two independent AI agents autonomously plan, challenge, implement, review, and refine engineering work. OpenOrc coordinates their interaction, maintains durable workflow state, and brings technically reviewed outcomes to you for consequential decisions.
 
-```text
-GitHub issue
-    ↓
-Producer prepares a plan
-    ↓
-Reviewer evaluates the plan
-    ↓
-Owner authorizes implementation
-    ↓
-Producer implements and pushes code
-    ↓
-Owner authorizes PR creation
-    ↓
-OpenOrc publishes the PR
-    ↓
-Reviewer evaluates the committed PR head
-    ↕
-Producer remediates findings as needed
-    ↓
-Owner requests merge
-    ↓
-GitHub confirms merge
-```
+**Agents do the work. Humans own the outcome.**
 
-Producer and Reviewer are **separate logical roles with persistent, Task-scoped sessions**. They may share one Cline Hub while keeping independent session context and role configuration. The workflow uses bounded review loops, exact plan/commit review subjects, explicit Owner authority, and safe handling of retries, stale operations, and uncertain external outcomes.
+> **Development status:** OpenOrc is under active development. Core 0.2.0 has passed production infrastructure and deployment-flow qualification. Full deployed end-to-end workflow validation and subsequent product development are still outstanding.
 
-The goal is to automate coordination *between* human decisions, not to automate away the human's responsibility for them.
+## Stop being the message bus between your AI agents
 
-## Your Cline environment, two ways
+AI coding agents can perform substantial engineering work. Independent AI reviewers can identify mistakes, challenge architectural decisions, and improve implementation quality.
 
-- **Bring your own Cline Hub:** connect an externally managed Cline runtime and keep operating its environment, providers, credentials, and tools yourself. The full self-hosted OpenOrc Core workflow does not depend on OpenOrc Cloud.
-- **Managed ClineBox (planned OpenOrc Cloud option):** use a persistent, Workspace-scoped development environment running Cline, with repositories, installed toolchains, dependencies, caches, and native runtime configuration retained across Tasks. Eligible idle environments can be hibernated and restored instead of being rebuilt for every task.
+But using them together often creates another job for the human:
 
-**The environment persists; Task conversations do not cross Task boundaries.** Each new Task creates its own isolated Producer and Reviewer sessions and working contexts. Within a Task, those sessions persist across planning, implementation, and review. OpenOrc Cloud would manage the ClineBox host lifecycle; Cline remains the owner of its provider credentials and native configuration.
+- Transferring implementation plans between agents.
+- Relaying review findings and requesting revisions.
+- Coordinating repeated implementation and review cycles.
+- Tracking which plan or code revision was actually approved.
+- Managing long-running sessions and recovering from interruptions.
 
-## Headless by design
+The agents are doing the engineering work. You're doing the orchestration.
 
-**OpenOrc Core is the product; no particular frontend is the product boundary.**
+OpenOrc is designed to automate that coordination without taking away your engineering authority.
 
-Core exposes a client-independent control plane built around shared application services and a versioned HTTP/OpenAPI command-and-query surface (see [`/docs` and `/openapi.json`](docs/development.md#public-apiv1-http-contract) on a running API process). The same workflow authority, authorization checks, and durable state apply regardless of how an Owner interacts with it.
+## Autonomous adversarial engineering
+
+OpenOrc goes beyond assigning one agent to write code and another to review it.
+
+It establishes two independent, complementary roles:
+
+- **Producer:** Develops implementation plans, writes code, runs tests, and resolves review findings.
+- **Reviewer:** Independently challenges plans, evaluates committed code, identifies material problems, and determines when the work is technically acceptable.
+
+Each role operates within its own persistent, Task-scoped session, with independent context, instructions, and model configuration.
+
+The Producer and Reviewer interact autonomously through iterative review and revision cycles. The Producer addresses findings, the Reviewer evaluates the revised work, and the cycle continues until the review subject is accepted or human intervention becomes necessary.
+
+You don't need to copy messages between agents, coordinate their disagreements, or manually initiate every review round.
+
+This happens twice during the engineering lifecycle: **before implementation and after implementation.**
+
+### From GitHub issue to merge
+
+![OpenOrc autonomous Producer–Reviewer workflow](docs/assets/openorc-workflow.svg)
+
+**Agents iterate. Humans decide.**
+
+Review loops are bounded. If the agents cannot resolve material findings within the configured limits, OpenOrc escalates the matter to the Owner rather than allowing endless autonomous debate.
+
+Reviewer acceptance establishes technical clearance. It does not replace human authorization.
+
+**Maximum automation between gates. Explicit human authority at consequential boundaries.**
+
+## What makes OpenOrc a software factory?
+
+### Independent perspectives
+
+The Producer and Reviewer can use different models and inference providers through Cline.
+
+Rather than relying exclusively on one model to evaluate its own reasoning, OpenOrc enables independent perspectives to challenge and improve engineering outcomes.
+
+### Autonomous review and remediation
+
+Review findings are not simply another list of problems for you to manage.
+
+OpenOrc coordinates revisions and subsequent reviews without requiring you to act as the intermediary.
+
+### Durable engineering workflows
+
+Tasks, plans, review decisions, authorization, runtime-session bindings, workflow transitions, and audit history are maintained independently of transient agent conversations.
+
+OpenOrc is designed to handle interruptions, stale operations, retries, and uncertain external outcomes without relying on an AI agent to remember what should happen next.
+
+### Exact-subject review
+
+A Reviewer evaluates a specific implementation plan or committed pull-request head.
+
+If the reviewed code changes, previous acceptance does not apply to the new revision. The updated work must be reviewed.
+
+Engineering decisions remain tied to the artifacts they actually concern.
+
+### Human authority by design
+
+OpenOrc does not automatically merge code.
+
+The Owner retains authority over implementation, pull-request publication, and merge decisions. GitHub enforces repository policies and confirms merge outcomes.
+
+The objective is not maximum AI activity. It is more useful engineering work per unit of human attention.
+
+## Keep your Cline setup
+
+OpenOrc is not another coding agent, IDE, or inference provider.
+
+Cline remains responsible for model execution, tools, credentials, provider configuration, and native runtime capabilities.
+
+OpenOrc governs the engineering workflow around it.
+
+Connect your externally managed Cline Hub and retain control over your models, inference providers, tools, and development environment.
+
+The Producer and Reviewer are logical engineering roles, not identities tied to particular models.
+
+OpenOrc is Cline-first in v1, with runtime-neutral architectural boundaries for future integrations.
+
+**Change your models, not your engineering workflow.**
+
+## Persistent engineering environments
+
+OpenOrc separates the persistence of your development environment from the persistence of individual engineering tasks.
+
+Your Cline environment can retain repositories, dependencies, installed toolchains, caches, and native runtime configuration across Tasks.
+
+Each new Task establishes isolated Producer and Reviewer sessions and working contexts. Within that Task, those sessions persist across planning, implementation, and review.
+
+Host your Cline environment independently of your personal computer, allowing engineering work to continue remotely without keeping your laptop running.
+
+**The environment persists across Tasks. Agent conversations remain Task-scoped.**
+
+## GitHub-native by design
+
+OpenOrc does not replace your engineering backlog or introduce another proprietary source of truth for your code.
+
+Three systems retain distinct responsibilities:
+
+| System | Responsibility |
+|---|---|
+| GitHub | Issues, requirements, dependencies, branches, commits, pull requests, CI, repository policies, and merge outcomes |
+| OpenOrc Core | Tasks, plans, reviews, Owner decisions, runtime-session bindings, workflow transitions, and audit history |
+| Cline | Agent conversations, tools, model execution, provider configuration, and working files |
+
+OpenOrc reconciles external operations against authoritative system state. Agent output is validated and tied to the exact review subject.
+
+Neither an agent transcript nor a queue message determines whether an engineering Task is authorized to advance.
+
+## Headless architecture
+
+OpenOrc Core is the engineering control plane. No particular frontend defines the product boundary.
+
+Core exposes shared application services through a versioned HTTP/OpenAPI command-and-query surface. The same workflow rules, authorization checks, and durable state apply regardless of the client used to interact with it.
 
 ```text
                   Client interfaces
-       Vue web UI · API integrations · CLI/SDK
+       Web UI · API integrations · CLI/SDK
               MCP / conversational clients
                           │
                      OpenOrc API
                           │
                 Shared workflow services
                     │             │
-              Postgres         Integrations
-           workflow state      │         │
-                             GitHub    Cline
-                                      runtime
+                 Postgres     Integrations
+              Workflow state    │      │
+                              GitHub  Cline
 ```
 
-The Vue interface, direct API consumers, future CLI/SDK tools, and MCP-based clients are ways to operate the same backend, **not separate workflow engines**. Client availability evolves with the project; this diagram describes the architectural boundary, not a claim that every interface is already shipped.
+The web UI, CLI/SDK, and MCP interfaces are planned clients of the same control plane, not separate workflow engines.
 
-## Architecture and ownership
+Postgres remains the durable workflow authority across both supported backend execution modes:
 
-OpenOrc separates three sources of truth:
+- **Regular mode:** Bounded in-process execution without a separate worker service or Valkey.
+- **Queue mode:** Distributed execution through RQ/Valkey workers.
 
-- **GitHub:** engineering requirements and dependencies, branches and commits, pull requests, CI, and final merge outcomes.
-- **OpenOrc Core / Postgres:** Tasks, plans, reviews, Owner decisions, runtime-session bindings, workflow transitions, and audit history.
-- **Connected agent runtimes:** agent conversations, tools, model execution, and working files.
+Both modes use the same workflow implementation.
 
-GitHub changes are reconciled against GitHub's authoritative state. Agent output is validated and tied to the exact subject OpenOrc assigned. Neither a queue message nor an agent transcript gets to decide whether a Task is authorized to advance.
-
-Core is **Cline-first in v1, runtime-neutral at its architecture boundaries**. OpenOrc does not implement its own coding agent or model runtime.
-
-The backend offers two deployment choices over **one shared workflow implementation**, selected through `OPENORC_EXECUTION_MODE`: **regular mode** (default) executes operations through a bounded in-process executor with no separate worker service or Valkey, and **queue mode** delivers the same operations through RQ/Valkey workers with an explicitly supplied `VALKEY_URL`. Postgres remains the durable authority in both modes, and the RQ worker refuses to start in regular mode. Every authenticated public `/api/v1` request is additionally admitted through process-local transport safeguards — a per-Profile request rate limit (HTTP 429 with `Retry-After`), a request-body size bound (HTTP 413), and concurrent live-stream subscription maxima (HTTP 429/503); admission refusal is a transport outcome, never a workflow failure, and deployment owns edge/IP protection beyond these bounds. Configuration and operational detail live in the [developer guide](docs/development.md).
+See the [developer guide](docs/development.md) for API contracts, execution modes, configuration, transport safeguards, and operational details.
 
 ## Project status
 
-**Core 0.2.0: the headless backend control plane is implemented and has passed production infrastructure and deployment-flow qualification. Full deployed issue-to-merge workflow validation and subsequent client/product work are still outstanding.**
+**OpenOrc Core 0.2.0 is under active development.**
 
-OpenOrc is under active development and is not yet a complete end-to-end product. The repository contains the source-available Core implementation: the domain and persistence foundations, the versioned HTTP/OpenAPI control plane, the GitHub integration, and the Cline runtime integration, covering the full issue-to-merge workflow. The managed ClineBox option is a planned OpenOrc Cloud capability, not yet generally available, and the web UI, CLI/SDK, and MCP clients shown in the architecture diagram are planned interfaces, not shipped capabilities.
+The headless backend control plane is implemented, including:
+
+- Domain and persistence foundations.
+- Versioned HTTP/OpenAPI control plane.
+- GitHub integration.
+- Cline runtime integration.
+- Issue-to-merge workflow implementation.
+- Durable execution and workflow state.
+
+Production infrastructure and deployment-flow qualification have been completed.
+
+Full deployed issue-to-merge workflow validation remains outstanding. The graphical frontend, CLI/SDK, and MCP clients are planned capabilities rather than shipped product interfaces.
+
+OpenOrc is not yet a complete end-to-end product ready for general onboarding.
 
 ## Self-hosting
 
-Deploy the standalone Core backend with a Supabase project, a GitHub App, and an externally managed Cline Hub. Regular execution mode needs no separate queue service or worker. The **[self-hosting guide](docs/self-hosting.md)** covers the release build, runtime configuration, database migrations, authentication, integrations, and operational checks. No managed hosting service or private repository is required.
+OpenOrc Core is a standalone, source-available engineering control plane designed for self-hosting.
+
+The backend requires:
+
+- A Supabase project.
+- A GitHub App.
+- An externally managed Cline Hub.
+
+Regular execution mode does not require a separate queue service or worker.
+
+The [self-hosting guide](docs/self-hosting.md) covers release builds, runtime configuration, database migrations, authentication, integrations, and operational checks.
 
 ## Development
 
-Python 3.13 and Node 24 are the primary toolchain runtimes. The detailed setup, environment, test, and local service instructions live in the **[developer guide](docs/development.md)**.
+Python 3.13 and Node 24 are the primary development toolchain runtimes.
 
-A typical backend setup starts with:
+A typical backend development setup starts with:
 
 ```bash
 uv sync
 cp .env.example .env
-# Configure the development environment values (no hosted Supabase
-# configuration is required by the devserver).
+# Configure the development environment values.
 ./scripts/devserver.sh
 ```
 
-The devserver provisions a disposable Docker-free native local Supabase environment for local verification and is the Owner-run local development smoke test — see the guide for its prerequisites, supported modes, and cleanup behavior. It is not a production installation path; use the [self-hosting guide](docs/self-hosting.md) for a persistent deployment.
+The devserver provisions a disposable, Docker-free native local Supabase environment for development verification. No hosted Supabase configuration is required by the devserver.
 
-Additional references: [Supabase migrations](docs/supabase-migrations.md), [testing](tests/README.md), and [repository contributor guidance](AGENTS.md).
+This is a local development and smoke-testing path, not a production installation method.
+
+See the [developer guide](docs/development.md) for prerequisites, environment configuration, testing, supported execution modes, and local service lifecycle.
+
+Additional references:
+
+- [Supabase migrations](docs/supabase-migrations.md)
+- [Testing](tests/README.md)
+- [Repository contributor guidance](AGENTS.md)
+
+## Engineering Notes
+
+OpenOrc originated from practical experience building software with independent AI agents.
+
+Our Engineering Notes explore the ideas, trade-offs, and lessons behind the product.
+
+- [OpenOrc Started as Copy and Paste Between Two AI Models](https://openorc.dev/notes/openorc-started-as-copy-and-paste-between-two-ai-models/)
+- [Why AI Review Needs a Stopping Rule](https://openorc.dev/notes/why-ai-review-needs-a-stopping-rule/)
+- [Stop Sharing Context Between AI Agents. Start Sharing Contracts.](https://openorc.dev/notes/stop-sharing-context-between-ai-agents-start-sharing-contracts/)
+- [AGENTS.md at Scale: A Practical Guide to Nested Instructions](https://openorc.dev/notes/agents-md-at-scale/)
+- [A Group Chat Is Not an Engineering Workflow](https://openorc.dev/notes/a-group-chat-is-not-an-engineering-workflow/)
+
+[All Engineering Notes](https://openorc.dev/notes/) · [RSS feed](https://openorc.dev/notes/feed.xml)
+
+## Follow OpenOrc
+
+We're building OpenOrc for developers who want to delegate substantial engineering work to AI agents without becoming full-time agent coordinators.
+
+If you're interested in AI software factories, autonomous engineering workflows, independent agent review, or governed software development, star this repository and follow our progress.
+
+[openorc.dev](https://openorc.dev)
 
 ## License
 
-Copyright © 2026 Oliver Cheung. OpenOrc is licensed under the **Elastic License 2.0 (ELv2)**. It is source-available and may be self-hosted under that license; providing OpenOrc itself as a hosted or managed service requires a separate commercial license. See [LICENSE](LICENSE).
+Copyright © 2026 Oliver Cheung.
+
+OpenOrc is licensed under the **Elastic License 2.0 (ELv2)**.
+
+It is source-available and may be self-hosted under that license. Providing OpenOrc itself as a hosted or managed service requires a separate commercial license.
+
+See [LICENSE](LICENSE).
