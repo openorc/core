@@ -18,10 +18,16 @@ The boundary is explicit, not inferred:
   deployment-composed cleanup waiver — exercises it.
 - Trusted authority is narrow: it waives ONLY the protected-Connection
   write-protection guards (and the two deployment restrictions) for the
-  specific configuration operations. Every validation, locking/transaction,
-  Vault-atomicity, restrictive historical-reference, and applicable audit
-  semantic of the shared services applies unchanged; there is no blanket
-  superuser bypass and no second configuration engine.
+  specific configuration operations — plus exactly one further guard, the
+  credential configure service's disabled-Connection conflict, and only
+  for the conjunction of trusted authority and a protected
+  (``owner_editable=False``) Connection, so trusted provisioning can
+  install the initial credential while the Connection is still disabled
+  and enable it afterwards through the shared replacement service. Every
+  validation, locking/transaction, Vault-atomicity, restrictive
+  historical-reference, and applicable audit semantic of the shared
+  services applies unchanged; there is no blanket superuser bypass and no
+  second configuration engine.
 
 The marker carries no identity and no capability beyond its one boolean
 fact, and its ordinary representation names the singleton instead of
