@@ -810,9 +810,8 @@ def test_protected_connection_round_trip_and_aggregate_deletion(
     # cascaded away, and no Task purging is ever required. The expected
     # violation runs inside its own savepoint so the aborted statement never
     # poisons the surrounding test transaction.
-    with pytest.raises(ForeignKeyViolation):
-        with conn.transaction():
-            deletion_repositories.delete_connection(pool, protected.id)
+    with pytest.raises(ForeignKeyViolation), conn.transaction():
+        deletion_repositories.delete_connection(pool, protected.id)
 
     # The normal ordered Workspace aggregate machinery removes the binding and
     # the protected Connection together — the trusted post-withdrawal path.
