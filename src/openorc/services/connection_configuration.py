@@ -76,7 +76,16 @@ from openorc.observability import annotate_span, application_span
 from openorc.persistence import connections as connection_records
 from openorc.persistence.pool import DatabasePool
 from openorc.services import connection_credentials, event_coordination
-from openorc.services.errors import ConflictError, InvalidCommandError, NotFoundError
+from openorc.services.connection_authority import (
+    OWNER_CONFIGURATION_AUTHORITY,
+    ConfigurationAuthority,
+)
+from openorc.services.errors import (
+    AuthorizationError,
+    ConflictError,
+    InvalidCommandError,
+    NotFoundError,
+)
 from openorc.services.profile_lifecycle_guard import require_account_operational
 from openorc.services.transaction_composition import composed_transaction
 from openorc.services.workspace_authorization import require_profile_workspace
@@ -118,6 +127,20 @@ _MAX_CONNECTION_NAME_LENGTH = 200
 _UNSAFE_STORED_CONFIG_MESSAGE = (
     "the connection's stored configuration does not satisfy the established "
     "safe-configuration contract"
+)
+
+# Fixed safe message for a denied mutation of a protected (wholly
+# operator-configured) Connection (issue #483): the protection fact, never
+# the deployment's infrastructure identity.
+_PROTECTED_CONNECTION_MESSAGE = (
+    "the connection is operator-configured and protected from workspace-owner modification"
+)
+
+# Fixed safe message for Owner Connection creation on a deployment that
+# restricts creation to trusted provisioning (issue #483).
+_CREATION_RESTRICTED_MESSAGE = (
+    "connection creation on this deployment is restricted to the deployment "
+    "operator's trusted provisioning"
 )
 
 logger = logging.getLogger(__name__)
@@ -328,6 +351,9 @@ def create_workspace_connection(
     control_endpoint: str | None = None,
     session_capacity: int | None = None,
     enabled: bool = True,
+    authority: ConfigurationAuthority = OWNER_CONFIGURATION_AUTHORITY,
+    owner_editable: bool = True,
+    creation_restricted: bool = False,
 ) -> Connection:
     """Create one Connection in the authorized Workspace, failing closed.
 
@@ -337,6 +363,13 @@ def create_workspace_connection(
     capacity takes the durable default (issue #200); unprovided safe-config
     fields remain unset. No ``auth_reference`` is installed at creation —
     credential setup is the issue #55 service's separate Owner operation.
+
+    Configuration authority (issue #483): the public Owner path always
+    creates an ordinary editable Connection. A deployment may restrict
+    Owner creation to trusted provisioning (``creation_restricted``), and
+    only the trusted server-internal authority may create a protected
+    (``owner_editable=False``) Connection — a non-trusted caller requesting
+    either fails closed with the typed forbidden error before any write.
     """
     with application_span(_SERVICE_TRACER_SCOPE, _CREATE_SPAN_NAME) as span:
         annotate_span(span, operation=_CREATE_SPAN_NAME, workspace_id=str(workspace_id))
@@ -350,10 +383,19 @@ def create_workspace_connection(
         )
         _validate_enabled(enabled)
         safe_config = _build_safe_config(repository_base, control_endpoint)
+        if creation_restricted and not authority.is_trusted:
+            raise AuthorizationError(_CREATION_RESTRICTED_MESSAGE)
+        if not owner_editable and not authority.is_trusted:
+            # Fail closed: only trusted provisioning creates protected
+            # Connections, never an Owner-selected request.
+            raise AuthorizationError(_PROTECTED_CONNECTION_MESSAGE)
         with composed_transaction(pool) as transaction_pool:
             # The account-wide Owner-mutation barrier first (issue #97): the
             # Profile FOR KEY SHARE read is the first lock acquisition and
             # fails closed while an account deletion attempt is unresolved.
+            # Trusted provisioning composes it against the Workspace's own
+            # Owner identity (resolved by the provisioning composition) — the
+            # identity gates the barrier, never the authority.
             require_account_operational(transaction_pool, profile_id=profile_id)
             require_profile_workspace(
                 transaction_pool, profile_id=profile_id, workspace_id=workspace_id
@@ -366,6 +408,7 @@ def create_workspace_connection(
                 safe_config=safe_config,
                 session_capacity=capacity,
                 enabled=enabled,
+                owner_editable=owner_editable,
             )
         annotate_span(span, connection_id=str(connection.id))
         return connection
@@ -382,6 +425,7 @@ def replace_workspace_connection(
     control_endpoint: str | None,
     session_capacity: int,
     enabled: bool,
+    authority: ConfigurationAuthority = OWNER_CONFIGURATION_AUTHORITY,
 ) -> Connection:
     """Replace one Connection's full mutable Owner record, failing closed.
 
@@ -393,6 +437,14 @@ def replace_workspace_connection(
     write is a no-op (no row churn, no audit); an actual change records one
     ``WORKSPACE_CONFIGURATION_CHANGED`` event inside the same composed
     transaction.
+
+    Configuration authority (issue #483): the exact locked subject is
+    checked before any mutation — a protected (wholly operator-configured)
+    Connection rejects every Owner replacement, including a same-value
+    write, with the typed forbidden error; trusted server-internal
+    provisioning may replace it through the same shared composition. The
+    audit actor is the authority's own provenance: trusted changes record
+    the OPENORC system actor, never the Workspace Owner.
     """
     with application_span(_SERVICE_TRACER_SCOPE, _REPLACE_SPAN_NAME) as span:
         annotate_span(span, operation=_REPLACE_SPAN_NAME, workspace_id=str(workspace_id))
@@ -414,6 +466,12 @@ def replace_workspace_connection(
                 # never a probing oracle.
                 raise NotFoundError("the requested connection is not available in this workspace")
             annotate_span(span, connection_id=str(connection_id))
+            if not current.owner_editable and not authority.is_trusted:
+                # The exact protected subject, checked under the row lock and
+                # before the same-value no-op shortcut: a denied write never
+                # reports silent success, and nothing below (no row churn, no
+                # Vault effect, no audit) can run on denial.
+                raise AuthorizationError(_PROTECTED_CONNECTION_MESSAGE)
             if _same_configuration(
                 current,
                 name=name,
@@ -441,7 +499,11 @@ def replace_workspace_connection(
             event_coordination.record_connection_configuration_changed_event(
                 transaction_pool,
                 workspace_id=workspace_id,
-                actor=event_coordination.owner_actor(profile_id),
+                actor=(
+                    event_coordination.openorc_actor()
+                    if authority.is_trusted
+                    else event_coordination.owner_actor(profile_id)
+                ),
                 connection_id=connection_id,
             )
             return updated
@@ -455,6 +517,7 @@ def setup_connection_credential(
     workspace_id: UUID,
     connection_id: UUID,
     credential: str,
+    authority: ConfigurationAuthority = OWNER_CONFIGURATION_AUTHORITY,
 ) -> Connection:
     """Configure one Connection's control credential through the #55 service.
 
@@ -468,6 +531,10 @@ def setup_connection_credential(
     after the credential composition commits — the durable state stays
     consistent, and every read of the same Connection fails closed
     identically until the Owner repairs the configuration.
+
+    Configuration authority (issue #483): the authority is forwarded to the
+    credential service, where the exact protected subject is checked under
+    the row lock.
     """
     with application_span(_SERVICE_TRACER_SCOPE, _SETUP_CREDENTIAL_SPAN_NAME) as span:
         annotate_span(
@@ -481,6 +548,7 @@ def setup_connection_credential(
             workspace_id=workspace_id,
             connection_id=connection_id,
             credential=credential,
+            authority=authority,
         )
         annotate_span(span, connection_id=str(connection.id))
         _validate_persisted_safe_config(connection)
@@ -494,6 +562,7 @@ def rotate_connection_credential(
     workspace_id: UUID,
     connection_id: UUID,
     credential: str,
+    authority: ConfigurationAuthority = OWNER_CONFIGURATION_AUTHORITY,
 ) -> Connection:
     """Rotate one Connection's control credential through the #55 service.
 
@@ -502,6 +571,10 @@ def rotate_connection_credential(
     unchanged, and the returned post-rotation Connection re-passes the
     read-boundary safe-config validation before it can be projected — the
     same disclosure guarantee as the credential setup composition.
+
+    Configuration authority (issue #483): the authority is forwarded to the
+    credential service, where the exact protected subject is checked under
+    the row lock.
     """
     with application_span(_SERVICE_TRACER_SCOPE, _ROTATE_CREDENTIAL_SPAN_NAME) as span:
         annotate_span(
@@ -515,6 +588,7 @@ def rotate_connection_credential(
             workspace_id=workspace_id,
             connection_id=connection_id,
             credential=credential,
+            authority=authority,
         )
         annotate_span(span, connection_id=str(connection.id))
         _validate_persisted_safe_config(connection)

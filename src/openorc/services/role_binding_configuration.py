@@ -65,10 +65,20 @@ from openorc.domain.connections import (
     canonical_runtime_config,
 )
 from openorc.observability import annotate_span, application_span
-from openorc.persistence.connections import get_connection, set_role_binding
+from openorc.persistence.connections import (
+    create_role_binding_if_absent,
+    get_connection,
+    get_role_binding_for_update,
+    set_role_binding,
+)
+from openorc.persistence.ownership import get_workspace
 from openorc.persistence.pool import DatabasePool
 from openorc.services import event_coordination
-from openorc.services.errors import InvalidCommandError, NotFoundError
+from openorc.services.connection_authority import (
+    OWNER_CONFIGURATION_AUTHORITY,
+    ConfigurationAuthority,
+)
+from openorc.services.errors import AuthorizationError, InvalidCommandError, NotFoundError
 from openorc.services.profile_lifecycle_guard import require_account_operational
 from openorc.services.transaction_composition import composed_transaction
 from openorc.services.workspace_authorization import (
@@ -79,6 +89,7 @@ from openorc.services.workspace_authorization import (
 __all__ = [
     "RoleBindingConfigurationUpdate",
     "get_role_binding_configuration",
+    "provision_role_binding",
     "set_role_binding_configuration",
 ]
 
@@ -90,6 +101,15 @@ __all__ = [
 _SERVICE_TRACER_SCOPE = "openorc.services.role_binding_configuration"
 _GET_CONFIGURATION_SPAN_NAME = "role_binding_configuration.get_role_binding_configuration"
 _SET_CONFIGURATION_SPAN_NAME = "role_binding_configuration.set_role_binding_configuration"
+_PROVISION_SPAN_NAME = "role_binding_configuration.provision_role_binding"
+
+# Fixed safe messages for the issue #483 deployment-controlled routing
+# restrictions: the restriction fact only, never infrastructure identity.
+_ROUTING_RESTRICTED_MESSAGE = (
+    "role routing on this deployment is managed by the deployment operator's "
+    "trusted provisioning; only the bound connection's runtime configuration "
+    "and role prompt override may be changed"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +159,8 @@ def set_role_binding_configuration(
     connection_id: UUID,
     runtime_config: object,
     role_prompt_override: str | None,
+    authority: ConfigurationAuthority = OWNER_CONFIGURATION_AUTHORITY,
+    routing_restricted: bool = False,
 ) -> RoleBindingConfigurationUpdate:
     """Replace one role binding's full runtime configuration, failing closed.
 
@@ -159,6 +181,17 @@ def set_role_binding_configuration(
     adapter-specific contract (issue #433) — v1: the authoritative Cline
     schema — and an adapter without a runtime-configuration contract fails
     closed.
+
+    Configuration authority (issue #483): a deployment may restrict Owner
+    role routing (``routing_restricted``) to the current trusted-provisioned
+    binding. In that mode the routing check is serialized with the write —
+    the existing binding is read under the row lock inside the same composed
+    transaction — so a concurrent trusted reroute can never be overwritten:
+    creating a binding and changing the routed Connection ID are the typed
+    forbidden error, while updating the SAME binding's ``runtime_config``
+    and ``role_prompt_override`` (explicit nulls included) remains the
+    ordinary Owner operation. Trusted server-internal provisioning is not
+    subject to the Owner restriction and composes the same shared write.
     """
     with application_span(_SERVICE_TRACER_SCOPE, _SET_CONFIGURATION_SPAN_NAME) as span:
         # Command-shape validation runs INSIDE the use-case span and BEFORE
@@ -190,6 +223,17 @@ def set_role_binding_configuration(
             connection = get_connection(transaction_pool, connection_id)
             if connection is None or connection.workspace_id != workspace_id:
                 raise NotFoundError("the requested connection is not available in this workspace")
+            if routing_restricted and not authority.is_trusted:
+                # The restricted route check, serialized with the write: the
+                # binding row is locked inside this same transaction, so a
+                # concurrent trusted reroute commits before this check reads
+                # it (then this Owner write is honestly denied against the
+                # new binding) and can never be overwritten by it.
+                binding = get_role_binding_for_update(
+                    transaction_pool, workspace_id=workspace_id, role=role
+                )
+                if binding is None or binding.connection_id != connection_id:
+                    raise AuthorizationError(_ROUTING_RESTRICTED_MESSAGE)
             # The adapter-specific compatibility check returns the authoritative
             # canonical form (issue #435): an unset reasoning effort canonicalizes
             # to omission at this single boundary, so absent/null preferences
@@ -215,11 +259,120 @@ def set_role_binding_configuration(
             if changed:
                 # An actual durable change only: identical writes record no
                 # event, and the event insert commits (or rolls back) with the
-                # canonical mutation as one transaction.
+                # canonical mutation as one transaction. The audit actor is
+                # the authority's own provenance: trusted changes record the
+                # OPENORC system actor, never the Workspace Owner.
                 event_coordination.record_role_binding_configuration_changed_event(
                     transaction_pool,
                     workspace_id=workspace_id,
-                    actor=event_coordination.owner_actor(profile_id),
+                    actor=(
+                        event_coordination.openorc_actor()
+                        if authority.is_trusted
+                        else event_coordination.owner_actor(profile_id)
+                    ),
+                    role=role,
+                )
+    return RoleBindingConfigurationUpdate(binding=binding, changed=changed)
+
+
+def provision_role_binding(
+    pool: DatabasePool,
+    *,
+    workspace_id: UUID,
+    role: WorkflowRole,
+    connection_id: UUID,
+    runtime_config: object,
+    role_prompt_override: str | None,
+) -> RoleBindingConfigurationUpdate:
+    """Provision or reroute one role binding through trusted authority (issue #483).
+
+    The server-internal lifecycle seam consumed by trusted deployment
+    provisioning; it composes the trusted configuration authority by
+    construction, and no HTTP payload or Owner identity reaches this path.
+
+    - An ABSENT binding is created with the commanded configuration — with
+      ``None`` ``runtime_config``/``role_prompt_override`` when the
+      deployment provisions the bare route — through the conflict-safe
+      insert-only primitive, so a concurrently established binding and its
+      Owner-controlled configuration are never overwritten (a lost creation
+      race reports ``changed=False`` and returns the standing binding).
+    - An EXISTING binding is rerouted to the commanded Connection with BOTH
+      Owner-controlled fields preserved verbatim from the row-locked read —
+      never resetting unrelated role settings — and the preserved runtime
+      configuration is re-validated against the addressed Connection's
+      adapter contract so an incompatible reroute fails closed.
+
+    The binding row is locked for the branch decision, serializing against
+    concurrent Owner configuration writes in both directions. Task sessions
+    and admitted bindings are never touched: rerouting is live Workspace
+    configuration, not a session migration. Validation, transaction
+    semantics, and audit (an actual change records the OPENORC system
+    actor, never the Workspace Owner) reuse the shared configuration
+    machinery — no second configuration engine.
+    """
+    with application_span(_SERVICE_TRACER_SCOPE, _PROVISION_SPAN_NAME) as span:
+        _require_uuid_command(workspace_id, "workspace_id")
+        _require_uuid_command(connection_id, "connection_id")
+        _require_workflow_role(role)
+        canonical_config = _require_valid_configuration(runtime_config, role_prompt_override)
+        annotate_span(
+            span,
+            operation=_PROVISION_SPAN_NAME,
+            workspace_id=str(workspace_id),
+            workflow_role=role.value,
+        )
+        with composed_transaction(pool) as transaction_pool:
+            # The Workspace's own Owner identity gates the shared
+            # account-deletion barrier — the identity gates the barrier, the
+            # trusted authority is a separate explicit fact, and provisioning
+            # fails closed while that account's deletion attempt is active.
+            workspace = get_workspace(transaction_pool, workspace_id)
+            if workspace is None:
+                raise NotFoundError("the requested workspace is not available to this Profile")
+            require_account_operational(transaction_pool, profile_id=workspace.owner_profile_id)
+            # The exact Workspace/Connection scope: the addressed Connection
+            # must exist within this Workspace, uniformly not-found otherwise.
+            connection = get_connection(transaction_pool, connection_id)
+            if connection is None or connection.workspace_id != workspace_id:
+                raise NotFoundError("the requested connection is not available in this workspace")
+            binding = get_role_binding_for_update(
+                transaction_pool, workspace_id=workspace_id, role=role
+            )
+            if binding is None:
+                # Initial provisioning: the conflict-safe insert-only
+                # primitive — an absent row locks nothing, so a concurrently
+                # established binding is never overwritten by this creation.
+                binding, changed = create_role_binding_if_absent(
+                    transaction_pool,
+                    workspace_id=workspace_id,
+                    role=role,
+                    connection_id=connection_id,
+                    runtime_config=_validate_adapter_compatibility(
+                        connection.adapter, canonical_config
+                    ),
+                    role_prompt_override=role_prompt_override,
+                )
+            else:
+                # Targeted reroute: preserve BOTH Owner-controlled fields
+                # verbatim from the locked read, validate the preserved
+                # configuration against the newly addressed Connection, and
+                # write the whole record through the shared conditional
+                # upsert (identical writes stay no-ops).
+                binding, changed = set_role_binding(
+                    transaction_pool,
+                    workspace_id=workspace_id,
+                    role=role,
+                    connection_id=connection_id,
+                    runtime_config=_validate_adapter_compatibility(
+                        connection.adapter, binding.runtime_config
+                    ),
+                    role_prompt_override=binding.role_prompt_override,
+                )
+            if changed:
+                event_coordination.record_role_binding_configuration_changed_event(
+                    transaction_pool,
+                    workspace_id=workspace_id,
+                    actor=event_coordination.openorc_actor(),
                     role=role,
                 )
     return RoleBindingConfigurationUpdate(binding=binding, changed=changed)

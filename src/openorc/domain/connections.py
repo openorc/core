@@ -17,6 +17,14 @@ a workflow role (Producer or Reviewer) at a Connection.
 - ``session_capacity`` is Owner-configured OpenOrc admission control, scoped
   to the Connection and never discovered from the runtime. The default of 1
   is deliberate: concurrency must be explicitly enabled by the Owner.
+- ``owner_editable`` is the runtime-neutral configuration-authority fact
+  (issue #483): whether ordinary Owner configuration may mutate the
+  Connection at all. The default ``True`` is the established
+  bring-your-own behavior; ``False`` marks a wholly operator-configured
+  Connection that only trusted server-internal provisioning code may
+  create, maintain, or remove. It is independent of adapter type,
+  eligibility, reachability, and credentials, and it carries no
+  managed-runtime or infrastructure identity.
 - ``safe_config`` is the non-secret Owner configuration container with
   canonical JSON-object semantics: string keys at every level, JSON-representable
   values only, sequences normalized to lists, and nothing relying on silent
@@ -107,6 +115,7 @@ class Connection:
     safe_config: Mapping[str, object]
     session_capacity: int
     enabled: bool
+    owner_editable: bool
     auth_reference: str | None
     created_at: datetime
     updated_at: datetime
@@ -125,6 +134,11 @@ class Connection:
             )
         if not isinstance(self.enabled, bool):
             raise ConnectionDomainError("Connection.enabled must be a boolean")
+        if not isinstance(self.owner_editable, bool):
+            raise ConnectionDomainError(
+                "Connection.owner_editable must be a boolean (the runtime-neutral "
+                "configuration-authority fact, never a runtime or infrastructure state)"
+            )
         if self.auth_reference is not None and (
             not isinstance(self.auth_reference, str) or not self.auth_reference.strip()
         ):

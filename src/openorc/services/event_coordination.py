@@ -68,6 +68,7 @@ __all__ = [
     "OwnerGateCostAllowanceRefresh",
     "OwnerReviewerDiscussionDirection",
     "WorkflowActorContext",
+    "openorc_actor",
     "owner_actor",
     "producer_actor",
     "record_connection_configuration_changed_event",
@@ -196,6 +197,17 @@ class WorkflowActorContext:
 def owner_actor(profile_id: UUID) -> WorkflowActorContext:
     """The actor context for one authenticated OWNER action."""
     return WorkflowActorContext(WorkflowEventActor.OWNER, str(profile_id))
+
+
+def openorc_actor() -> WorkflowActorContext:
+    """The actor context for one trusted server-internal action (issue #483).
+
+    Trusted deployment provisioning and maintenance are OpenOrc-the-system
+    facts, never human authority: the event is attributed to the OPENORC
+    system actor with no fabricated identity, so an operator's configuration
+    change is never recorded as the Workspace Owner's decision.
+    """
+    return WorkflowActorContext(WorkflowEventActor.OPENORC, None)
 
 
 def producer_actor(producer_session_id: UUID) -> WorkflowActorContext:

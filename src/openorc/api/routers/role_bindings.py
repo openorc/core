@@ -23,6 +23,7 @@ from fastapi import APIRouter, Depends, Request
 from openorc.adapters.cline.runtime_config import RoleRuntimeConfiguration
 from openorc.api.dependencies.application_errors import (
     DOCUMENTED_AUTH_401,
+    DOCUMENTED_FORBIDDEN_403,
     DOCUMENTED_NOT_FOUND_404,
     DOCUMENTED_UNAVAILABLE_503,
 )
@@ -78,6 +79,7 @@ def read_role_binding_configuration(
     operation_id="replace_workspace_role_binding",
     responses={
         401: DOCUMENTED_AUTH_401,
+        403: DOCUMENTED_FORBIDDEN_403,
         404: DOCUMENTED_NOT_FOUND_404,
         503: DOCUMENTED_UNAVAILABLE_503,
     },
@@ -89,7 +91,15 @@ def update_role_binding_configuration(
     request: Request,
     profile: AuthenticatedProfile,
 ) -> RoleBindingConfigurationRead:
-    """Replace one role binding's full runtime-session configuration."""
+    """Replace one role binding's full runtime-session configuration.
+
+    On a deployment that restricts role routing to the deployment operator's
+    trusted provisioning, the routed Connection is locked to the current
+    provisioned binding: creating a binding or changing its Connection is
+    refused as forbidden, while updating the same binding's runtime
+    configuration and role-prompt override (explicit resets included)
+    remains available.
+    """
     settings: Settings = request.app.state.settings
     result = set_role_binding_configuration(
         get_database_pool(settings),
@@ -105,6 +115,7 @@ def update_role_binding_configuration(
             None if payload.runtime_config is None else payload.runtime_config.model_dump()
         ),
         role_prompt_override=payload.role_prompt_override,
+        routing_restricted=settings.restrict_owner_role_rerouting,
     )
     return _to_wire(result.binding)
 

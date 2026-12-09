@@ -38,9 +38,11 @@ from openorc.persistence.transactions import transaction
 
 __all__ = [
     "create_connection",
+    "create_role_binding_if_absent",
     "get_connection",
     "get_connection_for_update",
     "get_role_binding",
+    "get_role_binding_for_update",
     "list_connection_bindings",
     "list_connections_for_update",
     "list_profile_connections_for_update",
@@ -53,7 +55,7 @@ __all__ = [
 
 _CONNECTION_COLUMNS = (
     "id, workspace_id, adapter_type, name, safe_config, session_capacity, "
-    "enabled, auth_reference, created_at, updated_at"
+    "enabled, owner_editable, auth_reference, created_at, updated_at"
 )
 
 # Qualified column list for join queries that alias openorc.connections as
@@ -61,7 +63,7 @@ _CONNECTION_COLUMNS = (
 # be ambiguous against the joined workspaces table.
 _CONNECTION_QUALIFIED_COLUMNS = (
     "c.id, c.workspace_id, c.adapter_type, c.name, c.safe_config, c.session_capacity, "
-    "c.enabled, c.auth_reference, c.created_at, c.updated_at"
+    "c.enabled, c.owner_editable, c.auth_reference, c.created_at, c.updated_at"
 )
 
 _BINDING_COLUMNS = (
@@ -79,9 +81,10 @@ def _connection_from_row(row: Sequence[Any]) -> Connection:
         safe_config=row[4],
         session_capacity=row[5],
         enabled=row[6],
-        auth_reference=row[7],
-        created_at=normalize_utc(row[8]),
-        updated_at=normalize_utc(row[9]),
+        owner_editable=row[7],
+        auth_reference=row[8],
+        created_at=normalize_utc(row[9]),
+        updated_at=normalize_utc(row[10]),
     )
 
 
@@ -94,6 +97,7 @@ def create_connection(
     safe_config: Mapping[str, object] | None = None,
     session_capacity: int = 2,
     enabled: bool = True,
+    owner_editable: bool = True,
     auth_reference: str | None = None,
 ) -> Connection:
     """Insert one Connection scoped to its Workspace.
@@ -104,6 +108,12 @@ def create_connection(
     including 1 for a dedicated single-role Connection, pass through
     unchanged. ``auth_reference`` is the opaque OpenOrc-owned auth boundary.
 
+    ``owner_editable`` is the runtime-neutral configuration-authority fact
+    (issue #483): ordinary creations keep the established ``True`` default,
+    and only trusted server-internal provisioning composes a protected
+    (``False``) Connection through the shared service boundary — never a
+    public write target afterwards.
+
     ``safe_config`` is canonicalized through the domain (canonical JSON-object
     semantics) and supplied to the driver as an explicit ``Jsonb`` adapter —
     psycopg 3 does not adapt plain mappings to jsonb without one.
@@ -113,8 +123,8 @@ def create_connection(
         row = conn.execute(
             "insert into openorc.connections "
             "(workspace_id, adapter_type, name, safe_config, session_capacity, enabled, "
-            "auth_reference) "
-            "values (%s, %s, %s, %s, %s, %s, %s) "
+            "owner_editable, auth_reference) "
+            "values (%s, %s, %s, %s, %s, %s, %s, %s) "
             f"returning {_CONNECTION_COLUMNS}",
             (
                 workspace_id,
@@ -123,6 +133,7 @@ def create_connection(
                 Jsonb(dict(config)),
                 session_capacity,
                 enabled,
+                owner_editable,
                 auth_reference,
             ),
         ).fetchone()
@@ -389,6 +400,81 @@ def get_role_binding(
             (workspace_id, role.value),
         ).fetchone()
     return None if row is None else _binding_from_row(row)
+
+
+def get_role_binding_for_update(
+    pool: DatabasePool, *, workspace_id: UUID, role: WorkflowRole
+) -> WorkflowRoleBinding | None:
+    """Row-locked read of one (Workspace, role) binding (issue #483).
+
+    The deliberate ``SELECT ... FOR UPDATE`` serializes the restricted-mode
+    Owner route check and the trusted provisioning lifecycle against each
+    other and against concurrent configuration writes: the composition's
+    routing decision (which Connection a binding points at, whether the
+    binding exists at all) is made under the same lock that guards the
+    follow-up write. An absent binding locks nothing — callers whose
+    write must be conflict-safe against a concurrent creation use
+    :func:`create_role_binding_if_absent` instead of relying on the absent-row
+    read. The lock is held only within the caller's short transaction.
+    """
+    with transaction(pool) as conn:
+        row = conn.execute(
+            f"select {_BINDING_COLUMNS} from openorc.workflow_role_bindings "
+            "where workspace_id = %s and role = %s for update",
+            (workspace_id, role.value),
+        ).fetchone()
+    return None if row is None else _binding_from_row(row)
+
+
+def create_role_binding_if_absent(
+    pool: DatabasePool,
+    *,
+    workspace_id: UUID,
+    role: WorkflowRole,
+    connection_id: UUID,
+    runtime_config: Mapping[str, object] | None,
+    role_prompt_override: str | None,
+) -> tuple[WorkflowRoleBinding, bool]:
+    """Create one (Workspace, role) binding only when absent (issue #483).
+
+    The conflict-safe trusted-provisioning insert: an ``INSERT ... ON
+    CONFLICT DO NOTHING`` never overwrites an already-established binding or
+    its Owner-controlled configuration. ``changed=True`` reports this
+    statement's own creation; when the binding already existed (created
+    concurrently or beforehand), the existing row is re-read and returned
+    with ``changed=False`` — the caller never manufactures a replacement
+    configuration from a lost race. The composite foreign key still makes a
+    foreign-Workspace Connection a ``ForeignKeyViolation``. Like every jsonb
+    write at this boundary, a non-``None`` ``runtime_config`` is canonicalized
+    through the domain and supplied as an explicit ``Jsonb`` adapter.
+    """
+    config = None if runtime_config is None else canonical_runtime_config(runtime_config)
+    with transaction(pool) as conn:
+        row = conn.execute(
+            "insert into openorc.workflow_role_bindings "
+            "(workspace_id, role, connection_id, runtime_config, role_prompt_override) "
+            "values (%s, %s, %s, %s, %s) "
+            "on conflict (workspace_id, role) do nothing "
+            f"returning {_BINDING_COLUMNS}",
+            (
+                workspace_id,
+                role.value,
+                connection_id,
+                None if config is None else Jsonb(dict(config)),
+                role_prompt_override,
+            ),
+        ).fetchone()
+        if row is not None:
+            return _binding_from_row(row), True
+        # The binding already exists: re-read it and report the honest
+        # no-change fact — the concurrent or prior binding stands.
+        existing = conn.execute(
+            f"select {_BINDING_COLUMNS} from openorc.workflow_role_bindings "
+            "where workspace_id = %s and role = %s",
+            (workspace_id, role.value),
+        ).fetchone()
+    assert existing is not None
+    return _binding_from_row(existing), False
 
 
 def list_connection_bindings(
