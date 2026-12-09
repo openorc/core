@@ -105,6 +105,25 @@ DOCUMENTED_NOT_FOUND_404 = {
     },
 }
 
+DOCUMENTED_FORBIDDEN_403 = {
+    "description": (
+        "The authenticated Profile is authorized for the Workspace but this "
+        "action itself is not permitted: a deployment-restricted operation, "
+        "or a mutation of a wholly operator-configured Connection whose "
+        "protection the deployment's trusted provisioning owns."
+    ),
+    "content": {
+        "application/json": {
+            "example": {
+                "detail": (
+                    "the connection is operator-configured and protected from "
+                    "workspace-owner modification"
+                )
+            }
+        }
+    },
+}
+
 DOCUMENTED_CONFLICT_409 = {
     "description": (
         "The operation conflicts with current durable state, or addresses a "

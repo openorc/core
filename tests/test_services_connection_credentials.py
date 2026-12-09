@@ -32,8 +32,14 @@ from openorc.observability import (
 from openorc.persistence import runtime_control_secrets
 from openorc.persistence.pool import DatabasePool
 from openorc.services import connection_credentials
+from openorc.services.connection_authority import TRUSTED_CONFIGURATION_AUTHORITY
 from openorc.services.connection_credentials import ControlEndpointSecret
-from openorc.services.errors import ConflictError, InvalidCommandError, NotFoundError
+from openorc.services.errors import (
+    AuthorizationError,
+    ConflictError,
+    InvalidCommandError,
+    NotFoundError,
+)
 
 _OBSERVED = datetime(2026, 9, 21, 12, 0, 0, tzinfo=UTC)
 
@@ -105,6 +111,7 @@ def _connection_row(
     connection_id: Any = None,
     auth_reference: str | None = None,
     enabled: bool = True,
+    owner_editable: bool = True,
 ) -> tuple[Any, ...]:
     return (
         uuid.uuid4() if connection_id is None else connection_id,
@@ -114,6 +121,7 @@ def _connection_row(
         {},
         1,
         enabled,
+        owner_editable,
         auth_reference,
         _OBSERVED,
         _OBSERVED,
@@ -880,3 +888,101 @@ def test_owner_credential_flows_take_the_barrier_read_before_any_subject_lock() 
     assert "for key share" in sqls[0]
     assert "openorc.profiles" in sqls[0]
     assert "for update" in sqls[2]  # the Connection lock comes after the barrier
+
+
+# --- configuration authority (issue #483) --------------------------------------
+
+
+_PROTECTED_MESSAGE = (
+    "the connection is operator-configured and protected from workspace-owner modification"
+)
+
+
+def test_configure_and_rotate_reject_a_protected_connection_before_any_vault_effect() -> None:
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    reference = runtime_control_secrets.encode_connection_auth_reference(uuid.uuid4())
+
+    # Configure: the protected subject is rejected under the row lock, before
+    # any Vault secret is created.
+    configure_conn = ScriptedConnection(
+        [
+            _GUARD_OPERATIONAL_ROW,
+            _ws_row(profile_id),
+            _connection_row(workspace_id, owner_editable=False),
+        ]
+    )
+    with pytest.raises(AuthorizationError) as configure_error:
+        connection_credentials.configure_connection_credential(
+            _pool(configure_conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=uuid.uuid4(),
+            credential=_CREDENTIAL,
+        )
+    assert str(configure_error.value) == _PROTECTED_MESSAGE
+    assert len(configure_conn.executed) == 3
+    assert all("vault.create_secret" not in sql for sql, _ in configure_conn.executed)
+
+    # Rotate: the same protection, before any Vault secret is updated.
+    locked = _connection_row(workspace_id, owner_editable=False, auth_reference=reference)
+    rotate_conn = ScriptedConnection([_GUARD_OPERATIONAL_ROW, _ws_row(profile_id), locked])
+    with pytest.raises(AuthorizationError) as rotate_error:
+        connection_credentials.rotate_connection_credential(
+            _pool(rotate_conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=locked[0],
+            credential=_ROTATED_CREDENTIAL,
+        )
+    assert str(rotate_error.value) == _PROTECTED_MESSAGE
+    assert len(rotate_conn.executed) == 3
+    assert all("vault.update_secret" not in sql for sql, _ in rotate_conn.executed)
+
+
+def test_trusted_authority_configures_and_rotates_a_protected_connection() -> None:
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    secret_id = uuid.uuid4()
+    reference = runtime_control_secrets.encode_connection_auth_reference(secret_id)
+    protected = _connection_row(workspace_id, owner_editable=False)
+
+    configure_conn = ScriptedConnection(
+        [
+            _GUARD_OPERATIONAL_ROW,
+            _ws_row(profile_id),
+            protected,
+            (secret_id,),
+            _connection_row(workspace_id, owner_editable=False, auth_reference=reference),
+        ]
+    )
+    configured = connection_credentials.configure_connection_credential(
+        _pool(configure_conn),
+        profile_id=profile_id,
+        workspace_id=workspace_id,
+        connection_id=protected[0],
+        credential=_CREDENTIAL,
+        authority=TRUSTED_CONFIGURATION_AUTHORITY,
+    )
+    assert configured.auth_reference == reference
+    # The shared configure composition is unchanged: same statements, same
+    # atomic Vault/reference install — only the authority differs.
+    assert len(configure_conn.executed) == 5
+    assert configure_conn.executed[3][0] == "select vault.create_secret(%s, null, %s)"
+
+    locked = _connection_row(workspace_id, owner_editable=False, auth_reference=reference)
+    rotate_conn = ScriptedConnection(
+        [_GUARD_OPERATIONAL_ROW, _ws_row(profile_id), locked, (1,), (None,)]
+    )
+    rotated = connection_credentials.rotate_connection_credential(
+        _pool(rotate_conn),
+        profile_id=profile_id,
+        workspace_id=workspace_id,
+        connection_id=locked[0],
+        credential=_ROTATED_CREDENTIAL,
+        authority=TRUSTED_CONFIGURATION_AUTHORITY,
+    )
+    assert rotated.auth_reference == reference
+    assert len(rotate_conn.executed) == 5
+    _existence_sql, update_params = rotate_conn.executed[4]
+    assert update_params == (secret_id, _ROTATED_CREDENTIAL)

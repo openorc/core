@@ -56,7 +56,16 @@ from openorc.persistence.connections import (
 )
 from openorc.persistence.pool import DatabasePool
 from openorc.persistence.runtime_control_secrets import RuntimeControlSecretReferenceError
-from openorc.services.errors import ConflictError, InvalidCommandError, NotFoundError
+from openorc.services.connection_authority import (
+    OWNER_CONFIGURATION_AUTHORITY,
+    ConfigurationAuthority,
+)
+from openorc.services.errors import (
+    AuthorizationError,
+    ConflictError,
+    InvalidCommandError,
+    NotFoundError,
+)
 from openorc.services.profile_lifecycle_guard import require_account_operational
 from openorc.services.transaction_composition import composed_transaction
 from openorc.services.workspace_authorization import require_profile_workspace
@@ -78,6 +87,12 @@ _ROTATE_SPAN_NAME = "connection_credentials.rotate_connection_credential"
 _RESOLVE_SPAN_NAME = "connection_credentials.resolve_connection_runtime_credential"
 
 logger = logging.getLogger(__name__)
+
+# Fixed safe message for a denied credential mutation of a protected (wholly
+# operator-configured) Connection (issue #483): the protection fact only.
+_PROTECTED_CONNECTION_MESSAGE = (
+    "the connection is operator-configured and protected from workspace-owner modification"
+)
 
 
 class ControlEndpointSecret:
@@ -151,6 +166,7 @@ def configure_connection_credential(
     workspace_id: UUID,
     connection_id: UUID,
     credential: str,
+    authority: ConfigurationAuthority = OWNER_CONFIGURATION_AUTHORITY,
 ) -> Connection:
     """Configure the control-endpoint credential of one Connection (Owner-authorized).
 
@@ -160,6 +176,12 @@ def configure_connection_credential(
     opaque ``auth_reference`` install, so a failure commits neither side — no
     orphaned Vault secret and no reference to a secret that did not commit.
     Configuring over an existing credential is a conflict: rotate instead.
+
+    Configuration authority (issue #483): the exact protected subject is
+    checked under the row lock, before any Vault effect — a protected
+    (wholly operator-configured) Connection rejects every non-trusted
+    configure attempt with the typed forbidden error, and trusted
+    provisioning composes the same shared configuration path.
     """
     with application_span(_CONNECTION_CREDENTIALS_TRACER_SCOPE, _CONFIGURE_SPAN_NAME) as span:
         annotate_span(
@@ -181,6 +203,10 @@ def configure_connection_credential(
                 workspace_id=workspace_id,
                 connection_id=connection_id,
             )
+            if not connection.owner_editable and not authority.is_trusted:
+                # The exact protected subject under the row lock, before any
+                # Vault effect: nothing below can run on denial.
+                raise AuthorizationError(_PROTECTED_CONNECTION_MESSAGE)
             if not connection.enabled:
                 # Disconnection is the revocation barrier: a disabled
                 # Connection can never acquire a new Vault secret (issue #97
@@ -219,6 +245,7 @@ def rotate_connection_credential(
     workspace_id: UUID,
     connection_id: UUID,
     credential: str,
+    authority: ConfigurationAuthority = OWNER_CONFIGURATION_AUTHORITY,
 ) -> Connection:
     """Replace the control-endpoint credential of one Connection (Owner-authorized).
 
@@ -228,6 +255,12 @@ def rotate_connection_credential(
     before any mutation; a Connection with no configured credential, an
     unrecognized reference format, or a dangling secret pointer fails closed
     inside the composition with nothing written.
+
+    Configuration authority (issue #483): the exact protected subject is
+    checked under the row lock, before any Vault effect — a protected
+    (wholly operator-configured) Connection rejects every non-trusted
+    rotation attempt with the typed forbidden error, and trusted
+    provisioning composes the same shared rotation path.
     """
     with application_span(_CONNECTION_CREDENTIALS_TRACER_SCOPE, _ROTATE_SPAN_NAME) as span:
         annotate_span(
@@ -247,6 +280,10 @@ def rotate_connection_credential(
                 workspace_id=workspace_id,
                 connection_id=connection_id,
             )
+            if not connection.owner_editable and not authority.is_trusted:
+                # The exact protected subject under the row lock, before any
+                # Vault effect: nothing below can run on denial.
+                raise AuthorizationError(_PROTECTED_CONNECTION_MESSAGE)
             if connection.auth_reference is None:
                 raise ConflictError("the connection has no configured credential to rotate")
             try:

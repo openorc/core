@@ -194,6 +194,7 @@ def test_put_delegates_the_full_record(service_seam, settings_factory, owner_pro
             "connection_id": binding.connection_id,
             "runtime_config": {"cline": {"provider": "provider-id-2", "model": "model-id-y"}},
             "role_prompt_override": None,
+            "routing_restricted": False,
         }
     ]
 

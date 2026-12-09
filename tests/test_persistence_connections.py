@@ -21,8 +21,10 @@ from psycopg.types.json import Jsonb
 from openorc.domain.connections import AdapterType, WorkflowRole
 from openorc.persistence.connections import (
     create_connection,
+    create_role_binding_if_absent,
     get_connection,
     get_role_binding,
+    get_role_binding_for_update,
     list_connection_bindings,
     list_connections_for_update,
     list_workspace_connections,
@@ -99,6 +101,7 @@ def _connection_row(**overrides: Any) -> tuple[Any, ...]:
         "safe_config": {"base_url": "https://hub.example.com"},
         "session_capacity": 2,
         "enabled": True,
+        "owner_editable": True,
         "auth_reference": None,
         "created_at": _observed_at(),
         "updated_at": _observed_at(),
@@ -112,6 +115,7 @@ def _connection_row(**overrides: Any) -> tuple[Any, ...]:
         values["safe_config"],
         values["session_capacity"],
         values["enabled"],
+        values["owner_editable"],
         values["auth_reference"],
         values["created_at"],
         values["updated_at"],
@@ -176,7 +180,7 @@ def test_create_connection_maps_row_and_normalizes_utc() -> None:
     assert isinstance(params[3], Jsonb)
     assert params[3].obj == {"base_url": "https://hub.example.com"}
     assert params[0:3] == (row[1], "cline", "primary cline hub")
-    assert params[4:] == (2, True, "vault://openorc/connection-auth/abc")
+    assert params[4:] == (2, True, True, "vault://openorc/connection-auth/abc")
 
 
 def test_create_connection_implicit_default_capacity_is_two() -> None:
@@ -506,3 +510,122 @@ def test_get_role_binding_maps_runtime_config_values() -> None:
     assert found is not None
     assert found.runtime_config == {"cline": {"provider": "provider-id-1", "model": "model-id-x"}}
     assert found.role_prompt_override == "# Override"
+
+
+# --- configuration authority (issue #483) --------------------------------------
+
+
+def test_create_connection_persists_the_protection_fact() -> None:
+    # The protection column rides the shared INSERT: ordinary creations keep
+    # the editable default, and trusted provisioning composes False explicitly.
+    protected_row = _connection_row(owner_editable=False)
+    fake_conn = FakeConnection(protected_row)
+    created = create_connection(
+        cast(DatabasePool, FakePool(fake_conn)),
+        workspace_id=protected_row[1],
+        adapter=AdapterType("cline"),
+        name="operator hub",
+        owner_editable=False,
+    )
+    assert created.owner_editable is False
+    sql, params = fake_conn.executed[0]
+    assert "owner_editable" in sql
+    assert params is not None
+    assert params[6] is False
+
+    editable_row = _connection_row()
+    default_conn = FakeConnection(editable_row)
+    defaulted = create_connection(
+        cast(DatabasePool, FakePool(default_conn)),
+        workspace_id=editable_row[1],
+        adapter=AdapterType("cline"),
+        name="owner hub",
+    )
+    assert defaulted.owner_editable is True
+    _sql, default_params = default_conn.executed[0]
+    assert default_params is not None
+    assert default_params[6] is True
+
+
+def test_connection_rows_map_the_protection_column_from_every_read() -> None:
+    protected = _connection_row(owner_editable=False)
+    found = get_connection(cast(DatabasePool, FakePool(FakeConnection(protected))), protected[0])
+    assert found is not None
+    assert found.owner_editable is False
+
+    listed = list_workspace_connections(
+        cast(DatabasePool, FakePool(FakeConnection(None, [protected]))),
+        workspace_id=protected[1],
+    )
+    assert [connection.owner_editable for connection in listed] == [False]
+
+
+def test_get_role_binding_for_update_locks_the_single_binding_row() -> None:
+    row = _binding_row()
+    fake_conn = _ScriptedConnection([row])
+    found = get_role_binding_for_update(
+        cast(DatabasePool, FakePool(fake_conn)),
+        workspace_id=row[1],
+        role=WorkflowRole("producer"),
+    )
+    assert found is not None
+    assert found.id == row[0]
+    sql, _ = fake_conn.executed[0]
+    assert "from openorc.workflow_role_bindings" in sql
+    assert "where workspace_id = %s and role = %s for update" in sql
+
+    absent = _ScriptedConnection([None])
+    assert (
+        get_role_binding_for_update(
+            cast(DatabasePool, FakePool(absent)),
+            workspace_id=uuid.uuid4(),
+            role=WorkflowRole("producer"),
+        )
+        is None
+    )
+
+
+def test_create_role_binding_if_absent_reports_its_own_creation() -> None:
+    row = _binding_row(runtime_config={"cline": {"provider": "p", "model": "m"}})
+    fake_conn = _ScriptedConnection([row])
+    created, changed = create_role_binding_if_absent(
+        cast(DatabasePool, FakePool(fake_conn)),
+        workspace_id=row[1],
+        role=WorkflowRole("producer"),
+        connection_id=row[3],
+        runtime_config={"cline": {"provider": "p", "model": "m"}},
+        role_prompt_override=None,
+    )
+    assert changed is True
+    assert created.id == row[0]
+    sql, params = fake_conn.executed[0]
+    assert "on conflict (workspace_id, role) do nothing" in sql
+    assert params is not None
+    assert isinstance(params[3], Jsonb)
+
+
+def test_create_role_binding_if_absent_never_overwrites_a_standing_binding() -> None:
+    # The conflict path: the insert matched the existing (workspace_id, role)
+    # and did nothing; the standing binding is re-read and reported unchanged
+    # — a lost creation race never manufactures a replacement configuration.
+    standing = _binding_row(
+        connection_id=uuid.uuid4(),
+        runtime_config={"cline": {"provider": "owner-p", "model": "owner-m"}},
+        role_prompt_override="## owner override",
+    )
+    fake_conn = _ScriptedConnection([None, standing])
+    created, changed = create_role_binding_if_absent(
+        cast(DatabasePool, FakePool(fake_conn)),
+        workspace_id=standing[1],
+        role=WorkflowRole("producer"),
+        connection_id=uuid.uuid4(),  # the losing command's Connection
+        runtime_config=None,
+        role_prompt_override=None,
+    )
+    assert changed is False
+    assert created.id == standing[0]
+    assert created.connection_id == standing[3]
+    assert created.runtime_config == {"cline": {"provider": "owner-p", "model": "owner-m"}}
+    assert created.role_prompt_override == "## owner override"
+    assert len(fake_conn.executed) == 2
+    assert "select" in fake_conn.executed[1][0]

@@ -117,6 +117,7 @@ Optional settings:
 
 - `OPENORC_CLINE_BRIDGE_NODE` and `OPENORC_CLINE_BRIDGE_ENTRYPOINT`: override the Node executable and built bridge path only if the deployment layout requires it.
 - `OPENORC_DB_LISTENER_URL`: a dedicated session-capable Postgres DSN when `DATABASE_URL` is not suitable for LISTEN. Both must target the exact same database deployment and database; a matching database name alone does not prove identity. The Supabase transaction pooler port 6543 cannot serve the notification listener. Size connections for each process's pool plus one additional listener connection per serving API process.
+- `OPENORC_RESTRICT_OWNER_CONNECTION_CREATION` and `OPENORC_RESTRICT_OWNER_ROLE_REROUTING` (both default off): configuration-authority restrictions for wholly operator-configured deployments. Connection creation restricts ordinary Workspace-owner Connection creation to trusted provisioning; role routing locks each role's routed Connection to its current trusted-provisioned binding while the binding's runtime configuration and role-prompt override stay owner-editable. On such a deployment, Connections can be provisioned operator-side only; aggregate deletion (Workspace/account) fails closed while operator-protected Connections remain, so withdraw them through the deployment's trusted cleanup path first.
 - CORS, executor/pool sizing, per-process request and SSE bounds, and optional OTLP export are documented in [.env.example](../.env.example) and the [developer guide](development.md).
 
 Run the existing launcher from the prepared release directory:

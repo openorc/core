@@ -37,6 +37,8 @@ from openorc.config import (
     OTLP_ENDPOINT_VAR,
     QUEUE_OBSERVER_REGISTRATION_SECRET_VAR,
     QUEUE_OBSERVER_REGISTRATION_URL_VAR,
+    RESTRICT_OWNER_CONNECTION_CREATION_VAR,
+    RESTRICT_OWNER_ROLE_REROUTING_VAR,
     VALKEY_URL_VAR,
     ConfigurationError,
     ExecutionMode,
@@ -918,3 +920,55 @@ def test_listener_endpoint_errors_never_echo_the_dsn() -> None:
         resolve_db_listener_conninfo(settings)
 
     assert "secret-password" not in str(raised.value)
+
+
+# --- configuration-authority restrictions (issue #483) ------------------------
+
+
+def test_configuration_authority_restrictions_default_to_the_self_hosted_behavior() -> None:
+    settings = Settings.from_env({})
+
+    assert settings.restrict_owner_connection_creation is False
+    assert settings.restrict_owner_role_rerouting is False
+
+
+@pytest.mark.parametrize(
+    ("var", "attr"),
+    [
+        (RESTRICT_OWNER_CONNECTION_CREATION_VAR, "restrict_owner_connection_creation"),
+        (RESTRICT_OWNER_ROLE_REROUTING_VAR, "restrict_owner_role_rerouting"),
+    ],
+)
+@pytest.mark.parametrize("raw", ["1", "true", "yes", "on"])
+def test_configuration_authority_restrictions_accept_boolean_like_values(
+    var: str, attr: str, raw: str
+) -> None:
+    settings = Settings.from_env({var: raw})
+
+    assert getattr(settings, attr) is True
+
+
+@pytest.mark.parametrize(
+    ("var", "attr"),
+    [
+        (RESTRICT_OWNER_CONNECTION_CREATION_VAR, "restrict_owner_connection_creation"),
+        (RESTRICT_OWNER_ROLE_REROUTING_VAR, "restrict_owner_role_rerouting"),
+    ],
+)
+def test_configuration_authority_restrictions_accept_explicit_false(var: str, attr: str) -> None:
+    settings = Settings.from_env({var: "false"})
+
+    assert getattr(settings, attr) is False
+
+
+@pytest.mark.parametrize(
+    "var",
+    [
+        RESTRICT_OWNER_CONNECTION_CREATION_VAR,
+        RESTRICT_OWNER_ROLE_REROUTING_VAR,
+    ],
+)
+@pytest.mark.parametrize("raw", ["maybe", "2", "enabled=1"])
+def test_malformed_configuration_authority_restrictions_are_rejected(var: str, raw: str) -> None:
+    with pytest.raises(ConfigurationError, match=var):
+        Settings.from_env({var: raw})

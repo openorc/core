@@ -141,6 +141,18 @@ API_MAX_REQUEST_BODY_BYTES_VAR = "OPENORC_API_MAX_REQUEST_BODY_BYTES"
 API_MAX_SSE_SUBSCRIPTIONS_PER_PROFILE_VAR = "OPENORC_API_MAX_SSE_SUBSCRIPTIONS_PER_PROFILE"
 API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS_VAR = "OPENORC_API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS"
 
+# Deployment-controlled configuration-authority restrictions (issue #483).
+# Both default to OFF — the established self-hosted bring-your-own behavior —
+# and are explicit opt-ins for wholly operator-configured deployments:
+# creation restriction denies ordinary Owner Connection creation (trusted
+# provisioning remains the only Connection creator), and routing restriction
+# locks each role's routed Connection to its current trusted-provisioned
+# binding while the binding's runtime configuration and role-prompt override
+# stay Owner-editable. Boolean-like values only; malformed values fail
+# startup like every other configuration error.
+RESTRICT_OWNER_CONNECTION_CREATION_VAR = "OPENORC_RESTRICT_OWNER_CONNECTION_CREATION"
+RESTRICT_OWNER_ROLE_REROUTING_VAR = "OPENORC_RESTRICT_OWNER_ROLE_REROUTING"
+
 DEFAULT_ENVIRONMENT = "development"
 PRODUCTION_ENVIRONMENT = "production"
 DEFAULT_API_HOST = "127.0.0.1"
@@ -283,6 +295,24 @@ def _read_identifier(env: Mapping[str, str], name: str) -> str | None:
             f"{name} was supplied blank: provide the value or leave the variable unset"
         )
     return value
+
+
+def _read_bool(env: Mapping[str, str], name: str, *, default: bool) -> bool:
+    """Read a boolean-like setting; blank/unset uses the default.
+
+    Accepts the same closed truthy/falsy vocabulary as the reload flag;
+    any other supplied value is a configuration error so misconfiguration
+    fails startup like every other configuration error.
+    """
+    raw = _read(env, name)
+    if raw is None:
+        return default
+    normalized = raw.lower()
+    if normalized in _TRUTHY:
+        return True
+    if normalized in _FALSY:
+        return False
+    raise ConfigurationError(f"{name} must be a boolean-like value, got {raw!r}")
 
 
 def _read_int(env: Mapping[str, str], name: str, *, minimum: int, default: int) -> int:
@@ -454,6 +484,11 @@ class Settings:
     api_max_request_body_bytes: int = DEFAULT_API_MAX_REQUEST_BODY_BYTES
     api_max_sse_subscriptions_per_profile: int = DEFAULT_API_MAX_SSE_SUBSCRIPTIONS_PER_PROFILE
     api_max_sse_subscriptions_per_process: int = DEFAULT_API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS
+    # Deployment-controlled configuration-authority restrictions (issue
+    # #483): both default to the established self-hosted behavior; see the
+    # variable declarations above for the exact restriction semantics.
+    restrict_owner_connection_creation: bool = False
+    restrict_owner_role_rerouting: bool = False
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -732,6 +767,16 @@ class Settings:
             default=DEFAULT_API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS,
         )
 
+        # Deployment-controlled configuration-authority restrictions (issue
+        # #483): boolean-like opt-ins only, both defaulting to the
+        # established self-hosted behavior.
+        restrict_owner_connection_creation = _read_bool(
+            source, RESTRICT_OWNER_CONNECTION_CREATION_VAR, default=False
+        )
+        restrict_owner_role_rerouting = _read_bool(
+            source, RESTRICT_OWNER_ROLE_REROUTING_VAR, default=False
+        )
+
         return cls(
             environment=environment,
             api_host=_read(source, API_HOST_VAR) or DEFAULT_API_HOST,
@@ -762,4 +807,6 @@ class Settings:
             api_max_request_body_bytes=api_max_request_body_bytes,
             api_max_sse_subscriptions_per_profile=api_max_sse_subscriptions_per_profile,
             api_max_sse_subscriptions_per_process=api_max_sse_subscriptions_per_process,
+            restrict_owner_connection_creation=restrict_owner_connection_creation,
+            restrict_owner_role_rerouting=restrict_owner_role_rerouting,
         )

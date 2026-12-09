@@ -37,6 +37,7 @@ from openorc.adapters.cline.connection_endpoint import (
 from openorc.api.dependencies.application_errors import (
     DOCUMENTED_AUTH_401,
     DOCUMENTED_CONFLICT_409,
+    DOCUMENTED_FORBIDDEN_403,
     DOCUMENTED_INVALID_COMMAND_422,
     DOCUMENTED_NOT_FOUND_404,
     DOCUMENTED_UNAVAILABLE_503,
@@ -70,9 +71,11 @@ router = APIRouter(tags=["connections"])
 AuthenticatedProfile = Annotated[Profile, Depends(authenticated_profile)]
 
 # The documented responses shared by the administrative disconnect/deletion
-# routes (issue #374): guarded refusals are conflicts, never successes.
+# routes (issue #374): guarded refusals are conflicts, never successes, and
+# a wholly operator-configured Connection refuses both as forbidden.
 _DELETION_RESPONSES: dict[int | str, dict[str, Any]] = {
     401: DOCUMENTED_AUTH_401,
+    403: DOCUMENTED_FORBIDDEN_403,
     404: DOCUMENTED_NOT_FOUND_404,
     409: DOCUMENTED_CONFLICT_409,
     503: DOCUMENTED_UNAVAILABLE_503,
@@ -110,6 +113,7 @@ def list_connections(
     operation_id="create_workspace_connection",
     responses={
         401: DOCUMENTED_AUTH_401,
+        403: DOCUMENTED_FORBIDDEN_403,
         404: DOCUMENTED_NOT_FOUND_404,
         409: DOCUMENTED_CONFLICT_409,
         422: DOCUMENTED_INVALID_COMMAND_422,
@@ -122,7 +126,12 @@ def create_connection(
     request: Request,
     profile: AuthenticatedProfile,
 ) -> ConnectionRead:
-    """Create one Agent Runtime Connection in the Workspace."""
+    """Create one Agent Runtime Connection in the Workspace.
+
+    On a deployment that restricts Connection creation to the deployment
+    operator's trusted provisioning, Owner creation is refused as forbidden;
+    an ordinary deployment always permits it.
+    """
     settings: Settings = request.app.state.settings
     connection = connection_configuration.create_workspace_connection(
         get_database_pool(settings),
@@ -134,6 +143,7 @@ def create_connection(
         control_endpoint=payload.control_endpoint,
         session_capacity=payload.session_capacity,
         enabled=payload.enabled,
+        creation_restricted=settings.restrict_owner_connection_creation,
     )
     return _to_wire(connection)
 
@@ -172,6 +182,7 @@ def read_connection(
     operation_id="replace_workspace_connection",
     responses={
         401: DOCUMENTED_AUTH_401,
+        403: DOCUMENTED_FORBIDDEN_403,
         404: DOCUMENTED_NOT_FOUND_404,
         409: DOCUMENTED_CONFLICT_409,
         422: DOCUMENTED_INVALID_COMMAND_422,
@@ -208,6 +219,7 @@ def replace_connection(
     operation_id="configure_connection_credential",
     responses={
         401: DOCUMENTED_AUTH_401,
+        403: DOCUMENTED_FORBIDDEN_403,
         404: DOCUMENTED_NOT_FOUND_404,
         409: DOCUMENTED_CONFLICT_409,
         422: DOCUMENTED_INVALID_COMMAND_422,
@@ -245,6 +257,7 @@ def configure_credential(
     operation_id="rotate_connection_credential",
     responses={
         401: DOCUMENTED_AUTH_401,
+        403: DOCUMENTED_FORBIDDEN_403,
         404: DOCUMENTED_NOT_FOUND_404,
         409: DOCUMENTED_CONFLICT_409,
         422: DOCUMENTED_INVALID_COMMAND_422,
@@ -485,6 +498,7 @@ def _to_wire(connection: Connection) -> ConnectionRead:
         ),
         session_capacity=connection.session_capacity,
         enabled=connection.enabled,
+        owner_editable=connection.owner_editable,
         credential_configured=connection.auth_reference is not None,
         created_at=connection.created_at,
         updated_at=connection.updated_at,

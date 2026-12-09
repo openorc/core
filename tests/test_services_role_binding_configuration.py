@@ -32,7 +32,7 @@ from psycopg import errors as psycopg_errors
 from openorc.domain.connections import WorkflowRole
 from openorc.persistence.pool import DatabasePool
 from openorc.services import role_binding_configuration
-from openorc.services.errors import InvalidCommandError, NotFoundError
+from openorc.services.errors import AuthorizationError, InvalidCommandError, NotFoundError
 
 _OBSERVED = datetime(2026, 10, 9, 12, 0, 0, tzinfo=UTC)
 
@@ -120,6 +120,7 @@ def _connection_row(*, workspace_id: Any) -> tuple[Any, ...]:
         {},
         2,
         True,
+        True,
         None,
         _OBSERVED,
         _OBSERVED,
@@ -147,14 +148,19 @@ def _binding_row(
     )
 
 
-def _event_row(*, actor_id: str, context: dict[str, object] | None = None) -> tuple[Any, ...]:
+def _event_row(
+    *,
+    actor_type: str = "owner",
+    actor_id: str | None,
+    context: dict[str, object] | None = None,
+) -> tuple[Any, ...]:
     """A canned ``record_workflow_event`` INSERT ... RETURNING row."""
     return (
         uuid.uuid4(),
         uuid.uuid4(),
         None,
         "workspace_configuration_changed",
-        "owner",
+        actor_type,
         actor_id,
         "workspace",
         uuid.uuid4(),
@@ -742,3 +748,217 @@ def test_configuration_edits_never_touch_task_agent_sessions() -> None:
 
     for sql, _params in conn.executed:
         assert "task_agent_sessions" not in sql
+
+
+# --- configuration authority (issue #483) --------------------------------------
+
+
+def test_set_role_binding_configuration_rejects_restricted_routing_changes() -> None:
+    # Restricted routing (issue #483): creating a binding and changing the
+    # routed Connection are forbidden; the route check is serialized with
+    # the write through the row-locked binding read.
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    provisioned_connection_id = uuid.uuid4()
+    other_connection_id = uuid.uuid4()
+
+    # No binding exists: Owner creation is forbidden, nothing is written.
+    absent = ScriptedConnection(
+        [
+            _GUARD_OPERATIONAL_ROW,
+            _ws_row(profile_id),
+            _connection_row(workspace_id=workspace_id),
+            None,  # row-locked binding read: absent
+        ]
+    )
+    with pytest.raises(AuthorizationError) as absent_error:
+        role_binding_configuration.set_role_binding_configuration(
+            _pool(absent),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            role=WorkflowRole.PRODUCER,
+            connection_id=provisioned_connection_id,
+            runtime_config=dict(_CLINE_CONFIG),
+            role_prompt_override=None,
+            routing_restricted=True,
+        )
+    assert "role routing" in str(absent_error.value)
+    assert len(absent.executed) == 4
+    assert all(
+        "insert into openorc.workflow_role_bindings" not in sql for sql, _ in absent.executed
+    )
+
+    # A binding routed elsewhere: changing its Connection is forbidden.
+    foreign_routed = ScriptedConnection(
+        [
+            _GUARD_OPERATIONAL_ROW,
+            _ws_row(profile_id),
+            _connection_row(workspace_id=workspace_id),
+            _binding_row(
+                workspace_id=workspace_id,
+                connection_id=provisioned_connection_id,
+                runtime_config=dict(_CLINE_CONFIG),
+                role_prompt_override="## kept",
+            ),
+        ]
+    )
+    with pytest.raises(AuthorizationError):
+        role_binding_configuration.set_role_binding_configuration(
+            _pool(foreign_routed),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            role=WorkflowRole.PRODUCER,
+            connection_id=other_connection_id,
+            runtime_config=dict(_CLINE_CONFIG),
+            role_prompt_override=None,
+            routing_restricted=True,
+        )
+    assert all(
+        "insert into openorc.workflow_role_bindings" not in sql
+        for sql, _ in foreign_routed.executed
+    )
+
+
+def test_set_role_binding_configuration_allows_a_same_route_restricted_put() -> None:
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    provisioned_connection_id = uuid.uuid4()
+    updated = _binding_row(
+        workspace_id=workspace_id,
+        connection_id=provisioned_connection_id,
+        runtime_config=dict(_CLINE_CONFIG),
+        role_prompt_override=None,
+    )
+    allowed = ScriptedConnection(
+        [
+            _GUARD_OPERATIONAL_ROW,
+            _ws_row(profile_id),
+            _connection_row(workspace_id=workspace_id),
+            _binding_row(
+                workspace_id=workspace_id,
+                connection_id=provisioned_connection_id,
+                runtime_config=dict(_CLINE_CONFIG),
+                role_prompt_override="## kept",
+            ),
+            updated,
+            _event_row(actor_id=str(profile_id)),
+        ]
+    )
+
+    result = role_binding_configuration.set_role_binding_configuration(
+        _pool(allowed),
+        profile_id=profile_id,
+        workspace_id=workspace_id,
+        role=WorkflowRole.PRODUCER,
+        connection_id=provisioned_connection_id,
+        runtime_config=dict(_CLINE_CONFIG),
+        role_prompt_override=None,
+        routing_restricted=True,
+    )
+
+    assert result.changed is True
+    upsert_sql, upsert_params = allowed.executed[4]
+    assert "insert into openorc.workflow_role_bindings" in upsert_sql
+    assert upsert_params is not None
+    assert upsert_params[0] == workspace_id
+    assert upsert_params[2] == provisioned_connection_id
+    assert upsert_params[4] is None  # explicit reset rides the same-route PUT
+    # The row-locked route read serialized with the write.
+    route_sql = allowed.executed[3][0]
+    assert "from openorc.workflow_role_bindings" in route_sql and "for update" in route_sql
+
+
+def test_provision_role_binding_creates_an_absent_binding_with_openorc_audit() -> None:
+    workspace_owner = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    created = _binding_row(
+        workspace_id=workspace_id,
+        role="reviewer",
+        connection_id=connection_id,
+        runtime_config=dict(_CLINE_CONFIG),
+    )
+    conn = ScriptedConnection(
+        [
+            _ws_row(workspace_owner),  # the Workspace's own Owner identity
+            _GUARD_OPERATIONAL_ROW,
+            _connection_row(workspace_id=workspace_id),
+            None,  # row-locked binding read: absent
+            created,  # conflict-safe insert returning its own creation
+            _event_row(actor_type="openorc", actor_id=None),
+        ]
+    )
+
+    result = role_binding_configuration.provision_role_binding(
+        _pool(conn),
+        workspace_id=workspace_id,
+        role=WorkflowRole.REVIEWER,
+        connection_id=connection_id,
+        runtime_config=dict(_CLINE_CONFIG),
+        role_prompt_override=None,
+    )
+
+    assert result.changed is True
+    insert_sql, insert_params = conn.executed[4]
+    assert "on conflict (workspace_id, role) do nothing" in insert_sql
+    assert insert_params is not None
+    assert insert_params[:3] == (workspace_id, "reviewer", connection_id)
+    event_sql, event_params = conn.executed[5]
+    assert "insert into openorc.workflow_events" in event_sql
+    assert event_params is not None
+    assert event_params[3] == "openorc"
+    assert event_params[4] is None
+    assert str(workspace_owner) not in repr(event_params)
+
+
+def test_provision_role_binding_reroutes_preserving_the_owner_fields() -> None:
+    workspace_owner = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    old_connection_id = uuid.uuid4()
+    new_connection_id = uuid.uuid4()
+    existing = _binding_row(
+        workspace_id=workspace_id,
+        connection_id=old_connection_id,
+        runtime_config=dict(_CLINE_CONFIG),
+        role_prompt_override="## kept verbatim",
+    )
+    rerouted = _binding_row(
+        workspace_id=workspace_id,
+        connection_id=new_connection_id,
+        runtime_config=dict(_CLINE_CONFIG),
+        role_prompt_override="## kept verbatim",
+    )
+    conn = ScriptedConnection(
+        [
+            _ws_row(workspace_owner),
+            _GUARD_OPERATIONAL_ROW,
+            _connection_row(workspace_id=workspace_id),
+            existing,  # row-locked binding read: present
+            rerouted,
+            _event_row(actor_type="openorc", actor_id=None),
+        ]
+    )
+
+    result = role_binding_configuration.provision_role_binding(
+        _pool(conn),
+        workspace_id=workspace_id,
+        role=WorkflowRole.PRODUCER,
+        connection_id=new_connection_id,
+        runtime_config=None,
+        role_prompt_override=None,
+    )
+
+    assert result.changed is True
+    assert result.binding.connection_id == new_connection_id
+    # BOTH Owner-controlled fields are preserved verbatim from the locked
+    # read; the commanded None values are never a reset through this path.
+    _upsert_sql, upsert_params = conn.executed[4]
+    assert upsert_params is not None
+    assert upsert_params[2] == new_connection_id
+    assert upsert_params[3].obj == _CLINE_CONFIG
+    assert upsert_params[4] == "## kept verbatim"
+    event_sql, event_params = conn.executed[5]
+    assert "insert into openorc.workflow_events" in event_sql
+    assert event_params is not None
+    assert event_params[3] == "openorc"
+    assert event_params[4] is None

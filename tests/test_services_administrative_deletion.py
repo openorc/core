@@ -30,7 +30,8 @@ from openorc.observability import CONNECTION_ID, OPERATION, WORKSPACE_ID, inject
 from openorc.persistence import runtime_control_secrets
 from openorc.persistence.pool import DatabasePool
 from openorc.services import administrative_deletion
-from openorc.services.errors import ConflictError, NotFoundError
+from openorc.services.connection_authority import TRUSTED_CONFIGURATION_AUTHORITY
+from openorc.services.errors import AuthorizationError, ConflictError, NotFoundError
 from tests.fakes.task_rows import task_row
 
 _OBSERVED = datetime(2026, 9, 22, 12, 0, 0, tzinfo=UTC)
@@ -127,6 +128,7 @@ def _connection_row(
     *,
     auth_reference: str | None = None,
     enabled: bool = True,
+    owner_editable: bool = True,
 ) -> tuple[Any, ...]:
     return (
         uuid.uuid4(),
@@ -136,6 +138,7 @@ def _connection_row(
         {},
         1,
         enabled,
+        owner_editable,
         auth_reference,
         _OBSERVED,
         _OBSERVED,
@@ -738,3 +741,183 @@ def test_delete_workspace_opens_one_service_span_with_safe_attributes() -> None:
     assert attributes is not None
     assert attributes[OPERATION] == "administrative_deletion.delete_workspace_record"
     assert attributes[WORKSPACE_ID] == str(workspace_id)
+
+
+# --- configuration authority (issue #483) --------------------------------------
+
+
+_PROTECTED_MESSAGE = (
+    "the connection is operator-configured and protected from workspace-owner modification"
+)
+_PROTECTED_WORKSPACE_MESSAGE = (
+    "the workspace contains operator-protected connections; coordinate their "
+    "withdrawal through the deployment's trusted cleanup path before deleting "
+    "the workspace"
+)
+
+
+def test_disconnect_and_hard_delete_reject_a_protected_connection_before_any_effect() -> None:
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    protected = _connection_row(
+        workspace_id,
+        auth_reference=runtime_control_secrets.encode_connection_auth_reference(uuid.uuid4()),
+        owner_editable=False,
+    )
+
+    disconnect_conn = ScriptedConnection([_guard_operational_row(), _ws_row(profile_id), protected])
+    with pytest.raises(AuthorizationError) as disconnect_error:
+        administrative_deletion.disconnect_connection_credential(
+            _pool(disconnect_conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=protected[0],
+        )
+    assert str(disconnect_error.value) == _PROTECTED_MESSAGE
+    assert len(disconnect_conn.executed) == 3
+    assert all("vault.secrets" not in sql for sql, _ in disconnect_conn.executed)
+    assert all("update openorc.connections" not in sql for sql, _ in disconnect_conn.executed)
+
+    delete_conn = ScriptedConnection([_guard_operational_row(), _ws_row(profile_id), protected])
+    with pytest.raises(AuthorizationError) as delete_error:
+        administrative_deletion.delete_connection_record(
+            _pool(delete_conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=protected[0],
+        )
+    assert str(delete_error.value) == _PROTECTED_MESSAGE
+    assert len(delete_conn.executed) == 3
+    assert all("vault.secrets" not in sql for sql, _ in delete_conn.executed)
+    assert all("delete from openorc.connections" not in sql for sql, _ in delete_conn.executed)
+
+
+def test_trusted_authority_withdraws_and_guard_deletes_a_protected_connection() -> None:
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    secret_id = uuid.uuid4()
+    reference = runtime_control_secrets.encode_connection_auth_reference(secret_id)
+    protected = _connection_row(workspace_id, auth_reference=reference, owner_editable=False)
+    withdrawn = _connection_row(
+        workspace_id, auth_reference=None, enabled=False, owner_editable=False
+    )
+    # The hard-delete primitive returns the deleted row: same identity.
+    withdrawn = (protected[0],) + withdrawn[1:]
+
+    withdraw_conn = ScriptedConnection(
+        [
+            _guard_operational_row(),
+            _ws_row(profile_id),
+            protected,
+            (1,),
+            withdrawn,
+        ]
+    )
+    result = administrative_deletion.disconnect_connection_credential(
+        _pool(withdraw_conn),
+        profile_id=profile_id,
+        workspace_id=workspace_id,
+        connection_id=protected[0],
+        authority=TRUSTED_CONFIGURATION_AUTHORITY,
+    )
+    assert result.auth_reference is None
+    assert result.enabled is False
+    assert result.owner_editable is False
+    vault_sql, vault_params = withdraw_conn.executed[3]
+    assert vault_sql == "delete from vault.secrets where id = %s returning 1"
+    assert vault_params == (secret_id,)
+
+    delete_conn = ScriptedConnection(
+        [
+            _guard_operational_row(),
+            _ws_row(profile_id),
+            protected,
+            (1,),
+            withdrawn,
+            None,  # the forced-immediate constraint check statement
+        ]
+    )
+    deleted = administrative_deletion.delete_connection_record(
+        _pool(delete_conn),
+        profile_id=profile_id,
+        workspace_id=workspace_id,
+        connection_id=protected[0],
+        authority=TRUSTED_CONFIGURATION_AUTHORITY,
+    )
+    assert deleted.id == protected[0]
+    # The restrictive historical-reference constraints still force immediate:
+    # guarded trusted deletion removes only an unreferenced Connection.
+    delete_sql, _ = delete_conn.executed[4]
+    assert "delete from openorc.connections" in delete_sql
+    assert "set constraints" in delete_conn.executed[5][0]
+
+
+def test_workspace_deletion_fails_closed_on_a_protected_connection() -> None:
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    protected = _connection_row(workspace_id, owner_editable=False)
+    workspace_row = (workspace_id, profile_id, "platform", _OBSERVED, _OBSERVED, 5, "", None)
+    conn = ScriptedConnection(
+        [
+            _guard_operational_row(),
+            _ws_row(profile_id),
+            workspace_row,
+            [protected],  # locked enumeration: one protected Connection
+        ]
+    )
+
+    with pytest.raises(ConflictError) as exc_info:
+        administrative_deletion.delete_workspace_record(
+            _pool(conn), profile_id=profile_id, workspace_id=workspace_id
+        )
+
+    assert str(exc_info.value) == _PROTECTED_WORKSPACE_MESSAGE
+    # Fail closed before any Vault effect or destructive write.
+    assert all("vault" not in sql for sql, _ in conn.executed)
+    assert all("delete from openorc" not in sql for sql, _ in conn.executed)
+
+
+def test_trusted_authority_deletes_a_workspace_containing_protected_connections() -> None:
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    protected = _connection_row(
+        workspace_id,
+        auth_reference=runtime_control_secrets.encode_connection_auth_reference(uuid.uuid4()),
+        owner_editable=False,
+    )
+    workspace_row = (workspace_id, profile_id, "platform", _OBSERVED, _OBSERVED, 5, "", None)
+    deleted_workspace = (workspace_id, profile_id, "platform", _OBSERVED, _OBSERVED, 5, "", None)
+    conn = ScriptedConnection(
+        [
+            _guard_operational_row(),
+            _ws_row(profile_id),
+            workspace_row,
+            [protected],
+            (1,),  # Vault secret delete for the protected Connection
+            None,  # aggregate: tasks pointer clear
+            None,  # aggregate: tasks delete
+            None,  # aggregate: role bindings delete
+            None,  # aggregate: connections delete
+            None,  # aggregate: github installations delete
+            deleted_workspace,
+        ]
+    )
+
+    deleted = administrative_deletion.delete_workspace_record(
+        _pool(conn),
+        profile_id=profile_id,
+        workspace_id=workspace_id,
+        authority=TRUSTED_CONFIGURATION_AUTHORITY,
+    )
+
+    assert deleted.id == workspace_id
+    # Only the protection guard was waived: the ordinary ordered aggregate
+    # machinery (root lock, cleanup, ordered deletes) ran unchanged.
+    sqls = [sql for sql, _ in conn.executed]
+    root_lock_index = next(
+        index for index, sql in enumerate(sqls) if "for update" in sql and "workspaces" in sql
+    )
+    aggregate_index = next(
+        index for index, sql in enumerate(sqls) if "delete from openorc.workspaces" in sql
+    )
+    assert root_lock_index < aggregate_index

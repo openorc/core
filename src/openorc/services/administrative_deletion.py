@@ -78,7 +78,11 @@ from openorc.persistence.deletion import (
 from openorc.persistence.ownership import get_workspace_for_update
 from openorc.persistence.pool import DatabasePool
 from openorc.persistence.runtime_control_secrets import RuntimeControlSecretReferenceError
-from openorc.services.errors import ConflictError, NotFoundError
+from openorc.services.connection_authority import (
+    OWNER_CONFIGURATION_AUTHORITY,
+    ConfigurationAuthority,
+)
+from openorc.services.errors import AuthorizationError, ConflictError, NotFoundError
 from openorc.services.profile_lifecycle_guard import require_account_operational
 from openorc.services.transaction_composition import composed_transaction
 from openorc.services.workspace_authorization import (
@@ -110,6 +114,17 @@ _DELETE_PROJECT_SPAN_NAME = "administrative_deletion.delete_project_record"
 _DELETE_WORKSPACE_SPAN_NAME = "administrative_deletion.delete_workspace_record"
 
 logger = logging.getLogger(__name__)
+
+# Fixed safe messages for the issue #483 configuration-authority guards: the
+# protection fact only, never the deployment's infrastructure identity.
+_PROTECTED_CONNECTION_MESSAGE = (
+    "the connection is operator-configured and protected from workspace-owner modification"
+)
+_PROTECTED_WORKSPACE_MESSAGE = (
+    "the workspace contains operator-protected connections; coordinate their "
+    "withdrawal through the deployment's trusted cleanup path before deleting "
+    "the workspace"
+)
 
 
 def _cleanup_connection_credential(transaction_pool, connection: Connection) -> None:
@@ -148,7 +163,12 @@ def _cleanup_connection_credential(transaction_pool, connection: Connection) -> 
 
 
 def disconnect_connection_credential(
-    pool: DatabasePool, *, profile_id: UUID, workspace_id: UUID, connection_id: UUID
+    pool: DatabasePool,
+    *,
+    profile_id: UUID,
+    workspace_id: UUID,
+    connection_id: UUID,
+    authority: ConfigurationAuthority = OWNER_CONFIGURATION_AUTHORITY,
 ) -> Connection:
     """Disconnect one Connection and remove its OpenOrc-owned Vault secret.
 
@@ -161,6 +181,11 @@ def disconnect_connection_credential(
     dangling references fail closed with nothing written. Disconnect never
     deletes the Connection row, and runtime-owned credentials, provider
     configuration, and filesystem state are never touched.
+
+    Configuration authority (issue #483): credential withdrawal is one of the
+    protected mutation families — the exact protected subject is checked
+    under the row lock before any Vault effect, and trusted server-internal
+    provisioning composes the same shared withdrawal path.
     """
     with application_span(_SERVICE_TRACER_SCOPE, _DISCONNECT_SPAN_NAME) as span:
         annotate_span(
@@ -177,6 +202,10 @@ def disconnect_connection_credential(
             connection = get_connection_for_update(transaction_pool, connection_id)
             if connection is None or connection.workspace_id != workspace_id:
                 raise NotFoundError("the requested connection is not available in this workspace")
+            if not connection.owner_editable and not authority.is_trusted:
+                # The exact protected subject under the row lock, before any
+                # Vault effect or persistence mutation.
+                raise AuthorizationError(_PROTECTED_CONNECTION_MESSAGE)
             _cleanup_connection_credential(transaction_pool, connection)
             disconnected = disconnect_connection(transaction_pool, connection_id)
             if disconnected is None:
@@ -187,7 +216,12 @@ def disconnect_connection_credential(
 
 
 def delete_connection_record(
-    pool: DatabasePool, *, profile_id: UUID, workspace_id: UUID, connection_id: UUID
+    pool: DatabasePool,
+    *,
+    profile_id: UUID,
+    workspace_id: UUID,
+    connection_id: UUID,
+    authority: ConfigurationAuthority = OWNER_CONFIGURATION_AUTHORITY,
 ) -> Connection:
     """Hard-delete an unreferenced Connection with its secure-secret cleanup.
 
@@ -197,6 +231,14 @@ def delete_connection_record(
     or workflow role bindings is rejected — history is never cascaded away to
     make the delete succeed — and that rejection surfaces as a typed
     conflict. Zero GitHub/runtime adapter calls.
+
+    Configuration authority (issue #483): a protected (wholly
+    operator-configured) Connection rejects every non-trusted deletion with
+    the typed forbidden error before any cleanup. The trusted server-internal
+    path composes the SAME restrictive semantics — guarded deletion removes
+    only an unreferenced protected Connection; a used one is withdrawn
+    through disconnect semantics and removed by the aggregate machinery, and
+    no historical Task purging is ever required.
     """
     with application_span(_SERVICE_TRACER_SCOPE, _DELETE_CONNECTION_SPAN_NAME) as span:
         annotate_span(
@@ -216,6 +258,10 @@ def delete_connection_record(
                     raise NotFoundError(
                         "the requested connection is not available in this workspace"
                     )
+                if not connection.owner_editable and not authority.is_trusted:
+                    # The exact protected subject under the row lock, before
+                    # any Vault effect or destructive mutation.
+                    raise AuthorizationError(_PROTECTED_CONNECTION_MESSAGE)
                 _cleanup_connection_credential(transaction_pool, connection)
                 deleted = delete_connection(transaction_pool, connection_id)
                 if deleted is None:
@@ -337,7 +383,11 @@ def delete_project_record(
 
 
 def delete_workspace_record(
-    pool: DatabasePool, *, profile_id: UUID, workspace_id: UUID
+    pool: DatabasePool,
+    *,
+    profile_id: UUID,
+    workspace_id: UUID,
+    authority: ConfigurationAuthority = OWNER_CONFIGURATION_AUTHORITY,
 ) -> Workspace:
     """Delete one Workspace with every OpenOrc-owned Vault secret it references.
 
@@ -352,6 +402,17 @@ def delete_workspace_record(
     Repository deletion elsewhere in this module never touch these
     Workspace-level credentials. No GitHub or runtime adapter call exists on
     this path.
+
+    Configuration authority (issue #483): by default, a Workspace containing
+    any protected (wholly operator-configured) Connection fails closed as a
+    typed conflict before any destructive effect — aggregate deletion must
+    never become the Owner's back door around Connection protection. The
+    consuming deployment owns coordinated Workspace deletion after its
+    deployment-specific resource withdrawal: the trusted server-internal
+    composition (the deployment's own cleanup authorization) composes this
+    same aggregate machinery with the trusted authority, which waives ONLY
+    the protection guard — the ordered aggregate deletion, credential
+    cleanup, and every restrictive reference semantic run unchanged.
     """
     with application_span(_SERVICE_TRACER_SCOPE, _DELETE_WORKSPACE_SPAN_NAME) as span:
         annotate_span(
@@ -370,6 +431,13 @@ def delete_workspace_record(
             connections = list_workspace_connections_for_update(
                 transaction_pool, workspace_id=workspace_id
             )
+            if not authority.is_trusted and any(
+                not connection.owner_editable for connection in connections
+            ):
+                # Fail closed before any Vault effect or destructive write:
+                # the protected subjects are inspected under their own row
+                # locks, serialized against concurrent provisioning.
+                raise ConflictError(_PROTECTED_WORKSPACE_MESSAGE)
             for connection in connections:
                 _cleanup_connection_credential(transaction_pool, connection)
             deleted = delete_workspace(transaction_pool, workspace_id)

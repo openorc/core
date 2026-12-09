@@ -232,6 +232,7 @@ def _connection_row(
         {} if safe_config is None else safe_config,
         1,
         enabled,
+        True,
         auth_reference,
         _OBSERVED,
         _OBSERVED,

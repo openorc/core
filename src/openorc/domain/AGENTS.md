@@ -23,7 +23,7 @@ Do not add speculative generic entities, settings bags, workflow nodes, credenti
 
 ## Connections and role bindings
 
-- Connection is a Workspace-scoped Agent Runtime route. It carries only safe Owner configuration, adapter type, enabled eligibility, Owner-configured session_capacity, and an opaque nullable auth_reference.
+- Connection is a Workspace-scoped Agent Runtime route. It carries only safe Owner configuration, adapter type, enabled eligibility, Owner-configured session_capacity, the runtime-neutral configuration-authority fact owner_editable (default true; false marks a wholly operator-configured Connection — never a runtime or infrastructure state), and an opaque nullable auth_reference.
 - enabled means OpenOrc may use the Connection; it is not runtime health or reachability.
 - session_capacity is OpenOrc admission control, default 2 (issue #200: one shared Connection serves a Task's Producer and Reviewer sessions), and is never discovered from the runtime.
 - Raw credentials never appear in domain objects. Runtime-owned provider/MCP/tool credentials remain runtime-owned. OpenOrc-owned control-endpoint authentication is represented only by auth_reference.

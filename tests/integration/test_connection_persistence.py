@@ -154,12 +154,13 @@ def test_connection_defaults_encode_owner_admission_and_eligibility(
 
     row = conn.execute(
         "insert into openorc.connections (workspace_id, adapter_type, name) "
-        "values (%s, %s, %s) returning session_capacity, enabled, safe_config, auth_reference",
+        "values (%s, %s, %s) returning session_capacity, enabled, owner_editable, "
+        "safe_config, auth_reference",
         (workspace_id, "cline", "defaulted connection"),
     ).fetchone()
 
     assert row is not None
-    session_capacity, enabled, safe_config, auth_reference = row
+    session_capacity, enabled, owner_editable, safe_config, auth_reference = row
     # Final-schema default 2 (issue #200): one shared Connection serves a
     # Task's Producer and Reviewer sessions, which consume two #68 admission
     # slots. Explicit positive values, including 1, remain accepted.
@@ -167,6 +168,9 @@ def test_connection_defaults_encode_owner_admission_and_eligibility(
     # Owner-controlled eligibility defaults to permitted; it never encodes
     # runtime reachability or health.
     assert enabled is True
+    # Configuration authority (issue #483): every row — existing and new —
+    # defaults to the established owner-editable bring-your-own behavior.
+    assert owner_editable is True
     assert safe_config == {}
     # NULL auth_reference: no OpenOrc-owned auth reference is configured.
     assert auth_reference is None
@@ -394,6 +398,7 @@ def test_observation_retirement_roundtrip_preserves_connection_and_session_contr
         "enabled",
         "id",
         "name",
+        "owner_editable",
         "safe_config",
         "session_capacity",
         "updated_at",
@@ -759,3 +764,67 @@ def test_identical_configuration_rewrite_is_a_no_op(conn: Connection[Any]) -> No
     ).fetchone()
     assert count is not None
     assert count[0] == 1
+
+
+# --- configuration authority (issue #483) --------------------------------------
+
+
+def test_protected_connection_round_trip_and_aggregate_deletion(
+    conn: Connection[Any],
+) -> None:
+    """The representative #483 real-Postgres case: a wholly operator-configured
+    Connection roundtrips with its protection fact, is referenced by a role
+    binding, individual hard-deletion stays restricted, and the normal ordered
+    Workspace aggregate deletion removes it without any Task purging."""
+    profile_id = _insert_profile(conn)
+    workspace_id = _insert_workspace(conn, profile_id)
+    pool = cast(DatabasePool, _SingleConnectionPool(conn))
+
+    protected = connection_repositories.create_connection(
+        pool,
+        workspace_id=workspace_id,
+        adapter=AdapterType("cline"),
+        name="operator hub",
+        safe_config={"repository_base": "/srv/openorc"},
+        session_capacity=2,
+        enabled=True,
+        owner_editable=False,
+    )
+    loaded = connection_repositories.get_connection(pool, protected.id)
+    assert loaded is not None
+    assert loaded.owner_editable is False
+
+    # The protected Connection is in ordinary use: a role binding routes to it.
+    binding, _ = connection_repositories.set_role_binding(
+        pool,
+        workspace_id=workspace_id,
+        role=WorkflowRole.PRODUCER,
+        connection_id=protected.id,
+        runtime_config=None,
+        role_prompt_override=None,
+    )
+    assert binding.connection_id == protected.id
+
+    # Individual hard deletion stays deliberately restrictive: a referenced
+    # Connection is rejected even through the trusted path — history is never
+    # cascaded away, and no Task purging is ever required. The expected
+    # violation runs inside its own savepoint so the aborted statement never
+    # poisons the surrounding test transaction.
+    with pytest.raises(ForeignKeyViolation), conn.transaction():
+        deletion_repositories.delete_connection(pool, protected.id)
+
+    # The normal ordered Workspace aggregate machinery removes the binding and
+    # the protected Connection together — the trusted post-withdrawal path.
+    deleted_workspace = deletion_repositories.delete_workspace(pool, workspace_id)
+    assert deleted_workspace is not None
+    remaining = conn.execute(
+        "select count(*) from openorc.connections where workspace_id = %s",
+        (workspace_id,),
+    ).fetchone()
+    assert remaining is not None
+    assert remaining[0] == 0
+    remaining_bindings = conn.execute(
+        "select count(*) from openorc.workflow_role_bindings where workspace_id = %s",
+        (workspace_id,),
+    )
+    assert remaining_bindings is not None

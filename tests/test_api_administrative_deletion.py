@@ -194,7 +194,10 @@ def service_seam(monkeypatch: pytest.MonkeyPatch):
 
 
 def _connection(
-    workspace_id: Any, *, enabled: bool = True, auth_reference: str | None = None
+    workspace_id: Any,
+    *,
+    enabled: bool = True,
+    auth_reference: str | None = None,
 ) -> Connection:
     return Connection(
         id=uuid.uuid4(),
@@ -207,6 +210,7 @@ def _connection(
         },
         session_capacity=2,
         enabled=enabled,
+        owner_editable=True,
         auth_reference=auth_reference,
         created_at=_OBSERVED,
         updated_at=_OBSERVED,

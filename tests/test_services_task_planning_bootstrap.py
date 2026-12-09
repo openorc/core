@@ -248,6 +248,7 @@ def _connection_row(
         {} if safe_config is None else safe_config,
         2,
         enabled,
+        True,
         None,
         _OBSERVED,
         _OBSERVED,
