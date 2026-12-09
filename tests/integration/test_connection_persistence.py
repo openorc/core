@@ -807,9 +807,12 @@ def test_protected_connection_round_trip_and_aggregate_deletion(
 
     # Individual hard deletion stays deliberately restrictive: a referenced
     # Connection is rejected even through the trusted path — history is never
-    # cascaded away, and no Task purging is ever required.
+    # cascaded away, and no Task purging is ever required. The expected
+    # violation runs inside its own savepoint so the aborted statement never
+    # poisons the surrounding test transaction.
     with pytest.raises(ForeignKeyViolation):
-        deletion_repositories.delete_connection(pool, protected.id)
+        with conn.transaction():
+            deletion_repositories.delete_connection(pool, protected.id)
 
     # The normal ordered Workspace aggregate machinery removes the binding and
     # the protected Connection together — the trusted post-withdrawal path.
