@@ -294,6 +294,7 @@ def _family_rows(workspace_id: Any) -> dict[str, tuple[Any, ...]]:
             {},
             1,
             True,
+            True,
             None,
             _OBSERVED,
             _OBSERVED,

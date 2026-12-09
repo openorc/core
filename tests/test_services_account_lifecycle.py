@@ -121,7 +121,11 @@ def _pool(conn: ScriptedConnection) -> DatabasePool:
 
 
 def _connection_row(
-    workspace_id: Any, *, auth_reference: str | None, enabled: bool = True
+    workspace_id: Any,
+    *,
+    auth_reference: str | None,
+    enabled: bool = True,
+    owner_editable: bool = True,
 ) -> tuple[Any, ...]:
     return (
         uuid.uuid4(),
@@ -131,6 +135,7 @@ def _connection_row(
         {},
         1,
         enabled,
+        owner_editable,
         auth_reference,
         _OBSERVED,
         _OBSERVED,
@@ -900,3 +905,30 @@ def test_deletion_fails_closed_on_a_bad_github_reference_before_the_auth_delete(
         )
     else:
         assert all("vault" not in sql for sql, _ in conn.executed)
+
+
+def test_revocation_fails_closed_on_a_protected_connection() -> None:
+    # Configuration authority (issue #483): account deletion must never become
+    # the back door that removes a wholly operator-configured Connection. The
+    # revocation composition fails closed before any Vault effect; the claim
+    # rolls back with it, and the deployment's trusted cleanup path withdraws
+    # the protected Connections first.
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    reference = _reference()
+    conn = ScriptedConnection(
+        [
+            _profile_attempt_row(profile_id),
+            (1,),  # claim (rolled back with the failed revocation)
+            [_connection_row(workspace_id, auth_reference=reference, owner_editable=False)],
+        ]
+    )
+    admin = FakeAdminClient()
+
+    with pytest.raises(ConflictError, match="operator-protected connections"):
+        account_lifecycle.delete_account(_pool(conn), admin, profile_id=profile_id)
+
+    # Fail closed: no Vault effect, no external Auth call of any kind.
+    assert all("vault" not in sql for sql, _ in conn.executed)
+    assert admin.delete_calls == []
+    assert admin.fetch_calls == []

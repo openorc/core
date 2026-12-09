@@ -36,6 +36,7 @@ def _connection(**overrides: Any) -> Connection:
         "safe_config": {"base_url": "https://hub.example.com"},
         "session_capacity": 1,
         "enabled": True,
+        "owner_editable": True,
         "auth_reference": None,
         "created_at": datetime(2026, 9, 17, 8, 0, 0, tzinfo=UTC),
         "updated_at": datetime(2026, 9, 17, 8, 0, 0, tzinfo=UTC),
@@ -82,6 +83,22 @@ def test_enabled_must_be_a_boolean(bad_enabled: Any) -> None:
     # reachability, health, or lifecycle state.
     with pytest.raises(ConnectionDomainError):
         _connection(enabled=bad_enabled)
+
+
+@pytest.mark.parametrize("bad_owner_editable", [1, 0, "true", None])
+def test_owner_editable_must_be_a_boolean(bad_owner_editable: Any) -> None:
+    # The configuration-authority fact is a plain boolean: a runtime-neutral
+    # protection fact, never a runtime state, infrastructure identity, or
+    # numeric privilege level.
+    with pytest.raises(ConnectionDomainError):
+        _connection(owner_editable=bad_owner_editable)
+
+
+def test_owner_editable_defaults_through_the_ordinary_shape() -> None:
+    # The established bring-your-own shape is owner-editable; the protected
+    # variant is constructed explicitly by trusted provisioning only.
+    assert _connection().owner_editable is True
+    assert _connection(owner_editable=False).owner_editable is False
 
 
 def test_auth_reference_is_none_or_a_non_empty_opaque_string() -> None:
@@ -187,6 +204,7 @@ def test_no_raw_secret_field_exists_on_domain_objects() -> None:
             "safe_config",
             "session_capacity",
             "enabled",
+            "owner_editable",
             "auth_reference",
             "created_at",
             "updated_at",

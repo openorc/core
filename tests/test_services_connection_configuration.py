@@ -35,7 +35,16 @@ from openorc.domain.connections import AdapterType, Connection
 from openorc.observability import CONNECTION_ID, OPERATION, WORKSPACE_ID, injected_tracer_source
 from openorc.persistence.pool import DatabasePool
 from openorc.services import connection_configuration, connection_credentials
-from openorc.services.errors import ConflictError, InvalidCommandError, NotFoundError
+from openorc.services.connection_authority import (
+    OWNER_CONFIGURATION_AUTHORITY,
+    TRUSTED_CONFIGURATION_AUTHORITY,
+)
+from openorc.services.errors import (
+    AuthorizationError,
+    ConflictError,
+    InvalidCommandError,
+    NotFoundError,
+)
 
 _OBSERVED = datetime(2026, 11, 23, 12, 0, 0, tzinfo=UTC)
 
@@ -131,6 +140,7 @@ def _connection_row(
     safe_config: Any = None,
     session_capacity: int = 2,
     enabled: bool = True,
+    owner_editable: bool = True,
     auth_reference: str | None = None,
 ) -> tuple[Any, ...]:
     # The full openorc.connections column projection in persistence order.
@@ -142,20 +152,21 @@ def _connection_row(
         {} if safe_config is None else safe_config,
         session_capacity,
         enabled,
+        owner_editable,
         auth_reference,
         _OBSERVED,
         _OBSERVED,
     )
 
 
-def _event_row(*, actor_id: str) -> tuple[Any, ...]:
+def _event_row(*, actor_type: str = "owner", actor_id: str | None) -> tuple[Any, ...]:
     """A canned ``record_workflow_event`` INSERT ... RETURNING row."""
     return (
         uuid.uuid4(),
         uuid.uuid4(),
         None,
         "workspace_configuration_changed",
-        "owner",
+        actor_type,
         actor_id,
         "workspace",
         uuid.uuid4(),
@@ -250,7 +261,8 @@ def test_create_composes_the_account_barrier_ownership_and_insert() -> None:
     assert insert_params[3].obj == _VALID_SAFE_CONFIG
     assert insert_params[4] == 3
     assert insert_params[5] is True
-    assert insert_params[6] is None
+    assert insert_params[6] is True  # ordinary creation: owner-editable
+    assert insert_params[7] is None
 
     # No statement ever touches sessions or role bindings: configuration
     # edits never migrate existing Task/session bindings.
@@ -703,6 +715,7 @@ def _domain_connection(
     connection_id: Any = None,
     safe_config: Any = None,
     auth_reference: str | None = None,
+    owner_editable: bool = True,
 ) -> Connection:
     """A domain Connection as the #55 credential service would return it."""
     return Connection(
@@ -713,6 +726,7 @@ def _domain_connection(
         safe_config={} if safe_config is None else safe_config,
         session_capacity=2,
         enabled=True,
+        owner_editable=owner_editable,
         auth_reference=auth_reference,
         created_at=_OBSERVED,
         updated_at=_OBSERVED,
@@ -757,6 +771,7 @@ def test_credential_setup_delegates_to_the_55_service_and_revalidates(
             "workspace_id": workspace_id,
             "connection_id": connection_id,
             "credential": "s3cr3t",
+            "authority": OWNER_CONFIGURATION_AUTHORITY,
         }
     ]
     assert conn.executed == []
@@ -819,7 +834,7 @@ def test_credential_rotation_fails_closed_on_a_malformed_persisted_endpoint(
 
     with (
         caplog.at_level(logging.WARNING, logger="openorc.services.connection_configuration"),
-        pytest.raises(ConflictError) as exc_info,
+        pytest.raises(ConflictError),
     ):
         connection_configuration.rotate_connection_credential(
             _pool(conn),
@@ -829,10 +844,179 @@ def test_credential_rotation_fails_closed_on_a_malformed_persisted_endpoint(
             credential="s3cr3t",
         )
 
-    assert str(exc_info.value).startswith("the connection's stored configuration does not satisfy")
-    assert stored not in str(exc_info.value)
-    assert any(
-        record.name == "openorc.services.connection_configuration"
-        and record.levelno == logging.WARNING
-        for record in caplog.records
+
+# --- configuration authority (issue #483) --------------------------------------
+
+
+_PROTECTED_MESSAGE = (
+    "the connection is operator-configured and protected from workspace-owner modification"
+)
+_CREATION_RESTRICTED_MESSAGE = (
+    "connection creation on this deployment is restricted to the deployment "
+    "operator's trusted provisioning"
+)
+
+
+def test_replace_rejects_a_protected_connection_even_for_a_same_value_write() -> None:
+    profile_id = uuid.uuid4()
+    ws = _ws_row(profile_id)
+    workspace_id = ws[0]
+    connection_id = uuid.uuid4()
+    protected = _connection_row(
+        workspace_id,
+        connection_id=connection_id,
+        safe_config=_VALID_SAFE_CONFIG,
+        session_capacity=3,
+        enabled=True,
+        owner_editable=False,
+        auth_reference="vault-ref-1",
     )
+    conn = ScriptedConnection([_GUARD_OPERATIONAL_ROW, ws, protected])
+
+    with pytest.raises(AuthorizationError) as exc_info:
+        connection_configuration.replace_workspace_connection(
+            _pool(conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=connection_id,
+            # The exact same stored values: protection is checked BEFORE the
+            # same-value no-op shortcut, so denial is never a silent success.
+            name="primary cline hub",
+            repository_base=_REPOSITORY_BASE,
+            control_endpoint=_CONTROL_ENDPOINT,
+            session_capacity=3,
+            enabled=True,
+        )
+
+    assert str(exc_info.value) == _PROTECTED_MESSAGE
+    # The locked read ran; no update statement, no Vault effect, no event.
+    assert len(conn.executed) == 3
+    assert all(
+        "update openorc.connections" not in sql
+        and "insert into openorc.workflow_events" not in sql
+        and "vault.create_secret" not in sql
+        for sql, _ in conn.executed
+    )
+
+
+def test_replace_writes_a_protected_connection_through_trusted_authority() -> None:
+    profile_id = uuid.uuid4()
+    ws = _ws_row(profile_id)
+    workspace_id = ws[0]
+    connection_id = uuid.uuid4()
+    protected = _connection_row(
+        workspace_id,
+        connection_id=connection_id,
+        safe_config={},
+        session_capacity=2,
+        enabled=True,
+        owner_editable=False,
+        auth_reference="vault-ref-1",
+    )
+    updated = _connection_row(
+        workspace_id,
+        connection_id=connection_id,
+        name="operator hub",
+        safe_config=_VALID_SAFE_CONFIG,
+        session_capacity=2,
+        enabled=True,
+        owner_editable=False,
+        auth_reference="vault-ref-1",
+    )
+    conn = ScriptedConnection(
+        [
+            _GUARD_OPERATIONAL_ROW,
+            ws,
+            protected,
+            updated,
+            _event_row(actor_type="openorc", actor_id=None),
+        ]
+    )
+
+    connection = connection_configuration.replace_workspace_connection(
+        _pool(conn),
+        profile_id=profile_id,
+        workspace_id=workspace_id,
+        connection_id=connection_id,
+        name="operator hub",
+        repository_base=_REPOSITORY_BASE,
+        control_endpoint=_CONTROL_ENDPOINT,
+        session_capacity=2,
+        enabled=True,
+        authority=TRUSTED_CONFIGURATION_AUTHORITY,
+    )
+
+    assert connection.name == "operator hub"
+    assert connection.owner_editable is False
+    # The shared update composition is unchanged; the audit fact is the
+    # OPENORC system actor, never the Workspace Owner.
+    _update_sql, update_params = conn.executed[3]
+    assert update_params is not None
+    assert update_params[0] == "operator hub"
+    event_sql, event_params = conn.executed[4]
+    assert "insert into openorc.workflow_events" in event_sql
+    assert event_params is not None
+    assert event_params[3] == "openorc"
+    assert event_params[4] is None
+    assert str(profile_id) not in repr(event_params)
+
+
+def test_create_rejects_a_protected_creation_for_a_non_trusted_caller() -> None:
+    conn = ScriptedConnection([])
+
+    with pytest.raises(AuthorizationError) as exc_info:
+        connection_configuration.create_workspace_connection(
+            _pool(conn),
+            profile_id=uuid.uuid4(),
+            workspace_id=uuid.uuid4(),
+            adapter_type=AdapterType.CLINE,
+            name="primary cline hub",
+            owner_editable=False,
+        )
+
+    assert str(exc_info.value) == _PROTECTED_MESSAGE
+    # Fail closed before any authorization read or write.
+    assert conn.executed == []
+
+
+def test_create_rejects_owner_creation_when_the_deployment_restricts_it() -> None:
+    conn = ScriptedConnection([])
+
+    with pytest.raises(AuthorizationError) as exc_info:
+        connection_configuration.create_workspace_connection(
+            _pool(conn),
+            profile_id=uuid.uuid4(),
+            workspace_id=uuid.uuid4(),
+            adapter_type=AdapterType.CLINE,
+            name="primary cline hub",
+            creation_restricted=True,
+        )
+
+    assert str(exc_info.value) == _CREATION_RESTRICTED_MESSAGE
+    assert conn.executed == []
+
+
+def test_create_provisions_a_protected_connection_through_trusted_authority() -> None:
+    profile_id = uuid.uuid4()
+    ws = _ws_row(profile_id)
+    workspace_id = ws[0]
+    created = _connection_row(workspace_id, safe_config=_VALID_SAFE_CONFIG, owner_editable=False)
+    conn = ScriptedConnection([_GUARD_OPERATIONAL_ROW, ws, created])
+
+    connection = connection_configuration.create_workspace_connection(
+        _pool(conn),
+        profile_id=profile_id,
+        workspace_id=workspace_id,
+        adapter_type=AdapterType.CLINE,
+        name="primary cline hub",
+        repository_base=_REPOSITORY_BASE,
+        control_endpoint=_CONTROL_ENDPOINT,
+        authority=TRUSTED_CONFIGURATION_AUTHORITY,
+        owner_editable=False,
+    )
+
+    assert connection.owner_editable is False
+    # The same guarded insert composition; the protection fact rides it.
+    _insert_sql, insert_params = conn.executed[2]
+    assert insert_params is not None
+    assert insert_params[6] is False

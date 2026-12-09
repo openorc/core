@@ -305,6 +305,7 @@ def _connection_row(
         {},
         capacity,
         enabled,
+        True,
         None,
         _OBSERVED,
         _OBSERVED,

@@ -29,8 +29,10 @@ from openorc.api.routers import connections as connections_router
 from openorc.domain.connections import AdapterType, Connection
 from openorc.domain.ownership import Profile
 from openorc.services import connection_configuration, connection_credentials
+from openorc.services.connection_authority import OWNER_CONFIGURATION_AUTHORITY
 from openorc.services.errors import (
     AuthenticationError,
+    AuthorizationError,
     ConflictError,
     InvalidCommandError,
     NotFoundError,
@@ -49,6 +51,7 @@ def _connection(
     control_endpoint: str | None = "ws://127.0.0.1:25463/hub",
     session_capacity: int = 2,
     enabled: bool = True,
+    owner_editable: bool = True,
     auth_reference: str | None = None,
 ) -> Connection:
     safe_config: dict[str, object] = {}
@@ -64,6 +67,7 @@ def _connection(
         safe_config=safe_config,
         session_capacity=session_capacity,
         enabled=enabled,
+        owner_editable=owner_editable,
         auth_reference=auth_reference,
         created_at=_OBSERVED,
         updated_at=_OBSERVED,
@@ -192,6 +196,7 @@ def test_list_delegates_and_maps_the_safe_read_models(
     assert items[0]["control_endpoint"] == "ws://127.0.0.1:25463/hub"
     assert items[0]["session_capacity"] == 2
     assert items[0]["enabled"] is True
+    assert items[0]["owner_editable"] is True
     assert items[0]["credential_configured"] is True
     assert items[1]["repository_base"] is None
     assert items[1]["control_endpoint"] is None
@@ -235,6 +240,7 @@ def test_create_returns_201_and_delegates_the_exact_command(
             "control_endpoint": "ws://127.0.0.1:25463/hub",
             "session_capacity": 3,
             "enabled": False,
+            "creation_restricted": False,
         }
     ]
 
@@ -265,6 +271,7 @@ def test_create_delegates_the_declared_defaults(
             "control_endpoint": None,
             "session_capacity": None,
             "enabled": True,
+            "creation_restricted": False,
         }
     ]
 
@@ -360,6 +367,7 @@ def test_credential_setup_returns_201_and_never_echoes_the_value(
             "workspace_id": workspace_id,
             "connection_id": connection_id,
             "credential": _CREDENTIAL,
+            "authority": OWNER_CONFIGURATION_AUTHORITY,
         }
     ]
     assert _CREDENTIAL not in response.text
@@ -388,6 +396,7 @@ def test_credential_rotation_returns_200_and_delegates(
             "workspace_id": workspace_id,
             "connection_id": connection_id,
             "credential": _CREDENTIAL,
+            "authority": OWNER_CONFIGURATION_AUTHORITY,
         }
     ]
     assert _CREDENTIAL not in response.text
@@ -397,6 +406,7 @@ def test_credential_rotation_returns_200_and_delegates(
     ("error", "status"),
     [
         (NotFoundError("not found"), 404),
+        (AuthorizationError("forbidden"), 403),
         (InvalidCommandError("invalid command"), 422),
         (ConflictError("conflict"), 409),
     ],
@@ -758,3 +768,71 @@ def test_discovery_maps_the_typed_service_failures(
     assert response.json()["detail"] == (
         "provider discovery is currently unavailable for the addressed connection"
     )
+
+
+# --- configuration authority (issue #483) --------------------------------------
+
+
+def test_the_read_model_projects_the_additive_authority_fact(
+    service_seam, settings_factory, owner_profile
+) -> None:
+    workspace_id = uuid.uuid4()
+    protected = _connection(workspace_id, owner_editable=False)
+    service_seam(read_result=protected)
+    client = _client(settings_factory(), owner_profile)
+
+    response = client.get(f"/api/v1/workspaces/{workspace_id}/connections/{protected.id}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["owner_editable"] is False
+    # The additive fact is read-only on the wire: no request model carries it.
+    editable = _connection(workspace_id)
+    service_seam(create_result=editable)
+    client = _client(settings_factory(), owner_profile)
+    created = client.post(f"/api/v1/workspaces/{workspace_id}/connections", json={"name": "hub"})
+    assert created.status_code == 201
+    assert created.json()["owner_editable"] is True
+    assert b"owner_editable" not in created.request.content
+
+
+def test_create_delegates_the_deployment_creation_restriction(
+    service_seam, settings_factory, owner_profile
+) -> None:
+    workspace_id = uuid.uuid4()
+    created = _connection(workspace_id)
+    seam = service_seam(create_result=created)
+    client = _client(settings_factory(restrict_owner_connection_creation=True), owner_profile)
+
+    response = client.post(
+        f"/api/v1/workspaces/{workspace_id}/connections", json={"name": "primary cline hub"}
+    )
+
+    assert response.status_code == 201
+    assert seam.creates[0]["creation_restricted"] is True
+
+
+def test_a_protected_connection_mutation_maps_to_forbidden(
+    service_seam, settings_factory, owner_profile
+) -> None:
+    workspace_id = uuid.uuid4()
+    service_seam(
+        replace_error=AuthorizationError(
+            "the connection is operator-configured and protected from workspace-owner modification"
+        )
+    )
+    client = _client(settings_factory(), owner_profile)
+
+    response = client.put(
+        f"/api/v1/workspaces/{workspace_id}/connections/{uuid.uuid4()}",
+        json={
+            "name": "primary cline hub",
+            "repository_base": None,
+            "control_endpoint": None,
+            "session_capacity": 2,
+            "enabled": True,
+        },
+    )
+
+    assert response.status_code == 403
+    assert "protected" in response.json()["detail"]
