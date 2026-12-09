@@ -18,6 +18,16 @@ the durable Workspace scope is always enforced, and resolution fails closed
 on disabled connections, missing references, unrecognized reference formats,
 and dangling secret pointers.
 
+Trusted provisioning exception: the shared configure path also serves the
+#483 trusted provisioning composition, which may install the initial
+credential on a protected Connection while it is still disabled (the
+narrow trusted-authority + ``owner_editable=False`` conjunction), so
+first-time provisioning prepares the credential before eligibility and
+enables the Connection afterwards through the shared replacement service.
+The disabled-Connection guard remains fully in force for every other
+caller and subject, and resolution keeps failing closed on disabled
+Connections regardless of any configured credential.
+
 Validation precedes every mutation: the credential must be a non-empty
 string, rejected before authorization reads, before the composed
 transaction, and before any Vault call — an invalid command can never
@@ -181,7 +191,13 @@ def configure_connection_credential(
     checked under the row lock, before any Vault effect — a protected
     (wholly operator-configured) Connection rejects every non-trusted
     configure attempt with the typed forbidden error, and trusted
-    provisioning composes the same shared configuration path.
+    provisioning composes the same shared configuration path. The disabled
+    guard carries one narrow exception for that same trusted+protected
+    conjunction: trusted provisioning may install the initial credential on
+    a still-disabled protected Connection (first-time provisioning orders
+    protection + disabled → credential → enablement), while the guard
+    remains fully in force for Owner-editable Connections under either
+    authority and credential preparation changes no eligibility fact.
     """
     with application_span(_CONNECTION_CREDENTIALS_TRACER_SCOPE, _CONFIGURE_SPAN_NAME) as span:
         annotate_span(
@@ -207,11 +223,23 @@ def configure_connection_credential(
                 # The exact protected subject under the row lock, before any
                 # Vault effect: nothing below can run on denial.
                 raise AuthorizationError(_PROTECTED_CONNECTION_MESSAGE)
-            if not connection.enabled:
+            if not connection.enabled and not (
+                authority.is_trusted and not connection.owner_editable
+            ):
                 # Disconnection is the revocation barrier: a disabled
                 # Connection can never acquire a new Vault secret (issue #97
                 # defense in depth — the account-wide deletion barrier is the
-                # primary guard).
+                # primary guard, and it composes unchanged above for trusted
+                # provisioning too). The sole exception is the narrow
+                # trusted-provisioning conjunction — trusted server-internal
+                # authority on a protected (wholly operator-configured)
+                # Connection — so first-time provisioning can prepare the
+                # initial credential while the Connection is still disabled
+                # and enable it afterwards through the shared replacement
+                # service. Credential preparation changes no eligibility
+                # fact: resolution still fails closed on a disabled
+                # Connection, and the guard stays fully in force for
+                # Owner-editable Connections under either authority.
                 raise ConflictError(
                     "a disabled connection cannot be configured with a new credential"
                 )

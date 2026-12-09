@@ -31,7 +31,7 @@ from openorc.observability import (
 )
 from openorc.persistence import runtime_control_secrets
 from openorc.persistence.pool import DatabasePool
-from openorc.services import connection_credentials
+from openorc.services import connection_credentials, connection_provisioning
 from openorc.services.connection_authority import TRUSTED_CONFIGURATION_AUTHORITY
 from openorc.services.connection_credentials import ControlEndpointSecret
 from openorc.services.errors import (
@@ -986,3 +986,232 @@ def test_trusted_authority_configures_and_rotates_a_protected_connection() -> No
     assert len(rotate_conn.executed) == 5
     _existence_sql, update_params = rotate_conn.executed[4]
     assert update_params == (secret_id, _ROTATED_CREDENTIAL)
+
+
+# --- trusted provisioning on a disabled protected Connection (v0.3.1) -----------
+#
+# First-time managed provisioning orders protection + disabled → credential
+# preparation → enablement, so the shared configure service carries one
+# narrow exception to the disabled-Connection conflict (issue #97 defense in
+# depth): the trusted-authority + protected-Connection conjunction only.
+
+
+def _event_row(*, actor_type: str = "owner", actor_id: str | None) -> tuple[Any, ...]:
+    """A canned ``record_workflow_event`` INSERT ... RETURNING row."""
+    return (
+        uuid.uuid4(),
+        uuid.uuid4(),
+        None,
+        "workspace_configuration_changed",
+        actor_type,
+        actor_id,
+        "workspace",
+        uuid.uuid4(),
+        {},
+        _OBSERVED,
+    )
+
+
+def test_trusted_setup_prepares_a_credential_on_a_disabled_protected_connection() -> None:
+    # The trusted setup composition succeeds on a disabled protected
+    # Connection: the Vault secret and opaque reference install atomically,
+    # and credential preparation changes no eligibility fact — the
+    # Connection stays disabled.
+    profile_id = uuid.uuid4()
+    ws = _ws_row(profile_id)
+    workspace_id = ws[0]
+    secret_id = uuid.uuid4()
+    reference = runtime_control_secrets.encode_connection_auth_reference(secret_id)
+    disabled_protected = _connection_row(workspace_id, enabled=False, owner_editable=False)
+    prepared = _connection_row(
+        workspace_id,
+        enabled=False,
+        owner_editable=False,
+        auth_reference=reference,
+    )
+    conn = ScriptedConnection(
+        [
+            ws,  # the provisioning composition's Workspace read
+            _GUARD_OPERATIONAL_ROW,  # the account-deletion barrier
+            ws,  # the ownership gate
+            disabled_protected,  # the row-locked read
+            (secret_id,),  # vault.create_secret
+            prepared,  # set_connection_auth_reference
+        ]
+    )
+
+    configured = connection_provisioning.setup_protected_connection_credential(
+        _pool(conn),
+        workspace_id=workspace_id,
+        connection_id=disabled_protected[0],
+        credential=_CREDENTIAL,
+    )
+
+    assert configured.enabled is False
+    assert configured.owner_editable is False
+    assert configured.auth_reference == reference
+    # Credential preparation installed the opaque reference only: no
+    # statement ever writes the eligibility (enabled) column.
+    connection_updates = [sql for sql, _ in conn.executed if "update openorc.connections" in sql]
+    assert len(connection_updates) == 1
+    assert "set auth_reference = %s" in connection_updates[0]
+    assert "enabled = %s" not in connection_updates[0]
+    assert all("enabled = %s" not in sql for sql, _ in conn.executed)
+
+
+def test_trusted_setup_does_not_extend_to_a_disabled_owner_editable_connection() -> None:
+    # The waiver is the trusted+protected conjunction only: a disabled
+    # Owner-editable Connection still cannot acquire a new credential, even
+    # through the trusted authority.
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    disabled = _connection_row(workspace_id, enabled=False)
+    conn = ScriptedConnection([_GUARD_OPERATIONAL_ROW, _ws_row(profile_id), disabled])
+
+    with pytest.raises(ConflictError, match="disabled connection"):
+        connection_credentials.configure_connection_credential(
+            _pool(conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=disabled[0],
+            credential=_CREDENTIAL,
+            authority=TRUSTED_CONFIGURATION_AUTHORITY,
+        )
+
+    assert len(conn.executed) == 3
+    assert all("vault" not in sql for sql, _ in conn.executed)
+
+
+def test_owner_setup_of_a_disabled_protected_connection_still_fails_closed() -> None:
+    # The protected-subject denial precedes the disabled guard: an ordinary
+    # Owner can never configure a protected Connection, disabled or not.
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    disabled_protected = _connection_row(workspace_id, enabled=False, owner_editable=False)
+    conn = ScriptedConnection([_GUARD_OPERATIONAL_ROW, _ws_row(profile_id), disabled_protected])
+
+    with pytest.raises(AuthorizationError, match="protected from workspace-owner modification"):
+        connection_credentials.configure_connection_credential(
+            _pool(conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=disabled_protected[0],
+            credential=_CREDENTIAL,
+        )
+
+    assert len(conn.executed) == 3
+    assert all("vault" not in sql for sql, _ in conn.executed)
+
+
+def test_trusted_enablement_after_preparation_allows_ordinary_resolution() -> None:
+    # The full first-time provisioning sequence through the actual shared
+    # composition: trusted setup prepares the credential while disabled,
+    # ordinary resolution stays closed until enablement, the existing
+    # trusted replacement service enables the same Connection, and ordinary
+    # resolution then consumes the prepared credential.
+    profile_id = uuid.uuid4()
+    ws = _ws_row(profile_id)
+    workspace_id = ws[0]
+    connection_id = uuid.uuid4()
+    secret_id = uuid.uuid4()
+    reference = runtime_control_secrets.encode_connection_auth_reference(secret_id)
+
+    disabled_protected = _connection_row(
+        workspace_id, connection_id=connection_id, enabled=False, owner_editable=False
+    )
+    prepared = _connection_row(
+        workspace_id,
+        connection_id=connection_id,
+        enabled=False,
+        owner_editable=False,
+        auth_reference=reference,
+    )
+    setup_conn = ScriptedConnection(
+        [ws, _GUARD_OPERATIONAL_ROW, ws, disabled_protected, (secret_id,), prepared]
+    )
+    configured = connection_provisioning.setup_protected_connection_credential(
+        _pool(setup_conn),
+        workspace_id=workspace_id,
+        connection_id=connection_id,
+        credential=_CREDENTIAL,
+    )
+    assert configured.enabled is False
+    assert configured.auth_reference == reference
+
+    # While still disabled, ordinary resolution fails closed even with the
+    # credential now configured (the pre-enablement ineligibility).
+    pre_enable = ScriptedConnection([prepared])
+    with pytest.raises(ConflictError, match="disabled"):
+        connection_credentials.resolve_connection_runtime_credential(
+            _pool(pre_enable), workspace_id=workspace_id, connection_id=connection_id
+        )
+    assert len(pre_enable.executed) == 1
+
+    # The existing trusted replacement service enables the same Connection.
+    enabled = _connection_row(
+        workspace_id,
+        connection_id=connection_id,
+        enabled=True,
+        owner_editable=False,
+        auth_reference=reference,
+    )
+    replace_conn = ScriptedConnection(
+        [
+            ws,  # the provisioning composition's Workspace read
+            _GUARD_OPERATIONAL_ROW,  # the account-deletion barrier
+            ws,  # the ownership gate
+            prepared,  # the row-locked read
+            enabled,  # the full-record replacement
+            _event_row(actor_type="openorc", actor_id=None),
+        ]
+    )
+    replaced = connection_provisioning.replace_protected_connection(
+        _pool(replace_conn),
+        workspace_id=workspace_id,
+        connection_id=connection_id,
+        name="primary cline hub",
+        repository_base=None,
+        control_endpoint=None,
+        session_capacity=1,
+        enabled=True,
+    )
+    assert replaced.enabled is True
+    assert replaced.owner_editable is False
+    assert replaced.auth_reference == reference
+
+    # Ordinary credential resolution can now consume the prepared credential.
+    resolution = ScriptedConnection([enabled, (_CREDENTIAL,)])
+    connection, secret = connection_credentials.resolve_connection_runtime_credential(
+        _pool(resolution), workspace_id=workspace_id, connection_id=connection_id
+    )
+    assert connection.enabled is True
+    assert connection.auth_reference == reference
+    assert secret.secret_value() == _CREDENTIAL
+
+
+@pytest.mark.parametrize("state", ["active", "uncertain"])
+def test_trusted_setup_of_a_disabled_protected_connection_respects_the_deletion_barrier(
+    state: str,
+) -> None:
+    # The newly permitted trusted+disabled+protected configuration still
+    # composes the account-wide barrier first (issue #97): the Workspace's
+    # own Owner Profile identity gates it, and an unresolved deletion
+    # attempt fails closed before the Connection is ever locked.
+    profile_id = uuid.uuid4()
+    ws = _ws_row(profile_id)
+    attempt = uuid.uuid4()
+    conn = ScriptedConnection([ws, (state, attempt, _OBSERVED)])
+
+    with pytest.raises(ConflictError, match="account is being deleted"):
+        connection_provisioning.setup_protected_connection_credential(
+            _pool(conn),
+            workspace_id=ws[0],
+            connection_id=uuid.uuid4(),
+            credential=_CREDENTIAL,
+        )
+
+    # The provisioning Workspace read and the barrier ran; the Connection was
+    # never locked and no Vault effect occurred.
+    assert len(conn.executed) == 2
+    assert "for key share" in conn.executed[1][0]
+    assert all("vault" not in sql for sql, _ in conn.executed)
