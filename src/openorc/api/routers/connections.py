@@ -499,6 +499,7 @@ def _to_wire(connection: Connection) -> ConnectionRead:
         session_capacity=connection.session_capacity,
         enabled=connection.enabled,
         owner_editable=connection.owner_editable,
+        retired=connection.retired,
         credential_configured=connection.auth_reference is not None,
         created_at=connection.created_at,
         updated_at=connection.updated_at,

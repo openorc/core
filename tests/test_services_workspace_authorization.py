@@ -298,6 +298,7 @@ def _family_rows(workspace_id: Any) -> dict[str, tuple[Any, ...]]:
             None,
             _OBSERVED,
             _OBSERVED,
+            False,
         ),
         # Canned row matching the #433 binding columns (unconfigured state).
         "binding": (

@@ -232,6 +232,7 @@ def _connection_row(
     *,
     enabled: bool = True,
     safe_config: Any = None,
+    retired: bool = False,
 ) -> tuple[Any, ...]:
     return (
         connection_id,
@@ -245,6 +246,7 @@ def _connection_row(
         None,
         _OBSERVED,
         _OBSERVED,
+        retired,
     )
 
 

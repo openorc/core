@@ -399,6 +399,7 @@ def test_observation_retirement_roundtrip_preserves_connection_and_session_contr
         "id",
         "name",
         "owner_editable",
+        "retired",
         "safe_config",
         "session_capacity",
         "updated_at",
@@ -828,3 +829,106 @@ def test_protected_connection_round_trip_and_aggregate_deletion(
         (workspace_id,),
     )
     assert remaining_bindings is not None
+
+
+def test_retired_connection_round_trip_and_invariants(conn: Connection[Any]) -> None:
+    """The representative #486 real-Postgres case: trusted retirement of a
+    referenced protected Connection preserves the row identity and its
+    historical references, establishes the retired fact with its
+    permanently-protected/disabled/credential-free invariants durably
+    enforced, and the aggregate machinery can still remove the Workspace."""
+    profile_id = _insert_profile(conn)
+    workspace_id = _insert_workspace(conn, profile_id)
+    pool = cast(DatabasePool, _SingleConnectionPool(conn))
+
+    protected = connection_repositories.create_connection(
+        pool,
+        workspace_id=workspace_id,
+        adapter=AdapterType("cline"),
+        name="operator hub",
+        safe_config={"repository_base": "/srv/openorc"},
+        session_capacity=2,
+        enabled=True,
+        owner_editable=False,
+    )
+    # The protected Connection is in ordinary use: a role binding routes to it.
+    binding, _ = connection_repositories.set_role_binding(
+        pool,
+        workspace_id=workspace_id,
+        role=WorkflowRole.PRODUCER,
+        connection_id=protected.id,
+        runtime_config=None,
+        role_prompt_override=None,
+    )
+    assert binding.connection_id == protected.id
+
+    # Trusted retirement: enabled=false, auth_reference=null, retired=true in
+    # one atomic configuration change; the UUID, Workspace scope, protection
+    # flag, and the historical role binding all survive.
+    retired = connection_repositories.retire_connection(pool, protected.id)
+    assert retired is not None
+    assert retired.id == protected.id
+    assert retired.workspace_id == workspace_id
+    assert retired.retired is True
+    assert retired.enabled is False
+    assert retired.auth_reference is None
+    assert retired.owner_editable is False
+    binding_count = conn.execute(
+        "select count(*) from openorc.workflow_role_bindings "
+        "where workspace_id = %s and role = 'producer' and connection_id = %s",
+        (workspace_id, protected.id),
+    ).fetchone()
+    assert binding_count is not None
+    assert binding_count[0] == 1
+
+    # Re-enablement is unrepresentable: the durable invariant constraint
+    # rejects any later write that would make a retired row eligible again.
+    with pytest.raises(CheckViolation), conn.transaction():
+        conn.execute(
+            "update openorc.connections set enabled = true where id = %s",
+            (protected.id,),
+        )
+    # Credential installation is equally unrepresentable.
+    with pytest.raises(CheckViolation), conn.transaction():
+        conn.execute(
+            "update openorc.connections set auth_reference = %s where id = %s",
+            ("vault://openorc/connection-auth/abc", protected.id),
+        )
+    # Retirement applies only to protected subjects: an Owner-editable
+    # Connection can never carry the retired fact.
+    ordinary = connection_repositories.create_connection(
+        pool,
+        workspace_id=workspace_id,
+        adapter=AdapterType("cline"),
+        name="owner hub",
+        session_capacity=2,
+        enabled=True,
+    )
+    with pytest.raises(CheckViolation), conn.transaction():
+        conn.execute(
+            "update openorc.connections set retired = true where id = %s",
+            (ordinary.id,),
+        )
+    # The failed statements rolled back to savepoints: the durable state is
+    # exactly the retired protected row and the untouched ordinary row.
+    states = conn.execute(
+        "select id, retired, enabled, auth_reference from openorc.connections "
+        "where workspace_id = %s order by name",
+        (workspace_id,),
+    ).fetchall()
+    assert [(row[1], row[2], row[3]) for row in states] == [
+        (True, False, None),
+        (False, True, None),
+    ]
+
+    # The aggregate machinery removes the Workspace including the retired
+    # protected row — retirement released its protection against aggregate
+    # deletion without any historical Task purging.
+    deleted_workspace = deletion_repositories.delete_workspace(pool, workspace_id)
+    assert deleted_workspace is not None
+    remaining = conn.execute(
+        "select count(*) from openorc.connections where workspace_id = %s",
+        (workspace_id,),
+    ).fetchone()
+    assert remaining is not None
+    assert remaining[0] == 0

@@ -25,6 +25,18 @@ a workflow role (Producer or Reviewer) at a Connection.
   create, maintain, or remove. It is independent of adapter type,
   eligibility, reachability, and credentials, and it carries no
   managed-runtime or infrastructure identity.
+- ``retired`` is the runtime-neutral permanent-decommissioning fact (issue
+  #486): whether the trusted server-side configuration authority has finished
+  its external cleanup for this Connection and released its protection
+  against aggregate deletion. The default ``False`` keeps every existing row
+  and ordinary creation non-retired, and no operational state (disabled,
+  disconnected, uninitialized, temporarily unreachable, permission-revoked)
+  ever implies retirement — retirement is established only by the explicit
+  trusted retirement operation. It is independent of ``owner_editable``
+  (protection) and ``enabled`` (eligibility), is never an Owner-writable
+  field, and is irreversible: a retired row is permanently protected,
+  disabled, and credential-free while its identity and historical references
+  remain.
 - ``safe_config`` is the non-secret Owner configuration container with
   canonical JSON-object semantics: string keys at every level, JSON-representable
   values only, sequences normalized to lists, and nothing relying on silent
@@ -119,6 +131,7 @@ class Connection:
     auth_reference: str | None
     created_at: datetime
     updated_at: datetime
+    retired: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -138,6 +151,11 @@ class Connection:
             raise ConnectionDomainError(
                 "Connection.owner_editable must be a boolean (the runtime-neutral "
                 "configuration-authority fact, never a runtime or infrastructure state)"
+            )
+        if not isinstance(self.retired, bool):
+            raise ConnectionDomainError(
+                "Connection.retired must be a boolean (the permanent-decommissioning "
+                "fact, established only by trusted server-internal retirement)"
             )
         if self.auth_reference is not None and (
             not isinstance(self.auth_reference, str) or not self.auth_reference.strip()

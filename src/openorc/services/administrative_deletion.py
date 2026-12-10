@@ -2,8 +2,9 @@
 
 The Owner-authorized aggregate administration above the Phase 1 destructive
 persistence primitives: disconnect an Agent Runtime Connection with its
-secure-secret cleanup, hard-delete an unreferenced Connection, purge an
-archived Task attempt, delete a Repository mapping / Project / Workspace.
+secure-secret cleanup, retire a protected Connection permanently (issue
+#486), hard-delete an unreferenced Connection, purge an archived Task
+attempt, delete a Repository mapping / Project / Workspace.
 The permanent account deletion lives in
 :mod:`openorc.services.account_lifecycle`; this module owns the ordinary
 aggregate-deletion use cases.
@@ -66,6 +67,7 @@ from openorc.persistence import runtime_control_secrets
 from openorc.persistence.connections import (
     get_connection_for_update,
     list_workspace_connections_for_update,
+    retire_connection,
 )
 from openorc.persistence.deletion import (
     delete_connection,
@@ -99,6 +101,7 @@ __all__ = [
     "delete_workspace_record",
     "disconnect_connection_credential",
     "purge_archived_task_record",
+    "retire_connection_record",
 ]
 
 # Application-service span boundaries (issues #108/#109): every public
@@ -107,6 +110,7 @@ __all__ = [
 # resolvers, and persistence calls run inside the use-case span.
 _SERVICE_TRACER_SCOPE = "openorc.services.administrative_deletion"
 _DISCONNECT_SPAN_NAME = "administrative_deletion.disconnect_connection_credential"
+_RETIRE_SPAN_NAME = "administrative_deletion.retire_connection_record"
 _DELETE_CONNECTION_SPAN_NAME = "administrative_deletion.delete_connection_record"
 _PURGE_TASK_SPAN_NAME = "administrative_deletion.purge_archived_task_record"
 _DELETE_REPOSITORY_SPAN_NAME = "administrative_deletion.delete_repository_record"
@@ -124,6 +128,12 @@ _PROTECTED_WORKSPACE_MESSAGE = (
     "the workspace contains operator-protected connections; coordinate their "
     "withdrawal through the deployment's trusted cleanup path before deleting "
     "the workspace"
+)
+_RETIRED_CONNECTION_MESSAGE = (
+    "the connection is permanently retired and cannot be modified or reused"
+)
+_RETIREMENT_TRUSTED_ONLY_MESSAGE = (
+    "connection retirement is performed only by the deployment's trusted configuration authority"
 )
 
 
@@ -206,6 +216,14 @@ def disconnect_connection_credential(
                 # The exact protected subject under the row lock, before any
                 # Vault effect or persistence mutation.
                 raise AuthorizationError(_PROTECTED_CONNECTION_MESSAGE)
+            if connection.retired:
+                # Retirement supersedes disconnect (issue #486): a retired row
+                # is already disabled and credential-free, and its protection
+                # against reuse is permanent. The trusted idempotent
+                # retirement operation is the only re-entry; every disconnect
+                # caller — Owner or trusted configuration — is refused before
+                # any effect.
+                raise ConflictError(_RETIRED_CONNECTION_MESSAGE)
             _cleanup_connection_credential(transaction_pool, connection)
             disconnected = disconnect_connection(transaction_pool, connection_id)
             if disconnected is None:
@@ -213,6 +231,81 @@ def disconnect_connection_credential(
                 # as failure so nothing partial commits.
                 raise NotFoundError("the requested connection is not available in this workspace")
     return disconnected
+
+
+def retire_connection_record(
+    pool: DatabasePool,
+    *,
+    profile_id: UUID,
+    workspace_id: UUID,
+    connection_id: UUID,
+    authority: ConfigurationAuthority = OWNER_CONFIGURATION_AUTHORITY,
+) -> Connection:
+    """Permanently retire one protected Connection (issue #486).
+
+    The explicit trusted-server-internal retirement composition, extending
+    the #483 trusted withdrawal lifecycle: after the consuming deployment has
+    finished its own external cleanup for the Connection, retirement
+    establishes the permanent decommissioning fact and releases the row's
+    protection against aggregate deletion — without deleting the row or any
+    historical reference.
+
+    One atomic configuration change in a single short transaction: the
+    account-wide Owner-mutation barrier, the #53 ownership gate, a row-locked
+    Connection read (serialized with configure/rotate/withdraw), the
+    referenced Vault secret's deletion, and the retirement semantics
+    (``enabled = false`` with ``auth_reference = null`` and
+    ``retired = true``). The row's UUID, Workspace scope, protection flag,
+    and every historical role/session reference are preserved; ordinary
+    restrictive individual deletion keeps applying afterwards.
+
+    Authority and subject guards, evaluated under the row lock before any
+    effect: a non-trusted authority is the established typed forbidden error
+    (the #483 protected-family guard), the subject must be protected
+    (``owner_editable=False`` — retirement never applies to an Owner-editable
+    Connection), and an already-retired exact subject is an idempotent
+    success with no further effect. A malformed or dangling credential
+    reference fails closed with nothing written. No role/session/history
+    deletion occurs, no external call exists on this path, and retirement is
+    irreversible: the durable invariants make a retired row permanently
+    protected, disabled, and credential-free.
+    """
+    with application_span(_SERVICE_TRACER_SCOPE, _RETIRE_SPAN_NAME) as span:
+        annotate_span(
+            span,
+            operation=_RETIRE_SPAN_NAME,
+            workspace_id=str(workspace_id),
+            connection_id=str(connection_id),
+        )
+        with composed_transaction(pool) as transaction_pool:
+            require_account_operational(transaction_pool, profile_id=profile_id)
+            require_profile_workspace(
+                transaction_pool, profile_id=profile_id, workspace_id=workspace_id
+            )
+            connection = get_connection_for_update(transaction_pool, connection_id)
+            if connection is None or connection.workspace_id != workspace_id:
+                raise NotFoundError("the requested connection is not available in this workspace")
+            if not authority.is_trusted:
+                # Retirement is a trusted server-internal operation only
+                # (issue #486): no Owner-authorized caller may retire any
+                # Connection, protected or not, before any effect.
+                raise AuthorizationError(_RETIREMENT_TRUSTED_ONLY_MESSAGE)
+            if connection.retired:
+                # Idempotent retirement: the exact subject is already retired,
+                # so the locked read is the honest success result with no
+                # further effect and no duplicate audit.
+                return connection
+            if connection.owner_editable:
+                # Retirement applies only to protected subjects: an
+                # Owner-editable Connection is never retired.
+                raise ConflictError("only an operator-configured connection can be retired")
+            _cleanup_connection_credential(transaction_pool, connection)
+            retired = retire_connection(transaction_pool, connection_id)
+            if retired is None:
+                # Unreachable while the composition holds the row lock; treated
+                # as failure so nothing partial commits.
+                raise NotFoundError("the requested connection is not available in this workspace")
+    return retired
 
 
 def delete_connection_record(
@@ -406,8 +499,11 @@ def delete_workspace_record(
     Configuration authority (issue #483): by default, a Workspace containing
     any protected (wholly operator-configured) Connection fails closed as a
     typed conflict before any destructive effect — aggregate deletion must
-    never become the Owner's back door around Connection protection. The
-    consuming deployment owns coordinated Workspace deletion after its
+    never become the Owner's back door around Connection protection. A
+    retired protected Connection no longer blocks deletion (issue #486): the
+    trusted configuration authority has finished its external cleanup for
+    that row and released its protection. The consuming deployment owns
+    coordinated Workspace deletion after its
     deployment-specific resource withdrawal: the trusted server-internal
     composition (the deployment's own cleanup authorization) composes this
     same aggregate machinery with the trusted authority, which waives ONLY
@@ -432,11 +528,15 @@ def delete_workspace_record(
                 transaction_pool, workspace_id=workspace_id
             )
             if not authority.is_trusted and any(
-                not connection.owner_editable for connection in connections
+                not connection.owner_editable and not connection.retired
+                for connection in connections
             ):
                 # Fail closed before any Vault effect or destructive write:
                 # the protected subjects are inspected under their own row
-                # locks, serialized against concurrent provisioning.
+                # locks, serialized against concurrent provisioning. A retired
+                # protected Connection no longer blocks aggregate deletion
+                # (issue #486) — the trusted configuration authority has
+                # finished its external cleanup and released the protection.
                 raise ConflictError(_PROTECTED_WORKSPACE_MESSAGE)
             for connection in connections:
                 _cleanup_connection_credential(transaction_pool, connection)

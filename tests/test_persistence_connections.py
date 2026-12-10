@@ -105,6 +105,7 @@ def _connection_row(**overrides: Any) -> tuple[Any, ...]:
         "auth_reference": None,
         "created_at": _observed_at(),
         "updated_at": _observed_at(),
+        "retired": False,
     }
     values.update(overrides)
     return (
@@ -119,6 +120,7 @@ def _connection_row(**overrides: Any) -> tuple[Any, ...]:
         values["auth_reference"],
         values["created_at"],
         values["updated_at"],
+        values["retired"],
     )
 
 

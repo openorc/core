@@ -143,6 +143,14 @@ _CREATION_RESTRICTED_MESSAGE = (
     "operator's trusted provisioning"
 )
 
+# Fixed safe message for a denied mutation of a retired Connection (issue
+# #486): retirement is permanent, so the row can never be reconfigured or
+# reused — the established protected-connection authority guard above it
+# still answers unauthorized Owner mutations first.
+_RETIRED_CONNECTION_MESSAGE = (
+    "the connection is permanently retired and cannot be modified or reused"
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -472,6 +480,14 @@ def replace_workspace_connection(
                 # reports silent success, and nothing below (no row churn, no
                 # Vault effect, no audit) can run on denial.
                 raise AuthorizationError(_PROTECTED_CONNECTION_MESSAGE)
+            if current.retired:
+                # Retirement is irreversible (issue #486): the established
+                # protected-connection authority guard above has already
+                # answered every unauthorized Owner replacement, so only a
+                # trusted caller can reach this refusal — a retired row is
+                # never reconfigured or reused, not even by trusted
+                # configuration services.
+                raise ConflictError(_RETIRED_CONNECTION_MESSAGE)
             if _same_configuration(
                 current,
                 name=name,

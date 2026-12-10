@@ -112,6 +112,7 @@ def _connection_row(
     auth_reference: str | None = None,
     enabled: bool = True,
     owner_editable: bool = True,
+    retired: bool = False,
 ) -> tuple[Any, ...]:
     return (
         uuid.uuid4() if connection_id is None else connection_id,
@@ -125,6 +126,7 @@ def _connection_row(
         auth_reference,
         _OBSERVED,
         _OBSERVED,
+        retired,
     )
 
 
@@ -1215,3 +1217,97 @@ def test_trusted_setup_of_a_disabled_protected_connection_respects_the_deletion_
     assert len(conn.executed) == 2
     assert "for key share" in conn.executed[1][0]
     assert all("vault" not in sql for sql, _ in conn.executed)
+
+
+# --- connection retirement (issue #486) -----------------------------------------
+
+
+_RETIRED_MESSAGE = "the connection is permanently retired and cannot be modified or reused"
+
+
+def test_configure_and_rotate_refuse_a_retired_connection_before_any_vault_effect() -> None:
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    retired = _connection_row(
+        workspace_id,
+        connection_id=connection_id,
+        auth_reference=None,
+        enabled=False,
+        owner_editable=False,
+        retired=True,
+    )
+
+    # Configure through the trusted authority: the established
+    # protected-connection authority guard has already answered every
+    # unauthorized Owner attempt, so a trusted caller reaches the retirement
+    # refusal — the retired row can never acquire a credential again.
+    conn = ScriptedConnection([_GUARD_OPERATIONAL_ROW, _ws_row(profile_id), retired])
+    with pytest.raises(ConflictError) as configure_error:
+        connection_credentials.configure_connection_credential(
+            _pool(conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=connection_id,
+            credential=_CREDENTIAL,
+            authority=TRUSTED_CONFIGURATION_AUTHORITY,
+        )
+    assert str(configure_error.value) == _RETIRED_MESSAGE
+    assert len(conn.executed) == 3
+    assert all("vault.secrets" not in sql for sql, _ in conn.executed)
+
+    # Rotate through the trusted authority: the same refusal, before any
+    # Vault effect.
+    conn = ScriptedConnection([_GUARD_OPERATIONAL_ROW, _ws_row(profile_id), retired])
+    with pytest.raises(ConflictError) as rotate_error:
+        connection_credentials.rotate_connection_credential(
+            _pool(conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=connection_id,
+            credential=_CREDENTIAL,
+            authority=TRUSTED_CONFIGURATION_AUTHORITY,
+        )
+    assert str(rotate_error.value) == _RETIRED_MESSAGE
+    assert len(conn.executed) == 3
+    assert all("vault.secrets" not in sql for sql, _ in conn.executed)
+
+
+def test_owner_credential_mutations_of_a_retired_protected_connection_stay_forbidden() -> None:
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    retired = _connection_row(
+        workspace_id,
+        connection_id=connection_id,
+        auth_reference=None,
+        enabled=False,
+        owner_editable=False,
+        retired=True,
+    )
+
+    conn = ScriptedConnection([_GUARD_OPERATIONAL_ROW, _ws_row(profile_id), retired])
+    with pytest.raises(AuthorizationError) as configure_error:
+        connection_credentials.configure_connection_credential(
+            _pool(conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=connection_id,
+            credential=_CREDENTIAL,
+        )
+    # The established protected-connection authority guard answers first
+    # (issue #483 ordering preserved), before the retirement-specific guard.
+    assert str(configure_error.value) == _PROTECTED_MESSAGE
+    assert all("vault.secrets" not in sql for sql, _ in conn.executed)
+
+    conn = ScriptedConnection([_GUARD_OPERATIONAL_ROW, _ws_row(profile_id), retired])
+    with pytest.raises(AuthorizationError) as rotate_error:
+        connection_credentials.rotate_connection_credential(
+            _pool(conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=connection_id,
+            credential=_CREDENTIAL,
+        )
+    assert str(rotate_error.value) == _PROTECTED_MESSAGE
+    assert all("vault.secrets" not in sql for sql, _ in conn.executed)

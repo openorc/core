@@ -223,6 +223,7 @@ def _connection_row(
     safe_config: Any = None,
     auth_reference: Any = None,
     adapter_type: str = "cline",
+    retired: bool = False,
 ) -> tuple[Any, ...]:
     return (
         connection_id,
@@ -236,6 +237,7 @@ def _connection_row(
         auth_reference,
         _OBSERVED,
         _OBSERVED,
+        retired,
     )
 
 

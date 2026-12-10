@@ -295,7 +295,11 @@ def _task_row(
 
 
 def _connection_row(
-    connection_id: Any = _CONNECTION_ID, *, capacity: int = 2, enabled: bool = True
+    connection_id: Any = _CONNECTION_ID,
+    *,
+    capacity: int = 2,
+    enabled: bool = True,
+    retired: bool = False,
 ) -> tuple[Any, ...]:
     return (
         connection_id,
@@ -309,6 +313,7 @@ def _connection_row(
         None,
         _OBSERVED,
         _OBSERVED,
+        retired,
     )
 
 

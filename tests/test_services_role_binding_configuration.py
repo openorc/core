@@ -32,7 +32,12 @@ from psycopg import errors as psycopg_errors
 from openorc.domain.connections import WorkflowRole
 from openorc.persistence.pool import DatabasePool
 from openorc.services import role_binding_configuration
-from openorc.services.errors import AuthorizationError, InvalidCommandError, NotFoundError
+from openorc.services.errors import (
+    AuthorizationError,
+    ConflictError,
+    InvalidCommandError,
+    NotFoundError,
+)
 
 _OBSERVED = datetime(2026, 10, 9, 12, 0, 0, tzinfo=UTC)
 
@@ -110,7 +115,7 @@ def _ws_row(owner_profile_id: Any) -> tuple[Any, ...]:
     )
 
 
-def _connection_row(*, workspace_id: Any) -> tuple[Any, ...]:
+def _connection_row(*, workspace_id: Any, retired: bool = False) -> tuple[Any, ...]:
     """A canned Connection row (the #433 adapter-compatibility read)."""
     return (
         uuid.uuid4(),
@@ -124,6 +129,7 @@ def _connection_row(*, workspace_id: Any) -> tuple[Any, ...]:
         None,
         _OBSERVED,
         _OBSERVED,
+        retired,
     )
 
 
@@ -962,3 +968,71 @@ def test_provision_role_binding_reroutes_preserving_the_owner_fields() -> None:
     assert event_params is not None
     assert event_params[3] == "openorc"
     assert event_params[4] is None
+
+
+# --- connection retirement (issue #486) -----------------------------------------
+
+
+def test_set_role_binding_configuration_refuses_a_retired_route_target() -> None:
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    retired = _connection_row(workspace_id=workspace_id, retired=True)
+    conn = ScriptedConnection(
+        [
+            _GUARD_OPERATIONAL_ROW,
+            _ws_row(profile_id),
+            retired,
+        ]
+    )
+
+    with pytest.raises(ConflictError, match="permanently retired"):
+        role_binding_configuration.set_role_binding_configuration(
+            _pool(conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            role=WorkflowRole.PRODUCER,
+            connection_id=connection_id,
+            runtime_config=dict(_CLINE_CONFIG),
+            role_prompt_override=None,
+        )
+
+    # The target read is the deliberate Connection row lock (issue #486):
+    # routing serializes against retirement on the same row lock retirement
+    # takes, so a route assignment can never land on a concurrently retired
+    # row. No binding write can follow the refusal.
+    read_sql, _ = conn.executed[2]
+    assert "openorc.connections" in read_sql
+    assert "for update" in read_sql
+    assert all("workflow_role_bindings" not in sql or "select" in sql for sql, _ in conn.executed)
+
+
+def test_provision_role_binding_refuses_a_retired_route_target() -> None:
+    workspace_owner = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    retired = _connection_row(workspace_id=workspace_id, retired=True)
+    conn = ScriptedConnection(
+        [
+            _ws_row(workspace_owner),  # the Workspace's own Owner identity
+            _GUARD_OPERATIONAL_ROW,
+            retired,
+        ]
+    )
+
+    with pytest.raises(ConflictError, match="permanently retired"):
+        role_binding_configuration.provision_role_binding(
+            _pool(conn),
+            workspace_id=workspace_id,
+            role=WorkflowRole.PRODUCER,
+            connection_id=connection_id,
+            runtime_config=dict(_CLINE_CONFIG),
+            role_prompt_override=None,
+        )
+
+    # Trusted provisioning serializes against retirement on the same
+    # Connection row lock, and no binding insert can follow the refusal.
+    read_sql, _ = conn.executed[2]
+    assert "openorc.connections" in read_sql
+    assert "for update" in read_sql
+    assert all("insert into openorc.workflow_role_bindings" not in sql for sql, _ in conn.executed)

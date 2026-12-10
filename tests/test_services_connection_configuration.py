@@ -142,6 +142,7 @@ def _connection_row(
     enabled: bool = True,
     owner_editable: bool = True,
     auth_reference: str | None = None,
+    retired: bool = False,
 ) -> tuple[Any, ...]:
     # The full openorc.connections column projection in persistence order.
     return (
@@ -156,6 +157,7 @@ def _connection_row(
         auth_reference,
         _OBSERVED,
         _OBSERVED,
+        retired,
     )
 
 
@@ -1020,3 +1022,87 @@ def test_create_provisions_a_protected_connection_through_trusted_authority() ->
     _insert_sql, insert_params = conn.executed[2]
     assert insert_params is not None
     assert insert_params[6] is False
+
+
+# --- connection retirement (issue #486) -----------------------------------------
+
+
+_RETIRED_MESSAGE = "the connection is permanently retired and cannot be modified or reused"
+
+
+def test_trusted_replacement_refuses_a_retired_connection() -> None:
+    profile_id = uuid.uuid4()
+    ws = _ws_row(profile_id)
+    workspace_id = ws[0]
+    connection_id = uuid.uuid4()
+    retired = _connection_row(
+        workspace_id,
+        connection_id=connection_id,
+        safe_config={},
+        session_capacity=2,
+        enabled=False,
+        owner_editable=False,
+        auth_reference=None,
+        retired=True,
+    )
+    conn = ScriptedConnection([_GUARD_OPERATIONAL_ROW, ws, retired])
+
+    with pytest.raises(ConflictError) as exc_info:
+        connection_configuration.replace_workspace_connection(
+            _pool(conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=connection_id,
+            name="renamed hub",
+            repository_base=_REPOSITORY_BASE,
+            control_endpoint=_CONTROL_ENDPOINT,
+            session_capacity=2,
+            enabled=True,
+            authority=TRUSTED_CONFIGURATION_AUTHORITY,
+        )
+
+    assert str(exc_info.value) == _RETIRED_MESSAGE
+    # Retirement is irreversible even for the trusted configuration authority:
+    # no update statement and no audit event can run.
+    assert len(conn.executed) == 3
+    assert all(
+        "update openorc.connections" not in sql and "insert into openorc.workflow_events" not in sql
+        for sql, _ in conn.executed
+    )
+
+
+def test_owner_replacement_of_a_retired_protected_connection_stays_forbidden() -> None:
+    profile_id = uuid.uuid4()
+    ws = _ws_row(profile_id)
+    workspace_id = ws[0]
+    connection_id = uuid.uuid4()
+    retired = _connection_row(
+        workspace_id,
+        connection_id=connection_id,
+        safe_config={},
+        session_capacity=2,
+        enabled=False,
+        owner_editable=False,
+        auth_reference=None,
+        retired=True,
+    )
+    conn = ScriptedConnection([_GUARD_OPERATIONAL_ROW, ws, retired])
+
+    with pytest.raises(AuthorizationError) as exc_info:
+        connection_configuration.replace_workspace_connection(
+            _pool(conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=connection_id,
+            name="renamed hub",
+            repository_base=_REPOSITORY_BASE,
+            control_endpoint=_CONTROL_ENDPOINT,
+            session_capacity=2,
+            enabled=True,
+        )
+
+    # The established protected-connection authority guard answers first
+    # (issue #483 ordering preserved), before the retirement-specific guard.
+    assert str(exc_info.value) == _PROTECTED_MESSAGE
+    assert len(conn.executed) == 3
+    assert all("update openorc.connections" not in sql for sql, _ in conn.executed)

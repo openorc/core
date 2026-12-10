@@ -67,7 +67,7 @@ from openorc.domain.connections import (
 from openorc.observability import annotate_span, application_span
 from openorc.persistence.connections import (
     create_role_binding_if_absent,
-    get_connection,
+    get_connection_for_update,
     get_role_binding_for_update,
     set_role_binding,
 )
@@ -78,7 +78,12 @@ from openorc.services.connection_authority import (
     OWNER_CONFIGURATION_AUTHORITY,
     ConfigurationAuthority,
 )
-from openorc.services.errors import AuthorizationError, InvalidCommandError, NotFoundError
+from openorc.services.errors import (
+    AuthorizationError,
+    ConflictError,
+    InvalidCommandError,
+    NotFoundError,
+)
 from openorc.services.profile_lifecycle_guard import require_account_operational
 from openorc.services.transaction_composition import composed_transaction
 from openorc.services.workspace_authorization import (
@@ -109,6 +114,14 @@ _ROUTING_RESTRICTED_MESSAGE = (
     "role routing on this deployment is managed by the deployment operator's "
     "trusted provisioning; only the bound connection's runtime configuration "
     "and role prompt override may be changed"
+)
+
+# Fixed safe message for routing to a retired Connection (issue #486):
+# retirement is permanent, so the row can never be assigned to a new role
+# route. Existing bindings keep referencing the retired row as
+# historical/current-but-ineligible configuration.
+_RETIRED_ROUTE_TARGET_MESSAGE = (
+    "the connection is permanently retired and cannot be assigned to a new role route"
 )
 
 
@@ -175,6 +188,11 @@ def set_role_binding_configuration(
     (classified from the pre-write Workspace-scoped read and the composite
     foreign key, never leaked).
 
+    The addressed Connection is read under its row lock (issue #486), so the
+    routing decision serializes against Connection retirement: a retired
+    Connection is refused as a typed conflict and can never be assigned to a
+    new role route.
+
     The canonical mapping form is validated at command shape; after the
     exact Workspace/Connection authorization, the concrete configuration is
     validated for compatibility through the addressed Connection's
@@ -220,9 +238,23 @@ def set_role_binding_configuration(
             # addressed Connection must exist within this Workspace before
             # its adapter-specific compatibility contract is consulted — a
             # missing or foreign Connection is the uniform NotFoundError.
-            connection = get_connection(transaction_pool, connection_id)
+            # The read is the deliberate row lock (issue #486): routing
+            # serializes against Connection retirement on the same Connection
+            # row lock retirement takes, so a route assignment can never
+            # observe a non-retired target and then land on a row a
+            # concurrent retirement just retired. Connection-before-binding
+            # is the established lock order (the restricted-route check
+            # already takes the binding lock after this read).
+            connection = get_connection_for_update(transaction_pool, connection_id)
             if connection is None or connection.workspace_id != workspace_id:
                 raise NotFoundError("the requested connection is not available in this workspace")
+            if connection.retired:
+                # A retired Connection is permanently decommissioned (issue
+                # #486): it can never be assigned to a new role route. An
+                # existing binding that already references it remains as
+                # historical/current-but-ineligible configuration until
+                # legitimately reassigned.
+                raise ConflictError(_RETIRED_ROUTE_TARGET_MESSAGE)
             if routing_restricted and not authority.is_trusted:
                 # The restricted route check, serialized with the write: the
                 # binding row is locked inside this same transaction, so a
@@ -302,6 +334,11 @@ def provision_role_binding(
       configuration is re-validated against the addressed Connection's
       adapter contract so an incompatible reroute fails closed.
 
+    The addressed Connection is read under its row lock (issue #486), so the
+    routing decision serializes against Connection retirement: a retired
+    Connection is refused as a typed conflict and can never be assigned to a
+    new role route.
+
     The binding row is locked for the branch decision, serializing against
     concurrent Owner configuration writes in both directions. Task sessions
     and admitted bindings are never touched: rerouting is live Workspace
@@ -332,9 +369,19 @@ def provision_role_binding(
             require_account_operational(transaction_pool, profile_id=workspace.owner_profile_id)
             # The exact Workspace/Connection scope: the addressed Connection
             # must exist within this Workspace, uniformly not-found otherwise.
-            connection = get_connection(transaction_pool, connection_id)
+            # The read is the deliberate row lock (issue #486): trusted
+            # provisioning serializes against Connection retirement on the
+            # same Connection row lock retirement takes, so a provisioned
+            # route can never land on a row a concurrent retirement just
+            # retired. Connection-before-binding is the established lock
+            # order.
+            connection = get_connection_for_update(transaction_pool, connection_id)
             if connection is None or connection.workspace_id != workspace_id:
                 raise NotFoundError("the requested connection is not available in this workspace")
+            if connection.retired:
+                # A retired Connection is permanently decommissioned (issue
+                # #486): trusted provisioning can never route a binding to it.
+                raise ConflictError(_RETIRED_ROUTE_TARGET_MESSAGE)
             binding = get_role_binding_for_update(
                 transaction_pool, workspace_id=workspace_id, role=role
             )

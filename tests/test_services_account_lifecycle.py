@@ -126,6 +126,7 @@ def _connection_row(
     auth_reference: str | None,
     enabled: bool = True,
     owner_editable: bool = True,
+    retired: bool = False,
 ) -> tuple[Any, ...]:
     return (
         uuid.uuid4(),
@@ -139,6 +140,7 @@ def _connection_row(
         auth_reference,
         _OBSERVED,
         _OBSERVED,
+        retired,
     )
 
 
@@ -932,3 +934,41 @@ def test_revocation_fails_closed_on_a_protected_connection() -> None:
     assert all("vault" not in sql for sql, _ in conn.executed)
     assert admin.delete_calls == []
     assert admin.fetch_calls == []
+
+
+def test_revocation_allows_a_retired_protected_connection() -> None:
+    # Configuration authority (issue #486): a retired protected Connection no
+    # longer blocks account deletion — the trusted configuration authority has
+    # finished its external cleanup for that row and released its protection.
+    # The revocation runs unchanged: the retired row carries no OpenOrc-owned
+    # credential, so it disconnects without any Vault effect.
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    retired_row = _connection_row(
+        workspace_id,
+        auth_reference=None,
+        enabled=False,
+        owner_editable=False,
+        retired=True,
+    )
+    conn = ScriptedConnection(
+        [
+            _profile_attempt_row(profile_id),  # locked read: no attempt state
+            (1,),  # attempt claim
+            [retired_row],  # enumeration
+            retired_row,  # disconnect (no Vault secret to delete)
+            None,  # pending-flow correlation cleanup: none pending
+            None,  # GitHub user authorization: none durably present
+        ]
+    )
+    admin = FakeAdminClient()
+    admin.delete_results.append(None)
+
+    outcome = account_lifecycle.delete_account(_pool(conn), admin, profile_id=profile_id)
+
+    assert outcome == AccountDeletionOutcome(profile_id=profile_id, result="deleted")
+    # No OpenOrc-owned credential existed on the retired row: no Vault effect.
+    assert all("vault" not in sql for sql, _ in conn.executed)
+    sqls = [sql for sql, _ in conn.executed]
+    assert any("update openorc.connections" in sql for sql in sqls)
+    assert admin.delete_calls == [profile_id]
