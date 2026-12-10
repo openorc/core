@@ -84,16 +84,19 @@ class ConnectionRead(BaseModel):
 
     Safe configuration fields only: the validated repository base and
     control endpoint (``null`` when unset), the Owner-controlled enabled
-    switch and admission capacity, the credential presence boolean, and the
+    switch and admission capacity, the credential presence boolean, the
     additive configuration-authority fact ``owner_editable`` — ``true`` for
     an ordinary workspace-owner-configured Connection, ``false`` for a
     wholly operator-configured Connection whose protection the deployment's
     trusted provisioning owns (a safe read-only fact; it never carries any
-    managed-runtime or infrastructure identity). ``credential_configured``
-    reports only that an OpenOrc-owned control credential reference exists —
-    never a value, reference text, expiry, or health fact. This model
-    deliberately carries no runtime Hub health, session READY, or active-run
-    state.
+    managed-runtime or infrastructure identity) — and the additive
+    permanent-decommissioning fact ``retired`` (issue #486): ``true`` only
+    after the deployment's trusted configuration authority retired the
+    Connection, a safe read-only fact that is never an Owner-writable
+    create/replace/patch field. ``credential_configured`` reports only that
+    an OpenOrc-owned control credential reference exists — never a value,
+    reference text, expiry, or health fact. This model deliberately carries
+    no runtime Hub health, session READY, or active-run state.
     """
 
     id: UUID
@@ -105,6 +108,7 @@ class ConnectionRead(BaseModel):
     session_capacity: int
     enabled: bool
     owner_editable: bool
+    retired: bool
     credential_configured: bool
     created_at: datetime
     updated_at: datetime

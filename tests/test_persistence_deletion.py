@@ -262,6 +262,7 @@ def test_delete_connection_forces_the_connection_reference_constraints_immediate
         "auth-ref",
         observed,
         observed,
+        False,
     )
     conn = FakeConnection(rows=[row, None])
 
@@ -303,6 +304,7 @@ def test_disconnect_connection_revokes_use_and_drops_the_auth_reference_atomical
         None,
         observed,
         observed,
+        False,
     )
     conn = FakeConnection(rows=[row])
 

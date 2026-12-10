@@ -46,6 +46,7 @@ __all__ = [
     "delete_workspace_after_withdrawal",
     "provision_protected_connection",
     "replace_protected_connection",
+    "retire_protected_connection",
     "rotate_protected_connection_credential",
     "setup_protected_connection_credential",
     "withdraw_protected_connection",
@@ -222,6 +223,44 @@ def withdraw_protected_connection(
         with composed_transaction(pool) as transaction_pool:
             profile_id = _require_workspace_owner_profile_id(transaction_pool, workspace_id)
         return administrative_deletion.disconnect_connection_credential(
+            pool,
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=connection_id,
+            authority=TRUSTED_CONFIGURATION_AUTHORITY,
+        )
+
+
+def retire_protected_connection(
+    pool: DatabasePool,
+    *,
+    workspace_id: UUID,
+    connection_id: UUID,
+) -> Connection:
+    """Permanently retire one protected Connection after external cleanup (issue #486).
+
+    The explicit permanent-retirement operation of the trusted withdrawal
+    lifecycle: the deployment composes this strictly after it has finished
+    its own external cleanup for the Connection, and the shared retirement
+    service (row lock, Vault secret deletion, ``enabled = false`` with
+    ``auth_reference = null`` and ``retired = true``) establishes the
+    permanent decommissioning fact under the trusted authority. The row's
+    UUID, Workspace scope, protection flag, and historical role/session
+    references are preserved; a retired Connection no longer blocks the
+    aggregate deletion machinery (:func:`delete_workspace_after_withdrawal`
+    and the account-deletion revocation), it can never be re-enabled,
+    reconfigured, credentialed, or newly routed, and re-retiring the exact
+    subject is an idempotent success. No runtime or infrastructure state is
+    touched — the deployment owns its own external cleanup before composing
+    this.
+    """
+    with application_span(
+        _SERVICE_TRACER_SCOPE, "connection_provisioning.retire_protected_connection"
+    ) as span:
+        annotate_span(span, operation="retire_protected_connection")
+        with composed_transaction(pool) as transaction_pool:
+            profile_id = _require_workspace_owner_profile_id(transaction_pool, workspace_id)
+        return administrative_deletion.retire_connection_record(
             pool,
             profile_id=profile_id,
             workspace_id=workspace_id,

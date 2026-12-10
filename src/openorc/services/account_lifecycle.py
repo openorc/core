@@ -196,14 +196,17 @@ def _revoke_profile_runtime_credentials(transaction_pool, *, profile_id: UUID) -
     external call is issued.
     """
     connections = list_profile_connections_for_update(transaction_pool, owner_profile_id=profile_id)
-    if any(not connection.owner_editable for connection in connections):
+    if any(not connection.owner_editable and not connection.retired for connection in connections):
         # Configuration authority (issue #483): account deletion must never
         # become the back door that removes a wholly operator-configured
         # Connection. Fail closed before any Vault effect or revocation —
         # nothing is claimed, nothing is revoked, and the deployment's
         # trusted cleanup path withdraws the protected Connections first
         # (coordinated aggregate deletion is the deployment's responsibility;
-        # after trusted withdrawal this revocation runs unchanged).
+        # after trusted withdrawal this revocation runs unchanged). A retired
+        # protected Connection no longer blocks deletion (issue #486): the
+        # trusted configuration authority has finished its external cleanup
+        # for that row and released its protection.
         logger.warning("account deletion revocation refused a protected connection")
         raise ConflictError(
             "the account's workspaces contain operator-protected connections; "

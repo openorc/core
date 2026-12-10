@@ -48,6 +48,7 @@ __all__ = [
     "list_profile_connections_for_update",
     "list_workspace_connections",
     "list_workspace_connections_for_update",
+    "retire_connection",
     "set_connection_auth_reference",
     "set_role_binding",
     "update_connection",
@@ -55,7 +56,7 @@ __all__ = [
 
 _CONNECTION_COLUMNS = (
     "id, workspace_id, adapter_type, name, safe_config, session_capacity, "
-    "enabled, owner_editable, auth_reference, created_at, updated_at"
+    "enabled, owner_editable, auth_reference, created_at, updated_at, retired"
 )
 
 # Qualified column list for join queries that alias openorc.connections as
@@ -63,7 +64,7 @@ _CONNECTION_COLUMNS = (
 # be ambiguous against the joined workspaces table.
 _CONNECTION_QUALIFIED_COLUMNS = (
     "c.id, c.workspace_id, c.adapter_type, c.name, c.safe_config, c.session_capacity, "
-    "c.enabled, c.owner_editable, c.auth_reference, c.created_at, c.updated_at"
+    "c.enabled, c.owner_editable, c.auth_reference, c.created_at, c.updated_at, c.retired"
 )
 
 _BINDING_COLUMNS = (
@@ -85,6 +86,7 @@ def _connection_from_row(row: Sequence[Any]) -> Connection:
         auth_reference=row[8],
         created_at=normalize_utc(row[9]),
         updated_at=normalize_utc(row[10]),
+        retired=row[11],
     )
 
 
@@ -112,7 +114,9 @@ def create_connection(
     (issue #483): ordinary creations keep the established ``True`` default,
     and only trusted server-internal provisioning composes a protected
     (``False``) Connection through the shared service boundary — never a
-    public write target afterwards.
+    public write target afterwards. ``retired`` is never an insert argument:
+    every creation relies on the durable ``false`` default (issue #486);
+    retirement is the explicit dedicated primitive below.
 
     ``safe_config`` is canonicalized through the domain (canonical JSON-object
     semantics) and supplied to the driver as an explicit ``Jsonb`` adapter —
@@ -306,6 +310,32 @@ def set_connection_auth_reference(
             "where id = %s "
             f"returning {_CONNECTION_COLUMNS}",
             (auth_reference, connection_id),
+        ).fetchone()
+    return None if row is None else _connection_from_row(row)
+
+
+def retire_connection(pool: DatabasePool, connection_id: UUID) -> Connection | None:
+    """Retire one Connection permanently (issue #486).
+
+    The dedicated retirement primitive: one atomic configuration change
+    setting ``enabled = false``, ``auth_reference = null``, and
+    ``retired = true`` together, under the caller's row lock. A retired row
+    stays permanently protected, disabled, and credential-free — the durable
+    ``connections_retired_invariants`` constraint makes any later re-enable
+    or credential install unrepresentable — while its UUID, Workspace scope,
+    protection flag, and historical role/session references are preserved.
+    This is the only writer of the ``retired`` column; no statement here or
+    in application SQL ever writes it back to ``false``. Runtime-owned
+    credentials and external state are never touched.
+
+    Returns the retired Connection, or ``None`` when it does not exist.
+    """
+    with transaction(pool) as conn:
+        row = conn.execute(
+            "update openorc.connections "
+            "set enabled = false, auth_reference = null, retired = true, updated_at = now() "
+            f"where id = %s returning {_CONNECTION_COLUMNS}",
+            (connection_id,),
         ).fetchone()
     return None if row is None else _connection_from_row(row)
 

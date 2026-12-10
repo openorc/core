@@ -53,6 +53,7 @@ def _connection(
     enabled: bool = True,
     owner_editable: bool = True,
     auth_reference: str | None = None,
+    retired: bool = False,
 ) -> Connection:
     safe_config: dict[str, object] = {}
     if repository_base is not None:
@@ -71,6 +72,7 @@ def _connection(
         auth_reference=auth_reference,
         created_at=_OBSERVED,
         updated_at=_OBSERVED,
+        retired=retired,
     )
 
 
@@ -197,6 +199,7 @@ def test_list_delegates_and_maps_the_safe_read_models(
     assert items[0]["session_capacity"] == 2
     assert items[0]["enabled"] is True
     assert items[0]["owner_editable"] is True
+    assert items[0]["retired"] is False
     assert items[0]["credential_configured"] is True
     assert items[1]["repository_base"] is None
     assert items[1]["control_endpoint"] is None
@@ -205,6 +208,32 @@ def test_list_delegates_and_maps_the_safe_read_models(
     assert "auth_reference" not in items[0]
     assert "vault-ref-1" not in response.text
     assert seam.lists == [{"profile_id": owner_profile.id, "workspace_id": workspace_id}]
+
+
+def test_the_retired_fact_is_a_safe_read_only_wire_field(
+    service_seam, settings_factory, owner_profile
+) -> None:
+    workspace_id = uuid.uuid4()
+    retired = _connection(
+        workspace_id,
+        enabled=False,
+        owner_editable=False,
+        auth_reference=None,
+        retired=True,
+    )
+    service_seam(read_result=retired)
+    client = _client(settings_factory(), owner_profile)
+
+    response = client.get(f"/api/v1/workspaces/{workspace_id}/connections/{retired.id}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["retired"] is True
+    assert body["enabled"] is False
+    assert body["owner_editable"] is False
+    # Retirement is never an Owner-writable field: the write models carry no
+    # such field at all, so no request content can carry it.
+    assert b"retired" not in response.request.content
 
 
 def test_create_returns_201_and_delegates_the_exact_command(

@@ -104,6 +104,14 @@ _PROTECTED_CONNECTION_MESSAGE = (
     "the connection is operator-configured and protected from workspace-owner modification"
 )
 
+# Fixed safe message for a denied credential mutation of a retired Connection
+# (issue #486): retirement is permanent, so the row can never be credentialed
+# again — the established protected-connection authority guard above it still
+# answers unauthorized Owner mutations first.
+_RETIRED_CONNECTION_MESSAGE = (
+    "the connection is permanently retired and cannot be modified or reused"
+)
+
 
 class ControlEndpointSecret:
     """Narrow secret-bearing value for one Connection's control credential.
@@ -223,6 +231,13 @@ def configure_connection_credential(
                 # The exact protected subject under the row lock, before any
                 # Vault effect: nothing below can run on denial.
                 raise AuthorizationError(_PROTECTED_CONNECTION_MESSAGE)
+            if connection.retired:
+                # Retirement is irreversible (issue #486): the established
+                # protected-connection authority guard above has already
+                # answered every unauthorized Owner configure attempt, so
+                # only a trusted caller can reach this refusal — a retired
+                # row can never acquire a credential again.
+                raise ConflictError(_RETIRED_CONNECTION_MESSAGE)
             if not connection.enabled and not (
                 authority.is_trusted and not connection.owner_editable
             ):
@@ -312,6 +327,13 @@ def rotate_connection_credential(
                 # The exact protected subject under the row lock, before any
                 # Vault effect: nothing below can run on denial.
                 raise AuthorizationError(_PROTECTED_CONNECTION_MESSAGE)
+            if connection.retired:
+                # Retirement is irreversible (issue #486): the established
+                # protected-connection authority guard above has already
+                # answered every unauthorized Owner rotation attempt, so only
+                # a trusted caller can reach this refusal — a retired row can
+                # never be credentialed again.
+                raise ConflictError(_RETIRED_CONNECTION_MESSAGE)
             if connection.auth_reference is None:
                 raise ConflictError("the connection has no configured credential to rotate")
             try:

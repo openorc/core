@@ -129,6 +129,7 @@ def _connection_row(
     auth_reference: str | None = None,
     enabled: bool = True,
     owner_editable: bool = True,
+    retired: bool = False,
 ) -> tuple[Any, ...]:
     return (
         uuid.uuid4(),
@@ -142,6 +143,7 @@ def _connection_row(
         auth_reference,
         _OBSERVED,
         _OBSERVED,
+        retired,
     )
 
 
@@ -921,3 +923,293 @@ def test_trusted_authority_deletes_a_workspace_containing_protected_connections(
         index for index, sql in enumerate(sqls) if "delete from openorc.workspaces" in sql
     )
     assert root_lock_index < aggregate_index
+
+
+# --- connection retirement (issue #486) -----------------------------------------
+
+
+_RETIRED_MESSAGE = "the connection is permanently retired and cannot be modified or reused"
+_RETIREMENT_TRUSTED_ONLY_MESSAGE = (
+    "connection retirement is performed only by the deployment's trusted configuration authority"
+)
+
+
+def test_trusted_retirement_removes_the_vault_secret_and_retires_atomically() -> None:
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    secret_id = uuid.uuid4()
+    reference = runtime_control_secrets.encode_connection_auth_reference(secret_id)
+    protected = _connection_row(workspace_id, auth_reference=reference, owner_editable=False)
+    retired = _connection_row(
+        workspace_id, auth_reference=None, enabled=False, owner_editable=False, retired=True
+    )
+    # The retirement primitive returns the retired row: same identity.
+    retired = (protected[0],) + retired[1:]
+
+    conn = ScriptedConnection(
+        [
+            _guard_operational_row(),
+            _ws_row(profile_id),
+            protected,
+            (1,),  # Vault secret delete for the referenced credential
+            retired,
+        ]
+    )
+    result = administrative_deletion.retire_connection_record(
+        _pool(conn),
+        profile_id=profile_id,
+        workspace_id=workspace_id,
+        connection_id=protected[0],
+        authority=TRUSTED_CONFIGURATION_AUTHORITY,
+    )
+
+    assert result.id == protected[0]
+    assert result.workspace_id == workspace_id
+    assert result.retired is True
+    assert result.enabled is False
+    assert result.auth_reference is None
+    assert result.owner_editable is False
+    vault_sql, vault_params = conn.executed[3]
+    assert vault_sql == "delete from vault.secrets where id = %s returning 1"
+    assert vault_params == (secret_id,)
+    retire_sql, retire_params = conn.executed[4]
+    assert "update openorc.connections" in retire_sql
+    assert "retired = true" in retire_sql
+    assert "enabled = false" in retire_sql
+    assert "auth_reference = null" in retire_sql
+    assert retire_params == (protected[0],)
+    # No historical-reference or session deletion of any kind.
+    assert all("workflow_role_bindings" not in sql for sql, _ in conn.executed)
+    assert all("task_agent_sessions" not in sql for sql, _ in conn.executed)
+
+
+def test_retirement_of_an_already_retired_subject_is_an_idempotent_success() -> None:
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    retired = _connection_row(
+        workspace_id, auth_reference=None, enabled=False, owner_editable=False, retired=True
+    )
+    connection_id = retired[0]
+
+    conn = ScriptedConnection([_guard_operational_row(), _ws_row(profile_id), retired])
+    result = administrative_deletion.retire_connection_record(
+        _pool(conn),
+        profile_id=profile_id,
+        workspace_id=workspace_id,
+        connection_id=connection_id,
+        authority=TRUSTED_CONFIGURATION_AUTHORITY,
+    )
+
+    assert result.id == connection_id
+    assert result.retired is True
+    # The locked read is the honest idempotent result: no Vault effect and no
+    # further persistence mutation.
+    assert len(conn.executed) == 3
+    assert all("vault" not in sql for sql, _ in conn.executed)
+    assert all("update openorc.connections" not in sql for sql, _ in conn.executed)
+
+
+def test_retirement_refuses_a_non_protected_subject_before_any_effect() -> None:
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    ordinary = _connection_row(workspace_id)
+
+    conn = ScriptedConnection([_guard_operational_row(), _ws_row(profile_id), ordinary])
+    with pytest.raises(ConflictError, match="operator-configured connection can be retired"):
+        administrative_deletion.retire_connection_record(
+            _pool(conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=ordinary[0],
+            authority=TRUSTED_CONFIGURATION_AUTHORITY,
+        )
+
+    assert len(conn.executed) == 3
+    assert all("vault" not in sql for sql, _ in conn.executed)
+    assert all("update openorc.connections" not in sql for sql, _ in conn.executed)
+
+
+def test_retirement_refuses_every_non_trusted_authority_before_any_effect() -> None:
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    protected = _connection_row(workspace_id, owner_editable=False)
+
+    conn = ScriptedConnection([_guard_operational_row(), _ws_row(profile_id), protected])
+    with pytest.raises(AuthorizationError, match="trusted configuration authority"):
+        administrative_deletion.retire_connection_record(
+            _pool(conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=protected[0],
+        )
+
+    assert len(conn.executed) == 3
+    assert all("vault" not in sql for sql, _ in conn.executed)
+    assert all("update openorc.connections" not in sql for sql, _ in conn.executed)
+
+
+def test_retirement_fails_closed_on_an_unrecognized_or_dangling_reference() -> None:
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    malformed = _connection_row(
+        workspace_id, auth_reference="not-a-v1-reference", owner_editable=False
+    )
+
+    conn = ScriptedConnection([_guard_operational_row(), _ws_row(profile_id), malformed])
+    with pytest.raises(ConflictError, match="not a recognized v1 reference"):
+        administrative_deletion.retire_connection_record(
+            _pool(conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=malformed[0],
+            authority=TRUSTED_CONFIGURATION_AUTHORITY,
+        )
+    # Fail closed: no retirement write, nothing partial commits.
+    assert all("update openorc.connections" not in sql for sql, _ in conn.executed)
+
+    secret_id = uuid.uuid4()
+    dangling = _connection_row(
+        workspace_id,
+        auth_reference=runtime_control_secrets.encode_connection_auth_reference(secret_id),
+        owner_editable=False,
+    )
+    conn = ScriptedConnection([_guard_operational_row(), _ws_row(profile_id), dangling, None])
+    with pytest.raises(ConflictError, match="does not point at an existing secret"):
+        administrative_deletion.retire_connection_record(
+            _pool(conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=dangling[0],
+            authority=TRUSTED_CONFIGURATION_AUTHORITY,
+        )
+    assert all("update openorc.connections" not in sql for sql, _ in conn.executed)
+
+
+def test_retirement_fails_closed_for_missing_and_cross_workspace_connections() -> None:
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+
+    conn = ScriptedConnection([_guard_operational_row(), _ws_row(profile_id), None])
+    with pytest.raises(NotFoundError):
+        administrative_deletion.retire_connection_record(
+            _pool(conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=uuid.uuid4(),
+            authority=TRUSTED_CONFIGURATION_AUTHORITY,
+        )
+
+    foreign = _connection_row(uuid.uuid4(), owner_editable=False)
+    conn = ScriptedConnection([_guard_operational_row(), _ws_row(profile_id), foreign])
+    with pytest.raises(NotFoundError):
+        administrative_deletion.retire_connection_record(
+            _pool(conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=foreign[0],
+            authority=TRUSTED_CONFIGURATION_AUTHORITY,
+        )
+
+
+def test_disconnect_refuses_a_retired_connection_after_the_protection_guard() -> None:
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    retired = _connection_row(
+        workspace_id, auth_reference=None, enabled=False, owner_editable=False, retired=True
+    )
+
+    # The established protected-connection authority guard answers an
+    # unauthorized Owner disconnect first (issue #483 ordering preserved).
+    conn = ScriptedConnection([_guard_operational_row(), _ws_row(profile_id), retired])
+    with pytest.raises(AuthorizationError) as owner_error:
+        administrative_deletion.disconnect_connection_credential(
+            _pool(conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=retired[0],
+        )
+    assert str(owner_error.value) == _PROTECTED_MESSAGE
+    assert all("update openorc.connections" not in sql for sql, _ in conn.executed)
+
+    # Retirement supersedes disconnect even for the trusted configuration
+    # authority: the idempotent retirement operation is the only re-entry.
+    conn = ScriptedConnection([_guard_operational_row(), _ws_row(profile_id), retired])
+    with pytest.raises(ConflictError) as trusted_error:
+        administrative_deletion.disconnect_connection_credential(
+            _pool(conn),
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            connection_id=retired[0],
+            authority=TRUSTED_CONFIGURATION_AUTHORITY,
+        )
+    assert str(trusted_error.value) == _RETIRED_MESSAGE
+    assert all("update openorc.connections" not in sql for sql, _ in conn.executed)
+
+
+def test_workspace_deletion_allows_a_retired_protected_connection() -> None:
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    retired = _connection_row(
+        workspace_id, auth_reference=None, enabled=False, owner_editable=False, retired=True
+    )
+    workspace_row = (workspace_id, profile_id, "platform", _OBSERVED, _OBSERVED, 5, "", None)
+    deleted_workspace = (workspace_id, profile_id, "platform", _OBSERVED, _OBSERVED, 5, "", None)
+    conn = ScriptedConnection(
+        [
+            _guard_operational_row(),
+            _ws_row(profile_id),
+            workspace_row,
+            [retired],
+            None,  # aggregate: tasks pointer clear
+            None,  # aggregate: tasks delete
+            None,  # aggregate: role bindings delete
+            None,  # aggregate: connections delete
+            None,  # aggregate: github installations delete
+            deleted_workspace,
+        ]
+    )
+
+    deleted = administrative_deletion.delete_workspace_record(
+        _pool(conn), profile_id=profile_id, workspace_id=workspace_id
+    )
+
+    assert deleted.id == workspace_id
+    # A retired protected Connection no longer blocks the ordinary aggregate
+    # machinery (issue #486): no typed protection conflict was raised, and
+    # the ordered deletion ran unchanged. The retired row carries no
+    # credential, so no Vault effect exists at all.
+    assert all("vault" not in sql for sql, _ in conn.executed)
+    sqls = [sql for sql, _ in conn.executed]
+    assert any("delete from openorc.workspaces" in sql for sql in sqls)
+
+
+def test_workspace_deletion_still_blocks_mixed_retired_and_non_retired_protected() -> None:
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    retired = _connection_row(
+        workspace_id, auth_reference=None, enabled=False, owner_editable=False, retired=True
+    )
+    active_protected = _connection_row(
+        workspace_id,
+        auth_reference=runtime_control_secrets.encode_connection_auth_reference(uuid.uuid4()),
+        owner_editable=False,
+    )
+    workspace_row = (workspace_id, profile_id, "platform", _OBSERVED, _OBSERVED, 5, "", None)
+    conn = ScriptedConnection(
+        [
+            _guard_operational_row(),
+            _ws_row(profile_id),
+            workspace_row,
+            [retired, active_protected],
+        ]
+    )
+
+    with pytest.raises(ConflictError) as exc_info:
+        administrative_deletion.delete_workspace_record(
+            _pool(conn), profile_id=profile_id, workspace_id=workspace_id
+        )
+
+    assert str(exc_info.value) == _PROTECTED_WORKSPACE_MESSAGE
+    # Fail closed before any Vault effect or destructive write.
+    assert all("vault" not in sql for sql, _ in conn.executed)
+    assert all("delete from openorc" not in sql for sql, _ in conn.executed)

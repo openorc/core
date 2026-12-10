@@ -208,6 +208,7 @@ def test_no_raw_secret_field_exists_on_domain_objects() -> None:
             "auth_reference",
             "created_at",
             "updated_at",
+            "retired",
         }
     )
     assert workflow_role_binding_field_names() == frozenset(
