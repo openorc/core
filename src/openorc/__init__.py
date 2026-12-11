@@ -1,4 +1,4 @@
 """OpenOrc: an open, provider-neutral control plane for governed agentic development."""
 
 __all__ = ["__version__"]
-__version__ = "0.3.2"
+__version__ = "0.3.3"
