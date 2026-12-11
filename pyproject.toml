@@ -42,7 +42,7 @@ dev = [
     "pyright==1.1.414",
     # Direct dev dependency: the JWT/JWKS tests import cryptography directly
     # to generate ES256/RSA keypairs for deterministic verifier tests.
-    "cryptography==50.0.2",
+    "cryptography==51.0.1",
     # Direct dev dependency: the GitHub adapter parent-query regression test
     # parses the actual emitted outbound GraphQL query with the real grammar
     # parser (issue #488). Development-only; no production dependency.
