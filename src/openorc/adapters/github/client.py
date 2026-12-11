@@ -202,6 +202,7 @@ _ISSUE_PARENT_QUERY_TEMPLATE = (
     " parent { databaseId repository { databaseId } }"
     " }"
     " }"
+    " }"
 )
 
 

@@ -21,6 +21,7 @@ object's documented fields) and the normalized rate-limit timing facts.
 from __future__ import annotations
 
 import json
+import textwrap
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
@@ -28,6 +29,8 @@ from typing import Any
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from graphql import parse, print_ast
+from graphql.language import OperationDefinitionNode
 
 from openorc.adapters.github.authentication import GitHubAppAuthenticator
 from openorc.adapters.github.client import HttpGitHubAppClient
@@ -807,3 +810,71 @@ def test_a_listing_entry_for_another_repository_does_not_bind() -> None:
             owner_login="octocat",
             repository_name="hello-world",
         )
+
+
+# --- Issue-parent GraphQL query emission (issue #488) ------------------------
+
+
+def test_the_emitted_issue_parent_query_is_syntactically_valid_graphql() -> None:
+    # Regression (issue #488): the parent-query template used to close only
+    # four of its five GraphQL braces — invalid GraphQL that stayed valid
+    # Python and passed every fabricated-response test. This test validates
+    # the actual outbound query with a real GraphQL grammar parser
+    # (development-only dependency), so a malformed emission cannot ship.
+    fetch = FakeFetcher(
+        [
+            _mint_response(),
+            _json(
+                200,
+                {},
+                {"data": {"repository": {"issue": {"parent": None}}}},
+            ),
+        ]
+    )
+
+    observation = _client(fetch).get_issue_parent(
+        github_installation_id=4242,
+        owner_login="octocat",
+        repository_name="hello-world",
+        issue_number=_ISSUE_NUMBER,
+    )
+
+    # The installation-authenticated read-only GraphQL POST carried the
+    # outbound query body at the documented GraphQL endpoint.
+    assert fetch.calls[1][0] == f"{GITHUB_API_BASE_URL}/graphql"
+    assert fetch.calls[1][1] == "POST"
+    outbound_body = fetch.calls[1][4]
+    assert outbound_body is not None
+    outbound = json.loads(outbound_body)
+    document = parse(outbound["query"])
+
+    # The emitted document is exactly one anonymous read (query) operation
+    # selecting the intended repository, issue, and parent identity fields
+    # under the addressed owner/name/number (comparing the parser-normalized
+    # document, not incidental string shape).
+    assert len(document.definitions) == 1
+    definition = document.definitions[0]
+    assert isinstance(definition, OperationDefinitionNode)
+    assert definition.operation.value == "query"
+    assert (
+        print_ast(document).strip()
+        == textwrap.dedent(
+            """
+            {
+              repository(owner: "octocat", name: "hello-world") {
+                issue(number: 42) {
+                  parent {
+                    databaseId
+                    repository {
+                      databaseId
+                    }
+                  }
+                }
+              }
+            }
+            """
+        ).strip()
+    )
+    # A null parent inside the well-formed answer remains the authoritative
+    # no-parent fact through the existing fail-closed response parsing.
+    assert observation.parent is None
