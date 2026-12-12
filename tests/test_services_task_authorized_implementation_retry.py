@@ -1013,7 +1013,7 @@ def test_the_detached_retry_dispatch_records_registers_admits_and_attaches_exact
     assert json.loads(admitted_message) == {
         "type": "review_result",
         "schema_version": 1,
-        "outcome": "accepted",
+        "outcome": "ACCEPTED",
         "summary": _SUMMARY,
         "findings": [],
     }

@@ -952,7 +952,7 @@ def test_the_detached_dispatch_admits_the_persisted_acceptance_verbatim() -> Non
     assert json.loads(admission[1]) == {
         "type": "review_result",
         "schema_version": 1,
-        "outcome": "accepted",
+        "outcome": "ACCEPTED",
         "summary": _SUMMARY,
         "findings": [],
     }

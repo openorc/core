@@ -17,6 +17,8 @@ import json
 
 from openorc.domain.reviews import ReviewIteration, ReviewOutcome
 from openorc.protocol.models import (
+    REVIEW_OUTCOME_ACCEPTED,
+    REVIEW_OUTCOME_CHANGES_REQUESTED,
     REVIEW_RESULT_FAMILY,
     SCHEMA_VERSION,
     ReviewResult,
@@ -26,17 +28,38 @@ from openorc.services.errors import ConflictError
 __all__ = ["accepted_review_result_from_iteration", "serialize_review_result"]
 
 
+def _canonical_review_outcome(outcome: str) -> str:
+    """The canonical v1 wire value for a validated Reviewer outcome.
+
+    The validated typed outcome reaches this boundary either as the internal
+    domain ``ReviewOutcome`` (a lowercase ``StrEnum``) or as its canonical
+    protocol wire value; the shared outbound envelope serializes only the
+    canonical wire value and never an internal representation.
+    """
+    if outcome in (ReviewOutcome.ACCEPTED, REVIEW_OUTCOME_ACCEPTED):
+        return REVIEW_OUTCOME_ACCEPTED
+    if outcome in (ReviewOutcome.CHANGES_REQUESTED, REVIEW_OUTCOME_CHANGES_REQUESTED):
+        return REVIEW_OUTCOME_CHANGES_REQUESTED
+    raise ConflictError(
+        "the review result carries an outcome outside the validated "
+        "Reviewer vocabulary; no handoff envelope is produced"
+    )
+
+
 def serialize_review_result(review_result: ReviewResult) -> str:
     """The substantive Producer message: structural serialization only.
 
     The routed artifact is the exact canonical ``review_result`` formal
     envelope the Reviewer produced — no new remediation template, no
-    inferred instructions, and no rewriting of free-text fields.
+    inferred instructions, and no rewriting of free-text fields. The
+    validated outcome is serialized to its canonical v1 wire value
+    (issue #492); the internal domain/persistence representation is
+    unchanged.
     """
     payload = {
         "type": REVIEW_RESULT_FAMILY,
         "schema_version": SCHEMA_VERSION,
-        "outcome": review_result.outcome,
+        "outcome": _canonical_review_outcome(review_result.outcome),
         "summary": review_result.summary,
         "findings": [
             {"summary": finding.summary, "details": finding.details}
