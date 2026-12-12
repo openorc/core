@@ -270,6 +270,10 @@ export class FakeClineCoreClient implements BridgeSdkClient {
     options?: { sessionId?: string },
   ): Promise<() => void> {
     this.record("subscribe_hub", { filter: options?.sessionId ?? null });
+    // Scripted outcomes (issue #495): a scripted failure stands in for a
+    // native connection/registration failure thrown before any handle is
+    // returned, exactly like the real client adapter.
+    await this.apply("subscribe_hub", () => undefined);
     const entry = { filter: options?.sessionId ?? null, listener, active: true };
     this.hubSubscriptions.push(entry);
     return () => {

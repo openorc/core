@@ -285,4 +285,28 @@ describe("hub event envelopes (subscribe_hub)", () => {
     expect(eventsOf(bridge.frames).length).toBe(0);
     expect(fake.callsOf("start").length).toBe(1);
   });
+
+
+  it("classifies a native subscribe_hub refusal through the guarded boundary (issue #495)", async () => {
+    const fake = new FakeClineCoreClient();
+    fake.script("subscribe_hub", [
+      { error: hubCommandRefusal("invalid_payload", "stream.subscribe") },
+      { error: hubTransportError("hub_connection_closed", 1006) },
+    ]);
+    const bridge = await connectedBridge(fake);
+
+    // A positively identified Hub refusal keeps its safe machine code at
+    // the wire boundary — distinct from the generic unclassified fallback,
+    // which carries no code at all (issue #495 review finding).
+    bridge.feed(`${requestLine(2, "subscribe_hub", { session_id: "s1" })}\n`);
+    await until(() => (bridge.frames.some((frame) => frame["id"] === 2) ? true : undefined));
+    expect(errorOf(bridge.frames, 2).data).toEqual({ kind: "sdk_operation_rejected", code: "invalid_payload" });
+
+    // A pinned hub transport code on the subscription path classifies as
+    // the established uncertain outcome, with no invented code attached.
+    bridge.feed(`${requestLine(3, "subscribe_hub", { session_id: "s1" })}\n`);
+    await until(() => (bridge.frames.some((frame) => frame["id"] === 3) ? true : undefined));
+    expect(errorOf(bridge.frames, 3).data).toEqual({ kind: "uncertain_outcome" });
+    expect(fake.callsOf("subscribe_hub").length).toBe(2);
+  });
 });
