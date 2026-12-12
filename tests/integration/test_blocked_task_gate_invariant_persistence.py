@@ -18,7 +18,12 @@ tooling applies every committed migration):
 - the deliberate converse exemptions: archival clears the pointer while the
   pending exceptional gate and its unresolved block remain as truthful
   terminal history, and a superseded pending ordinary gate stays legal
-  history under the blocked Task's new exceptional gate.
+  history under the blocked Task's new exceptional gate;
+- the #491 terminalization-commitment exemption: the committed two-stage
+  intermediate state of a current blocked Task — resolved exceptional gate,
+  cleared pointer, durable set-once #317 commitment — validates at the
+  committed-state boundary, while every uncommitted blocked Task keeps the
+  full requirement.
 
 No live GitHub, runtime, or Supabase Auth access. The suite consumes the
 explicitly supplied non-production branch database per
@@ -36,11 +41,11 @@ from psycopg.errors import ForeignKeyViolation, RaiseException, UniqueViolation
 
 from openorc.domain.blocks import TaskBlockReason
 from openorc.domain.gates import OwnerGateStatus, OwnerGateType
-from openorc.domain.tasks import TaskStatus
+from openorc.domain.tasks import TaskStatus, TaskTerminalizationOrigin
 from openorc.persistence import blocks as block_repositories
 from openorc.persistence import tasks as task_repositories
 from openorc.persistence.blocks import list_current_task_blocks
-from openorc.persistence.gates import get_owner_gate
+from openorc.persistence.gates import get_owner_gate, resolve_owner_gate
 from openorc.persistence.pool import DatabasePool
 from tests.integration.test_exceptional_block_gate_persistence import (
     _install,
@@ -275,3 +280,60 @@ def test_a_pending_superseded_ordinary_gate_remains_legal_history(
     assert prior.status is OwnerGateStatus.PENDING
     assert prior.decided_at is None
     assert result.task.current_owner_gate_id == result.owner_gate.id
+
+
+def test_a_committed_blocked_terminalization_may_clear_the_pointer(
+    conn: Connection[Any],
+) -> None:
+    """The #491 exemption: the committed two-stage intermediate state is legal.
+
+    The Owner cancellation's decision composition resolves the exact
+    current exceptional gate — the real ``resolve_owner_gate`` primitive,
+    which also clears the Task's current-gate pointer — and then commits
+    the exact-Task #317 terminalization commitment on the rotated token,
+    while the nonterminal ``blocked`` primary status is retained until the
+    finalizer's archival. Forcing the deferred constraints at that
+    committed intermediate state — the exact boundary the deployed pre-#317
+    invariant rejected at COMMIT (issue #491) — must not refuse. The
+    exemption is narrow — every uncommitted blocked Task keeps the full
+    requirement (proven by the direct refusals above, which run against
+    the same replaced assertion).
+    """
+    facts, result = _blocked_task(conn)
+    # The decision composition's gate resolution: the real primitive
+    # resolves the gate CANCELLED, clears the current-gate pointer, and
+    # rotates the Task token in one atomic transition.
+    resolved = resolve_owner_gate(
+        facts["pool"],
+        owner_gate_id=result.owner_gate.id,
+        outcome=OwnerGateStatus.CANCELLED,
+        expected_task_state_token=result.task.state_token,
+    )
+    assert resolved.task is not None
+    assert resolved.task.current_owner_gate_id is None
+    assert resolved.task.state_token != result.task.state_token
+    # The exact-Task terminalization commitment commits on the post-
+    # resolution rotated token, leaving the Task blocked and unarchived.
+    committed = task_repositories.commit_task_terminalization(
+        facts["pool"],
+        facts["task_id"],
+        expected_state_token=resolved.task.state_token,
+        terminal_outcome=TaskStatus.CANCELLED,
+        origin=TaskTerminalizationOrigin.OWNER_CANCELLED,
+    )
+    assert committed is not None
+    assert committed.terminalization_outcome is TaskStatus.CANCELLED
+    assert committed.status is TaskStatus.BLOCKED
+    assert committed.archived_at is None
+    assert committed.current_owner_gate_id is None
+    # Forcing the deferred constraints now validates the committed
+    # intermediate state under the terminalization-commitment exemption.
+    _flush(conn)
+    # The resolved gate and its unresolved block stay exactly as the
+    # decision committed them.
+    gate = get_owner_gate(facts["pool"], owner_gate_id=result.owner_gate.id)
+    assert gate is not None
+    assert gate.status is OwnerGateStatus.CANCELLED
+    assert gate.task_block_id == result.task_block.id
+    blocks = list_current_task_blocks(facts["pool"], task_id=facts["task_id"])
+    assert [block.id for block in blocks] == [result.task_block.id]

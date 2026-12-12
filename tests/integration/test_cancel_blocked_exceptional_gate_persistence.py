@@ -14,6 +14,15 @@ over the #258 exceptional blocking foundation:
 - the gate's bound TaskBlock stays unresolved history and the archival
   never rewrites it;
 - a stale replay with the pre-cancellation token applies nothing;
+- the #491 commit-boundary regression: the committed pre-archival
+  intermediate state — blocked Task, resolved gate, cleared pointer,
+  committed terminalization commitment — satisfies every deferred
+  constraint when they are forced (``SET CONSTRAINTS ALL IMMEDIATE``),
+  which is the exact committed-state boundary the deployed pre-#317
+  invariant rejected at COMMIT, and the subsequent authoritative final
+  archival commits atomically through the existing finalization
+  submission seam (the accepted delivery defers the finalizer, so the
+  intermediate state is observable before the archival);
 - exceptional BLOCKED cancellation never reaches the delegating E5/E7
   ``cancel_task_composition`` seam: the unified command owns the
   canonical-PR preflight, the confirmed-merge precedence, and the durable
@@ -43,6 +52,12 @@ from openorc.persistence.gates import get_owner_gate
 from openorc.persistence.pool import DatabasePool
 from openorc.services.errors import StaleOperationError
 from openorc.services.task_cancellation import cancel_task
+from openorc.services.task_terminal_finalization import (
+    TerminalFinalizationKind,
+    TerminalFinalizationSubmissionOutcome,
+    finalize_task_terminalization,
+)
+from tests.integration.test_blocked_task_gate_invariant_persistence import _flush
 from tests.integration.test_exceptional_block_gate_persistence import (
     _event_counts,
     _install,
@@ -81,6 +96,7 @@ def _cancel(
     *,
     expected_state_token: Any,
     github: Any,
+    terminal_finalization_submission: Any = None,
 ) -> Any:
     return cancel_task(
         pool,
@@ -90,7 +106,21 @@ def _cancel(
         workspace_id=cast(uuid.UUID, facts["workspace_id"]),
         task_id=cast(uuid.UUID, facts["task_id"]),
         expected_state_token=cast(uuid.UUID, expected_state_token),
+        terminal_finalization_submission=terminal_finalization_submission,
     )
+
+
+class _AcceptedFinalizationSubmission:
+    """A finalization submission seam that accepts the delivery elsewhere.
+
+    An accepted delivery means the finalizer runs later (or never — the
+    accepted v1 limitation): the arranging caller performs no in-process
+    archival fallback, so the committed decision's pre-archival
+    intermediate state stays observable for the invariant checks below.
+    """
+
+    def submit(self, *, workspace_id: Any, task_id: Any) -> Any:
+        return TerminalFinalizationSubmissionOutcome.ACCEPTED_FOR_DELIVERY
 
 
 def test_the_owner_cancellation_resolves_the_exceptional_gate_and_archives_atomically(
@@ -205,6 +235,127 @@ def test_a_stale_replay_after_the_cancellation_applies_nothing(
     gate = get_owner_gate(pool, owner_gate_id=installation.owner_gate.id)
     assert gate is not None
     assert gate.status is OwnerGateStatus.CANCELLED
+    assert _event_counts(conn, task_id) == {
+        "task_blocked": 1,
+        "owner_gate_created": 1,
+        "owner_gate_resolved": 1,
+        "task_cancelled": 1,
+    }
+
+
+def test_the_committed_pre_archival_state_satisfies_every_deferred_constraint(
+    conn: Connection[Any],
+) -> None:
+    """The #491 regression: the two-stage intermediate state commits cleanly.
+
+    The Owner cancellation of a safely inactive BLOCKED Task resolves its
+    exact current exceptional gate (clearing the current-gate pointer) and
+    commits the exact-Task terminalization commitment while the Task
+    deliberately retains its nonterminal ``blocked`` primary status until
+    the finalizer's archival (issue #317). Forcing every deferred
+    constraint at that intermediate state — the exact committed-state
+    boundary the deployed pre-#317 invariant rejected at COMMIT and rolled
+    the whole cancellation back — must not refuse (issue #491).
+    """
+    facts = _blocked_facts(conn)
+    pool = cast(DatabasePool, facts["pool"])
+    installation = facts["installation"]
+    task_id = cast(uuid.UUID, facts["task_id"])
+
+    outcome = _cancel(
+        pool,
+        facts,
+        expected_state_token=installation.task.state_token,
+        github=_NoGithub(),
+        terminal_finalization_submission=_AcceptedFinalizationSubmission(),
+    )
+
+    assert outcome.kind == "cancelled"
+    # The accepted delivery deferred the finalizer: the returned Task is
+    # the committed decision's pre-archival intermediate state.
+    assert outcome.task.status is TaskStatus.BLOCKED
+    assert outcome.task.archived_at is None
+    assert outcome.task.terminalization_outcome is TaskStatus.CANCELLED
+    assert outcome.task.terminalization_origin is TaskTerminalizationOrigin.OWNER_CANCELLED
+    assert outcome.task.terminalization_established_at is not None
+    assert outcome.task.current_owner_gate_id is None
+    assert outcome.task.state_token != installation.task.state_token
+    # Force every pending deferred constraint event now — the exact
+    # committed-state boundary production crossed. The terminalization-
+    # commitment exemption accepts the state; no archival has run.
+    _flush(conn)
+    # The intermediate state stands exactly as the decision committed it.
+    task = task_repositories.get_task(pool, task_id)
+    assert task is not None
+    assert task.status is TaskStatus.BLOCKED
+    assert task.archived_at is None
+    assert task.terminalization_outcome is TaskStatus.CANCELLED
+    assert task.current_owner_gate_id is None
+    gate = get_owner_gate(pool, owner_gate_id=installation.owner_gate.id)
+    assert gate is not None
+    assert gate.status is OwnerGateStatus.CANCELLED
+    assert gate.task_block_id == installation.task_block.id
+    blocks = list_task_blocks(pool, task_id=task_id)
+    assert [block.id for block in blocks] == [installation.task_block.id]
+    assert blocks[0].resolved_at is None
+
+
+def test_the_final_archival_commits_atomically_after_the_commitment(
+    conn: Connection[Any],
+) -> None:
+    """The full two-stage path: commitment, then the atomic final archival.
+
+    After the committed pre-archival intermediate state is proven safe at
+    the forced committed-state boundary, the authoritative finalization
+    archives exactly the committed outcome — terminal CANCELLED with the
+    truthful OWNER provenance, the gate and block retained as history —
+    and the archival's own deferred trigger events validate at the same
+    boundary.
+    """
+    facts = _blocked_facts(conn)
+    pool = cast(DatabasePool, facts["pool"])
+    installation = facts["installation"]
+    task_id = cast(uuid.UUID, facts["task_id"])
+
+    outcome = _cancel(
+        pool,
+        facts,
+        expected_state_token=installation.task.state_token,
+        github=_NoGithub(),
+        terminal_finalization_submission=_AcceptedFinalizationSubmission(),
+    )
+    assert outcome.kind == "cancelled"
+    _flush(conn)
+
+    finalization = finalize_task_terminalization(
+        pool,
+        None,
+        workspace_id=cast(uuid.UUID, facts["workspace_id"]),
+        task_id=task_id,
+    )
+    assert finalization.kind is TerminalFinalizationKind.ARCHIVED
+    # The archival's deferred trigger events validate at the same
+    # committed-state boundary.
+    _flush(conn)
+
+    final_task = task_repositories.get_task(pool, task_id)
+    assert final_task is not None
+    assert final_task.status is TaskStatus.CANCELLED
+    assert final_task.archived_at is not None
+    assert final_task.terminalization_outcome is TaskStatus.CANCELLED
+    assert final_task.terminalization_origin is TaskTerminalizationOrigin.OWNER_CANCELLED
+    assert final_task.terminal_cause is None
+    assert final_task.current_owner_gate_id is None
+    # The fixture Task carries no session bindings, so the archival's
+    # absorbing session end released nothing here.
+    assert finalization.released_session_bindings == ()
+    gate = get_owner_gate(pool, owner_gate_id=installation.owner_gate.id)
+    assert gate is not None
+    assert gate.status is OwnerGateStatus.CANCELLED
+    assert gate.decided_at is not None
+    blocks = list_task_blocks(pool, task_id=task_id)
+    assert [block.id for block in blocks] == [installation.task_block.id]
+    assert blocks[0].resolved_at is None
     assert _event_counts(conn, task_id) == {
         "task_blocked": 1,
         "owner_gate_created": 1,
