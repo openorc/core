@@ -19,11 +19,11 @@ tooling applies every committed migration):
   pending exceptional gate and its unresolved block remain as truthful
   terminal history, and a superseded pending ordinary gate stays legal
   history under the blocked Task's new exceptional gate;
-- the #491 terminalization-commitment exemption: a current blocked Task
-  whose set-once #317 commitment is durably committed may clear the
-  blocked pointer at the committed-state boundary — the legitimate
-  two-stage intermediate state — while every uncommitted blocked Task
-  keeps the full requirement.
+- the #491 terminalization-commitment exemption: the committed two-stage
+  intermediate state of a current blocked Task — resolved exceptional gate,
+  cleared pointer, durable set-once #317 commitment — validates at the
+  committed-state boundary, while every uncommitted blocked Task keeps the
+  full requirement.
 
 No live GitHub, runtime, or Supabase Auth access. The suite consumes the
 explicitly supplied non-production branch database per
@@ -45,7 +45,7 @@ from openorc.domain.tasks import TaskStatus, TaskTerminalizationOrigin
 from openorc.persistence import blocks as block_repositories
 from openorc.persistence import tasks as task_repositories
 from openorc.persistence.blocks import list_current_task_blocks
-from openorc.persistence.gates import get_owner_gate
+from openorc.persistence.gates import get_owner_gate, resolve_owner_gate
 from openorc.persistence.pool import DatabasePool
 from tests.integration.test_exceptional_block_gate_persistence import (
     _install,
@@ -287,34 +287,47 @@ def test_a_committed_blocked_terminalization_may_clear_the_pointer(
 ) -> None:
     """The #491 exemption: the committed two-stage intermediate state is legal.
 
-    A current BLOCKED Task whose exact-Task #317 terminalization commitment
-    is durably committed is in the legitimate two-stage intermediate state:
-    its exact current exceptional gate has already resolved and the pointer
-    has cleared, while the nonterminal primary status is retained until the
-    finalizer's archival. Forcing the deferred constraints there must not
-    refuse. The exemption is narrow — every uncommitted blocked Task keeps
-    the full requirement (proven by the direct refusals above, which run
-    against the same replaced assertion).
+    The Owner cancellation's decision composition resolves the exact
+    current exceptional gate — the real ``resolve_owner_gate`` primitive,
+    which also clears the Task's current-gate pointer — and then commits
+    the exact-Task #317 terminalization commitment on the rotated token,
+    while the nonterminal ``blocked`` primary status is retained until the
+    finalizer's archival. Forcing the deferred constraints at that
+    committed intermediate state — the exact boundary the deployed pre-#317
+    invariant rejected at COMMIT (issue #491) — must not refuse. The
+    exemption is narrow — every uncommitted blocked Task keeps the full
+    requirement (proven by the direct refusals above, which run against
+    the same replaced assertion).
     """
     facts, result = _blocked_task(conn)
-    task = task_repositories.get_task(facts["pool"], facts["task_id"])
-    assert task is not None
+    # The decision composition's gate resolution: the real primitive
+    # resolves the gate CANCELLED, clears the current-gate pointer, and
+    # rotates the Task token in one atomic transition.
+    resolved = resolve_owner_gate(
+        facts["pool"],
+        owner_gate_id=result.owner_gate.id,
+        outcome=OwnerGateStatus.CANCELLED,
+        expected_task_state_token=result.task.state_token,
+    )
+    assert resolved.task is not None
+    assert resolved.task.current_owner_gate_id is None
+    assert resolved.task.state_token != result.task.state_token
+    # The exact-Task terminalization commitment commits on the post-
+    # resolution rotated token, leaving the Task blocked and unarchived.
     committed = task_repositories.commit_task_terminalization(
         facts["pool"],
         facts["task_id"],
-        expected_state_token=task.state_token,
+        expected_state_token=resolved.task.state_token,
         terminal_outcome=TaskStatus.CANCELLED,
         origin=TaskTerminalizationOrigin.OWNER_CANCELLED,
     )
     assert committed is not None
     assert committed.terminalization_outcome is TaskStatus.CANCELLED
-    # The exemption: clearing the blocked pointer with the commitment
-    # present validates at the committed-state boundary — the exact state
-    # the deployed pre-#317 invariant rejected at COMMIT (issue #491).
-    conn.execute(
-        "update openorc.tasks set current_owner_gate_id = null where id = %s",
-        (facts["task_id"],),
-    )
+    assert committed.status is TaskStatus.BLOCKED
+    assert committed.archived_at is None
+    assert committed.current_owner_gate_id is None
+    # Forcing the deferred constraints now validates the committed
+    # intermediate state under the terminalization-commitment exemption.
     _flush(conn)
     # The resolved gate and its unresolved block stay exactly as the
     # decision committed them.
