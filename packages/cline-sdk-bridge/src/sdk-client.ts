@@ -78,6 +78,10 @@ interface HubCommandReplyLike {
 }
 
 interface NodeHubClientLike {
+  /** True only with an open socket AND a completed `client.register`
+   * (qualified pinned 0.2.1 semantics, issue #495): a closed socket, a
+   * connecting socket, or an unregistered client all report false. */
+  isConnected(): boolean;
   connect(): Promise<void>;
   command(
     command: string,
@@ -154,7 +158,11 @@ export function nativeReasoningFields(
   return { thinking: true, reasoningEffort: effort };
 }
 
-class ClineCoreBridgeClient implements BridgeSdkClient {
+/** The production client adapter between the bridge surface and the pinned
+ * SDK (see `createRealClientFactory`). Exported for the controlled
+ * real-SDK transport tests (issue #495), which inject a stub `ClineCore`
+ * while exercising the real hub-client lifecycle against a stub Hub. */
+export class ClineCoreBridgeClient implements BridgeSdkClient {
   /** The lazily established hub-client attachment for this generation:
    * created on the first hub operation, reused thereafter, disposed with
    * the attachment. Concurrent hub operations share one attach attempt;
@@ -382,11 +390,52 @@ class ClineCoreBridgeClient implements BridgeSdkClient {
     return reply.payload ?? {};
   }
 
+  /** Hub-event envelope subscription with dormant-client re-establishment
+   * (issue #495).
+   *
+   * Qualified pinned 0.2.1 connectivity contract (static source evidence,
+   * recorded in `QUALIFICATION-0-2-1.md`): `subscribe` registers only a
+   * local listener — subscription frames are sent solely by
+   * `adjustSubscriptionCount` when the socket is open, and a socket closed
+   * with zero active subscriptions schedules no reconnect. The cached
+   * attach promise therefore outlives the connection: reusing it after an
+   * idle zero-subscription close returns a silent success handle with no
+   * wire registration. Unlike the hub `command()` surface (whose
+   * `commandOnce` always `connect()`s first), the subscribe path never
+   * re-established the transport itself.
+   *
+   * Before reporting registration success, a client reporting
+   * `!isConnected()` is re-established through the qualified public
+   * `connect()`: it opens a fresh socket, re-registers the client,
+   * re-issues the retained subscription frames, coalesces concurrent
+   * callers on one in-flight attempt, and clears its own failure state so
+   * a later subscribe retries. A known failure propagates uncaught for
+   * boundary classification instead of a silent success handle. This
+   * establishes transport only: the local handle is never treated as a
+   * Hub-side registration acknowledgement, and disconnect-after-subscribe
+   * delivery still relies on the SDK's own subscribed-transport reconnect
+   * (documented residual gap; no replay or watchdog here). */
   async subscribeHub(
     listener: (event: SdkHubEvent) => void,
     options?: { sessionId?: string },
   ): Promise<() => void> {
-    const hub = await this.requireHub();
+    const attach = this.requireHub();
+    const hub = await attach;
+    if (this.hubAttach !== attach) {
+      // The attachment generation was disposed or replaced while this
+      // attach was in flight; a replaced or disposed hub client is never
+      // reconnected or subscribed (issue #495). Thrown uncaught for
+      // boundary classification.
+      throw new Error("the hub attachment generation changed before the subscription could be registered");
+    }
+    if (!hub.isConnected()) {
+      await hub.connect();
+      if (this.hubAttach !== attach) {
+        // Disposal won the race with re-establishment: never report a
+        // subscription handle over a disposed attachment generation.
+        throw new Error("the hub attachment generation changed before the subscription could be registered");
+      }
+    }
     // The pinned HubEventEnvelope is structurally assignable to the bridge's
     // envelope-only SdkHubEvent (event name, session identity, sequence,
     // payload), so forwarding stays verbatim with no re-shaping.

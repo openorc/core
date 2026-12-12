@@ -570,9 +570,17 @@ export class BridgeCore {
       filter: request.session_id,
       sdkUnsubscribe: () => undefined,
     };
-    subscription.sdkUnsubscribe = await client.subscribeHub(
-      (event) => this.forwardHubEvent(subscription, event),
-      request.session_id !== null ? { sessionId: request.session_id } : undefined,
+    // Guarded classification (issue #495): native connection or
+    // registration failures from the hub subscription path must flow
+    // through `classifyNativeError("subscribe_hub", …)` so positively
+    // identified SDK refusal codes (and transport-code handling) survive
+    // the boundary instead of collapsing into the generic unclassified
+    // fallback.
+    subscription.sdkUnsubscribe = await this.guarded("subscribe_hub", async () =>
+      client.subscribeHub(
+        (event) => this.forwardHubEvent(subscription, event),
+        request.session_id !== null ? { sessionId: request.session_id } : undefined,
+      ),
     );
     this.subscriptions.set(subscription.id, subscription);
     return { subscription_id: subscription.id };

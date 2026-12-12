@@ -167,3 +167,77 @@ bridge tests use synthetic replies):
   exposed. Discovery/configuration does not imply actual inference
   usability (see the SDK1 evidence link above); no hardcoded free model and
   no test inference exist in the product code.
+
+## Dormant-client re-establishment evidence (issue #495)
+
+Status: **qualified** for the cached-hub-client subscribe path. Evidence
+recorded 2026-12-13 against the pinned 0.2.1 installed package (static
+bundle analysis plus the committed controlled-transport regression).
+
+Static findings (pinned-bundle source analysis):
+
+1. `NodeHubClient.subscribe` registers only a local listener. Subscription
+   frames are sent solely by `adjustSubscriptionCount` while the socket is
+   open (`readyState === 1`); while disconnected the count is only recorded.
+2. The reconnect machinery (`reconnectSubscribedTransport` / the socket
+   close handler / `connect()`'s own failure path) schedules a reconnect
+   only when `hasActiveSubscriptions()` is true. A socket closed with zero
+   active subscriptions schedules no reconnect — the cached attach promise
+   in the bridge adapter outlives the connection and later subscribes on
+   that dormant client would silently register a local listener with no
+   wire registration (the Phase 3L production defect).
+3. `isConnected()` is a documented public member: true only with an open
+   socket AND a completed `client.register` (`registered`).
+4. `connect()` is a documented public member and the same re-establishment
+   seam every hub `command()` already uses (`commandOnce` calls
+   `connect()` first — which is why commands survive dormancy while the
+   subscribe path did not). On a dormant client it opens a fresh socket,
+   re-registers, re-issues `stream.subscribe` frames for every retained
+   subscription key, and resets the reconnect attempt counter. Concurrent
+   callers coalesce on one in-flight attempt (`connectPromise`), and a
+   failed attempt clears that promise so a later call retries. A failed
+   connect rejects with the pinned `HubTransportError` codes
+   (`hub_connect_timeout` / `hub_connect_failed` / `hub_connection_closed` /
+   `hub_connection_not_open`) — classified by the existing bridge boundary
+   discipline for `subscribe_hub`.
+
+Controlled-transport regression (real pinned client, real stub Hub,
+`tests/transport.test.ts` "dormant hub-client re-establishment before
+subscription (issue #495)"):
+
+- A last-subscription release followed by a transport loss with zero active
+  subscriptions produces no reconnect (observed over a window beyond the
+  pinned backoff base): the dormant state is reproduced, not assumed.
+- The production adapter's `subscribeHub` then re-establishes the cached
+  client before registering: the stub Hub observes a fresh
+  `client.register` and a real one-way `stream.subscribe` frame on the
+  wire, and an attributable event envelope is delivered through the new
+  subscription — not merely an assertion that `connect()` was called.
+- A representative connection failure (endpoint closed) refuses the
+  registration with a typed `hub_*` transport rejection and leaves no
+  subscription frame on the wire.
+- Concurrent subscriptions on a dormant client coalesce into exactly one
+  new registration with one subscription frame each.
+- The bridge wire boundary classifies a positively identified native
+  refusal through the guarded `subscribe_hub` path (safe machine code
+  preserved in `error.data`), distinct from the generic unclassified
+  fallback (bridge.ts now wraps the subscription path in
+  `guarded("subscribe_hub", …)`).
+
+Retained limitations (recorded, not worked around; issue #495 scope):
+
+- Disconnect-after-subscribe delivery still relies on the SDK's own
+  subscribed-transport reconnect (`reconnectSubscribedTransport`, gated on
+  active subscriptions — now positive for a registered subscription); any
+  subsequent zero-active-subscription dormancy is corrected at the next
+  registration, not eagerly.
+- Initial-cursor gap: events emitted before a subscription's
+  `stream.subscribe` frame is issued are not replayed from the Hub's
+  durable log for that registration (the pinned client replays only its
+  own `lastEventSequenceByKey` cursor on reconnect). No general replay or
+  watchdog machinery is added in this leaf.
+- The local subscription handle is never treated as a Hub-side registration
+  acknowledgement; positive observation remains owned by the admitted
+  receipt/observation discipline above the bridge.
+- Stranded Task recovery and operational diagnostics remain separate
+  concerns; this fix alone does not settle already-lost outcomes.

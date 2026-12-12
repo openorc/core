@@ -27,6 +27,10 @@ import { join } from "node:path";
 import type { RawData, WebSocket as StubSocket } from "ws";
 import { WebSocketServer } from "ws";
 import * as ClineSdk from "@cline/sdk";
+import type { ClineCore } from "@cline/sdk";
+import { ClineCoreBridgeClient } from "../src/sdk-client.js";
+import type { SdkHubEvent } from "../src/bridge.js";
+import type { WireRemoteConfig } from "../src/types.js";
 
 type Envelope = Record<string, unknown>;
 type Frame = { kind?: string; envelope?: Envelope };
@@ -35,19 +39,32 @@ interface StubHubState {
   registrations: number;
   enqueueFrames: Envelope[];
   abortFrames: Envelope[];
+  /** Flat `stream.subscribe` frames observed on the wire (issue #495):
+   * the pinned client sends these one-way frames only over an open socket. */
+  subscribeFrames: Envelope[];
   scenario: "ack" | "drop-after-dispatch";
 }
 
 interface StubHubHandle {
   url: string;
   state: StubHubState;
+  /** Currently attached client sockets (0 after every socket closed). */
+  connectionCount(): number;
   /** Server-initiated close of every attached client socket (transport loss). */
   drop(): void;
+  /** Broadcast one Hub event envelope to every attached client socket. */
+  emit(event: Envelope): void;
   close(): Promise<void>;
 }
 
 async function startStubHub(): Promise<StubHubHandle> {
-  const state: StubHubState = { registrations: 0, enqueueFrames: [], abortFrames: [], scenario: "ack" };
+  const state: StubHubState = {
+    registrations: 0,
+    enqueueFrames: [],
+    abortFrames: [],
+    subscribeFrames: [],
+    scenario: "ack",
+  };
   const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
   const clients = new Set<StubSocket>();
   // The server binds asynchronously: wait for the ephemeral port before use.
@@ -64,6 +81,12 @@ async function startStubHub(): Promise<StubHubHandle> {
       try {
         frame = JSON.parse(String(data)) as Frame;
       } catch {
+        return;
+      }
+      if (frame.kind === "stream.subscribe") {
+        // One-way flat subscription frame from the pinned client (issue
+        // #495 evidence): sent only while the socket is open.
+        state.subscribeFrames.push(frame as Envelope);
         return;
       }
       const envelope = frame.envelope;
@@ -117,8 +140,14 @@ async function startStubHub(): Promise<StubHubHandle> {
   return {
     url,
     state,
+    connectionCount: () => clients.size,
     drop: () => {
       for (const socket of clients) socket.close();
+    },
+    emit: (event) => {
+      for (const socket of clients) {
+        socket.send(JSON.stringify({ kind: "event", envelope: event }));
+      }
     },
     close: () =>
       new Promise<void>((resolve) => {
@@ -301,5 +330,126 @@ describe("real pinned ClineCore remote-path transport behavior (issue #407)", ()
     // dispatch of the consequential control command, no retransmission.
     expect(hub.state.abortFrames).toHaveLength(1);
     expect(hub.state.registrations).toBe(1);
+  });
+});
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function untilCondition<T>(probe: () => T | undefined, timeoutMs = 5000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = probe();
+    if (value !== undefined) {
+      return value;
+    }
+    if (Date.now() > deadline) {
+      throw new Error("condition not met within timeout");
+    }
+    await delay(25);
+  }
+}
+
+async function untilConnectionCount(hub: StubHubHandle, count: number): Promise<void> {
+  await untilCondition(() => (hub.connectionCount() === count ? true : undefined));
+}
+
+async function untilSubscribeFrames(hub: StubHubHandle, count: number): Promise<void> {
+  await untilCondition(() => (hub.state.subscribeFrames.length >= count ? true : undefined));
+}
+
+/** Issue #495 evidence: the production bridge adapter's hub subscription
+ * path against the real pinned `NodeHubClient` and a real stub Hub. The
+ * `ClineCore` dependency is stubbed at its own seam — the hub-client
+ * lifecycle under test (attach caching, dormancy, re-establishment,
+ * registration) is the real pinned client over real WebSockets, exactly the
+ * mechanism the production incidents exercised. */
+describe("dormant hub-client re-establishment before subscription (issue #495)", () => {
+  const SESSION = "exact-session-495";
+
+  function makeAdapter(hub: StubHubHandle): ClineCoreBridgeClient {
+    const stubCore = { dispose: async (): Promise<void> => undefined } as unknown as ClineCore;
+    const remote: WireRemoteConfig = { endpoint: hub.url, client_identity: "openorc-core/test" };
+    const adapter = new ClineCoreBridgeClient(stubCore, remote);
+    openCores.push(adapter);
+    return adapter;
+  }
+
+  it("re-establishes a cached dormant client before registering, and the subscription reaches the wire", async () => {
+    const hub = await startStubHub();
+    openHubs.push(hub);
+    const adapter = makeAdapter(hub);
+
+    // Healthy path: the lazily attached hub client connects and the
+    // subscription frame goes out over the open socket.
+    const first = await adapter.subscribeHub(() => {}, { sessionId: SESSION });
+    await untilSubscribeFrames(hub, 1);
+    first();
+
+    // Last-subscription release, then a transport loss with zero active
+    // subscriptions: the pinned client schedules no reconnect — the exact
+    // dormant state the production incidents reached after terminal cleanup.
+    hub.drop();
+    await untilConnectionCount(hub, 0);
+    const quietRegistrations = hub.state.registrations;
+    await delay(700); // exceeds the pinned reconnect backoff base window
+    expect(hub.connectionCount()).toBe(0);
+    expect(hub.state.registrations).toBe(quietRegistrations);
+
+    // The fix: the next subscription re-establishes the cached client — a
+    // fresh registration plus a real stream.subscribe frame on the wire —
+    // and an attributable event is delivered through it.
+    const received: SdkHubEvent[] = [];
+    const second = await adapter.subscribeHub((event) => received.push(event), { sessionId: SESSION });
+    await untilSubscribeFrames(hub, 2);
+    expect(hub.state.registrations).toBeGreaterThan(quietRegistrations);
+    hub.emit({ event: "run.started", sessionId: SESSION, sequence: 7, payload: { requestId: "r-495" } });
+    await untilCondition(() => (received.length > 0 ? true : undefined));
+    expect(received[0]).toMatchObject({ event: "run.started", sessionId: SESSION });
+    second();
+  });
+  it("refuses registration with a typed transport failure when re-establishment cannot connect", async () => {
+    const hub = await startStubHub();
+    openHubs.push(hub);
+    const adapter = makeAdapter(hub);
+
+    const handle = await adapter.subscribeHub(() => {}, { sessionId: SESSION });
+    await untilSubscribeFrames(hub, 1);
+    handle();
+    hub.drop();
+    await untilConnectionCount(hub, 0);
+    await hub.close(); // the endpoint is gone: re-establishment cannot succeed
+
+    const framesBefore = hub.state.subscribeFrames.length;
+    const pending = adapter.subscribeHub(() => {}, { sessionId: SESSION });
+    await expect(pending).rejects.toMatchObject({ code: expect.stringMatching(/^hub_/) });
+    // The refused registration left no subscription frame on the wire.
+    expect(hub.state.subscribeFrames).toHaveLength(framesBefore);
+  });
+
+  it("coalesces concurrent re-establishment into one registration", async () => {
+    const hub = await startStubHub();
+    openHubs.push(hub);
+    const adapter = makeAdapter(hub);
+
+    const handle = await adapter.subscribeHub(() => {}, { sessionId: SESSION });
+    await untilSubscribeFrames(hub, 1);
+    handle();
+    hub.drop();
+    await untilConnectionCount(hub, 0);
+    const quietRegistrations = hub.state.registrations;
+
+    const [second, third] = await Promise.all([
+      adapter.subscribeHub(() => {}, { sessionId: SESSION }),
+      adapter.subscribeHub(() => {}, { sessionId: "exact-session-495-c" }),
+    ]);
+    await untilSubscribeFrames(hub, 3);
+    // One shared re-establishment: exactly one new client registration for
+    // both subscriptions (the pinned connect() coalescing contract).
+    expect(hub.state.registrations - quietRegistrations).toBe(1);
+    expect(hub.state.subscribeFrames).toHaveLength(3);
+    second();
+    third();
   });
 });
