@@ -990,7 +990,11 @@ class DetachedTurnObservationHost:
             if binding is None or binding.task_id != task_id or binding.id != task_agent_session_id:
                 logger.warning(
                     "detached-turn observation registration resolved no matching session "
-                    "binding in its connection scope"
+                    "binding in its connection scope (task %s, task session %s, "
+                    "connection %s)",
+                    task_id,
+                    task_agent_session_id,
+                    connection_id,
                 )
                 raise self._refusal(ObservationRegistrationRefusalReason.SESSION_BINDING_UNRESOLVED)
             # The registration's receipt-epoch resolution (issue #341): the
@@ -1082,7 +1086,10 @@ class DetachedTurnObservationHost:
                 logger.warning(
                     "establishment observation registration resolved no outstanding "
                     "initialization receipt carrying the provisional identity in "
-                    "its connection scope"
+                    "its connection scope (task %s, task session %s, connection %s)",
+                    task_id,
+                    task_agent_session_id,
+                    connection_id,
                 )
                 raise self._refusal(ObservationRegistrationRefusalReason.SESSION_BINDING_UNRESOLVED)
             self._register_proven_session(
@@ -2130,6 +2137,16 @@ class DetachedTurnObservationHost:
                     entry.task_agent_session_id,
                 )
                 return
+        # The Phase 3 dogfood observed-completion milestone (issue #497):
+        # evidence of what the observation actually settled, with the safe
+        # scope identifiers — never an assumed subscription health or
+        # delivery state.
+        logger.info(
+            "detached-turn observation settled (%s) for task %s session %s",
+            outcome.kind.value,
+            entry.task_id,
+            entry.task_agent_session_id,
+        )
         if outcome.kind in _TERMINAL_CHECKPOINT_SETTLEMENT_KINDS:
             # The deliberate terminal-turn cost checkpoint (issue #445):
             # strictly after the settlement committed and strictly before

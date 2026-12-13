@@ -1017,8 +1017,11 @@ def _admit_detached_initialization(
     except AgentRuntimeUncertainOutcomeError as error:
         logger.warning(
             "the detached initialization admission ended with an uncertain "
-            "outcome; the receipt stays conservatively claimed and is never "
-            "re-dispatched"
+            "outcome for task %s session %s (receipt %s); the receipt stays "
+            "conservatively claimed and is never re-dispatched",
+            task_id,
+            binding.id,
+            receipt.id,
         )
         raise ExternalOperationUncertainError(
             "the outcome of the initialization admission is unknown; the "
@@ -1056,6 +1059,18 @@ def _admit_detached_initialization(
             "attached after its known admission; authoritative recovery is "
             "required and the establishment is never re-dispatched"
         ) from error
+    # The Phase 3 dogfood diagnostic milestone (issue #497): durable
+    # admission is a fact Core owns, so it is logged with the safe scope
+    # identifiers; observed completion is reported only where the
+    # settlement itself logs it. This milestone makes a CONNECTING binding
+    # with an admitted receipt distinguishable from an unobserved one in
+    # the existing log output.
+    logger.info(
+        "detached initialization admitted for task %s session %s (receipt %s)",
+        task_id,
+        binding.id,
+        receipt.id,
+    )
     reloaded = _require_scoped_binding(pool, workspace_id=workspace_id, task_id=task_id, role=role)
     return DispatchedSessionEstablishment(reloaded, outcome.receipt)
 

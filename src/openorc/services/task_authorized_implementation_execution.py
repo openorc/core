@@ -1061,8 +1061,11 @@ def _dispatch_detached_external_phase(
         except AgentRuntimeUncertainOutcomeError as error:
             logger.warning(
                 "the detached implementation admission ended with an uncertain "
-                "outcome; the receipt stays conservatively claimed and is "
-                "never re-dispatched"
+                "outcome for task %s session %s (receipt %s); the receipt "
+                "stays conservatively claimed and is never re-dispatched",
+                task_id,
+                reserved.producer_session.id,
+                receipt.id,
             )
             raise ExternalOperationUncertainError(
                 "the outcome of the implementation admission is unknown; the "
@@ -1108,6 +1111,15 @@ def _dispatch_detached_external_phase(
                 "attached after its known admission; authoritative recovery "
                 "is required and the attempt is never re-dispatched"
             ) from error
+        # The Phase 3 dogfood diagnostic milestone (issue #497): durable
+        # admission with the safe scope identifiers, so an admitted-but-
+        # unobserved attempt is distinguishable from a settled one.
+        logger.info(
+            "detached implementation turn admitted for task %s session %s (receipt %s)",
+            task_id,
+            reserved.producer_session.id,
+            receipt.id,
+        )
     # The attachment is released; the handoff is strictly post-dispatch and
     # never holds the runtime lease.
     if outcome.kind is TurnSettlementKind.SETTLED_VALIDATED_RESULT:

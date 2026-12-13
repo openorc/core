@@ -7,6 +7,7 @@ neither process surface depends on persistent local filesystem state.
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -88,6 +89,23 @@ GITHUB_WEBHOOK_SECRET_VAR = "OPENORC_GITHUB_WEBHOOK_SECRET"
 GITHUB_APP_USER_FLOW_CLIENT_ID_VAR = "OPENORC_GITHUB_APP_USER_FLOW_CLIENT_ID"
 GITHUB_APP_USER_FLOW_CLIENT_SECRET_VAR = "OPENORC_GITHUB_APP_USER_FLOW_CLIENT_SECRET"
 OTLP_ENDPOINT_VAR = "OPENORC_OTLP_ENDPOINT"
+# Deployment-configurable application logging verbosity (issue #497): the
+# configured level applies to the ``openorc`` application logger hierarchy
+# only. The process root logger keeps its INFO baseline, so dependency,
+# framework, and connected-runtime loggers inheriting the root never gain
+# DEBUG verbosity and never leak external-operation detail through the
+# process-wide stderr handler. The closed vocabulary is the standard Python
+# logging level names (case-insensitive); malformed values fail startup
+# like every other configuration error.
+LOG_LEVEL_VAR = "OPENORC_LOG_LEVEL"
+DEFAULT_LOG_LEVEL = logging.INFO
+_LOG_LEVELS_BY_NAME: Final[dict[str, int]] = {
+    "CRITICAL": logging.CRITICAL,
+    "DEBUG": logging.DEBUG,
+    "ERROR": logging.ERROR,
+    "INFO": logging.INFO,
+    "WARNING": logging.WARNING,
+}
 # Execution-mode selection (issue #86): runtime/deployment environment
 # configuration, not a database setting or build variant. ``regular`` is the
 # bounded API-local executor default and requires no queue backend;
@@ -363,6 +381,25 @@ def _read_optional_int(env: Mapping[str, str], name: str, *, minimum: int) -> in
     return value
 
 
+def _read_log_level(env: Mapping[str, str], name: str, *, default: int) -> int:
+    """Read one logging-level setting; blank/unset uses the default.
+
+    Accepts only the closed standard Python logging level vocabulary
+    (case-insensitive, whitespace-tolerant); any other supplied value is a
+    configuration error so misconfiguration fails startup like every other
+    configuration error.
+    """
+    raw = _read(env, name)
+    if raw is None:
+        return default
+    level = _LOG_LEVELS_BY_NAME.get(raw.strip().upper())
+    if level is None:
+        raise ConfigurationError(
+            f"{name} must be one of {', '.join(sorted(_LOG_LEVELS_BY_NAME))}; got {raw!r}"
+        )
+    return level
+
+
 def _parse_cors_allowed_origins(raw: str | None) -> tuple[str, ...]:
     """Parse the optional browser-CORS origin allow-list (issue #369).
 
@@ -471,6 +508,10 @@ class Settings:
     local_executor_workers: int = DEFAULT_LOCAL_EXECUTOR_WORKERS
     local_executor_pending: int = DEFAULT_LOCAL_EXECUTOR_PENDING
     otlp_endpoint: str | None = None
+    # Deployment-configurable application logging verbosity (issue #497):
+    # the level applied to the ``openorc`` application logger hierarchy by
+    # the observability bootstrap. The root logger keeps its INFO baseline.
+    log_level: int = DEFAULT_LOG_LEVEL
     # Optional browser-CORS origin allow-list (issue #369): HTTP mechanism
     # only. Empty means CORS is disabled (the default); parsed and validated
     # in from_env, never at request time.
@@ -734,6 +775,12 @@ class Settings:
                     f"base URL, got {otlp_endpoint!r}"
                 )
 
+        # Deployment-configurable application logging verbosity (issue
+        # #497): the ``openorc`` application logger hierarchy's level,
+        # resolved and validated here so misconfiguration fails startup
+        # like every other configuration error.
+        log_level = _read_log_level(source, LOG_LEVEL_VAR, default=DEFAULT_LOG_LEVEL)
+
         # Optional browser-CORS origin allow-list (issue #369). Parsed and
         # validated here so misconfiguration fails startup like every other
         # configuration error; an unset/blank value keeps CORS disabled.
@@ -802,6 +849,7 @@ class Settings:
             local_executor_workers=local_executor_workers,
             local_executor_pending=local_executor_pending,
             otlp_endpoint=otlp_endpoint,
+            log_level=log_level,
             cors_allowed_origins=cors_allowed_origins,
             api_rate_limit_requests_per_minute=api_rate_limit_requests_per_minute,
             api_max_request_body_bytes=api_max_request_body_bytes,

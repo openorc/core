@@ -219,6 +219,7 @@ def initialize_observability(
         log_pipeline.install(
             application_handlers=[log_pipeline.otel_logging_handler(installed_logger_provider)],
             process_handlers=[log_pipeline.stderr_baseline_handler(enrich=True)],
+            application_level=settings.log_level,
         )
         _state = _State(identity=identity, configured=True)
         _register_process_exit_flush()
@@ -226,6 +227,7 @@ def initialize_observability(
         log_pipeline.install(
             application_handlers=[],
             process_handlers=[log_pipeline.stderr_baseline_handler(enrich=False)],
+            application_level=settings.log_level,
         )
         _state = _State(identity=identity, configured=False)
     # Remaining case: staying unconfigured with a different identity. No
