@@ -66,6 +66,7 @@ from openorc.domain.sessions import canonical_effective_config_snapshot
 __all__ = [
     "DetachedTurnObservationKind",
     "DetachedTurnObservationSourceError",
+    "InitializationRecoveryCandidate",
     "NativeTurnEvidence",
     "ObservationLease",
     "ObservedTurnEvidence",
@@ -90,6 +91,7 @@ __all__ = [
     "TurnStatusEvidenceVerdict",
     "TurnTerminalClassification",
     "TurnTerminalOutcome",
+    "initialization_recovery_candidate_field_names",
     "outstanding_turn_observation_candidate_field_names",
     "task_detached_turn_early_completion_field_names",
     "task_detached_turn_receipt_field_names",
@@ -701,3 +703,51 @@ class OutstandingTurnObservationCandidate:
 def outstanding_turn_observation_candidate_field_names() -> frozenset[str]:
     """Return the exact field set an OutstandingTurnObservationCandidate exposes."""
     return frozenset(field.name for field in fields(OutstandingTurnObservationCandidate))
+
+
+@dataclass(frozen=True, slots=True)
+class InitializationRecoveryCandidate:
+    """One stranded initialization receipt's bounded maintenance identity facts.
+
+    The controlled stranded-initialization maintenance read (issue #496): an
+    outstanding ``admitted`` ``session_initialization`` receipt joined to its
+    exact authoritative ``task_agent_sessions`` binding, scoped to one exact
+    internal Workspace/Task identity. The candidate carries exactly the
+    durable facts the maintenance consultation consumes — the receipt
+    identity, its binding's Connection, the provisional
+    ``created_external_session_id`` a CONNECTING binding deliberately carries
+    nowhere else, and the receipt's acknowledged turn reference the status
+    classification attributes against.
+
+    Candidates are facts to re-prove by the maintenance command's own
+    derivation and the settlement seam's exclusive-lock one-shot re-proof,
+    never proven identities. Existing durable completion staging and
+    contradiction markers are never bypassed by a candidate's settlement.
+    """
+
+    receipt_id: UUID
+    workspace_id: UUID
+    task_id: UUID
+    task_agent_session_id: UUID
+    connection_id: UUID
+    provisional_external_session_id: str
+    admitted_turn_reference: str
+
+    def __post_init__(self) -> None:
+        for name in (
+            "receipt_id",
+            "workspace_id",
+            "task_id",
+            "task_agent_session_id",
+            "connection_id",
+        ):
+            _require_uuid(getattr(self, name), name)
+        _require_nonblank_str(
+            self.provisional_external_session_id, "provisional_external_session_id"
+        )
+        _require_nonblank_str(self.admitted_turn_reference, "admitted_turn_reference")
+
+
+def initialization_recovery_candidate_field_names() -> frozenset[str]:
+    """Return the exact field set an InitializationRecoveryCandidate exposes."""
+    return frozenset(field.name for field in fields(InitializationRecoveryCandidate))

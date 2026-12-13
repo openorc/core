@@ -50,6 +50,7 @@ from openorc.persistence.detached_turns import (
     create_task_detached_turn_receipt,
     get_outstanding_task_detached_turn_receipt,
     get_task_detached_turn_early_completion_for_update,
+    list_stranded_initialization_recovery_candidates,
     list_task_detached_turn_receipts_for_original_attempt,
     mark_task_detached_turn_admission_attempted,
     mark_task_detached_turn_receipt_contradicted,
@@ -594,4 +595,142 @@ def test_the_admission_attempt_stamp_is_set_once_and_the_refusal_releases_the_sl
             pool, receipt_id=receipt.id, task_id=task_id, workspace_id=workspace_id
         )
         is False
+    )
+
+
+def test_the_stranded_initialization_maintenance_enumeration_is_scoped_and_current(
+    conn: Connection[Any],
+) -> None:
+    """Issue #496: the exact-Task maintenance enumeration projects exactly the
+    outstanding admitted initialization receipts of the addressed current
+    Task — claimed, settled, and terminal-Task receipts never surface, a
+    foreign Task's receipts stay out of the addressed scope, and each
+    candidate carries the exact facts the maintenance consultation consumes."""
+    pool = _SingleConnectionPool(conn)
+    task_id, workspace_id = _insert_task_chain(conn)
+
+    connection_id = uuid.uuid4()
+    conn.execute(
+        "insert into openorc.connections (id, workspace_id, adapter_type, name) "
+        "values (%s, %s, 'cline', 'staged-hub')",
+        (connection_id, workspace_id),
+    )
+
+    def _connecting_session(task: Any, role: str) -> Any:
+        # A CONNECTING binding deliberately carries all four initialization
+        # facts NULL (the table's initialization-coherence CHECK enforces
+        # it); the provisional identity lives on the receipt alone.
+        session_id = uuid.uuid4()
+        conn.execute(
+            "insert into openorc.task_agent_sessions "
+            "(id, workspace_id, task_id, role, connection_id, lifecycle_status) "
+            "values (%s, %s, %s, %s, %s, 'connecting')",
+            (session_id, workspace_id, task, connection_id),
+        )
+        return session_id
+
+    def _initialization_receipt(
+        task: Any, session_id: Any, provisional_id: str, *, status: str
+    ) -> Any:
+        receipt = create_task_detached_turn_receipt(
+            pool,
+            workspace_id=workspace_id,
+            task_id=task,
+            task_agent_session_id=session_id,
+            operation=PendingTaskRuntimeInteractionOperation.SESSION_INITIALIZATION,
+            original_attempt_kind=OriginalAttemptKind.PLANNING_BOOTSTRAP_CLAIM,
+            original_attempt_id=uuid.uuid4(),
+            expected_formal_family="session_ready",
+            created_external_session_id=provisional_id,
+            effective_config_snapshot={"adapter": "cline", "configuration": {}},
+        )
+        if status in ("admitted", "settled"):
+            attached = attach_task_detached_turn_acknowledgement(
+                pool,
+                receipt_id=receipt.id,
+                task_id=task,
+                workspace_id=workspace_id,
+                admitted_turn_reference="run-" + provisional_id,
+            )
+            assert attached is not None
+        if status == "settled":
+            settled = settle_task_detached_turn_receipt(
+                pool,
+                receipt_id=receipt.id,
+                task_id=task,
+                workspace_id=workspace_id,
+                outcome={"settlement": "observed_failure"},
+            )
+            assert settled is not None
+        return receipt
+
+    # The stranded Producer — a CONNECTING binding whose initialization
+    # receipt was admitted — and the Reviewer whose initialization receipt is
+    # still only claimed (the acknowledgement never landed).
+    producer_session_id = _connecting_session(task_id, "producer")
+    stranded = _initialization_receipt(
+        task_id, producer_session_id, "ext-init-stranded", status="admitted"
+    )
+    reviewer_session_id = _connecting_session(task_id, "reviewer")
+    _initialization_receipt(task_id, reviewer_session_id, "ext-init-claimed", status="claimed")
+
+    # A second Task in the same Workspace whose initialization receipt is
+    # already settled terminal history.
+    second_task_id = uuid.uuid4()
+    conn.execute(
+        "insert into openorc.tasks "
+        "(id, workspace_id, repository_id, github_issue_id, github_issue_number, "
+        "status, source_requirements_fingerprint, state_token) "
+        "select %s, workspace_id, repository_id, 9002, 43, 'planning', "
+        "source_requirements_fingerprint, %s from openorc.tasks where id = %s",
+        (second_task_id, uuid.uuid4(), task_id),
+    )
+    settled_session_id = _connecting_session(second_task_id, "producer")
+    _initialization_receipt(
+        second_task_id, settled_session_id, "ext-init-settled", status="settled"
+    )
+
+    candidates = list_stranded_initialization_recovery_candidates(
+        pool, workspace_id=workspace_id, task_id=task_id
+    )
+
+    # Only the addressed Task's admitted receipt is a candidate, with the
+    # exact facts the consultation consumes.
+    assert [
+        (
+            candidate.receipt_id,
+            candidate.task_id,
+            candidate.task_agent_session_id,
+            candidate.connection_id,
+            candidate.provisional_external_session_id,
+            candidate.admitted_turn_reference,
+        )
+        for candidate in candidates
+    ] == [
+        (
+            stranded.id,
+            task_id,
+            producer_session_id,
+            connection_id,
+            "ext-init-stranded",
+            "run-ext-init-stranded",
+        )
+    ]
+
+    # The addressed scope is exact: the other Task's settled history never
+    # surfaces.
+    assert (
+        list_stranded_initialization_recovery_candidates(
+            pool, workspace_id=workspace_id, task_id=second_task_id
+        )
+        == []
+    )
+
+    # A terminal Task's receipts never surface, whatever their status.
+    conn.execute("update openorc.tasks set status = 'cancelled' where id = %s", (task_id,))
+    assert (
+        list_stranded_initialization_recovery_candidates(
+            pool, workspace_id=workspace_id, task_id=task_id
+        )
+        == []
     )

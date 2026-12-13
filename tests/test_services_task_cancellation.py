@@ -36,7 +36,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -47,6 +47,7 @@ from openorc.adapters.github import (
     GitHubRepositoryObservation,
 )
 from openorc.domain.executions import ExecutionStatus
+from openorc.domain.gates import OwnerGateStatus
 from openorc.domain.intents import (
     TaskInterruptIntentStatus,
     TaskPullRequestCloseIntentStatus,
@@ -340,6 +341,9 @@ def _wire(
     resume_intents: list[Any] | None = None,
     resume_record: Any = None,
     resume_records: list[Any] | None = None,
+    initialization_receipts: list[Any] | None = None,
+    role_bindings: dict[str, Any] | None = None,
+    latest_initialization_receipts: dict[str, Any] | None = None,
 ) -> None:
     if reconcile is not None:
         monkeypatch.setattr(task_cancellation, "reconcile_task_pull_request", reconcile)
@@ -394,6 +398,23 @@ def _wire(
         task_records,
         "get_task_planning_bootstrap_evidence",
         lambda pool, *, task_id: bootstrap_evidence,
+    )
+    monkeypatch.setattr(
+        task_cancellation,
+        "list_outstanding_session_initialization_receipts",
+        lambda pool, *, task_id: list(initialization_receipts or []),
+    )
+    monkeypatch.setattr(
+        task_cancellation.session_records,
+        "get_task_agent_session",
+        lambda pool, *, task_id, role: (role_bindings or {}).get(role.value),
+    )
+    monkeypatch.setattr(
+        task_cancellation,
+        "get_latest_session_initialization_receipt",
+        lambda pool, *, task_agent_session_id: (latest_initialization_receipts or {}).get(
+            str(task_agent_session_id)
+        ),
     )
     monkeypatch.setattr(
         review_records,
@@ -1479,6 +1500,373 @@ def test_a_published_plan_revision_resolves_the_bootstrap_permit(
 
     assert outcome.kind is TaskCancellationOutcomeKind.CANCELLED
     assert _event_types(conn) == []
+
+
+# --- the stranded-initialization accounting refinement (issue #496) ------------------
+
+_STRANDED_PRODUCER_SESSION_ID = uuid4()
+_STRANDED_REVIEWER_SESSION_ID = uuid4()
+
+
+def _bootstrap_escalation_episode(
+    claim_token: UUID, *, escalated_block_id: Any | None = _BLOCK_ID
+) -> Any:
+    return SimpleNamespace(
+        id=_EPISODE_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        operation_family=PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE,
+        original_attempt_kind=OriginalAttemptKind.PLANNING_BOOTSTRAP_CLAIM,
+        original_attempt_id=claim_token,
+        escalated_task_block_id=escalated_block_id,
+    )
+
+
+def _bootstrap_escalated_block(claim_token: UUID, *, effect_evidence: str = "known_failed") -> Any:
+    return SimpleNamespace(
+        id=_BLOCK_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        resolved_at=None,
+        context={
+            "failure_episode_id": str(_EPISODE_ID),
+            "operation_family": "planning_bootstrap_prepare",
+            "original_attempt_kind": "planning_bootstrap_claim",
+            "original_attempt_id": str(claim_token),
+            "effect_evidence": effect_evidence,
+        },
+    )
+
+
+def _connecting_role_binding() -> Any:
+    return SimpleNamespace(
+        id=_STRANDED_PRODUCER_SESSION_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        lifecycle_status="connecting",
+    )
+
+
+def _terminal_initialization_receipt(
+    *, status: str = "settled", session_id: UUID | None = None
+) -> Any:
+    return SimpleNamespace(
+        id=uuid4(),
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        task_agent_session_id=(
+            session_id if session_id is not None else _STRANDED_PRODUCER_SESSION_ID
+        ),
+        status=status,
+    )
+
+
+def _stranded_cancel_wiring(
+    monkeypatch: pytest.MonkeyPatch,
+    claim_token: UUID,
+    *,
+    producer_receipt: Any,
+    reviewer_receipt: Any,
+    current_blocks: list[Any] | None,
+    veto_gate: Any,
+    episode: Any | None = None,
+    escalated_block: Any | None = None,
+    initialization_receipts: list[Any] | None = None,
+) -> None:
+    """Wire the full positive stranded-initialization accounting shape."""
+    producer_binding = _connecting_role_binding()
+    reviewer_binding = SimpleNamespace(
+        id=_STRANDED_REVIEWER_SESSION_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        lifecycle_status="connecting",
+    )
+    _wire(
+        monkeypatch,
+        bootstrap_evidence=SimpleNamespace(stage=None, claim_token=claim_token),
+        episode=episode if episode is not None else _bootstrap_escalation_episode(claim_token),
+        escalated_block=(
+            escalated_block
+            if escalated_block is not None
+            else _bootstrap_escalated_block(claim_token)
+        ),
+        current_blocks=current_blocks,
+        veto_gate=veto_gate,
+        block=_unresolved_block(),
+        initialization_receipts=initialization_receipts,
+        role_bindings={"producer": producer_binding, "reviewer": reviewer_binding},
+        latest_initialization_receipts={
+            str(producer_binding.id): producer_receipt,
+            str(reviewer_binding.id): reviewer_receipt,
+        },
+    )
+
+
+def test_an_accounted_stranded_initialization_permits_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #496: a blocked Task whose stranded initialization effects are
+    all positively accounted — both roles' initialization receipts terminal,
+    the bootstrap-claim failure episode terminally escalated to the exact
+    current blocking composition with coherent identity evidence — resolves
+    through the existing Owner Cancel path."""
+    claim_token = uuid4()
+    conn = ScriptedConnection()
+    blocked = _task_values(status="blocked", current_gate_id=_GATE_ID)
+    _script_authorization(conn, row=blocked)
+    _script_authorization(conn, row=blocked)
+    _script_exceptional_gate_resolution(conn, row=blocked)
+    conn.on(_COMMIT_WRITE, _committed_cancelled_row())
+    conn.on(_EVENT_INSERT, _event_returned_row("owner_gate_resolved"))
+    _stranded_cancel_wiring(
+        monkeypatch,
+        claim_token,
+        producer_receipt=_terminal_initialization_receipt(),
+        reviewer_receipt=_terminal_initialization_receipt(),
+        current_blocks=[_unresolved_block()],
+        veto_gate=SimpleNamespace(
+            id=_GATE_ID,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            status=OwnerGateStatus.PENDING,
+            task_block_id=_BLOCK_ID,
+        ),
+    )
+
+    outcome = _cancel_call(_pool(conn), _CloseGithub())
+
+    assert outcome.kind is TaskCancellationOutcomeKind.CANCELLED
+
+
+def test_an_outstanding_initialization_receipt_still_vetoes_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claim_token = uuid4()
+    conn = ScriptedConnection()
+    _script_authorization(conn, row=_task_values(status="blocked"))
+    _stranded_cancel_wiring(
+        monkeypatch,
+        claim_token,
+        producer_receipt=_terminal_initialization_receipt(),
+        reviewer_receipt=_terminal_initialization_receipt(),
+        current_blocks=[_unresolved_block()],
+        veto_gate=SimpleNamespace(
+            id=_GATE_ID,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            status=OwnerGateStatus.PENDING,
+            task_block_id=_BLOCK_ID,
+        ),
+        initialization_receipts=[object()],
+    )
+
+    with pytest.raises(ConflictError, match="planning bootstrap is unsettled"):
+        _cancel_call(_pool(conn), _CloseGithub())
+
+    assert _count(conn, _COMMIT_WRITE) == 0
+
+
+def test_a_role_without_a_terminal_initialization_receipt_keeps_the_cancel_veto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both roles' effects must be positively terminal: a missing binding or
+    a latest initialization receipt that is missing, claimed, or admitted is
+    unaccounted runtime work (fail closed), never silently absorbed."""
+    claim_token = uuid4()
+    veto_gate = SimpleNamespace(
+        id=_GATE_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        status=OwnerGateStatus.PENDING,
+        task_block_id=_BLOCK_ID,
+    )
+    for broken_receipt in (
+        None,
+        _terminal_initialization_receipt(status="claimed"),
+        _terminal_initialization_receipt(status="admitted"),
+    ):
+        conn = ScriptedConnection()
+        _script_authorization(conn, row=_task_values(status="blocked"))
+        _stranded_cancel_wiring(
+            monkeypatch,
+            claim_token,
+            producer_receipt=_terminal_initialization_receipt(),
+            reviewer_receipt=broken_receipt,
+            current_blocks=[_unresolved_block()],
+            veto_gate=veto_gate,
+        )
+
+        with pytest.raises(ConflictError, match="planning bootstrap is unsettled"):
+            _cancel_call(_pool(conn), _CloseGithub())
+
+        assert _count(conn, _COMMIT_WRITE) == 0
+
+    # A missing Reviewer binding is equally unaccounted.
+    conn = ScriptedConnection()
+    _script_authorization(conn, row=_task_values(status="blocked"))
+    _stranded_cancel_wiring(
+        monkeypatch,
+        claim_token,
+        producer_receipt=_terminal_initialization_receipt(),
+        reviewer_receipt=_terminal_initialization_receipt(),
+        current_blocks=[_unresolved_block()],
+        veto_gate=veto_gate,
+    )
+    monkeypatch.setattr(
+        task_cancellation.session_records,
+        "get_task_agent_session",
+        lambda pool, *, task_id, role: _connecting_role_binding() if role == "producer" else None,
+    )
+
+    with pytest.raises(ConflictError, match="planning bootstrap is unsettled"):
+        _cancel_call(_pool(conn), _CloseGithub())
+
+    assert _count(conn, _COMMIT_WRITE) == 0
+
+
+def test_an_unescalated_bootstrap_failure_episode_keeps_the_cancel_veto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claim_token = uuid4()
+    conn = ScriptedConnection()
+    _script_authorization(conn, row=_task_values(status="blocked"))
+    _stranded_cancel_wiring(
+        monkeypatch,
+        claim_token,
+        producer_receipt=_terminal_initialization_receipt(),
+        reviewer_receipt=_terminal_initialization_receipt(),
+        current_blocks=[_unresolved_block()],
+        veto_gate=SimpleNamespace(
+            id=_GATE_ID,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            status=OwnerGateStatus.PENDING,
+            task_block_id=_BLOCK_ID,
+        ),
+        episode=None,
+    )
+
+    with pytest.raises(ConflictError, match="planning bootstrap is unsettled"):
+        _cancel_call(_pool(conn), _CloseGithub())
+
+    assert _count(conn, _COMMIT_WRITE) == 0
+
+
+def test_an_escalated_block_outside_the_current_blocking_composition_keeps_the_veto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The accounting reads the Task's exact current blocking composition: an
+    episode escalated to a block that is no longer the Task's sole current
+    unresolved block — or whose bound gate is not the Task's current pending
+    exceptional gate — never accounts the stranded initialization."""
+    claim_token = uuid4()
+    veto_gate = SimpleNamespace(
+        id=_GATE_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        status=OwnerGateStatus.PENDING,
+        task_block_id=_BLOCK_ID,
+    )
+    for broken_blocks in ([], [_unresolved_block(block_id=_OTHER_BLOCK_ID)]):
+        conn = ScriptedConnection()
+        _script_authorization(conn, row=_task_values(status="blocked"))
+        _stranded_cancel_wiring(
+            monkeypatch,
+            claim_token,
+            producer_receipt=_terminal_initialization_receipt(),
+            reviewer_receipt=_terminal_initialization_receipt(),
+            current_blocks=broken_blocks,
+            veto_gate=veto_gate,
+        )
+
+        with pytest.raises(ConflictError, match="planning bootstrap is unsettled"):
+            _cancel_call(_pool(conn), _CloseGithub())
+
+        assert _count(conn, _COMMIT_WRITE) == 0
+
+    # The current gate is bound to a different block than the escalation's.
+    conn = ScriptedConnection()
+    _script_authorization(conn, row=_task_values(status="blocked"))
+    _stranded_cancel_wiring(
+        monkeypatch,
+        claim_token,
+        producer_receipt=_terminal_initialization_receipt(),
+        reviewer_receipt=_terminal_initialization_receipt(),
+        current_blocks=[_unresolved_block()],
+        veto_gate=SimpleNamespace(
+            id=_GATE_ID,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            status=OwnerGateStatus.PENDING,
+            task_block_id=_OTHER_BLOCK_ID,
+        ),
+    )
+
+    with pytest.raises(ConflictError, match="planning bootstrap is unsettled"):
+        _cancel_call(_pool(conn), _CloseGithub())
+
+    assert _count(conn, _COMMIT_WRITE) == 0
+
+
+def test_a_mismatched_escalation_context_keeps_the_cancel_veto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The accounting reads the escalated block's own context: an episode
+    rooted at a different claim (or carrying incoherent evidence) never
+    accounts this bootstrap's initialization."""
+    claim_token = uuid4()
+    conn = ScriptedConnection()
+    _script_authorization(conn, row=_task_values(status="blocked"))
+    _stranded_cancel_wiring(
+        monkeypatch,
+        claim_token,
+        producer_receipt=_terminal_initialization_receipt(),
+        reviewer_receipt=_terminal_initialization_receipt(),
+        current_blocks=[_unresolved_block()],
+        veto_gate=SimpleNamespace(
+            id=_GATE_ID,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            status=OwnerGateStatus.PENDING,
+            task_block_id=_BLOCK_ID,
+        ),
+        escalated_block=_bootstrap_escalated_block(uuid4()),
+    )
+
+    with pytest.raises(ConflictError, match="planning bootstrap is unsettled"):
+        _cancel_call(_pool(conn), _CloseGithub())
+
+    assert _count(conn, _COMMIT_WRITE) == 0
+
+
+def test_a_non_failed_escalation_evidence_keeps_the_cancel_veto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claim_token = uuid4()
+    conn = ScriptedConnection()
+    _script_authorization(conn, row=_task_values(status="blocked"))
+    _stranded_cancel_wiring(
+        monkeypatch,
+        claim_token,
+        producer_receipt=_terminal_initialization_receipt(),
+        reviewer_receipt=_terminal_initialization_receipt(),
+        current_blocks=[_unresolved_block()],
+        veto_gate=SimpleNamespace(
+            id=_GATE_ID,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            status=OwnerGateStatus.PENDING,
+            task_block_id=_BLOCK_ID,
+        ),
+        escalated_block=_bootstrap_escalated_block(
+            claim_token, effect_evidence="pre_effect_not_applied"
+        ),
+    )
+
+    with pytest.raises(ConflictError, match="planning bootstrap is unsettled"):
+        _cancel_call(_pool(conn), _CloseGithub())
+
+    assert _count(conn, _COMMIT_WRITE) == 0
 
 
 def test_an_unfinalized_review_iteration_on_the_current_subject_vetoes_cancel(
