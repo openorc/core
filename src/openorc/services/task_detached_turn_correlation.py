@@ -1679,8 +1679,9 @@ def _route_session_resume_terminal(
     result was never processed); a validated result returns the ORIGINAL
     operation family as the ``handoff_operation``, so the ONE post-commit
     completion handoff routes the settled completion exactly as it routes
-    that family's ordinary detached settlements. A positively observed
-    terminal failure reports under the SESSION_RESUME family and, for a
+    that family's ordinary detached settlements. A positively attributed
+    terminal failure — the observed run failure or the malformed-result
+    protocol failure — reports under the SESSION_RESUME family and, for a
     send-claim-backed resumed operation, records the exact original
     dispatch claim's truthful terminal ``known_failed`` outcome first
     (issue #502).
@@ -1714,6 +1715,59 @@ def _route_session_resume_terminal(
             "operation; the observation is left unresolved"
         )
         return TurnSettlementOutcome(kind=TurnSettlementKind.LEFT_UNRESOLVED, receipt=receipt)
+
+    def _account_resumed_dispatch_claim_failure(
+        *, failure_kind: str
+    ) -> TurnSettlementOutcome | None:
+        """The send-claim-backed resumed operation's exact original claim
+        accounting (issue #502): the same congruence proof the completion
+        path applies, then the claim's truthful terminal ``known_failed``
+        outcome with the failure form's safe classified label. Both
+        positively attributed failure forms of a resumed plan dispatch —
+        the observed run failure and the malformed-result protocol failure
+        — account the claim before the shared failure settlement, so the
+        accounted claim never vetoes Owner Cancel. A congruence conflict
+        returns the LEFT_UNRESOLVED outcome (never a fabricated match); an
+        unclaimable claim under the locked admitted receipt fails the whole
+        observation closed. ``None`` means nothing claim-backed needed
+        accounting (or it committed) and the failure settlement proceeds."""
+        if operation not in _PLAN_SETTLEMENT_FAMILIES:
+            return None
+        claim = send_claim_records.get_task_runtime_send_claim(
+            transaction_pool, claim_id=subject_id
+        )
+        if (
+            claim is None
+            or claim.workspace_id != workspace_id
+            or claim.task_id != task_id
+            or claim.kind.value != operation.value
+            or claim.status is not TaskRuntimeSendClaimStatus.CLAIMED
+            or claim.task_agent_session_id != receipt.task_agent_session_id
+        ):
+            logger.warning(
+                "the failed resumed turn conflicts with the record routing's "
+                "dispatch claim binding; the observation is left unresolved"
+            )
+            return TurnSettlementOutcome(kind=TurnSettlementKind.LEFT_UNRESOLVED, receipt=receipt)
+        recorded_claim = send_claim_records.record_task_runtime_send_claim_known_failure(
+            transaction_pool,
+            claim_id=claim.id,
+            task_id=task_id,
+            workspace_id=workspace_id,
+            failure_kind=failure_kind,
+        )
+        if recorded_claim is None:
+            logger.warning(
+                "the failed resumed turn's original send claim was no longer "
+                "claimable when its terminal failed outcome was recorded; "
+                "failing the observation closed"
+            )
+            raise ConflictError(
+                "the runtime send claim could not record its terminal failed "
+                "outcome; the observation is left unresolved"
+            )
+        return None
+
     if outcome.kind is DetachedTurnObservationKind.FAILED:
         # The resumed run's positively observed terminal failure: the same
         # truthful failure path as every family, reported under the
@@ -1722,44 +1776,10 @@ def _route_session_resume_terminal(
         # send-claim-backed resumed operation (issue #502) the exact
         # original claim truthfully records its terminal ``known_failed``
         # outcome first, under the same congruence proof the completion
-        # path applies; a conflict leaves the observation unresolved —
-        # never a fabricated match.
-        if operation in _PLAN_SETTLEMENT_FAMILIES:
-            claim = send_claim_records.get_task_runtime_send_claim(
-                transaction_pool, claim_id=subject_id
-            )
-            if (
-                claim is None
-                or claim.workspace_id != workspace_id
-                or claim.task_id != task_id
-                or claim.kind.value != operation.value
-                or claim.status is not TaskRuntimeSendClaimStatus.CLAIMED
-                or claim.task_agent_session_id != receipt.task_agent_session_id
-            ):
-                logger.warning(
-                    "the failed resumed turn conflicts with the record routing's "
-                    "dispatch claim binding; the observation is left unresolved"
-                )
-                return TurnSettlementOutcome(
-                    kind=TurnSettlementKind.LEFT_UNRESOLVED, receipt=receipt
-                )
-            recorded_claim = send_claim_records.record_task_runtime_send_claim_known_failure(
-                transaction_pool,
-                claim_id=claim.id,
-                task_id=task_id,
-                workspace_id=workspace_id,
-                failure_kind=OBSERVED_RUN_FAILURE_KIND,
-            )
-            if recorded_claim is None:
-                logger.warning(
-                    "the failed resumed turn's original send claim was no longer "
-                    "claimable when its terminal failed outcome was recorded; "
-                    "failing the observation closed"
-                )
-                raise ConflictError(
-                    "the runtime send claim could not record its terminal failed "
-                    "outcome; the observation is left unresolved"
-                )
+        # path applies.
+        conflict = _account_resumed_dispatch_claim_failure(failure_kind=OBSERVED_RUN_FAILURE_KIND)
+        if conflict is not None:
+            return conflict
         return _settle_observed_turn_failure(
             transaction_pool,
             workspace_id=workspace_id,
@@ -1848,6 +1868,15 @@ def _route_session_resume_terminal(
             )
             return TurnSettlementOutcome(kind=TurnSettlementKind.LEFT_UNRESOLVED, receipt=receipt)
         if not isinstance(parsed, PlanResult):
+            # The positively established protocol failure of the resumed
+            # plan dispatch: the same original-claim accounting as the
+            # observed run failure (issue #502), with the protocol failure
+            # form's own safe classified label.
+            conflict = _account_resumed_dispatch_claim_failure(
+                failure_kind=_MALFORMED_RUN_RESULT_FAILURE_KIND
+            )
+            if conflict is not None:
+                return conflict
             return _protocol_failure()
         finalized = settle_observed_plan_result(
             transaction_pool,
