@@ -50,8 +50,13 @@ Level 2/3 machinery, and reports everything else honestly as unresolved.
    a classified initialization failure — the first failure escalates through
    the existing Level 2/3 machinery and installs the diagnostic blocking
    gate; a later role's receipt still settles even after the Task becomes
-   `BLOCKED`). Any nonzero exit means at least one receipt remains
-   unresolved or a shape gate refused — read the printed report, resolve the
+   `BLOCKED`) **and** the existing durable Cancel eligibility predicate
+   freshly holds over the post-run state — the report's final
+   `cancel durably offered` line states this verdict explicitly. Any nonzero
+   exit means at least one receipt remains unresolved, a shape gate refused,
+   or the initialization accounting is still incomplete (for example an
+   outstanding receipt the candidate query excluded, or a blocking
+   composition that did not form) — read the printed report, resolve the
    reported condition, and re-run if appropriate. Never improvise around a
    refusal; unresolved evidence stays unresolved by design.
 

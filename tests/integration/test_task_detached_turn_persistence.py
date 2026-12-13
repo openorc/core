@@ -625,7 +625,7 @@ def test_the_stranded_initialization_maintenance_enumeration_is_scoped_and_curre
             "insert into openorc.task_agent_sessions "
             "(id, workspace_id, task_id, role, connection_id, lifecycle_status) "
             "values (%s, %s, %s, %s, %s, 'connecting')",
-            (session_id, workspace_id, task, connection_id),
+            (session_id, workspace_id, task, role, connection_id),
         )
         return session_id
 

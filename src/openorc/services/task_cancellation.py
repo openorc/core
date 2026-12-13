@@ -616,7 +616,8 @@ def _require_bootstrap_accounted(transaction_pool: DatabasePool, *, task: Task) 
 
     The one initialization-accounting form (issue #496): a stranded claimed
     bootstrap whose session-initialization effects are all positively
-    accounted — both roles carry a terminal initialization receipt, no
+    accounted — the claimed bootstrap still at its pristine stage, both
+    roles carrying a terminal initialization receipt, no
     initialization receipt of the Task is still outstanding, and the
     bootstrap-claim-rooted failure episode is terminally escalated to the
     Task's exact current blocking composition (the sole current unresolved
@@ -661,9 +662,14 @@ def _stranded_initialization_accounted(
     OwnerGate bound to exactly that block; and the escalated block's context
     coherently identifies that episode, family, claim identity, and effect
     evidence — the same escalation-context shape the review-dispatch
-    accounting reads. Missing, foreign, or mismatched evidence is unsettled
-    (fail closed).
+    accounting reads. The pristine bootstrap stage is part of the shape: a
+    bootstrap that dispatched its PREPARE control (or settled any later
+    stage) carries a different outstanding effect this exemption never
+    covers. Missing, foreign, or mismatched evidence is unsettled (fail
+    closed).
     """
+    if evidence.stage is not None:
+        return False
     if list_outstanding_session_initialization_receipts(transaction_pool, task_id=task.id):
         return False
     for role in (WorkflowRole.PRODUCER, WorkflowRole.REVIEWER):

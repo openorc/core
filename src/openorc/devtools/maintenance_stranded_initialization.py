@@ -61,6 +61,7 @@ from openorc.persistence.detached_turns import (
 from openorc.persistence.pool import DatabasePool, get_database_pool
 from openorc.services.connection_credentials import resolve_connection_runtime_credential
 from openorc.services.errors import ConflictError, NotFoundError
+from openorc.services.task_cancellation import cancellation_durably_offered
 from openorc.services.task_detached_turn_correlation import (
     TurnStatusClassification,
     TurnStatusClassificationKind,
@@ -134,21 +135,45 @@ class MaintenanceCandidateOutcome:
 
 @dataclass(frozen=True, slots=True)
 class StrandedInitializationMaintenanceReport:
-    """One maintenance run's truthful report."""
+    """One maintenance run's truthful report.
+
+    ``cancel_durably_offered`` is the existing durable Cancel eligibility
+    predicate (issue #376's authoritative read surface) freshly evaluated
+    over the Task's post-run durable state: successful receipt settlement
+    alone never establishes eligibility, and receipts the candidate query
+    excludes may still keep the veto.
+    """
 
     workspace_id: UUID
     task_id: UUID
     refusal_reason: str | None
     refusal_detail: str | None
     outcomes: tuple[MaintenanceCandidateOutcome, ...]
+    cancel_durably_offered: bool
 
     def exit_code(self) -> int:
-        """0 only when the run positively accounted every candidate."""
+        """0 only when every enumerated candidate is accounted and the
+        existing durable Cancel eligibility predicate freshly holds."""
         if self.refusal_reason is not None and self.refusal_reason != (
             MaintenanceRefusalReason.NOTHING_STRANDED.value
         ):
             return 1
-        return 0 if all(outcome.kind.accounted for outcome in self.outcomes) else 1
+        if not all(outcome.kind.accounted for outcome in self.outcomes):
+            return 1
+        return 0 if self.cancel_durably_offered else 1
+
+
+def _cancel_durably_offered(pool: DatabasePool, *, workspace_id: UUID, task_id: UUID) -> bool:
+    """Freshly evaluate the existing durable Cancel eligibility predicate.
+
+    The authoritative Cancel eligibility composition (the status rule and
+    the accounted-runtime veto, issue #376's offered surface) over the
+    Task's current durable state — never a second policy engine.
+    """
+    fresh_task = task_records.get_task(pool, task_id=task_id)
+    if fresh_task is None or fresh_task.workspace_id != workspace_id:
+        return False
+    return cancellation_durably_offered(pool, task=fresh_task)
 
 
 def _derive_maintenance_scope(
@@ -367,12 +392,20 @@ def run_stranded_initialization_maintenance(
         candidates = _derive_maintenance_scope(pool, workspace_id=workspace_id, task_id=task_id)
     except MaintenanceRefusal as refusal:
         source.dispose()
+        # Nothing-stranded is the honest no-work outcome: the existing
+        # durable Cancel eligibility predicate still decides the exit
+        # status truthfully.
         return StrandedInitializationMaintenanceReport(
             workspace_id=workspace_id,
             task_id=task_id,
             refusal_reason=refusal.reason.value,
             refusal_detail=refusal.detail,
             outcomes=(),
+            cancel_durably_offered=(
+                _cancel_durably_offered(pool, workspace_id=workspace_id, task_id=task_id)
+                if refusal.reason is MaintenanceRefusalReason.NOTHING_STRANDED
+                else False
+            ),
         )
     outcomes: list[MaintenanceCandidateOutcome] = []
     seen_connections: set[UUID] = set()
@@ -426,6 +459,9 @@ def run_stranded_initialization_maintenance(
         refusal_reason=None,
         refusal_detail=None,
         outcomes=tuple(outcomes),
+        cancel_durably_offered=_cancel_durably_offered(
+            pool, workspace_id=workspace_id, task_id=task_id
+        ),
     )
 
 
@@ -438,13 +474,27 @@ def format_maintenance_report(report: StrandedInitializationMaintenanceReport) -
     ]
     if report.refusal_reason is not None:
         lines.append(f"  REFUSED ({report.refusal_reason}): {report.refusal_detail}")
+        if report.refusal_reason == MaintenanceRefusalReason.NOTHING_STRANDED.value:
+            lines.append(_cancel_offer_line(report))
         return lines
     for outcome in report.outcomes:
         disposition = f" (disposition {outcome.disposition})" if outcome.disposition else ""
         lines.append(
             f"  receipt {outcome.receipt_id}: {outcome.kind.value}{disposition} — {outcome.detail}"
         )
+    lines.append(_cancel_offer_line(report))
     return lines
+
+
+def _cancel_offer_line(report: StrandedInitializationMaintenanceReport) -> str:
+    """The truthful final eligibility line: the existing Cancel guard's verdict."""
+    if report.cancel_durably_offered:
+        return "  cancel durably offered: yes"
+    return (
+        "  cancel durably offered: NO — the initialization accounting is "
+        "incomplete; the existing Cancel guard still refuses and the "
+        "evidence stays unresolved"
+    )
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:

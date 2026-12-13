@@ -170,6 +170,11 @@ def _wire_connection(
     )
 
 
+def _wire_cancel_offer(monkeypatch: pytest.MonkeyPatch, *, offered: bool) -> None:
+    """Wire the existing durable Cancel eligibility predicate's fresh verdict."""
+    monkeypatch.setattr(maintenance, "cancellation_durably_offered", lambda pool, *, task: offered)
+
+
 def test_a_full_stranded_shape_settles_and_reports_truthfully(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -191,6 +196,7 @@ def test_a_full_stranded_shape_settles_and_reports_truthfully(
         bindings={"producer": _connecting_binding(), "reviewer": _connecting_binding()},
     )
     _wire_connection(monkeypatch)
+    _wire_cancel_offer(monkeypatch, offered=True)
     source = _FakeSource()
 
     report = maintenance.run_stranded_initialization_maintenance(
@@ -201,6 +207,8 @@ def test_a_full_stranded_shape_settles_and_reports_truthfully(
     )
 
     assert report.refusal_reason is None
+    assert report.cancel_durably_offered is True
+    assert "cancel durably offered: yes" in "\n".join(maintenance.format_maintenance_report(report))
     assert [outcome.kind for outcome in report.outcomes] == [
         maintenance.MaintenanceOutcomeKind.SETTLED_FAILURE
     ]
@@ -272,6 +280,7 @@ def test_each_shape_gate_refuses_fail_closed(monkeypatch: pytest.MonkeyPatch) ->
                 else None
             ),
         )
+        _wire_cancel_offer(monkeypatch, offered=True)
 
         report = maintenance.run_stranded_initialization_maintenance(
             _pool(),
@@ -351,6 +360,7 @@ def test_an_unresolved_or_refused_consultation_is_truthful_and_nonzero(
                 else None
             ),
         )
+        _wire_cancel_offer(monkeypatch, offered=False)
         source = _FakeSource()
 
         report = maintenance.run_stranded_initialization_maintenance(
@@ -363,6 +373,51 @@ def test_an_unresolved_or_refused_consultation_is_truthful_and_nonzero(
         assert [outcome.kind for outcome in report.outcomes] == [expected_kind]
         assert report.exit_code() == 1
         assert source.disposed
+
+
+def test_settled_candidates_without_durable_cancel_eligibility_exit_nonzero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Successful receipt settlement alone never establishes eligibility:
+    when the existing durable Cancel eligibility predicate does not freshly
+    hold over the post-run state (other outstanding facts, excluded
+    receipts, or a blocking composition that did not form), the report
+    says so truthfully and exits nonzero."""
+    classification = TurnStatusClassification(
+        kind=TurnStatusClassificationKind.CLASSIFIED_FAILURE,
+        receipt=None,
+        disposition=SimpleDisposition(DispositionKind.BLOCKED),
+    )
+    monkeypatch.setattr(
+        maintenance,
+        "settle_status_confirmed_initialization_outcome",
+        lambda *args, **kwargs: classification,
+    )
+    _wire_derivation(
+        monkeypatch,
+        task=_task(),
+        evidence=_evidence(),
+        candidates=[_candidate()],
+        bindings={"producer": _connecting_binding(), "reviewer": _connecting_binding()},
+    )
+    _wire_connection(monkeypatch)
+    _wire_cancel_offer(monkeypatch, offered=False)
+    source = _FakeSource()
+
+    report = maintenance.run_stranded_initialization_maintenance(
+        _pool(),
+        cast(Any, source),
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+    )
+
+    assert [outcome.kind for outcome in report.outcomes] == [
+        maintenance.MaintenanceOutcomeKind.SETTLED_FAILURE
+    ]
+    assert report.cancel_durably_offered is False
+    assert report.exit_code() == 1
+    formatted = "\n".join(maintenance.format_maintenance_report(report))
+    assert "cancel durably offered: NO" in formatted
 
 
 def test_the_command_line_is_the_exact_internal_identity_only() -> None:

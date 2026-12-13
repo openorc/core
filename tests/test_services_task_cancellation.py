@@ -1724,6 +1724,46 @@ def test_a_role_without_a_terminal_initialization_receipt_keeps_the_cancel_veto(
     assert _count(conn, _COMMIT_WRITE) == 0
 
 
+def test_a_dispatched_bootstrap_stage_keeps_the_cancel_veto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pristine stage is part of the initialization-accounting shape: a
+    bootstrap whose PREPARE control was durably dispatched (or any later
+    stage) carries a different outstanding effect this exemption never
+    covers, whatever the receipts' terminality."""
+    from openorc.domain.tasks import TaskPlanningBootstrapStage
+
+    claim_token = uuid4()
+    conn = ScriptedConnection()
+    _script_authorization(conn, row=_task_values(status="blocked"))
+    _stranded_cancel_wiring(
+        monkeypatch,
+        claim_token,
+        producer_receipt=_terminal_initialization_receipt(),
+        reviewer_receipt=_terminal_initialization_receipt(),
+        current_blocks=[_unresolved_block()],
+        veto_gate=SimpleNamespace(
+            id=_GATE_ID,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            status=OwnerGateStatus.PENDING,
+            task_block_id=_BLOCK_ID,
+        ),
+    )
+    monkeypatch.setattr(
+        task_records,
+        "get_task_planning_bootstrap_evidence",
+        lambda pool, *, task_id: SimpleNamespace(
+            stage=TaskPlanningBootstrapStage.PREPARE_DISPATCHED, claim_token=claim_token
+        ),
+    )
+
+    with pytest.raises(ConflictError, match="planning bootstrap is unsettled"):
+        _cancel_call(_pool(conn), _CloseGithub())
+
+    assert _count(conn, _COMMIT_WRITE) == 0
+
+
 def test_an_unescalated_bootstrap_failure_episode_keeps_the_cancel_veto(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
