@@ -1466,6 +1466,10 @@ def test_terminal_send_claims_permits_cancel(monkeypatch: pytest.MonkeyPatch) ->
                 TaskRuntimeSendClaimKind.PR_COMPOSE_DISPATCH,
                 status=TaskRuntimeSendClaimStatus.KNOWN_NON_DELIVERY,
             ),
+            _send_claim(
+                TaskRuntimeSendClaimKind.INITIAL_PLAN_DISPATCH,
+                status=TaskRuntimeSendClaimStatus.KNOWN_FAILED,
+            ),
         ],
     )
 

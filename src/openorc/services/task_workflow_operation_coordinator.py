@@ -60,8 +60,9 @@ inventory keys off this):
 - INITIAL_PLAN_DISPATCH / PLANNING_REVISE_DISPATCH / PR_COMPOSE_DISPATCH —
   original identity: the F2 task_runtime_send_claims row; effect evidence:
   the claim's committed outcome (``known_nondelivery`` with the
-  ``runtime_pre_effect`` label is positive pre-effect proof; a conservatively
-  claimed row stays unclassified).
+  ``runtime_pre_effect`` label is positive pre-effect proof;
+  ``known_failed`` (issue #502) is positive post-effect terminal-failure
+  proof; a conservatively claimed row stays unclassified).
 - REVIEWER_REVIEW — original identity: the E3a/E9a reserved ReviewIteration;
   effect evidence: conservatively unclassified (no committed failure-kind
   fact).
@@ -418,7 +419,9 @@ def _resolve_send_claim_report(
     contradicts any failure report (the operation completed) and fails
     closed. The claim's committed ``known_nondelivery`` outcome carrying the
     Level 1 runtime-pre-effect label is the positive durable fact for the
-    pre-effect evidence class; a conservatively claimed row stays
+    pre-effect evidence class; the committed ``known_failed`` terminal form
+    (issue #502) is the positive durable fact of the admitted turn's
+    observed terminal failure; a conservatively claimed row stays
     effect-uncertain.
     """
     claim = send_claim_records.get_task_runtime_send_claim(
@@ -431,7 +434,12 @@ def _resolve_send_claim_report(
         return None
     if claim.status is TaskRuntimeSendClaimStatus.SETTLED:
         return None
-    if claim.status is TaskRuntimeSendClaimStatus.KNOWN_NON_DELIVERY:
+    if claim.status is TaskRuntimeSendClaimStatus.KNOWN_FAILED:
+        # The #502 truthful terminal-failure form: the admitted turn
+        # positively ended in failure — a committed post-effect fact, never
+        # a pre-effect proof and never a settled success.
+        effect_evidence = FailureEffectEvidence.KNOWN_FAILED
+    elif claim.status is TaskRuntimeSendClaimStatus.KNOWN_NON_DELIVERY:
         recorded_kind = claim.outcome.get("failure_kind")
         effect_evidence = (
             FailureEffectEvidence.PRE_EFFECT_NOT_APPLIED

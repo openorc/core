@@ -19,7 +19,9 @@ persistence owns durable representation.
   whose formal result is still outstanding (the conservatively
   potentially-dispatched record); ``settled`` records a validated formal
   result that completed the operation; ``known_nondelivery`` records an
-  error positively proven to precede any effect. An unresolved claim is
+  error positively proven to precede any effect; and ``known_failed``
+  records the positively attributed terminal failure of the admitted turn
+  that executed the claimed send (issue #502). An unresolved claim is
   never replayed.
 - ``outcome`` is a small canonical JSON object of safe machine facts only —
   stable internal identifiers and classified outcome labels. Prompts, plan
@@ -82,20 +84,26 @@ class TaskRuntimeSendClaimStatus(StrEnum):
     durably claimed before any runtime effect and its formal result is
     still outstanding. The terminal values are outcome records, written
     exactly once: ``settled`` (a validated formal result completed the
-    operation) and ``known_nondelivery`` (an error positively proven to
-    precede any effect). Uncertain outcomes stay ``claimed`` — never
-    reclassified as either terminal form — and are never replayed.
+    operation), ``known_nondelivery`` (an error positively proven to
+    precede any effect), and ``known_failed`` (issue #502: the admitted
+    turn's positively attributed terminal failure — an observed run
+    failure or a malformed-result protocol failure — truthfully ending the
+    claimed send's outstanding result without fabricating one). Uncertain
+    outcomes stay ``claimed`` — never reclassified as any terminal form —
+    and are never replayed.
     """
 
     CLAIMED = "claimed"
     SETTLED = "settled"
     KNOWN_NON_DELIVERY = "known_nondelivery"
+    KNOWN_FAILED = "known_failed"
 
 
 TERMINAL_TASK_RUNTIME_SEND_CLAIM_STATUSES: frozenset[TaskRuntimeSendClaimStatus] = frozenset(
     {
         TaskRuntimeSendClaimStatus.SETTLED,
         TaskRuntimeSendClaimStatus.KNOWN_NON_DELIVERY,
+        TaskRuntimeSendClaimStatus.KNOWN_FAILED,
     }
 )
 

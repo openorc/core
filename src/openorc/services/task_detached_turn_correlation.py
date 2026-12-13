@@ -1679,7 +1679,12 @@ def _route_session_resume_terminal(
     result was never processed); a validated result returns the ORIGINAL
     operation family as the ``handoff_operation``, so the ONE post-commit
     completion handoff routes the settled completion exactly as it routes
-    that family's ordinary detached settlements.
+    that family's ordinary detached settlements. A positively attributed
+    terminal failure — the observed run failure or the malformed-result
+    protocol failure — reports under the SESSION_RESUME family and, for a
+    send-claim-backed resumed operation, records the exact original
+    dispatch claim's truthful terminal ``known_failed`` outcome first
+    (issue #502).
     """
     record = intent_records.get_task_resume_intent(
         transaction_pool, task_resume_intent_id=receipt.original_attempt_id
@@ -1710,11 +1715,71 @@ def _route_session_resume_terminal(
             "operation; the observation is left unresolved"
         )
         return TurnSettlementOutcome(kind=TurnSettlementKind.LEFT_UNRESOLVED, receipt=receipt)
+
+    def _account_resumed_dispatch_claim_failure(
+        *, failure_kind: str
+    ) -> TurnSettlementOutcome | None:
+        """The send-claim-backed resumed operation's exact original claim
+        accounting (issue #502): the same congruence proof the completion
+        path applies, then the claim's truthful terminal ``known_failed``
+        outcome with the failure form's safe classified label. Both
+        positively attributed failure forms of a resumed plan dispatch —
+        the observed run failure and the malformed-result protocol failure
+        — account the claim before the shared failure settlement, so the
+        accounted claim never vetoes Owner Cancel. A congruence conflict
+        returns the LEFT_UNRESOLVED outcome (never a fabricated match); an
+        unclaimable claim under the locked admitted receipt fails the whole
+        observation closed. ``None`` means nothing claim-backed needed
+        accounting (or it committed) and the failure settlement proceeds."""
+        if operation not in _PLAN_SETTLEMENT_FAMILIES:
+            return None
+        claim = send_claim_records.get_task_runtime_send_claim(
+            transaction_pool, claim_id=subject_id
+        )
+        if (
+            claim is None
+            or claim.workspace_id != workspace_id
+            or claim.task_id != task_id
+            or claim.kind.value != operation.value
+            or claim.status is not TaskRuntimeSendClaimStatus.CLAIMED
+            or claim.task_agent_session_id != receipt.task_agent_session_id
+        ):
+            logger.warning(
+                "the failed resumed turn conflicts with the record routing's "
+                "dispatch claim binding; the observation is left unresolved"
+            )
+            return TurnSettlementOutcome(kind=TurnSettlementKind.LEFT_UNRESOLVED, receipt=receipt)
+        recorded_claim = send_claim_records.record_task_runtime_send_claim_known_failure(
+            transaction_pool,
+            claim_id=claim.id,
+            task_id=task_id,
+            workspace_id=workspace_id,
+            failure_kind=failure_kind,
+        )
+        if recorded_claim is None:
+            logger.warning(
+                "the failed resumed turn's original send claim was no longer "
+                "claimable when its terminal failed outcome was recorded; "
+                "failing the observation closed"
+            )
+            raise ConflictError(
+                "the runtime send claim could not record its terminal failed "
+                "outcome; the observation is left unresolved"
+            )
+        return None
+
     if outcome.kind is DetachedTurnObservationKind.FAILED:
         # The resumed run's positively observed terminal failure: the same
         # truthful failure path as every family, reported under the
         # SESSION_RESUME family rooted at the record's own identity (which
-        # also settles the record's terminal ``failed`` outcome).
+        # also settles the record's terminal ``failed`` outcome). For a
+        # send-claim-backed resumed operation (issue #502) the exact
+        # original claim truthfully records its terminal ``known_failed``
+        # outcome first, under the same congruence proof the completion
+        # path applies.
+        conflict = _account_resumed_dispatch_claim_failure(failure_kind=OBSERVED_RUN_FAILURE_KIND)
+        if conflict is not None:
+            return conflict
         return _settle_observed_turn_failure(
             transaction_pool,
             workspace_id=workspace_id,
@@ -1803,6 +1868,15 @@ def _route_session_resume_terminal(
             )
             return TurnSettlementOutcome(kind=TurnSettlementKind.LEFT_UNRESOLVED, receipt=receipt)
         if not isinstance(parsed, PlanResult):
+            # The positively established protocol failure of the resumed
+            # plan dispatch: the same original-claim accounting as the
+            # observed run failure (issue #502), with the protocol failure
+            # form's own safe classified label.
+            conflict = _account_resumed_dispatch_claim_failure(
+                failure_kind=_MALFORMED_RUN_RESULT_FAILURE_KIND
+            )
+            if conflict is not None:
+                return conflict
             return _protocol_failure()
         finalized = settle_observed_plan_result(
             transaction_pool,
@@ -2064,7 +2138,8 @@ def _settle_observed_turn_failure(
     under the receipt's own family — the same family the blocking dispatch's
     failures have always reported under, whose dispositions are escalation
     or no-op, never a re-dispatch of the one-shot claim or a fabricated
-    verdict. The durable attempt itself stays conservatively unfinished: an
+    verdict. The durable attempt itself stays conservatively unfinished for
+    every family whose claim identity keeps its own terminal accounting: an
     observed run failure or a malformed result is post-effect evidence,
     never a proven pre-effect non-delivery. The report is a typed no-op when
     it no longer addresses current work.
@@ -2075,6 +2150,18 @@ def _settle_observed_turn_failure(
     the receipt settlement and the Level 2 report, so the Owner Cancel
     action is never permanently vetoed by a record whose resumed run has
     definitively ended.
+
+    For a receipt rooted at a runtime send claim (issue #502 — the detached
+    initial-plan, planning-revise, and PR-compose dispatch families) the
+    composition additionally records the exact original claim's truthful
+    terminal ``known_failed`` outcome — the third terminal form beside
+    validated ``settled`` and proven pre-effect ``known_nondelivery`` —
+    atomically with the receipt settlement and the Level 2 report, so the
+    Owner Cancel action is never permanently vetoed by a claim whose turn
+    has definitively ended. The committed ``known_failed`` form is not the
+    ``settled`` contradiction, so the triage's send-claim evidence
+    verification stays current and still recognizes the original operation
+    and installs the correct Level 3 block/gate.
     """
     settled = turn_records.settle_task_detached_turn_receipt(
         transaction_pool,
@@ -2105,6 +2192,37 @@ def _settle_observed_turn_failure(
             )
             raise ConflictError(
                 "the session-resume record could not record its failed "
+                "outcome; the observation is left unresolved"
+            )
+    if receipt.original_attempt_kind is OriginalAttemptKind.RUNTIME_SEND_CLAIM:
+        # The send-claim-backed detached dispatch families (issue #502):
+        # the exact original claim truthfully records its terminal failed
+        # outcome — the third terminal form beside validated ``settled``
+        # and proven pre-effect ``known_nondelivery`` — atomically with the
+        # receipt settlement and the Level 2 report. The committed
+        # ``known_failed`` claim is not the ``settled`` contradiction, so
+        # the triage's send-claim evidence verification below stays
+        # current; the outstanding-work veto reads only ``claimed``, so
+        # the accounted claim no longer vetoes Owner Cancel.
+        recorded_claim = send_claim_records.record_task_runtime_send_claim_known_failure(
+            transaction_pool,
+            claim_id=receipt.original_attempt_id,
+            task_id=task_id,
+            workspace_id=workspace_id,
+            failure_kind=failure_kind,
+        )
+        if recorded_claim is None:
+            # An already-terminal or out-of-scope claim under the locked
+            # admitted receipt is an unexpected durable shape: fail the
+            # whole observation closed instead of accounting settled work
+            # as failed.
+            logger.warning(
+                "the failed detached turn's original send claim was no longer "
+                "claimable when its terminal failed outcome was recorded; "
+                "failing the observation closed"
+            )
+            raise ConflictError(
+                "the runtime send claim could not record its terminal failed "
                 "outcome; the observation is left unresolved"
             )
     current = task_records.get_task(transaction_pool, task_id=task_id)
