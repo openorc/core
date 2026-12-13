@@ -822,6 +822,7 @@ def _dispatch_detached_external_phase(
     # Deferred import: the correlation seam imports this module's settlement
     # compositions at module level.
     from openorc.services.task_detached_turn_correlation import (  # noqa: PLC0415
+        SETTLED_OBSERVATION_KINDS,
         TurnSettlementKind,
         attach_acknowledged_turn,
         record_task_detached_turn_receipt,
@@ -1113,13 +1114,27 @@ def _dispatch_detached_external_phase(
             ) from error
         # The Phase 3 dogfood diagnostic milestone (issue #497): durable
         # admission with the safe scope identifiers, so an admitted-but-
-        # unobserved attempt is distinguishable from a settled one.
-        logger.info(
-            "detached implementation turn admitted for task %s session %s (receipt %s)",
-            task_id,
-            reserved.producer_session.id,
-            receipt.id,
-        )
+        # unobserved attempt is distinguishable from a settled one. A
+        # staged early completion consumed by the acknowledgement attach
+        # may already have settled the attempt within this dispatch, and
+        # the message states that actual outcome.
+        if outcome.kind in SETTLED_OBSERVATION_KINDS:
+            logger.info(
+                "detached implementation turn admitted for task %s session %s "
+                "(receipt %s); its staged early completion already settled (%s)",
+                task_id,
+                reserved.producer_session.id,
+                receipt.id,
+                outcome.kind.value,
+            )
+        else:
+            logger.info(
+                "detached implementation turn admitted for task %s session %s "
+                "(receipt %s); awaiting observed completion",
+                task_id,
+                reserved.producer_session.id,
+                receipt.id,
+            )
     # The attachment is released; the handoff is strictly post-dispatch and
     # never holds the runtime lease.
     if outcome.kind is TurnSettlementKind.SETTLED_VALIDATED_RESULT:

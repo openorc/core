@@ -1062,15 +1062,27 @@ def _admit_detached_initialization(
     # The Phase 3 dogfood diagnostic milestone (issue #497): durable
     # admission is a fact Core owns, so it is logged with the safe scope
     # identifiers; observed completion is reported only where the
-    # settlement itself logs it. This milestone makes a CONNECTING binding
-    # with an admitted receipt distinguishable from an unobserved one in
-    # the existing log output.
-    logger.info(
-        "detached initialization admitted for task %s session %s (receipt %s)",
-        task_id,
-        binding.id,
-        receipt.id,
-    )
+    # settlement itself logs it. A staged early completion consumed by the
+    # acknowledgement attach may already have settled the receipt within
+    # this dispatch, and the message states that actual outcome instead of
+    # claiming the admission is still awaiting observation.
+    if outcome.kind in turn_correlation.SETTLED_OBSERVATION_KINDS:
+        logger.info(
+            "detached initialization admitted for task %s session %s (receipt %s); "
+            "its staged early completion already settled (%s)",
+            task_id,
+            binding.id,
+            receipt.id,
+            outcome.kind.value,
+        )
+    else:
+        logger.info(
+            "detached initialization admitted for task %s session %s (receipt %s); "
+            "awaiting observed completion",
+            task_id,
+            binding.id,
+            receipt.id,
+        )
     reloaded = _require_scoped_binding(pool, workspace_id=workspace_id, task_id=task_id, role=role)
     return DispatchedSessionEstablishment(reloaded, outcome.receipt)
 

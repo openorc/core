@@ -179,6 +179,7 @@ from openorc.services.profile_lifecycle_guard import require_account_operational
 from openorc.services.task_authorized_retry_submission import AuthorizedRetrySubmission
 from openorc.services.task_completion_handoff import DetachedTurnCompletionHandoff
 from openorc.services.task_detached_turn_correlation import (
+    SETTLED_OBSERVATION_KINDS,
     TurnEvidenceClassifier,
     TurnSettlementKind,
     TurnStartCorroboration,
@@ -2137,16 +2138,34 @@ class DetachedTurnObservationHost:
                     entry.task_agent_session_id,
                 )
                 return
-        # The Phase 3 dogfood observed-completion milestone (issue #497):
-        # evidence of what the observation actually settled, with the safe
-        # scope identifiers — never an assumed subscription health or
-        # delivery state.
-        logger.info(
-            "detached-turn observation settled (%s) for task %s session %s",
-            outcome.kind.value,
-            entry.task_id,
-            entry.task_agent_session_id,
-        )
+        # The Phase 3 dogfood diagnostic milestone (issue #497): the
+        # message states the actual outcome with the safe scope
+        # identifiers — only the positively settled classifications claim
+        # settlement; a staged completion is still awaiting its
+        # acknowledgement; unresolved, rejected, and no-outstanding-run
+        # observations establish nothing and stay at DEBUG. Never an
+        # assumed subscription health or delivery state.
+        if outcome.kind in SETTLED_OBSERVATION_KINDS:
+            logger.info(
+                "detached-turn observation settled (%s) for task %s session %s",
+                outcome.kind.value,
+                entry.task_id,
+                entry.task_agent_session_id,
+            )
+        elif outcome.kind is TurnSettlementKind.STAGED_PENDING_ACKNOWLEDGEMENT:
+            logger.info(
+                "detached-turn observation staged the observed completion "
+                "pending its acknowledgement for task %s session %s",
+                entry.task_id,
+                entry.task_agent_session_id,
+            )
+        else:
+            logger.debug(
+                "detached-turn observation recorded (%s) for task %s session %s",
+                outcome.kind.value,
+                entry.task_id,
+                entry.task_agent_session_id,
+            )
         if outcome.kind in _TERMINAL_CHECKPOINT_SETTLEMENT_KINDS:
             # The deliberate terminal-turn cost checkpoint (issue #445):
             # strictly after the settlement committed and strictly before
