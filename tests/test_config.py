@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 from openorc.config import (
@@ -34,6 +36,7 @@ from openorc.config import (
     GITHUB_WEBHOOK_SECRET_VAR,
     LOCAL_EXECUTOR_PENDING_VAR,
     LOCAL_EXECUTOR_WORKERS_VAR,
+    LOG_LEVEL_VAR,
     OTLP_ENDPOINT_VAR,
     QUEUE_OBSERVER_REGISTRATION_SECRET_VAR,
     QUEUE_OBSERVER_REGISTRATION_URL_VAR,
@@ -116,6 +119,40 @@ def test_otlp_endpoint_is_read_from_the_environment() -> None:
 def test_malformed_otlp_endpoint_values_are_rejected(raw: str) -> None:
     with pytest.raises(ConfigurationError, match="OPENORC_OTLP_ENDPOINT"):
         Settings.from_env({OTLP_ENDPOINT_VAR: raw})
+
+
+def test_log_level_defaults_to_info() -> None:
+    settings = Settings.from_env({})
+
+    assert settings.log_level == logging.INFO
+
+
+def test_blank_log_level_falls_back_to_the_default() -> None:
+    settings = Settings.from_env({LOG_LEVEL_VAR: ""})
+
+    assert settings.log_level == logging.INFO
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("debug", logging.DEBUG),
+        ("INFO", logging.INFO),
+        (" warning ", logging.WARNING),
+        ("error", logging.ERROR),
+        ("CRITICAL", logging.CRITICAL),
+    ],
+)
+def test_log_level_accepts_the_standard_level_vocabulary(raw: str, expected: int) -> None:
+    settings = Settings.from_env({LOG_LEVEL_VAR: raw})
+
+    assert settings.log_level == expected
+
+
+@pytest.mark.parametrize("raw", ["verbose", "10", "info,debug"])
+def test_malformed_log_level_values_are_rejected(raw: str) -> None:
+    with pytest.raises(ConfigurationError, match="OPENORC_LOG_LEVEL"):
+        Settings.from_env({LOG_LEVEL_VAR: raw})
 
 
 @pytest.mark.parametrize("raw", ["maybe", "2"])

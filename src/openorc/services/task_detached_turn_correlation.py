@@ -388,6 +388,20 @@ class TurnSettlementKind(StrEnum):
     REJECTED_STALE = "rejected_stale"
 
 
+# The settlement classifications that positively settle the receipt's turn
+# to a terminal outcome. The #497 diagnostic boundary distinguishes these
+# actual settlements from unresolved, staged, rejected, and
+# no-outstanding-run classifications, which never claim settlement.
+SETTLED_OBSERVATION_KINDS: Final[frozenset[TurnSettlementKind]] = frozenset(
+    {
+        TurnSettlementKind.SETTLED_VALIDATED_RESULT,
+        TurnSettlementKind.SETTLED_OBSERVED_FAILURE,
+        TurnSettlementKind.SETTLED_RESULT_NOT_APPLIED,
+        TurnSettlementKind.SETTLED_INTERRUPTED_TURN,
+    }
+)
+
+
 @dataclass(frozen=True, slots=True)
 class TurnSettlementOutcome:
     """The typed outcome of one acknowledgement attach or completion

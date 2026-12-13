@@ -152,3 +152,85 @@ def test_injected_tracer_source_restores_after_errors() -> None:
     restored = application_tracer("openorc.test.injected")
     assert restored is not local_tracer
     assert type(restored) is type(trace_api.get_tracer("openorc.test.injected"))
+
+
+class _CaptureHandler(logging.Handler):
+    """Collect emitted records for local-visibility assertions."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+def test_application_log_level_defaults_to_info(
+    settings_factory: Callable[..., Settings],
+) -> None:
+    shutdown_observability()  # deterministic bootstrap-owned logging state
+    root = logging.getLogger()
+    previous_root_level = root.level
+    application_logger = logging.getLogger("openorc")
+    previous_application_level = application_logger.level
+    try:
+        initialize_observability(settings_factory(), ObservabilitySurface.WORKER)
+
+        assert root.level == logging.INFO
+        assert application_logger.level == logging.INFO
+    finally:
+        shutdown_observability()
+
+    assert root.level == previous_root_level
+    assert application_logger.level == previous_application_level
+
+
+def test_application_log_level_is_deployment_configurable(
+    settings_factory: Callable[..., Settings],
+) -> None:
+    shutdown_observability()  # deterministic bootstrap-owned logging state
+    root = logging.getLogger()
+    previous_root_level = root.level
+    application_logger = logging.getLogger("openorc")
+    previous_application_level = application_logger.level
+    try:
+        initialize_observability(
+            settings_factory(log_level=logging.DEBUG), ObservabilitySurface.WORKER
+        )
+
+        # The configured verbosity applies to the openorc application logger
+        # hierarchy only: the root baseline stays INFO, so dependency loggers
+        # inheriting the root never gain DEBUG verbosity (issue #497).
+        assert application_logger.level == logging.DEBUG
+        assert root.level == logging.INFO
+        assert logging.getLogger("thirdparty.dependency").getEffectiveLevel() == logging.INFO
+    finally:
+        shutdown_observability()
+
+    assert application_logger.level == previous_application_level
+    assert root.level == previous_root_level
+
+
+def test_configured_debug_records_reach_the_local_baseline_only_for_openorc() -> None:
+    shutdown_observability()  # deterministic bootstrap-owned logging state
+    root = logging.getLogger()
+    previous_root_level = root.level
+    previous_handlers = set(root.handlers)
+    capture = _CaptureHandler()
+    root.addHandler(capture)
+    try:
+        install(
+            application_handlers=[],
+            process_handlers=[stderr_baseline_handler(enrich=False)],
+            application_level=logging.DEBUG,
+        )
+        logging.getLogger("openorc.test.scoped").debug("application debug record")
+        logging.getLogger("thirdparty.dependency").debug("dependency debug record")
+    finally:
+        uninstall()
+        root.removeHandler(capture)
+
+    assert root.level == previous_root_level
+    assert set(root.handlers) == previous_handlers
+    debug_names = [record.name for record in capture.records if record.levelno == logging.DEBUG]
+    assert debug_names == ["openorc.test.scoped"]

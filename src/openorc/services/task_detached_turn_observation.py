@@ -179,6 +179,7 @@ from openorc.services.profile_lifecycle_guard import require_account_operational
 from openorc.services.task_authorized_retry_submission import AuthorizedRetrySubmission
 from openorc.services.task_completion_handoff import DetachedTurnCompletionHandoff
 from openorc.services.task_detached_turn_correlation import (
+    SETTLED_OBSERVATION_KINDS,
     TurnEvidenceClassifier,
     TurnSettlementKind,
     TurnStartCorroboration,
@@ -990,7 +991,11 @@ class DetachedTurnObservationHost:
             if binding is None or binding.task_id != task_id or binding.id != task_agent_session_id:
                 logger.warning(
                     "detached-turn observation registration resolved no matching session "
-                    "binding in its connection scope"
+                    "binding in its connection scope (task %s, task session %s, "
+                    "connection %s)",
+                    task_id,
+                    task_agent_session_id,
+                    connection_id,
                 )
                 raise self._refusal(ObservationRegistrationRefusalReason.SESSION_BINDING_UNRESOLVED)
             # The registration's receipt-epoch resolution (issue #341): the
@@ -1082,7 +1087,10 @@ class DetachedTurnObservationHost:
                 logger.warning(
                     "establishment observation registration resolved no outstanding "
                     "initialization receipt carrying the provisional identity in "
-                    "its connection scope"
+                    "its connection scope (task %s, task session %s, connection %s)",
+                    task_id,
+                    task_agent_session_id,
+                    connection_id,
                 )
                 raise self._refusal(ObservationRegistrationRefusalReason.SESSION_BINDING_UNRESOLVED)
             self._register_proven_session(
@@ -2130,6 +2138,34 @@ class DetachedTurnObservationHost:
                     entry.task_agent_session_id,
                 )
                 return
+        # The Phase 3 dogfood diagnostic milestone (issue #497): the
+        # message states the actual outcome with the safe scope
+        # identifiers — only the positively settled classifications claim
+        # settlement; a staged completion is still awaiting its
+        # acknowledgement; unresolved, rejected, and no-outstanding-run
+        # observations establish nothing and stay at DEBUG. Never an
+        # assumed subscription health or delivery state.
+        if outcome.kind in SETTLED_OBSERVATION_KINDS:
+            logger.info(
+                "detached-turn observation settled (%s) for task %s session %s",
+                outcome.kind.value,
+                entry.task_id,
+                entry.task_agent_session_id,
+            )
+        elif outcome.kind is TurnSettlementKind.STAGED_PENDING_ACKNOWLEDGEMENT:
+            logger.info(
+                "detached-turn observation staged the observed completion "
+                "pending its acknowledgement for task %s session %s",
+                entry.task_id,
+                entry.task_agent_session_id,
+            )
+        else:
+            logger.debug(
+                "detached-turn observation recorded (%s) for task %s session %s",
+                outcome.kind.value,
+                entry.task_id,
+                entry.task_agent_session_id,
+            )
         if outcome.kind in _TERMINAL_CHECKPOINT_SETTLEMENT_KINDS:
             # The deliberate terminal-turn cost checkpoint (issue #445):
             # strictly after the settlement committed and strictly before

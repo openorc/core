@@ -65,6 +65,7 @@ Process lifecycle (terminal):
 Logging contract:
 
 - Ordinary Python `logging` is the only logging API — no bespoke OpenOrc logger wrapper. Logging stays selective: process lifecycle, degraded dependencies, external-operation uncertainty, protocol failures, stale/rejected asynchronous work, and unexpected invariant failures. Expected successful helper/repository operations do not log individual lines.
+- The `openorc` application logger hierarchy's level is deployment-configurable (`OPENORC_LOG_LEVEL`, default `INFO`, `DEBUG` for troubleshooting; issue #497). The root logger keeps its `INFO` baseline, so dependency, framework, and connected-runtime loggers inheriting the root never gain DEBUG verbosity. Diagnostic messages carry only safe identifiers already available at the logging boundary and report only evidence Core actually possesses; durable admission and positively observed completion are logged at `INFO` so they are distinguishable in existing log output.
 - The bootstrap installs the OpenTelemetry `LoggingHandler` on configured runs so records correlate with the active trace/span context, scoped to the `openorc` logger hierarchy — dependency, framework, and connected-runtime loggers reach only the local stderr baseline and never become OpenOrc operational telemetry. The API request ID reaches correlated log records through the boundary-owned ContextVar plus enrichment filter (the middleware sets it and resets it in `finally`).
 
 Traces, spans, and attributes:

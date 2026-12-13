@@ -1,4 +1,4 @@
-"""OpenOrc log pipeline (issue #108).
+"""OpenOrc log pipeline (issues #108/#497).
 
 Ordinary Python ``logging`` remains the application logging API; there is
 no bespoke OpenOrc logger wrapper. This module owns the logging artifacts
@@ -19,7 +19,9 @@ record exports ``openorc.request_id`` alongside its trace/span identifiers.
 
 OTLP export is scoped to the ``openorc`` logger hierarchy: dependency,
 framework, and connected-runtime loggers reach only the local stderr
-baseline, never OpenOrc operational telemetry.
+baseline, never OpenOrc operational telemetry. The application logger
+hierarchy's level is deployment-configurable (``OPENORC_LOG_LEVEL``,
+issue #497); the root logger keeps its INFO baseline.
 """
 
 from __future__ import annotations
@@ -87,11 +89,14 @@ def otel_logging_handler(logger_provider: LoggerProvider) -> logging.Handler:
 _installed_application_handlers: list[logging.Handler] = []
 _installed_process_handlers: list[logging.Handler] = []
 _previous_root_level: int | None = None
+_previous_application_level: int | None = None
 
 
 def install(
     application_handlers: Sequence[logging.Handler],
     process_handlers: Sequence[logging.Handler],
+    *,
+    application_level: int = logging.INFO,
 ) -> None:
     """Attach the bootstrap-owned logging handlers.
 
@@ -102,24 +107,36 @@ def install(
     baseline) attach to the root logger and stay process-wide. The root
     level becomes INFO so ordinary application lifecycle records are
     visible; the previous level is restored at uninstall.
+
+    The ``openorc`` application logger's level is set to
+    ``application_level`` (issue #497: deployment-configurable through
+    ``OPENORC_LOG_LEVEL``, default INFO, DEBUG for troubleshooting). The
+    configured verbosity applies to the OpenOrc application logger
+    hierarchy only — the root baseline stays INFO, so dependency, framework,
+    and connected-runtime loggers inheriting the root never gain DEBUG
+    verbosity. The application logger's previous level is restored at
+    uninstall.
     """
-    global _previous_root_level
+    global _previous_root_level, _previous_application_level
     root = logging.getLogger()
     if _previous_root_level is None:
         _previous_root_level = root.level
         root.setLevel(logging.INFO)
+    application_logger = logging.getLogger(APPLICATION_LOGGER_NAME)
+    if _previous_application_level is None:
+        _previous_application_level = application_logger.level
+        application_logger.setLevel(application_level)
     for handler in process_handlers:
         root.addHandler(handler)
         _installed_process_handlers.append(handler)
-    application_logger = logging.getLogger(APPLICATION_LOGGER_NAME)
     for handler in application_handlers:
         application_logger.addHandler(handler)
         _installed_application_handlers.append(handler)
 
 
 def uninstall() -> None:
-    """Remove bootstrap-owned handlers and restore the previous root level."""
-    global _previous_root_level
+    """Remove bootstrap-owned handlers and restore the previous levels."""
+    global _previous_root_level, _previous_application_level
     root = logging.getLogger()
     for handler in _installed_process_handlers:
         root.removeHandler(handler)
@@ -128,6 +145,9 @@ def uninstall() -> None:
     for handler in _installed_application_handlers:
         application_logger.removeHandler(handler)
     _installed_application_handlers.clear()
+    if _previous_application_level is not None:
+        application_logger.setLevel(_previous_application_level)
+        _previous_application_level = None
     if _previous_root_level is not None:
         root.setLevel(_previous_root_level)
         _previous_root_level = None

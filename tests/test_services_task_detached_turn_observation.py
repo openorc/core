@@ -12,6 +12,7 @@ and protocol matrices are not re-proven here.
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -561,6 +562,120 @@ def test_a_duplicate_delivery_is_rejected_and_the_observation_is_kept(
 
     assert len(settle.calls) == 2  # both deliveries routed; the seam rejected the stale one
     assert len(_subscribe_calls(backend)) == 1
+
+
+# --- the #497 diagnostic milestones ------------------------------------------------
+
+
+class _LogCapture(logging.Handler):
+    """Collect the observation host's own diagnostic records for assertions."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+def _emit_terminal_under_captured_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[_LogCapture, _SettleRecorder]:
+    """Drive one terminal observation with the host's diagnostics captured."""
+    conn = ScriptedConnection()
+    bindings = _BindingRow(rows={_EXTERNAL_SESSION: _binding_row()})
+    _script_bindings(conn, bindings)
+    backend = FakeClineSdkBackend()
+    settle = _SettleRecorder(outcome_kind=TurnSettlementKind.SETTLED_VALIDATED_RESULT)
+    observer = _test_observer(monkeypatch, conn, backends=[backend], settle=settle)
+    _register(observer)
+
+    host_logger = logging.getLogger(observation_module.__name__)
+    capture = _LogCapture()
+    previous_level = host_logger.level
+    host_logger.addHandler(capture)
+    host_logger.setLevel(logging.DEBUG)
+    try:
+        backend.emit_hub(_terminal_event())
+    finally:
+        host_logger.removeHandler(capture)
+        host_logger.setLevel(previous_level)
+    return capture, settle
+
+
+def test_a_settled_observation_logs_the_settlement_milestone_with_safe_identifiers_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    capture, settle = _emit_terminal_under_captured_diagnostics(monkeypatch)
+
+    assert len(settle.calls) == 1
+    milestones = [record for record in capture.records if record.levelno == logging.INFO]
+    assert len(milestones) == 1
+    message = milestones[0].getMessage()
+    assert "settled" in message
+    assert TurnSettlementKind.SETTLED_VALIDATED_RESULT.value in message
+    assert str(_TASK_ID) in message
+    assert str(_SESSION_ID) in message
+    # The diagnostic carries only the safe classification and identifiers:
+    # the observed terminal's result text never enters the log output.
+    assert _RESULT_TEXT not in message
+
+
+@pytest.mark.parametrize(
+    ("outcome_kind", "expected_level", "expected_fragment", "kind_in_message"),
+    [
+        (TurnSettlementKind.LEFT_UNRESOLVED, logging.DEBUG, "recorded", True),
+        (TurnSettlementKind.REJECTED_STALE, logging.DEBUG, "recorded", True),
+        (
+            TurnSettlementKind.STAGED_PENDING_ACKNOWLEDGEMENT,
+            logging.INFO,
+            "pending its acknowledgement",
+            False,
+        ),
+    ],
+)
+def test_unresolved_rejected_and_staged_observations_describe_their_actual_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+    outcome_kind: TurnSettlementKind,
+    expected_level: int,
+    expected_fragment: str,
+    kind_in_message: bool,
+) -> None:
+    # The diagnostic milestone never claims settlement for an unresolved,
+    # rejected, or staged classification: unresolved and rejected outcomes
+    # stay at DEBUG, and a staged completion states that it is still
+    # awaiting its acknowledgement.
+    conn = ScriptedConnection()
+    bindings = _BindingRow(rows={_EXTERNAL_SESSION: _binding_row()})
+    _script_bindings(conn, bindings)
+    backend = FakeClineSdkBackend()
+    settle = _SettleRecorder(outcome_kind=outcome_kind)
+    observer = _test_observer(monkeypatch, conn, backends=[backend], settle=settle)
+    _register(observer)
+
+    host_logger = logging.getLogger(observation_module.__name__)
+    capture = _LogCapture()
+    previous_level = host_logger.level
+    host_logger.addHandler(capture)
+    host_logger.setLevel(logging.DEBUG)
+    try:
+        backend.emit_hub(_terminal_event())
+    finally:
+        host_logger.removeHandler(capture)
+        host_logger.setLevel(previous_level)
+
+    assert len(settle.calls) == 1
+    milestones = [record for record in capture.records if record.levelno == expected_level]
+    assert len(milestones) == 1
+    message = milestones[0].getMessage()
+    assert expected_fragment in message
+    if kind_in_message:
+        assert outcome_kind.value in message
+    assert str(_TASK_ID) in message
+    assert str(_SESSION_ID) in message
+    assert _RESULT_TEXT not in message
+    other_level = logging.INFO if expected_level is logging.DEBUG else logging.DEBUG
+    assert not [record for record in capture.records if record.levelno == other_level]
 
 
 # --- the post-commit Interrupt settlement (issue #342) -----------------------------
