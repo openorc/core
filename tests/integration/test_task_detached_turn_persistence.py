@@ -726,8 +726,13 @@ def test_the_stranded_initialization_maintenance_enumeration_is_scoped_and_curre
         == []
     )
 
-    # A terminal Task's receipts never surface, whatever their status.
-    conn.execute("update openorc.tasks set status = 'cancelled' where id = %s", (task_id,))
+    # A terminal Task's receipts never surface, whatever their status. The
+    # settled lifecycle invariant requires archived history for a terminal
+    # status, so the archival instant is set together with the status.
+    conn.execute(
+        "update openorc.tasks set status = 'cancelled', archived_at = now() where id = %s",
+        (task_id,),
+    )
     assert (
         list_stranded_initialization_recovery_candidates(
             pool, workspace_id=workspace_id, task_id=task_id
