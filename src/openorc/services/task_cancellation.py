@@ -585,10 +585,11 @@ def _require_send_claims_accounted(
     """Veto while an F2 send claim is conservatively claimed on its subject.
 
     A ``claimed`` claim is the committed pre-send identity whose formal
-    result is still outstanding; ``settled`` and ``known_nondelivery`` are
-    the positively accounted terminal forms. A claimed claim whose exact
-    subject truthfully moved on is superseded history and never vetoes;
-    anything else cannot be safely accounted for.
+    result is still outstanding; ``settled``, ``known_nondelivery``, and
+    ``known_failed`` (issue #502) are the positively accounted terminal
+    forms. A claimed claim whose exact subject truthfully moved on is
+    superseded history and never vetoes; anything else cannot be safely
+    accounted for.
     """
     for claim in send_claim_records.list_task_runtime_send_claims(
         transaction_pool, task_id=task.id

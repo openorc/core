@@ -2596,6 +2596,16 @@ def test_a_failed_plan_terminal_settles_observed_failure_and_reports(
     assert triage.calls[0]["expected_status"].value == "planning"
     executed = [" ".join(sql.split()) for sql, _ in conn.executed]
     assert not any("insert into openorc.plan_revisions" in sql for sql in executed)
+    # The issue #502 truthful original-claim accounting: the exact claim
+    # records its terminal failed outcome atomically with the settlement.
+    claim_writes = [
+        params
+        for sql, params in conn.executed
+        if "update openorc.task_runtime_send_claims" in " ".join(sql.split()) and params is not None
+    ]
+    assert len(claim_writes) == 1
+    assert claim_writes[0][0] == "known_failed"
+    assert claim_writes[0][2] == _CLAIM_ID
 
 
 def test_a_malformed_plan_result_classifies_the_protocol_failure_and_reports(
@@ -2613,6 +2623,77 @@ def test_a_malformed_plan_result_classifies_the_protocol_failure_and_reports(
     assert triage.calls[0]["report"].error_code.value == "runtime_protocol"
     executed = [" ".join(sql.split()) for sql, _ in conn.executed]
     assert not any("insert into openorc.plan_revisions" in sql for sql in executed)
+    # The issue #502 truthful original-claim accounting: the exact claim
+    # records its terminal failed outcome atomically with the settlement.
+    claim_writes = [
+        params
+        for sql, params in conn.executed
+        if "update openorc.task_runtime_send_claims" in " ".join(sql.split()) and params is not None
+    ]
+    assert len(claim_writes) == 1
+    assert claim_writes[0][0] == "known_failed"
+    assert claim_writes[0][2] == _CLAIM_ID
+
+
+def test_a_failed_plan_terminal_with_a_mismatched_claim_is_left_unresolved(
+    triage: _RecordingTriage,
+) -> None:
+    """The failed terminal must attribute to the receipt's exact claim
+    binding: a claim of a different kind is an attribution conflict and the
+    observation is left unresolved — never a fabricated match (issue
+    #502)."""
+    conn, outcome = _plan_settlement_flow(
+        triage,
+        candidate=None,
+        kind=DetachedTurnObservationKind.FAILED,
+        settle_label=SETTLEMENT_OBSERVED_FAILURE,
+        claim_row=_plan_claim_row(kind="planning_revise_dispatch"),
+    )
+
+    assert outcome.kind is TurnSettlementKind.LEFT_UNRESOLVED
+    assert triage.calls == []
+    executed = [" ".join(sql.split()) for sql, _ in conn.executed]
+    assert not any(
+        "update openorc.task_runtime_send_claims" in sql and "settled_at = now()" in sql
+        for sql in executed
+    )
+
+
+def test_an_unclaimable_send_claim_fails_the_failed_observation_closed(
+    triage: _RecordingTriage,
+) -> None:
+    """The exact original claim must still be claimable when its terminal
+    failure is recorded: a missing, out-of-scope, or already-terminal claim
+    under the locked admitted receipt is an unexpected durable shape, the
+    whole observation fails closed, and no Level 2 report runs (issue
+    #502)."""
+    conn = ScriptedConnection()
+    _script_planning_task(conn)
+    _script_binding_lookup(conn)
+    _script_outstanding_receipt(conn, _plan_receipt_row())
+    _script_receipt_for_update(conn, _plan_receipt_row())
+    _script_last_consumed_sequence(conn, None)
+    conn.on(
+        _sql_has("from openorc.task_runtime_send_claims where id"),
+        _plan_claim_row(),
+    )
+    conn.on(
+        _sql_has("update openorc.task_runtime_send_claims", "settled_at = now()"),
+        None,
+    )
+    _script_settle(conn, _plan_settled_row(SETTLEMENT_OBSERVED_FAILURE))
+    with pytest.raises(ConflictError, match="terminal failed"):
+        settle_observed_turn_completion(
+            _pool(conn),
+            workspace_id=_WORKSPACE_ID,
+            connection_id=_CONNECTION_ID,
+            classifier=_CLASSIFIER,
+            evidence=_terminal_evidence(
+                kind=DetachedTurnObservationKind.FAILED, marker=41, candidate=None
+            ),
+        )
+
+    assert triage.calls == []
 
 
 def test_validated_prepare_result_records_the_prepared_stage_with_the_receipt(
@@ -2838,6 +2919,13 @@ def _plan_settlement_flow(
         _sql_has("from openorc.task_runtime_send_claims where id"),
         claim_row if claim_row is not None else _plan_claim_row(),
     )
+    if settle_label == SETTLEMENT_OBSERVED_FAILURE:
+        # The issue #502 terminal-failure claim accounting: the conditional
+        # claimed→known_failed writer the failure path composes.
+        conn.on(
+            _sql_has("update openorc.task_runtime_send_claims", "settled_at = now()"),
+            _plan_claim_row(status="known_failed"),
+        )
     # The owning settlement's and the commit composition's binding reproofs,
     # in call order: the claimed Producer session, the Task's current
     # Reviewer binding, then the commit's producer/reviewer rechecks.
@@ -3714,6 +3802,11 @@ def test_a_failed_pr_compose_terminal_reports_level_2_under_the_claim_family(
         _sql_has("from openorc.task_runtime_send_claims where id = %s"),
         _pr_compose_claim_row(),
     )
+    # The issue #502 terminal-failure claim accounting.
+    conn.on(
+        _sql_has("update openorc.task_runtime_send_claims", "settled_at = now()"),
+        _pr_compose_claim_row(status="known_failed"),
+    )
     _script_settle(conn, _settled_row("observed_failure"))
     _script_current_task(conn, status="waiting_for_owner")
     _script_consume(conn)
@@ -3734,6 +3827,14 @@ def test_a_failed_pr_compose_terminal_reports_level_2_under_the_claim_family(
     assert call["operation"].original_attempt_kind.value == "runtime_send_claim"
     assert call["operation"].original_attempt_id == _PR_CLAIM_ID
     assert call["report"].error_code is OperationalFailureCode.EXTERNAL_OPERATION_FAILED
+    claim_writes = [
+        params
+        for sql, params in conn.executed
+        if "update openorc.task_runtime_send_claims" in " ".join(sql.split()) and params is not None
+    ]
+    assert len(claim_writes) == 1
+    assert claim_writes[0][0] == "known_failed"
+    assert claim_writes[0][2] == _PR_CLAIM_ID
 
 
 # --- the detached Owner-authorized same-session Resume (issue #343) -------------
@@ -3776,23 +3877,27 @@ def _resume_record_row(
     )
 
 
-def _resume_receipt_row(*, status: str = "claimed") -> tuple[Any, ...]:
+def _resume_receipt_row(
+    *, status: str = "claimed", expected_family: str = "implementation_result"
+) -> tuple[Any, ...]:
     return _receipt_row(
         status=status,
         admitted_turn_reference=_TURN_REFERENCE if status != "claimed" else None,
         operation="session_resume",
         original_attempt_id=_RESUME_RECORD_ID,
         original_attempt_kind="owner_control_intent",
-        expected_family="implementation_result",
+        expected_family=expected_family,
     )
 
 
-def _resume_settled_row(label: str) -> tuple[Any, ...]:
+def _resume_settled_row(
+    label: str, *, expected_family: str = "implementation_result"
+) -> tuple[Any, ...]:
     return _settled_row(
         label,
         original_attempt_id=_RESUME_RECORD_ID,
         original_attempt_kind="owner_control_intent",
-        expected_family="implementation_result",
+        expected_family=expected_family,
     )
 
 
@@ -3912,6 +4017,82 @@ def test_the_observed_failure_of_a_resumed_turn_settles_the_record_failed(
     assert record_params[0] == "failed"
     # A post-effect failure never touches the original attempt's subjects.
     assert not any("from openorc.executions" in sql for sql, _ in conn.executed)
+
+
+def test_the_observed_failure_of_a_resumed_plan_dispatch_accounts_the_original_claim(
+    triage: _RecordingTriage,
+) -> None:
+    """A send-claim-backed resumed operation (issue #502): the failed resumed
+    plan dispatch records the exact original send claim's truthful terminal
+    ``known_failed`` outcome — under the same congruence proof the completion
+    path applies — atomically with the record's ``failed`` outcome, the
+    receipt settlement, and the Level 2 report."""
+    conn = ScriptedConnection()
+    _script_receipt_for_update(conn, _resume_receipt_row(expected_family="plan_result"))
+    _script_attach(conn, _resume_receipt_row(status="admitted", expected_family="plan_result"))
+    _script_staged(conn, _staged_row(kind="run.failed"))
+    _script_resume_record_read(
+        conn,
+        _resume_record_row(
+            routing={
+                "operation": "initial_plan_dispatch",
+                "subject_kind": "runtime_send_claim",
+                "subject_id": str(_CLAIM_ID),
+                "expected_response_family": "plan_result",
+                "restored_status": "planning",
+                "authorized_state_token": str(_RESUME_STATE_TOKEN),
+            }
+        ),
+        repeat=True,
+    )
+    conn.on(
+        _sql_has("from openorc.task_runtime_send_claims where id"),
+        _plan_claim_row(),
+    )
+    conn.on(
+        _sql_has("update openorc.task_runtime_send_claims", "settled_at = now()"),
+        _plan_claim_row(status="known_failed"),
+    )
+    _script_resume_record_outcome(
+        conn,
+        _resume_record_row(
+            status="failed",
+            outcome={
+                "result": "observed_failure",
+                "failure_kind": "observed_run_failure",
+                "error_code": "external_operation_failed",
+            },
+        ),
+    )
+    _script_settle(conn, _resume_settled_row("observed_failure", expected_family="plan_result"))
+    _script_current_task(conn, status="planning")
+    _script_consume(conn)
+    outcome = attach_acknowledged_turn(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        receipt_id=_RECEIPT_ID,
+        admitted_turn_reference=_TURN_REFERENCE,
+    )
+    assert outcome.kind is TurnSettlementKind.SETTLED_OBSERVED_FAILURE
+    assert len(triage.calls) == 1
+    assert triage.calls[0]["operation"].family.value == "session_resume"
+    assert triage.calls[0]["expected_status"].value == "planning"
+    claim_writes = [
+        params
+        for sql, params in conn.executed
+        if "update openorc.task_runtime_send_claims" in " ".join(sql.split()) and params is not None
+    ]
+    assert len(claim_writes) == 1
+    assert claim_writes[0][0] == "known_failed"
+    assert claim_writes[0][2] == _CLAIM_ID
+    record_params = next(
+        params
+        for sql, params in conn.executed
+        if "update openorc.task_resume_intents" in " ".join(sql.split())
+    )
+    assert record_params is not None
+    assert record_params[0] == "failed"
 
 
 def test_a_malformed_resumed_result_is_a_protocol_failure_with_the_record_failed(

@@ -589,6 +589,42 @@ def test_an_uncertain_send_outcome_stays_effect_unclassified(
     assert excinfo.value is error
 
 
+def test_a_known_failed_claim_classifies_the_observed_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The issue #502 terminal-failure claim form: a committed
+    ``known_failed`` claim is the positive durable fact of the admitted
+    turn's observed terminal failure — never a pre-effect proof and never
+    the settled contradiction."""
+    triage = RecordingTriage(result=_blocked_disposition())
+    _patch_persistence(
+        monkeypatch,
+        claim=_fake_claim(
+            status=TaskRuntimeSendClaimStatus.KNOWN_FAILED,
+            outcome={"failure_kind": "observed_run_failure"},
+        ),
+        with_claim=True,
+    )
+    error = _unavailable_failure()
+
+    def level_one(evidence: InvocationAttemptEvidence) -> None:
+        evidence.record_attempt(
+            family=PendingTaskRuntimeInteractionOperation.INITIAL_PLAN_DISPATCH,
+            original_attempt_kind=OriginalAttemptKind.RUNTIME_SEND_CLAIM,
+            original_attempt_id=_CLAIM_ID,
+            phase="initial_plan_dispatch",
+        )
+        raise error
+
+    with pytest.raises(ExternalOperationFailedError) as excinfo:
+        _coordinate(level_one=level_one, triage=triage, expected_status=TaskStatus.PLANNING)
+
+    assert triage.call_count == 1
+    report = triage.calls[0]["report"]
+    assert report.effect_evidence is FailureEffectEvidence.KNOWN_FAILED
+    assert excinfo.value is error
+
+
 def test_a_settled_claim_fails_closed_without_triage(monkeypatch: pytest.MonkeyPatch) -> None:
     triage = RecordingTriage(result=_blocked_disposition())
     _patch_persistence(

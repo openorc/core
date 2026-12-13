@@ -116,6 +116,14 @@ def test_terminal_coherence_settled_at_is_written_with_the_terminal_status() -> 
     known = _claim(status=TaskRuntimeSendClaimStatus.KNOWN_NON_DELIVERY, settled_at=_CLAIM_AT)
     assert known.status is TaskRuntimeSendClaimStatus.KNOWN_NON_DELIVERY
 
+    failed = _claim(
+        status=TaskRuntimeSendClaimStatus.KNOWN_FAILED,
+        outcome={"failure_kind": "observed_run_failure"},
+        settled_at=_CLAIM_AT,
+    )
+    assert failed.status is TaskRuntimeSendClaimStatus.KNOWN_FAILED
+    assert failed.outcome == {"failure_kind": "observed_run_failure"}
+
     # A claimed claim never carries a settlement stamp, and a terminal claim
     # never omits one — the database CHECK backstops the same invariant.
     with pytest.raises(ValueError, match="settlement instant"):

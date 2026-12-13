@@ -25,6 +25,10 @@ The claim lifecycle is enforced by conditional statements only:
   a raced or duplicated settlement is a rejected no-op (``None``) that must
   not be retried blindly. A row left ``claimed`` is the conservatively
   potentially-dispatched record: it is never replayed and never rewritten.
+  The terminal targets are ``settled`` (a validated formal result),
+  ``known_nondelivery`` (a positively proven pre-effect error), and
+  ``known_failed`` (issue #502: the admitted turn's positively attributed
+  terminal failure).
 - the subject pre-check read serves the service-layer locked claim
   transaction (the Task row lock serializes same-Task claimers; the
   unique indexes keep that guarantee durable even without it).
@@ -57,6 +61,7 @@ __all__ = [
     "get_task_runtime_send_claim_for_subject",
     "get_task_runtime_send_claim_for_update",
     "list_task_runtime_send_claims",
+    "record_task_runtime_send_claim_known_failure",
     "record_task_runtime_send_claim_known_non_delivery",
     "settle_task_runtime_send_claim",
 ]
@@ -210,7 +215,7 @@ def get_task_runtime_send_claim_for_update(
 
     Serves the Level 2 triage's evidence serialization (issue #251): the
     claim settles through conditional updates (``settled``,
-    ``known_nondelivery``) that never rotate the Task state token, so the
+    ``known_nondelivery``, ``known_failed``) that never rotate the Task state token, so the
     disposition decision must observe the settled state under the same row
     lock the conditional writers take. Composed inside a service
     composition, the lock is held on the transaction-scoped connection;
@@ -333,6 +338,50 @@ def record_task_runtime_send_claim_known_non_delivery(
             f"returning {_CLAIM_COLUMNS}",
             (
                 TaskRuntimeSendClaimStatus.KNOWN_NON_DELIVERY.value,
+                Jsonb(dict(canonical_outcome)),
+                claim_id,
+                task_id,
+                workspace_id,
+            ),
+        ).fetchone()
+    return None if row is None else _claim_from_row(row)
+
+
+def record_task_runtime_send_claim_known_failure(
+    pool: DatabasePool,
+    *,
+    claim_id: UUID,
+    task_id: UUID,
+    workspace_id: UUID,
+    failure_kind: str,
+) -> TaskRuntimeSendClaim | None:
+    """Advance one claimed send to ``known_failed`` exactly once (issue #502).
+
+    The truthful terminal record of the admitted turn's positively
+    attributed terminal failure — the observed run failure or the
+    malformed-result protocol failure that definitively ended the claimed
+    send's outstanding formal result: applies only while the claim is
+    still ``claimed`` and the addressed Task/Workspace scope matches, and
+    records the safe failure-kind label as the canonical outcome.
+    ``None`` means the claim is missing, out of scope, or already terminal
+    (a rejected no-op that must not be retried blindly). Uncertain,
+    unattributed, or contradicted evidence never reaches this transition:
+    it leaves the claim conservatively claimed.
+    """
+    _require_uuid(claim_id, "claim_id")
+    _require_uuid(task_id, "task_id")
+    _require_uuid(workspace_id, "workspace_id")
+    if not isinstance(failure_kind, str) or not failure_kind.strip():
+        raise ValueError("send claim failure_kind must be a non-empty string")
+    canonical_outcome = canonical_send_claim_outcome({"failure_kind": failure_kind})
+    with transaction(pool) as conn:
+        row = conn.execute(
+            "update openorc.task_runtime_send_claims "
+            "set status = %s, outcome = %s, settled_at = now(), updated_at = now() "
+            "where id = %s and task_id = %s and workspace_id = %s and status = 'claimed' "
+            f"returning {_CLAIM_COLUMNS}",
+            (
+                TaskRuntimeSendClaimStatus.KNOWN_FAILED.value,
                 Jsonb(dict(canonical_outcome)),
                 claim_id,
                 task_id,

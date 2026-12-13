@@ -25,10 +25,12 @@ The claim semantics are deliberately narrow:
   currentness discipline, and the calling finalize keeps its own
   post-send subject rechecks;
 - settlement is the validated-formal-result fact only (``settled``), a
-  positively proven pre-effect failure records ``known_nondelivery``, and
-  every uncertain or post-effect outcome leaves the claim conservatively
+  positively proven pre-effect failure records ``known_nondelivery``, the
+  admitted turn's positively attributed terminal failure records
+  ``known_failed`` (issue #502, through the detached-turn settlement
+  seam), and every uncertain outcome leaves the claim conservatively
   claimed — never replayed, never reclassified, and never automatically
-  recovered (F4b owns recovery later);
+  recovered;
 - E3a's reserved unfinalized ReviewIteration, the E6/E9 Execution claim,
   the E1b bootstrap claim, and the E10 one-shot intents keep their own
   existing identities and are deliberately not replicated here.
