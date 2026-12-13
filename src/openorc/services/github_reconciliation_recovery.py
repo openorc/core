@@ -62,9 +62,11 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Protocol
 from uuid import UUID
 
 from openorc.adapters.github import GitHubAppClient
@@ -112,12 +114,17 @@ from openorc.services.github_webhook_dispatch import (
     GitHubWebhookDispatchRouteStatus,
     GitHubWebhookRouteScope,
 )
+from openorc.services.task_detached_turn_observation import (
+    InitializationRecoveryOutcome,
+    InitializationRecoveryUnit,
+)
 
 if TYPE_CHECKING:
     from openorc.services.task_terminal_finalization import TerminalFinalizationSubmission
 
 __all__ = [
     "GitHubReconciliationSweepFamily",
+    "InitializationRecoveryPass",
     "GitHubReconciliationSweepOutcome",
     "GitHubReconciliationSweepResult",
     "GitHubReconciliationSweepUnitStatus",
@@ -159,6 +166,11 @@ class GitHubReconciliationSweepFamily(StrEnum):
     PULL_REQUEST = "pull_request"
     CHECKS = "checks"
     DELIVERY = "delivery"
+    # The bounded stranded-initialization recovery unit (issue #496): the
+    # Owner-invoked refresh's independent runtime unit, composed beside the
+    # GitHub families and contained so neither side's failure affects the
+    # other.
+    RUNTIME_INITIALIZATION = "runtime_initialization"
 
 
 class GitHubReconciliationSweepUnitStatus(StrEnum):
@@ -175,6 +187,12 @@ class GitHubReconciliationSweepUnitStatus(StrEnum):
     ``access_lost`` — the normalized integration/authorization condition
     (lost installation/repository access, a missing/deleted canonical
     branch); mirrors stay byte-identical and no credential fallback exists.
+    ``recovery_unresolved`` / ``recovery_unavailable`` — the bounded
+    stranded-initialization recovery unit's own truthful failure codes
+    (issue #496): ambiguous evidence that refuses unsafe settlement, and an
+    observation/consultation that could not be established. Both are typed
+    known failures of that unit only; the GitHub families' semantics are
+    untouched.
     """
 
     RECONCILED = "reconciled"
@@ -183,6 +201,8 @@ class GitHubReconciliationSweepUnitStatus(StrEnum):
     FAILED_UNCERTAIN = "failed_uncertain"
     FAILED_UNEXPECTED = "failed_unexpected"
     ACCESS_LOST = "access_lost"
+    RECOVERY_UNRESOLVED = "recovery_unresolved"
+    RECOVERY_UNAVAILABLE = "recovery_unavailable"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1254,6 +1274,101 @@ def _repository_issue_work_set(
     )
 
 
+class InitializationRecoveryPass(Protocol):
+    """The bounded stranded-initialization recovery pass seam (issue #496).
+
+    The composition-rooted runtime unit the refresh execution composes beside
+    its GitHub families: the executing process resolves its own pass — the
+    serving process's observation host in regular execution mode, the remote
+    registrar proxy's bounded reconciliation handshake in queue mode. The
+    pass re-derives its candidates from durable state inside the authorized
+    scope (the queued scope is never authorization) and returns one closed
+    outcome per recovered receipt; a failure raises for the caller's own
+    containment and never affects the GitHub families.
+    """
+
+    def reconcile_stranded_initialization_receipts(
+        self,
+        *,
+        workspace_id: UUID,
+        repository_id: UUID | None,
+    ) -> tuple[InitializationRecoveryUnit, ...]: ...
+
+
+# The recovery outcome → sweep unit status mapping: a settled receipt is a
+# reconciled durable change; a deferred receipt (a healthy observer's
+# in-flight completion owns it) is the typed expected no-op; an unresolved or
+# unavailable recovery is that unit's own truthful typed failure.
+_INITIALIZATION_RECOVERY_UNIT_STATUSES: Mapping[
+    InitializationRecoveryOutcome, GitHubReconciliationSweepUnitStatus
+] = MappingProxyType(
+    {
+        InitializationRecoveryOutcome.SETTLED: (GitHubReconciliationSweepUnitStatus.RECONCILED),
+        InitializationRecoveryOutcome.DEFERRED: (GitHubReconciliationSweepUnitStatus.DECLINED),
+        InitializationRecoveryOutcome.UNRESOLVED: (
+            GitHubReconciliationSweepUnitStatus.RECOVERY_UNRESOLVED
+        ),
+        InitializationRecoveryOutcome.UNAVAILABLE: (
+            GitHubReconciliationSweepUnitStatus.RECOVERY_UNAVAILABLE
+        ),
+    }
+)
+
+
+def _sweep_initialization_recovery_units(
+    initialization_recovery: InitializationRecoveryPass | None,
+    *,
+    workspace_id: UUID,
+    repository_id: UUID | None,
+) -> list[GitHubReconciliationSweepOutcome]:
+    """Run the bounded stranded-initialization recovery unit, contained.
+
+    The runtime unit is strictly independent of the GitHub families: the
+    families have already completed when this unit runs, and every failure
+    here — an enumeration failure, a pass transport failure, a missing unit
+    outcome — is this unit's own contained typed outcome, never a GitHub
+    reconciliation effect and never a raised error past the sweep.
+    """
+    if initialization_recovery is None:
+        return []
+    try:
+        units = initialization_recovery.reconcile_stranded_initialization_receipts(
+            workspace_id=workspace_id,
+            repository_id=repository_id,
+        )
+    except Exception as error:  # noqa: BLE001 - the runtime unit stays contained
+        logger.warning(
+            "the stranded-initialization recovery pass failed (%s); the github "
+            "reconciliation outcome is unaffected",
+            type(error).__name__,
+        )
+        return [
+            GitHubReconciliationSweepOutcome(
+                family=GitHubReconciliationSweepFamily.RUNTIME_INITIALIZATION,
+                status=GitHubReconciliationSweepUnitStatus.RECOVERY_UNAVAILABLE,
+                workspace_id=workspace_id,
+                repository_id=repository_id,
+            )
+        ]
+    outcomes: list[GitHubReconciliationSweepOutcome] = []
+    for unit in units:
+        unit_status = _INITIALIZATION_RECOVERY_UNIT_STATUSES.get(unit.outcome)
+        if unit_status is None:
+            # A closed-vocabulary violation is the defensive unexpected
+            # classification, never a guessed success.
+            unit_status = GitHubReconciliationSweepUnitStatus.FAILED_UNEXPECTED
+        outcomes.append(
+            GitHubReconciliationSweepOutcome(
+                family=GitHubReconciliationSweepFamily.RUNTIME_INITIALIZATION,
+                status=unit_status,
+                workspace_id=workspace_id,
+                repository_id=repository_id,
+                task_id=unit.task_id,
+            )
+        )
+    return outcomes
+
+
 def _summarize_and_complete(
     pool: DatabasePool,
     *,
@@ -1312,6 +1427,8 @@ def _summarize_and_complete(
         GitHubReconciliationSweepUnitStatus.FAILED_UNCERTAIN,
         GitHubReconciliationSweepUnitStatus.FAILED_UNEXPECTED,
         GitHubReconciliationSweepUnitStatus.ACCESS_LOST,
+        GitHubReconciliationSweepUnitStatus.RECOVERY_UNRESOLVED,
+        GitHubReconciliationSweepUnitStatus.RECOVERY_UNAVAILABLE,
     }
     clean_statuses = {
         GitHubReconciliationSweepUnitStatus.RECONCILED,
@@ -1325,6 +1442,14 @@ def _summarize_and_complete(
             repository_id=outcome.repository_id,
             github_issue_id=outcome.github_issue_id,
             delivery_guid=outcome.delivery_guid,
+            # The runtime recovery unit's own subject identity (issue #496);
+            # the GitHub families' error shapes are byte-identical to their
+            # established encoding.
+            task_id=(
+                outcome.task_id
+                if outcome.family is GitHubReconciliationSweepFamily.RUNTIME_INITIALIZATION
+                else None
+            ),
         )
         for outcome in outcomes
         if outcome.status in failure_statuses
@@ -1360,6 +1485,7 @@ def run_github_reconciliation_sweep(
     *,
     refresh_id: UUID,
     terminal_finalization_submission: TerminalFinalizationSubmission | None = None,
+    initialization_recovery: InitializationRecoveryPass | None = None,
 ) -> GitHubReconciliationSweepResult:
     """Execute one durable scoped GitHub refresh (issues #62, #375).
 
@@ -1372,12 +1498,15 @@ def run_github_reconciliation_sweep(
     repository metadata, the bounded open-issue listing synchronization plus
     the known-relevant issue/relations units, bound branches and canonical
     PRs with their checks projections, then the bounded scope-filtered
-    delivery recovery — and the record's truthful terminal outcome is
-    stamped through its completion CAS. Every unit re-derives its subject
-    from durable Postgres and re-reads fresh authoritative GitHub state, so
-    any replayed, delayed, or reordered execution is harmless and converges
-    on current GitHub truth without ever promoting webhook or queue state
-    into authority.
+    delivery recovery, and — when the composition supplies it (issue #496) —
+    the independent bounded stranded-initialization recovery unit — and the
+    record's truthful terminal outcome is stamped through its completion
+    CAS. Every unit re-derives its subject from durable Postgres and re-reads
+    fresh authoritative state, so any replayed, delayed, or reordered
+    execution is harmless and converges on current truth without ever
+    promoting webhook or queue state into authority. The runtime unit is
+    strictly independent of the GitHub families: neither side's failure
+    affects the other.
     """
     if not isinstance(refresh_id, UUID):
         raise InvalidCommandError("refresh_id must be a UUID")
@@ -1548,6 +1677,22 @@ def run_github_reconciliation_sweep(
                     workspace_id=scope_workspace_id,
                     repository_id=scope_repository_id,
                 ),
+            )
+        )
+
+        # Family 5 — the bounded stranded-initialization recovery pass
+        # (issue #496): the refresh execution's independent runtime unit,
+        # composed beside the GitHub families. The unit is strictly
+        # contained — a runtime failure is its own typed outcome and never
+        # prevents the GitHub reconciliation (which has already run), and a
+        # GitHub failure never prevents this unit. The pass re-derives its
+        # subjects from durable state inside the re-derived authorized
+        # scope; the queued payload carries none of them.
+        outcomes.extend(
+            _sweep_initialization_recovery_units(
+                initialization_recovery,
+                workspace_id=scope_workspace_id,
+                repository_id=scope_repository_id,
             )
         )
 

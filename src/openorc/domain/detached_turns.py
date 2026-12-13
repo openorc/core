@@ -66,6 +66,35 @@ from openorc.domain.sessions import canonical_effective_config_snapshot
 __all__ = [
     "DetachedTurnObservationKind",
     "DetachedTurnObservationSourceError",
+    "InitializationRecoveryCandidate",
+    "NativeTurnEvidence",
+    "ObservationLease",
+    "ObservedTurnEvidence",
+    "OutstandingTurnObservationCandidate",
+    "OWNER_REVIEWER_DISCUSSION_FAMILY",
+    "REFUSAL_OUTCOME_KIND_KEY",
+    "SessionUsageReading",
+    "SETTLEMENT_DISCUSSION_EXCHANGE",
+    "SETTLEMENT_DISCUSSION_FORMAL_CONTINUATION",
+    "SETTLEMENT_INTERRUPTED_TURN",
+    "SETTLEMENT_OBSERVED_FAILURE",
+    "SETTLEMENT_OUTCOME_LABEL_KEY",
+    "SETTLEMENT_OUTCOME_SEQUENCE_KEY",
+    "SETTLEMENT_RESULT_NOT_APPLIED",
+    "SETTLEMENT_VALIDATED_RESULT",
+    "TaskDetachedTurnEarlyCompletion",
+    "TaskDetachedTurnReceipt",
+    "TaskDetachedTurnReceiptStatus",
+    "TurnAttribution",
+    "TurnEvidenceFamily",
+    "TurnFreshness",
+    "TurnStatusEvidenceVerdict",
+    "TurnTerminalClassification",
+    "TurnTerminalOutcome",
+    "initialization_recovery_candidate_field_names",
+    "outstanding_turn_observation_candidate_field_names",
+    "DetachedTurnObservationKind",
+    "DetachedTurnObservationSourceError",
     "NativeTurnEvidence",
     "ObservationLease",
     "ObservedTurnEvidence",
@@ -644,6 +673,51 @@ def task_detached_turn_receipt_field_names() -> frozenset[str]:
 def task_detached_turn_early_completion_field_names() -> frozenset[str]:
     """Return the exact field set a TaskDetachedTurnEarlyCompletion exposes."""
     return frozenset(field.name for field in fields(TaskDetachedTurnEarlyCompletion))
+
+
+@dataclass(frozen=True, slots=True)
+class InitializationRecoveryCandidate:
+    """One stranded initialization receipt's bounded recovery identity facts.
+
+    The bounded stranded-initialization recovery read (issue #496): an
+    outstanding ``admitted`` ``session_initialization`` receipt joined to its
+    exact authoritative ``task_agent_sessions`` binding, scoped to a current
+    (non-archived, non-terminal) Task. The candidate carries exactly the
+    durable facts the recovery consultation needs — the receipt identity, its
+    binding's Connection, the provisional ``created_external_session_id`` a
+    CONNECTING binding deliberately carries nowhere else, and the receipt's
+    acknowledged turn reference the status classification attributes against.
+
+    Candidates are facts to re-prove through the establishment registration
+    gate, never proven identities.
+    """
+
+    receipt_id: UUID
+    workspace_id: UUID
+    task_id: UUID
+    task_agent_session_id: UUID
+    connection_id: UUID
+    provisional_external_session_id: str
+    admitted_turn_reference: str
+
+    def __post_init__(self) -> None:
+        for name in (
+            "receipt_id",
+            "workspace_id",
+            "task_id",
+            "task_agent_session_id",
+            "connection_id",
+        ):
+            _require_uuid(getattr(self, name), name)
+        _require_nonblank_str(
+            self.provisional_external_session_id, "provisional_external_session_id"
+        )
+        _require_nonblank_str(self.admitted_turn_reference, "admitted_turn_reference")
+
+
+def initialization_recovery_candidate_field_names() -> frozenset[str]:
+    """Return the exact field set an InitializationRecoveryCandidate exposes."""
+    return frozenset(field.name for field in fields(InitializationRecoveryCandidate))
 
 
 @dataclass(frozen=True, slots=True)

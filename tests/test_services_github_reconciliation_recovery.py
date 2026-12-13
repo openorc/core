@@ -78,6 +78,10 @@ from openorc.services.github_webhook_dispatch import (
     GitHubWebhookDispatchRouteStatus,
     GitHubWebhookRouteScope,
 )
+from openorc.services.task_detached_turn_observation import (
+    InitializationRecoveryOutcome,
+    InitializationRecoveryUnit,
+)
 from openorc.services.task_pull_request_reconciliation import TaskPullRequestReconciliation
 from tests.fakes.task_rows import task_row
 
@@ -1427,6 +1431,154 @@ def test_a_partially_resolved_shared_delivery_reconciles_in_scope(harness_factor
         (GitHubReconciliationSweepUnitStatus.RECONCILED, False)
     ]
     assert harness.refresh_completions.calls[0]["errors"] == ()
+
+
+# --- the bounded stranded-initialization recovery unit (issue #496) ------------------
+
+
+class _FakeRecoveryPass:
+    """A scripted recovery pass: fixed units or one raised failure."""
+
+    def __init__(
+        self,
+        units: tuple[InitializationRecoveryUnit, ...] = (),
+        *,
+        error: Exception | None = None,
+    ) -> None:
+        self.units = units
+        self.error = error
+        self.calls: list[tuple[uuid.UUID, uuid.UUID | None]] = []
+
+    def reconcile_stranded_initialization_receipts(
+        self, *, workspace_id: uuid.UUID, repository_id: uuid.UUID | None
+    ) -> tuple[InitializationRecoveryUnit, ...]:
+        self.calls.append((workspace_id, repository_id))
+        if self.error is not None:
+            raise self.error
+        return self.units
+
+
+def _recovery_unit(outcome: InitializationRecoveryOutcome) -> InitializationRecoveryUnit:
+    return InitializationRecoveryUnit(receipt_id=uuid.uuid4(), task_id=_TASK_A, outcome=outcome)
+
+
+def _script_empty_github_scope(conn: ScriptedConnection) -> None:
+    conn.on("from openorc.repositories", [_repository_row()])
+    conn.on("from openorc.github_issues", [])
+    conn.on("from openorc.tasks", [])
+    conn.on("from openorc.tasks", [])
+    conn.on("order by received_at, id limit %s", [])
+
+
+def test_the_initialization_recovery_unit_composes_beside_the_github_families(
+    harness_factory,
+) -> None:
+    harness = harness_factory()
+    _script_empty_github_scope(harness.conn)
+    recovery = _FakeRecoveryPass(
+        units=(_recovery_unit(InitializationRecoveryOutcome.SETTLED),)
+        + (_recovery_unit(InitializationRecoveryOutcome.DEFERRED),)
+    )
+
+    result = run_github_reconciliation_sweep(
+        harness.pool,
+        _github_client(),
+        refresh_id=_REFRESH_ID,
+        initialization_recovery=recovery,
+    )
+
+    # The pass ran once over the re-derived scope, after the GitHub families.
+    assert recovery.calls == [(_WORKSPACE_A, None)]
+    runtime_outcomes = [
+        outcome
+        for outcome in result.outcomes
+        if outcome.family is GitHubReconciliationSweepFamily.RUNTIME_INITIALIZATION
+    ]
+    assert [(o.status, o.task_id) for o in runtime_outcomes] == [
+        (GitHubReconciliationSweepUnitStatus.RECONCILED, _TASK_A),
+        (GitHubReconciliationSweepUnitStatus.DECLINED, _TASK_A),
+    ]
+    # A settled or deferred recovery contributes no refresh error fact, and
+    # the all-clean terminal status is preserved.
+    assert harness.refresh_completions.calls[0]["errors"] == ()
+    assert harness.refresh_completions.calls[0]["status"] is GitHubRefreshStatus.COMPLETED
+    # The GitHub families' counts are untouched by the runtime unit.
+    assert harness.refresh_completions.calls[0]["summary"].repositories_checked == 1
+
+
+def test_an_unresolved_or_unavailable_recovery_is_the_runtime_units_own_failure(
+    harness_factory,
+) -> None:
+    harness = harness_factory()
+    _script_empty_github_scope(harness.conn)
+    recovery = _FakeRecoveryPass(
+        units=(_recovery_unit(InitializationRecoveryOutcome.UNRESOLVED),)
+        + (_recovery_unit(InitializationRecoveryOutcome.UNAVAILABLE),)
+    )
+
+    result = run_github_reconciliation_sweep(
+        harness.pool,
+        _github_client(),
+        refresh_id=_REFRESH_ID,
+        initialization_recovery=recovery,
+    )
+
+    runtime_outcomes = [
+        outcome
+        for outcome in result.outcomes
+        if outcome.family is GitHubReconciliationSweepFamily.RUNTIME_INITIALIZATION
+    ]
+    assert [o.status for o in runtime_outcomes] == [
+        GitHubReconciliationSweepUnitStatus.RECOVERY_UNRESOLVED,
+        GitHubReconciliationSweepUnitStatus.RECOVERY_UNAVAILABLE,
+    ]
+    completion = harness.refresh_completions.calls[0]
+    # The runtime unit's own truthful typed failures: the GitHub families
+    # reconciled cleanly, so the record is truthfully partially completed,
+    # and each error fact carries the runtime family token and the unit's
+    # own Task identity.
+    assert completion["status"] is GitHubRefreshStatus.PARTIALLY_COMPLETED
+    assert [(error.family, error.code, error.task_id) for error in completion["errors"]] == [
+        ("runtime_initialization", "recovery_unresolved", _TASK_A),
+        ("runtime_initialization", "recovery_unavailable", _TASK_A),
+    ]
+
+
+def test_a_failed_recovery_pass_never_prevents_the_github_reconciliation(
+    harness_factory,
+) -> None:
+    harness = harness_factory()
+    _script_empty_github_scope(harness.conn)
+    recovery = _FakeRecoveryPass(error=RuntimeError("the hosting observer is unreachable"))
+
+    result = run_github_reconciliation_sweep(
+        harness.pool,
+        _github_client(),
+        refresh_id=_REFRESH_ID,
+        initialization_recovery=recovery,
+    )
+
+    # The runtime unit's failure is its own contained scope-level outcome.
+    runtime_outcomes = [
+        outcome
+        for outcome in result.outcomes
+        if outcome.family is GitHubReconciliationSweepFamily.RUNTIME_INITIALIZATION
+    ]
+    assert [(o.status, o.task_id) for o in runtime_outcomes] == [
+        (GitHubReconciliationSweepUnitStatus.RECOVERY_UNAVAILABLE, None)
+    ]
+    # The GitHub families ran and reconciled exactly as before.
+    github_outcomes = [
+        outcome
+        for outcome in result.outcomes
+        if outcome.family is GitHubReconciliationSweepFamily.REPOSITORY
+    ]
+    assert [o.status for o in github_outcomes] == [GitHubReconciliationSweepUnitStatus.RECONCILED]
+    completion = harness.refresh_completions.calls[0]
+    assert completion["status"] is GitHubRefreshStatus.PARTIALLY_COMPLETED
+    assert [(error.family, error.code, error.task_id) for error in completion["errors"]] == [
+        ("runtime_initialization", "recovery_unavailable", None)
+    ]
 
 
 def test_a_delivery_without_applicable_route_outcomes_stays_a_known_failure(

@@ -147,6 +147,7 @@ from openorc.domain.runtime_requests import RuntimeRequestStatus
 from openorc.domain.send_claims import TaskRuntimeSendClaimKind, TaskRuntimeSendClaimStatus
 from openorc.domain.tasks import (
     Task,
+    TaskPlanningBootstrapEvidence,
     TaskPlanningBootstrapStage,
     TaskStatus,
     TaskTerminalizationOrigin,
@@ -161,6 +162,9 @@ from openorc.persistence import reviews as review_records
 from openorc.persistence import runtime_requests as runtime_request_records
 from openorc.persistence import send_claims as send_claim_records
 from openorc.persistence import tasks as task_records
+from openorc.persistence.detached_turns import (
+    list_outstanding_session_initialization_receipts,
+)
 from openorc.persistence.ownership import get_workspace
 from openorc.persistence.pool import DatabasePool
 from openorc.persistence.pull_requests import get_task_pull_request_for_task
@@ -605,6 +609,14 @@ def _require_bootstrap_accounted(transaction_pool: DatabasePool, *, task: Task) 
     resolves the interaction; an outstanding PREPARE control or an
     unsettled prepared-stage transition on a Task with no published plan
     revision is conservatively outstanding work.
+
+    The one initialization-accounting form (issue #496): a stranded claimed
+    bootstrap whose session-initialization effects are all positively
+    accounted — every initialization receipt terminal (settled or refused,
+    never claimed or admitted) and the bootstrap-claim-rooted failure
+    episode terminally escalated to the Task's current blocking composition
+    with coherent identity evidence — is positively accounted work, so the
+    existing Owner Cancel path resolves it. Any other shape keeps the veto.
     """
     evidence = task_records.get_task_planning_bootstrap_evidence(transaction_pool, task_id=task.id)
     if evidence is None:
@@ -613,9 +625,66 @@ def _require_bootstrap_accounted(transaction_pool: DatabasePool, *, task: Task) 
         return
     if task.current_plan_revision_id is not None:
         return
+    if _stranded_initialization_accounted(transaction_pool, task=task, evidence=evidence):
+        return
     raise ConflictError(
         "the task's planning bootstrap is unsettled; the planning establishment "
         "is outstanding and the cancellation is unsafe"
+    )
+
+
+def _stranded_initialization_accounted(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    evidence: TaskPlanningBootstrapEvidence,
+) -> bool:
+    """Whether the claimed bootstrap's initialization effects are accounted (#496).
+
+    The positive accounting facts, all required: no initialization receipt of
+    the Task is still outstanding (every one settled or refused — a claimed
+    or admitted receipt is conservatively outstanding runtime work); the
+    failure episode rooted at exactly this bootstrap claim, in the bootstrap
+    claim's own Level 2 family, is terminally escalated to a TaskBlock in
+    this Task's scope; and the escalated block's context coherently
+    identifies that episode, family, claim identity, and effect evidence —
+    the same escalation-context shape the review-dispatch accounting reads.
+    Missing, foreign, or mismatched evidence is unsettled (fail closed).
+    """
+    if list_outstanding_session_initialization_receipts(transaction_pool, task_id=task.id):
+        return False
+    episode = failure_records.get_operational_failure_episode_by_original_attempt(
+        transaction_pool,
+        original_attempt_kind=OriginalAttemptKind.PLANNING_BOOTSTRAP_CLAIM,
+        original_attempt_id=evidence.claim_token,
+    )
+    if (
+        episode is None
+        or episode.workspace_id != task.workspace_id
+        or episode.task_id != task.id
+        or episode.operation_family
+        is not PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE
+        or episode.escalated_task_block_id is None
+    ):
+        return False
+    escalated_block = block_records.get_task_block(
+        transaction_pool, task_block_id=episode.escalated_task_block_id
+    )
+    if (
+        escalated_block is None
+        or escalated_block.workspace_id != task.workspace_id
+        or escalated_block.task_id != task.id
+    ):
+        return False
+    context = escalated_block.context
+    return (
+        context.get("failure_episode_id") == str(episode.id)
+        and context.get("operation_family")
+        == PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE.value
+        and context.get("original_attempt_kind")
+        == OriginalAttemptKind.PLANNING_BOOTSTRAP_CLAIM.value
+        and context.get("original_attempt_id") == str(evidence.claim_token)
+        and context.get("effect_evidence") == FailureEffectEvidence.KNOWN_FAILED.value
     )
 
 

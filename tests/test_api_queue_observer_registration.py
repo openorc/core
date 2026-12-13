@@ -11,6 +11,7 @@ completion settles after the dispatching workhorse is gone.
 
 from __future__ import annotations
 
+import json
 import urllib.parse
 import urllib.request
 from typing import Any
@@ -26,7 +27,12 @@ from openorc.observability import shutdown_observability
 from openorc.services import task_detached_turn_observation as observation_module
 from openorc.services.errors import ObservationRegistrationRefusedError
 from openorc.services.task_detached_turn_correlation import TurnSettlementKind
-from openorc.services.task_detached_turn_observation import DetachedTurnObservationHost
+from openorc.services.task_detached_turn_observation import (
+    DetachedTurnObservationHost,
+    InitializationRecoveryOutcome,
+    InitializationRecoveryUnit,
+    ObservationRegistrationRefusalReason,
+)
 from openorc.workers.invocation import OperationDependencies, RQQueueOperationSubmission
 from openorc.workers.queue_observer_registration import (
     QueueDetachedTurnObservationRegistrar,
@@ -424,3 +430,212 @@ def test_a_refused_registration_never_admits(settings_factory: Any, monkeypatch:
     assert refused.value.reason == "session_binding_unresolved"
     assert settle.calls == []
     assert backend.calls() == ()
+
+
+# --- the bounded stranded-initialization recovery handshake (issue #496) -------------
+
+
+_RECOVERY_PATH = "/internal/observer/initialization-recovery"
+
+
+def _recovery_body(*, repository_id: UUID | None = None) -> dict[str, Any]:
+    return {
+        "workspace_id": str(_WORKSPACE_ID),
+        "repository_id": None if repository_id is None else str(repository_id),
+    }
+
+
+class _RecoveryHostStub:
+    """The route-facing recovery stand-in recording the pass invocation."""
+
+    def __init__(self, units: tuple[Any, ...], *, refusal: str | None = None) -> None:
+        self.units = units
+        self.refusal = refusal
+        self.calls: list[dict[str, Any]] = []
+
+    def reconcile_stranded_initialization_receipts(
+        self, *, workspace_id: UUID, repository_id: UUID | None
+    ) -> tuple[Any, ...]:
+        self.calls.append({"workspace_id": workspace_id, "repository_id": repository_id})
+        if self.refusal is not None:
+            raise ObservationRegistrationRefusedError("refused", reason=self.refusal)
+        return self.units
+
+
+def test_the_recovery_route_rejects_invalid_credentials_the_same_way(
+    settings_factory: Any, monkeypatch: Any
+) -> None:
+    conn = ScriptedConnection()
+    settings = settings_factory(**_QUEUE_SETTINGS)
+    client, _app = _queue_client(settings, conn, monkeypatch)
+    with client:
+        response = client.post(
+            _RECOVERY_PATH, json=_recovery_body(), headers={"Authorization": "Bearer wrong"}
+        )
+
+    assert response.status_code == 401
+    assert _REGISTRATION_SECRET not in response.text
+
+
+def test_the_recovery_route_fails_closed_without_a_configured_secret(
+    settings_factory: Any,
+) -> None:
+    with TestClient(create_app(settings_factory())) as client:
+        response = client.post(_RECOVERY_PATH, json=_recovery_body())
+
+    assert response.status_code == 503
+
+
+def test_the_recovery_route_rejects_malformed_shapes(
+    settings_factory: Any, monkeypatch: Any
+) -> None:
+    conn = ScriptedConnection()
+    settings = settings_factory(**_QUEUE_SETTINGS)
+    client, _app = _queue_client(settings, conn, monkeypatch)
+    with client:
+        assert (
+            client.post(
+                _RECOVERY_PATH,
+                json={**_recovery_body(), "unexpected": "field"},
+                headers=_REGISTRATION_HEADERS,
+            ).status_code
+            == 422
+        )
+
+
+def test_the_recovery_route_maps_an_unavailable_host(
+    settings_factory: Any, monkeypatch: Any
+) -> None:
+    conn = ScriptedConnection()
+    settings = settings_factory(**_QUEUE_SETTINGS)
+    client, app = _queue_client(settings, conn, monkeypatch)
+    # The unavailable-host refusal, positively: no observer is bound (the
+    # lifespan has not run), so the handshake fails closed.
+    app.state.detached_turn_observer = None
+    response = client.post(_RECOVERY_PATH, json=_recovery_body(), headers=_REGISTRATION_HEADERS)
+
+    assert response.status_code == 409
+    assert response.json()["refusal_reason"] == "observer_unavailable"
+
+
+def test_the_recovery_route_serves_the_host_pass_and_projects_its_units(
+    settings_factory: Any, monkeypatch: Any
+) -> None:
+    conn = ScriptedConnection()
+    settings = settings_factory(**_QUEUE_SETTINGS)
+    client, app = _queue_client(settings, conn, monkeypatch)
+    receipt_id = uuid4()
+    task_id = uuid4()
+    stub = _RecoveryHostStub(
+        (
+            InitializationRecoveryUnit(
+                receipt_id=receipt_id,
+                task_id=task_id,
+                outcome=InitializationRecoveryOutcome.SETTLED,
+            ),
+        )
+    )
+    app.state.detached_turn_observer = stub
+    with client:
+        # The lifespan's own host is replaced by the stub for this test.
+        app.state.detached_turn_observer = stub
+        response = client.post(
+            _RECOVERY_PATH,
+            json=_recovery_body(repository_id=uuid4()),
+            headers=_REGISTRATION_HEADERS,
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "outcomes": [{"receipt_id": str(receipt_id), "task_id": str(task_id), "outcome": "settled"}]
+    }
+    assert len(stub.calls) == 1
+    assert stub.calls[0]["workspace_id"] == _WORKSPACE_ID
+    assert stub.calls[0]["repository_id"] is not None
+
+
+def test_the_worker_proxy_carries_the_recovery_pass_and_decodes_units() -> None:
+    receipt_id = uuid4()
+    task_id = uuid4()
+    exchanges: list[str] = []
+
+    def transport(request: urllib.request.Request, timeout: float) -> tuple[int, bytes]:
+        exchanges.append(urllib.parse.urlparse(request.full_url).path)
+        body = {
+            "outcomes": [
+                {
+                    "receipt_id": str(receipt_id),
+                    "task_id": str(task_id),
+                    "outcome": "deferred",
+                }
+            ]
+        }
+        return 200, json.dumps(body).encode("utf-8")
+
+    registrar = QueueDetachedTurnObservationRegistrar(
+        registration_url="http://127.0.0.1:3999",
+        registration_secret=_REGISTRATION_SECRET,
+        transport=transport,
+    )
+
+    units = registrar.reconcile_stranded_initialization_receipts(
+        workspace_id=_WORKSPACE_ID, repository_id=None
+    )
+
+    assert exchanges == [_RECOVERY_PATH]
+    assert [(unit.receipt_id, unit.task_id, unit.outcome) for unit in units] == [
+        (receipt_id, task_id, InitializationRecoveryOutcome.DEFERRED)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (409, {"acknowledged": False, "refusal_reason": "observer_unavailable"}),
+        (200, {"unexpected": "shape"}),
+        (200, {"outcomes": [{"receipt_id": "not-a-uuid", "task_id": None, "outcome": "settled"}]}),
+        (
+            200,
+            {
+                "outcomes": [
+                    {"receipt_id": str(uuid4()), "task_id": str(uuid4()), "outcome": "mystery"}
+                ]
+            },
+        ),
+        (500, {}),
+    ],
+)
+def test_the_worker_proxy_refuses_every_unusable_recovery_exchange(
+    status: int, body: dict[str, Any]
+) -> None:
+    def transport(request: urllib.request.Request, timeout: float) -> tuple[int, bytes]:
+        return status, json.dumps(body).encode("utf-8")
+
+    registrar = QueueDetachedTurnObservationRegistrar(
+        registration_url="http://127.0.0.1:3999",
+        registration_secret=_REGISTRATION_SECRET,
+        transport=transport,
+    )
+
+    with pytest.raises(ObservationRegistrationRefusedError) as refused:
+        registrar.reconcile_stranded_initialization_receipts(
+            workspace_id=_WORKSPACE_ID, repository_id=None
+        )
+
+    assert refused.value.reason == ObservationRegistrationRefusalReason.OBSERVER_UNAVAILABLE
+
+
+def test_the_worker_proxy_refuses_a_failed_recovery_transport() -> None:
+    def transport(request: urllib.request.Request, timeout: float) -> tuple[int, bytes]:
+        raise OSError("connection refused")
+
+    registrar = QueueDetachedTurnObservationRegistrar(
+        registration_url="http://127.0.0.1:3999",
+        registration_secret=_REGISTRATION_SECRET,
+        transport=transport,
+    )
+
+    with pytest.raises(ObservationRegistrationRefusedError):
+        registrar.reconcile_stranded_initialization_receipts(
+            workspace_id=_WORKSPACE_ID, repository_id=None
+        )

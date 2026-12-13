@@ -90,6 +90,15 @@ interprets native evidence.
   releases the capability — checkpoint-only accounting that never consults
   the operation eligibility seam, never delays the settlement, and never
   blocks the workflow on an unavailable reading.
+- The bounded stranded-initialization recovery pass (issue #496) is the
+  Owner-invoked Workspace/Repository Refresh's runtime unit, executed by this
+  host: candidates are re-derived from durable state, re-proven through the
+  existing establishment registration gate, consulted through the source's
+  status-only evidence, and settled through the shared seam only where the
+  outcome is positively classified and no in-flight delivery owns the
+  completion; ambiguous evidence and unestablishable observations stay
+  honestly unresolved. The live reconciliation paths' completed-status
+  semantics are unchanged.
 - The Task-scoped presentation-interest lifecycle (issue #425): beside the
   operational registration seam, the host acquires and releases bounded,
   demand-driven presentation interest for authorized Task sessions through
@@ -139,6 +148,7 @@ from openorc.domain.connections import AdapterType, Connection, WorkflowRole
 from openorc.domain.detached_turns import (
     OWNER_REVIEWER_DISCUSSION_FAMILY,
     DetachedTurnObservationSourceError,
+    InitializationRecoveryCandidate,
     NativeTurnEvidence,
     ObservationLease,
     ObservedTurnEvidence,
@@ -151,9 +161,11 @@ from openorc.domain.pending_interactions import PendingTaskRuntimeInteractionOpe
 from openorc.domain.sessions import TaskAgentSession, TaskSessionLifecycleStatus
 from openorc.observability import annotate_span, application_span
 from openorc.persistence.detached_turns import (
+    MAX_INITIALIZATION_RECOVERY_CANDIDATES,
     find_outstanding_session_initialization_receipt,
     get_outstanding_task_detached_turn_receipt,
     list_outstanding_turn_observation_candidates,
+    list_stranded_initialization_recovery_candidates,
 )
 from openorc.persistence.pool import DatabasePool
 from openorc.persistence.sessions import (
@@ -182,10 +194,12 @@ from openorc.services.task_detached_turn_correlation import (
     TurnEvidenceClassifier,
     TurnSettlementKind,
     TurnStartCorroboration,
+    TurnStatusClassification,
     TurnStatusClassificationKind,
     check_turn_start_identity,
     classify_acknowledged_turn_status,
     settle_observed_turn_completion,
+    settle_status_confirmed_initialization_outcome,
 )
 from openorc.services.transaction_composition import composed_transaction
 from openorc.services.workspace_authorization import require_workspace_task
@@ -194,6 +208,8 @@ __all__ = [
     "DetachedTurnObservationRegistrar",
     "DetachedTurnObservationSourceError",
     "DetachedTurnObservationHost",
+    "InitializationRecoveryOutcome",
+    "InitializationRecoveryUnit",
     "DetachedTurnObservationSource",
     "ObservationAttachmentInputs",
     "ObservationRegistrationRefusalReason",
@@ -288,6 +304,48 @@ class ObservationRegistrationRefusalReason(StrEnum):
     # failure that is not one of the host's own classified refusals
     # (issue #324): the same proven pre-effect condition, one safe token.
     OBSERVATION_REGISTRATION_FAILED = "observation_registration_failed"
+
+
+class InitializationRecoveryOutcome(StrEnum):
+    """The closed per-receipt outcome of one bounded recovery pass (issue #496).
+
+    ``settled`` — the receipt truthfully settled to a terminal outcome
+    through the owning services. ``deferred`` — a healthy observer's terminal
+    delivery is in flight for the exact session; the observer owns the
+    completion and the recovery yields. ``unresolved`` — the evidence was
+    ambiguous or the settlement could not establish a terminal outcome;
+    nothing was applied and unsafe advancement stays refused.
+    ``unavailable`` — the observation or consultation could not be
+    established for the exact receipt.
+    """
+
+    SETTLED = "settled"
+    DEFERRED = "deferred"
+    UNRESOLVED = "unresolved"
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class InitializationRecoveryUnit:
+    """One recovered candidate's bounded outcome (issue #496).
+
+    Only the receipt's own safe stable identifiers and the closed outcome
+    token; never a diagnostic payload, runtime material, or Workspace
+    information.
+    """
+
+    receipt_id: UUID
+    task_id: UUID
+    outcome: InitializationRecoveryOutcome
+
+    def __post_init__(self) -> None:
+        for name in ("receipt_id", "task_id"):
+            if not isinstance(getattr(self, name), UUID):
+                raise ValueError(f"InitializationRecoveryUnit.{name} must be a UUID")
+        if not isinstance(self.outcome, InitializationRecoveryOutcome):
+            raise ValueError(
+                "InitializationRecoveryUnit.outcome must be an InitializationRecoveryOutcome"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -791,6 +849,7 @@ class _SessionObservation:
         "observed",
         "task_agent_session_id",
         "task_id",
+        "terminal_delivery_in_flight",
         "workspace_id",
     )
 
@@ -813,6 +872,13 @@ class _SessionObservation:
         self.lifecycle_token = 0
         self.operation_epoch: _TurnOperationEpoch | None = None
         self.cost_evaluation: SessionCostEvaluationDriver | None = None
+        # The in-flight terminal-delivery marker: set under the registry lock
+        # while one delivered TURN_TERMINAL envelope is being routed through
+        # the settlement seam, and cleared when that routing returns. The
+        # stranded-initialization recovery pass consults it (issue #496) so a
+        # healthy observer's in-flight attributable completion is never
+        # preempted by a recovery settlement.
+        self.terminal_delivery_in_flight = False
 
 
 class DetachedTurnObservationHost:
@@ -1187,6 +1253,164 @@ class DetachedTurnObservationHost:
             entry = self._sessions.get(candidate.task_agent_session_id)
         if entry is not None and entry.observed:
             self._reconcile_session_receipt(entry)
+
+    # --- the bounded stranded-initialization recovery pass (issue #496) --------------
+
+    def reconcile_stranded_initialization_receipts(
+        self,
+        *,
+        workspace_id: UUID,
+        repository_id: UUID | None,
+    ) -> tuple[InitializationRecoveryUnit, ...]:
+        """Run the bounded stranded-initialization recovery pass (issue #496).
+
+        The Owner-invoked Workspace/Repository Refresh's runtime unit, executed
+        by the process that owns the exact-session observations: the pass
+        re-derives its candidates from durable state in the authorized scope
+        (current Tasks' outstanding ``admitted`` ``session_initialization``
+        receipts with their provisional identities), re-proves each candidate
+        through the existing establishment registration gate, consults the
+        integration's status-only evidence for the receipt's acknowledged turn
+        reference, and settles a positively classified terminal outcome
+        through the shared settlement seam — coordinated with this host's own
+        delivery machinery so a healthy observer's in-flight attributable
+        completion is never preempted. Ambiguous evidence and unestablishable
+        observations leave the receipt honestly unresolved; nothing is ever
+        redispatched, recreated, or fabricated, and the pass never polls.
+
+        Per-candidate failures are contained and logged; the pass never raises
+        past a failed candidate.
+        """
+        self._require_running()
+        candidates = list_stranded_initialization_recovery_candidates(
+            self._pool_provider(),
+            workspace_id=workspace_id,
+            repository_id=repository_id,
+            limit=MAX_INITIALIZATION_RECOVERY_CANDIDATES,
+        )
+        units: list[InitializationRecoveryUnit] = []
+        for candidate in candidates:
+            units.append(
+                InitializationRecoveryUnit(
+                    receipt_id=candidate.receipt_id,
+                    task_id=candidate.task_id,
+                    outcome=self._reconcile_stranded_initialization_candidate(candidate),
+                )
+            )
+        return tuple(units)
+
+    def _reconcile_stranded_initialization_candidate(
+        self, candidate: InitializationRecoveryCandidate
+    ) -> InitializationRecoveryOutcome:
+        """Recover one stranded initialization receipt, contained."""
+        try:
+            # The identity re-proof through the existing establishment
+            # registration gate (issue #324): the gate re-proves the exact
+            # outstanding initialization receipt in the binding's own
+            # Connection scope and establishes the connection's live
+            # attachment and the session's observation through the same
+            # trusted composition every registration uses.
+            self.register_establishment_session(
+                workspace_id=candidate.workspace_id,
+                task_id=candidate.task_id,
+                task_agent_session_id=candidate.task_agent_session_id,
+                connection_id=candidate.connection_id,
+                external_session_id=candidate.provisional_external_session_id,
+            )
+        except ObservationRegistrationRefusedError as error:
+            logger.warning(
+                "stranded-initialization recovery registration was refused (%s) "
+                "for task session %s",
+                error.reason,
+                candidate.task_agent_session_id,
+            )
+            return InitializationRecoveryOutcome.UNAVAILABLE
+        except Exception as error:  # noqa: BLE001 - per-candidate containment
+            logger.warning(
+                "stranded-initialization recovery registration failed (%s) for task session %s",
+                type(error).__name__,
+                candidate.task_agent_session_id,
+            )
+            return InitializationRecoveryOutcome.UNAVAILABLE
+        if self._terminal_delivery_in_flight(candidate.task_agent_session_id):
+            # A healthy observer's terminal delivery is being routed right
+            # now: the observer owns the completion and the recovery yields.
+            return InitializationRecoveryOutcome.DEFERRED
+        try:
+            status_evidence = self._source.consult_status_evidence(
+                connection_id=candidate.connection_id,
+                external_session_id=candidate.provisional_external_session_id,
+            )
+        except Exception as error:  # noqa: BLE001 - per-candidate containment
+            logger.warning(
+                "stranded-initialization recovery status consultation failed (%s) "
+                "for task session %s",
+                type(error).__name__,
+                candidate.task_agent_session_id,
+            )
+            return InitializationRecoveryOutcome.UNAVAILABLE
+        if self._terminal_delivery_in_flight(candidate.task_agent_session_id):
+            # Re-checked immediately before the settlement: a terminal
+            # delivery that arrived during the consultation owns the
+            # completion, and the durable one-shot settlement serializes the
+            # remaining window.
+            return InitializationRecoveryOutcome.DEFERRED
+        try:
+            classification = settle_status_confirmed_initialization_outcome(
+                self._pool_provider(),
+                classifier=self._source,
+                workspace_id=candidate.workspace_id,
+                task_id=candidate.task_id,
+                receipt_id=candidate.receipt_id,
+                status_evidence=status_evidence,
+            )
+        except Exception as error:  # noqa: BLE001 - per-candidate containment
+            logger.warning(
+                "stranded-initialization recovery settlement failed (%s) for task session %s",
+                type(error).__name__,
+                candidate.task_agent_session_id,
+            )
+            return InitializationRecoveryOutcome.UNRESOLVED
+        return self._finish_stranded_initialization_recovery(candidate, classification)
+
+    def _terminal_delivery_in_flight(self, task_agent_session_id: UUID) -> bool:
+        """Whether the exact session's terminal delivery is being routed."""
+        with self._lock:
+            entry = self._sessions.get(task_agent_session_id)
+            return entry is not None and entry.terminal_delivery_in_flight
+
+    def _finish_stranded_initialization_recovery(
+        self,
+        candidate: InitializationRecoveryCandidate,
+        classification: TurnStatusClassification,
+    ) -> InitializationRecoveryOutcome:
+        """Complete one settled recovery: epoch invalidation, checkpoint, cleanup."""
+        if classification.kind not in (
+            TurnStatusClassificationKind.CLASSIFIED_FAILURE,
+            TurnStatusClassificationKind.RESULT_NOT_APPLIED,
+        ):
+            return InitializationRecoveryOutcome.UNRESOLVED
+        with self._lock:
+            entry = self._sessions.get(candidate.task_agent_session_id)
+            epoch = entry.operation_epoch if entry is not None else None
+            if entry is not None and epoch is not None and epoch.receipt_id == candidate.receipt_id:
+                # The status-only reconciliation positively settled THIS
+                # receipt's turn (issue #341): the matching epoch's stale
+                # operation correlation is invalidated — only the epoch bound
+                # to the settled receipt id, never a successor's epoch.
+                epoch.start_claimed = False
+        if entry is not None:
+            # The deliberate terminal-turn cost checkpoint (issue #445) rides
+            # the positively settling status-only reconciliation exactly as it
+            # does through the live reconciliation paths; the recovery pass's
+            # own detachment then releases the subscription — the settled
+            # initialization is never re-dispatched, so the observation has
+            # nothing further to wait for.
+            self._terminal_checkpoint_for_entry(entry)
+            released = self._detach_entry(entry)
+            if released is not None:
+                self._release_lease_quietly(released)
+        return InitializationRecoveryOutcome.SETTLED
 
     # --- the Task-scoped presentation-interest lifecycle (issue #425) -----------
 
@@ -2005,11 +2229,17 @@ class DetachedTurnObservationHost:
                     # The observed run ended: its epoch's in-progress
                     # correlation is cleared immediately, so even a
                     # settlement still in flight can never leave a finished
-                    # turn eligible.
+                    # turn eligible. The delivery is marked in flight until
+                    # its routing returns, so the stranded-initialization
+                    # recovery pass (issue #496) never preempts it with a
+                    # status-only settlement.
                     epoch.start_claimed = False
+                    entry.terminal_delivery_in_flight = True
                     driver = None
                 else:
                     driver = None
+                    if evidence.family is TurnEvidenceFamily.TURN_TERMINAL:
+                        entry.terminal_delivery_in_flight = True
         if foreign:
             logger.warning(
                 "a delivered evidence envelope carried a foreign session identity "
@@ -2024,7 +2254,11 @@ class DetachedTurnObservationHost:
             driver.request_evaluation()
             return
         if evidence.family is TurnEvidenceFamily.TURN_TERMINAL:
-            self._route_terminal_observation(entry, lease, evidence)
+            try:
+                self._route_terminal_observation(entry, lease, evidence)
+            finally:
+                with self._lock:
+                    entry.terminal_delivery_in_flight = False
             return
         if evidence.family is TurnEvidenceFamily.TURN_USAGE:
             return  # the pulse is recorded; nothing else routes

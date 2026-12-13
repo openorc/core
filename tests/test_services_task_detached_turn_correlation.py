@@ -73,6 +73,7 @@ from openorc.services.task_detached_turn_correlation import (
     classify_acknowledged_turn_status,
     record_task_detached_turn_receipt,
     settle_observed_turn_completion,
+    settle_status_confirmed_initialization_outcome,
 )
 from openorc.services.task_operational_failure_triage import (
     DispositionKind,
@@ -2257,6 +2258,144 @@ def test_establishment_status_only_failed_record_routes_the_establishment_failur
     assert classification.kind is TurnStatusClassificationKind.CLASSIFIED_FAILURE
     assert len(triage.calls) == 1
     assert triage.calls[0]["operation"].family.value == "planning_bootstrap_prepare"
+
+
+# --- the stranded-initialization recovery settlement (issue #496) --------------------
+
+
+def test_recovery_settles_status_confirmed_terminal_without_attributable_result(
+    triage: _RecordingTriage,
+) -> None:
+    """Issue #496: a positively terminal initialization run whose formal
+    outcome is unavailable is not successful initialization — the original
+    admission is preserved as a truthful classified failure routed through
+    the bootstrap claim's Level 2 family, never a fabricated readiness."""
+    conn = ScriptedConnection()
+    conn.on_repeat(
+        _sql_has("from openorc.task_hub_run_receipts", "where id = %s"),
+        _initialization_receipt_row(),
+    )
+    _script_settle(conn, _settled_initialization_row(SETTLEMENT_OBSERVED_FAILURE, marker=None))
+    _script_current_task(conn, status="planning")
+    classification = settle_status_confirmed_initialization_outcome(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        receipt_id=_RECEIPT_ID,
+        classifier=_CLASSIFIER,
+        status_evidence=_status_evidence(
+            TurnStatusEvidenceVerdict.COMPLETION_WITHOUT_RESULT_EVIDENCE
+        ),
+    )
+    assert classification.kind is TurnStatusClassificationKind.CLASSIFIED_FAILURE
+    assert classification.receipt is not None
+    assert classification.receipt.status is TaskDetachedTurnReceiptStatus.SETTLED
+    assert len(triage.calls) == 1
+    call = triage.calls[0]
+    assert call["operation"].family.value == "planning_bootstrap_prepare"
+    assert call["report"].error_code.value == "runtime_protocol"
+    assert call["report"].effect_evidence is FailureEffectEvidence.KNOWN_FAILED
+    assert call["report"].diagnostic_context == {
+        "observation": "recovery_status_confirmed_terminal_without_attributable_result"
+    }
+    # The binding is never finalized READY and never marked LOST by the
+    # recovery settlement.
+    assert not any("update openorc.task_agent_sessions" in sql for sql, _ in conn.executed)
+
+
+def test_recovery_routes_status_confirmed_failure_evidence(
+    triage: _RecordingTriage,
+) -> None:
+    conn = ScriptedConnection()
+    conn.on_repeat(
+        _sql_has("from openorc.task_hub_run_receipts", "where id = %s"),
+        _initialization_receipt_row(),
+    )
+    _script_settle(conn, _settled_initialization_row(SETTLEMENT_OBSERVED_FAILURE, marker=None))
+    _script_current_task(conn, status="planning")
+    classification = settle_status_confirmed_initialization_outcome(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        receipt_id=_RECEIPT_ID,
+        classifier=_CLASSIFIER,
+        status_evidence=_status_evidence(TurnStatusEvidenceVerdict.FAILURE_EVIDENCE),
+    )
+    assert classification.kind is TurnStatusClassificationKind.CLASSIFIED_FAILURE
+    assert len(triage.calls) == 1
+    assert triage.calls[0]["report"].error_code.value == "external_operation_failed"
+
+
+def test_recovery_leaves_ambiguous_evidence_unresolved(triage: _RecordingTriage) -> None:
+    conn = ScriptedConnection()
+    conn.on(
+        _sql_has("from openorc.task_hub_run_receipts", "where id = %s"),
+        _initialization_receipt_row(),
+    )
+    classification = settle_status_confirmed_initialization_outcome(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        receipt_id=_RECEIPT_ID,
+        classifier=_CLASSIFIER,
+        status_evidence=_status_evidence(TurnStatusEvidenceVerdict.UNRESOLVED_EVIDENCE),
+    )
+    assert classification.kind is TurnStatusClassificationKind.UNRESOLVED
+    assert triage.calls == []
+    assert not any("update openorc" in sql for sql, _ in conn.executed)
+
+
+def test_recovery_is_not_classifiable_unless_admitted() -> None:
+    conn = ScriptedConnection()
+    conn.on(
+        _sql_has("from openorc.task_hub_run_receipts", "where id = %s"),
+        _initialization_receipt_row(status="claimed"),
+    )
+    classification = settle_status_confirmed_initialization_outcome(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        receipt_id=_RECEIPT_ID,
+        classifier=_CLASSIFIER,
+        status_evidence=_status_evidence(
+            TurnStatusEvidenceVerdict.COMPLETION_WITHOUT_RESULT_EVIDENCE
+        ),
+    )
+    assert classification.kind is TurnStatusClassificationKind.NOT_CLASSIFIABLE
+    assert not any("update openorc" in sql for sql, _ in conn.executed)
+
+
+def test_recovery_yields_to_a_moved_on_receipt(triage: _RecordingTriage) -> None:
+    """The locked re-proof: a healthy observer's attributable completion that
+    staged or settled the receipt between the consultation and the settlement
+    owns the outcome — the recovery applies nothing."""
+    conn = ScriptedConnection()
+    conn.on(
+        _sql_has("from openorc.task_hub_run_receipts", "where id = %s"),
+        _initialization_receipt_row(),
+    )
+    conn.on(
+        _sql_has("from openorc.task_hub_run_receipts", "where id = %s for update"),
+        _settled_initialization_row(SETTLEMENT_VALIDATED_RESULT),
+    )
+    classification = settle_status_confirmed_initialization_outcome(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        receipt_id=_RECEIPT_ID,
+        classifier=_CLASSIFIER,
+        status_evidence=_status_evidence(
+            TurnStatusEvidenceVerdict.COMPLETION_WITHOUT_RESULT_EVIDENCE
+        ),
+    )
+    assert classification.kind is TurnStatusClassificationKind.NOT_CLASSIFIABLE
+    assert triage.calls == []
+    settle_writes = [
+        (sql, params)
+        for sql, params in conn.executed
+        if "update openorc.task_hub_run_receipts" in sql and "set status = 'settled'" in sql
+    ]
+    assert settle_writes == []
 
 
 # --- the detached workspace-preparation (PREPARE) settlement (issue #334) -------

@@ -60,6 +60,7 @@ class GitHubRefreshUnitErrorRead(BaseModel):
     repository_id: UUID | None
     github_issue_id: StrictInt | None
     delivery_guid: StrictStr | None
+    task_id: UUID | None
 
 
 class GitHubRefreshStatusRead(BaseModel):

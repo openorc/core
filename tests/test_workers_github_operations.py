@@ -106,6 +106,7 @@ class _GitHubServiceHarness:
         *,
         refresh_id: Any,
         terminal_finalization_submission: Any = None,
+        initialization_recovery: Any = None,
     ) -> None:
         self.sweep_calls.append(
             {
@@ -113,6 +114,7 @@ class _GitHubServiceHarness:
                 "github": github,
                 "refresh_id": refresh_id,
                 "terminal_finalization_submission": terminal_finalization_submission,
+                "initialization_recovery": initialization_recovery,
             }
         )
         self.sweep_started.set()
@@ -270,6 +272,7 @@ def test_the_refresh_handler_invokes_the_existing_service_with_the_durable_ident
             "pool": github_service_harness.pool,
             "github": github_service_harness.github,
             "refresh_id": refresh_id,
+            "initialization_recovery": None,
         },
     ]
     assert github_service_harness.dispatch_calls == []
@@ -435,6 +438,7 @@ def test_the_explicit_sweep_seam_flows_through_the_queue_wire_form(
             "pool": github_service_harness.pool,
             "github": github_service_harness.github,
             "refresh_id": refresh_id,
+            "initialization_recovery": None,
         }
     ]
 

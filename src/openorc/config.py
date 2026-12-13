@@ -115,6 +115,12 @@ QUEUE_OBSERVER_REGISTRATION_SECRET_VAR = "OPENORC_QUEUE_OBSERVER_REGISTRATION_SE
 # addresses it under the configured base URL. One neutral constant so the two
 # process surfaces never drift (and the worker never imports the API package).
 QUEUE_OBSERVER_REGISTRATION_PATH: Final[str] = "/internal/observer/registrations"
+# The sibling private handshake path carrying the bounded stranded-initialization
+# recovery pass from a queue-mode refresh execution to the hosting observation
+# host: the same deployment base URL, shared secret, and fail-closed semantics
+# as the registration handshake. One neutral constant so the two process
+# surfaces never drift.
+QUEUE_OBSERVER_RECONCILIATION_PATH: Final[str] = "/internal/observer/initialization-recovery"
 # Bounded local-executor capacity (issue #86): fixed bounded parallelism
 # (active workers) and a separate bounded pending-admission capacity, both
 # per serving process. Both running and waiting work must stay bounded.

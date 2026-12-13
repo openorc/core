@@ -99,7 +99,7 @@ class GitHubRefreshUnitError:
     """One bounded, sanitized per-unit refresh failure classification.
 
     ``family`` and ``code`` are closed safe vocabulary tokens;
-    ``workspace_id``/``repository_id``/``github_issue_id``/``delivery_guid``
+    ``workspace_id``/``repository_id``/``github_issue_id``/``delivery_guid``/``task_id``
     are the unit's own safe stable identifiers. Provider payloads, secrets,
     and other Workspace information have no representation here.
     """
@@ -110,6 +110,7 @@ class GitHubRefreshUnitError:
     repository_id: UUID | None = None
     github_issue_id: int | None = None
     delivery_guid: str | None = None
+    task_id: UUID | None = None
 
 
 def github_refresh_unit_errors_json(
@@ -124,6 +125,7 @@ def github_refresh_unit_errors_json(
             "repository_id": None if error.repository_id is None else str(error.repository_id),
             "github_issue_id": error.github_issue_id,
             "delivery_guid": error.delivery_guid,
+            "task_id": None if error.task_id is None else str(error.task_id),
         }
         for error in errors
     ]
@@ -149,6 +151,7 @@ def github_refresh_unit_errors_from_json(
                 repository_id=_optional_uuid(entry.get("repository_id")),
                 github_issue_id=entry.get("github_issue_id"),
                 delivery_guid=entry.get("delivery_guid"),
+                task_id=_optional_uuid(entry.get("task_id")),
             )
         )
     return tuple(errors)

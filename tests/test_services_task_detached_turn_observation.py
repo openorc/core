@@ -63,6 +63,7 @@ from openorc.services.task_detached_turn_correlation import (
 )
 from openorc.services.task_detached_turn_observation import (
     DetachedTurnObservationHost,
+    InitializationRecoveryOutcome,
     ObservationRegistrationRefusalReason,
     PresentationInterestAvailability,
     PresentationInterestRefusalReason,
@@ -2676,6 +2677,264 @@ def test_reconciliation_requires_a_running_host() -> None:
     observer.dispose()
     with pytest.raises(ObservationRegistrationRefusedError):
         observer.reconcile_durable_outstanding_sessions()
+
+
+# --- the bounded stranded-initialization recovery pass (issue #496) -----------------
+
+
+def _recovery_candidate_row(
+    receipt_id: UUID,
+    *,
+    task_agent_session_id: UUID,
+    provisional_external_session_id: str,
+) -> tuple[Any, ...]:
+    """One scripted recovery candidate: the receipt joined to binding and Task."""
+    return (
+        receipt_id,
+        _WORKSPACE_ID,
+        _TASK_ID,
+        task_agent_session_id,
+        _CONNECTION_ID,
+        provisional_external_session_id,
+        _RUN_ID,
+    )
+
+
+def _script_recovery_candidates(conn: ScriptedConnection, rows: list[tuple[Any, ...]]) -> None:
+    """Script the bounded stranded-initialization enumeration (issue #496).
+
+    Registered on the recovery query's own join marker so it never collides
+    with the restart reconciliation's candidate query.
+    """
+    conn.on_repeat(_sql_has("join openorc.tasks t", "limit %s"), rows)
+
+
+@dataclass
+class _RecoverySettleRecorder:
+    """Records the recovery settlement-seam invocations (issue #496)."""
+
+    classification_kind: TurnStatusClassificationKind
+    calls: list[tuple[UUID, UUID, UUID]] = field(default_factory=list)
+
+    def __call__(
+        self,
+        pool: DatabasePool,
+        *,
+        classifier: Any,
+        workspace_id: UUID,
+        task_id: UUID,
+        receipt_id: UUID,
+        status_evidence: Any,
+    ) -> TurnStatusClassification:
+        self.calls.append((workspace_id, task_id, receipt_id))
+        return TurnStatusClassification(kind=self.classification_kind, receipt=None)
+
+
+def test_recovery_pass_settles_a_status_confirmed_stranded_initialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = ScriptedConnection()
+    connecting_session_id = uuid4()
+    _script_recovery_candidates(
+        conn,
+        [
+            _recovery_candidate_row(
+                _RECEIPT_ID,
+                task_agent_session_id=connecting_session_id,
+                provisional_external_session_id="ext-init-9",
+            )
+        ],
+    )
+    _script_establishment_receipts(
+        conn,
+        _EstablishmentReceiptRows(
+            rows={"ext-init-9": _establishment_receipt_row(connecting_session_id, "ext-init-9")}
+        ),
+    )
+    backend = FakeClineSdkBackend()
+    backend.queue_list_runs("ext-init-9", [{"runId": _RUN_ID, "state": "completed"}])
+    settle = _RecoverySettleRecorder(TurnStatusClassificationKind.CLASSIFIED_FAILURE)
+    monkeypatch.setattr(
+        observation_module,
+        "settle_status_confirmed_initialization_outcome",
+        settle,
+        raising=True,
+    )
+    observer = _make_observer(conn, backends=[backend])
+
+    units = observer.reconcile_stranded_initialization_receipts(
+        workspace_id=_WORKSPACE_ID, repository_id=None
+    )
+
+    # The candidate was re-proven through the establishment gate, actively
+    # observed, consulted once, and truthfully settled.
+    assert [call.session_id for call in _subscribe_calls(backend)] == ["ext-init-9"]
+    assert [call.session_id for call in _list_runs_calls(backend)] == ["ext-init-9"]
+    assert settle.calls == [(_WORKSPACE_ID, _TASK_ID, _RECEIPT_ID)]
+    assert [(unit.receipt_id, unit.task_id, unit.outcome) for unit in units] == [
+        (
+            _RECEIPT_ID,
+            _TASK_ID,
+            InitializationRecoveryOutcome.SETTLED,
+        )
+    ]
+    # The settled initialization is never re-dispatched: the observation has
+    # nothing further to wait for and is released.
+    assert connecting_session_id not in observer._sessions
+
+
+def test_recovery_pass_yields_to_an_in_flight_terminal_delivery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A healthy observer's in-flight attributable completion owns the
+    outcome: the recovery defers without consulting or settling."""
+    conn = ScriptedConnection()
+    connecting_session_id = uuid4()
+    _script_recovery_candidates(
+        conn,
+        [
+            _recovery_candidate_row(
+                _RECEIPT_ID,
+                task_agent_session_id=connecting_session_id,
+                provisional_external_session_id="ext-init-9",
+            )
+        ],
+    )
+    _script_establishment_receipts(
+        conn,
+        _EstablishmentReceiptRows(
+            rows={"ext-init-9": _establishment_receipt_row(connecting_session_id, "ext-init-9")}
+        ),
+    )
+    backend = FakeClineSdkBackend()
+    settle = _RecoverySettleRecorder(TurnStatusClassificationKind.CLASSIFIED_FAILURE)
+    monkeypatch.setattr(
+        observation_module,
+        "settle_status_confirmed_initialization_outcome",
+        settle,
+        raising=True,
+    )
+    observer = _make_observer(conn, backends=[backend])
+
+    # Simulate the delivery-time marker of one in-flight terminal ingest: the
+    # marker is set the moment the recovery's own registration establishes
+    # the observation, before any consultation.
+    original_register = observer.register_establishment_session
+
+    def register_and_mark(**kwargs: Any) -> None:
+        original_register(**kwargs)
+        entry = observer._sessions[kwargs["task_agent_session_id"]]
+        entry.terminal_delivery_in_flight = True
+
+    monkeypatch.setattr(observer, "register_establishment_session", register_and_mark)
+
+    units = observer.reconcile_stranded_initialization_receipts(
+        workspace_id=_WORKSPACE_ID, repository_id=None
+    )
+
+    assert [(unit.receipt_id, unit.outcome) for unit in units] == [
+        (_RECEIPT_ID, InitializationRecoveryOutcome.DEFERRED)
+    ]
+    assert settle.calls == []
+    assert [call.session_id for call in _list_runs_calls(backend)] == []
+    # The observation is kept: the observer owns the completion.
+    assert connecting_session_id in observer._sessions
+
+
+def test_recovery_pass_leaves_ambiguous_evidence_unresolved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = ScriptedConnection()
+    connecting_session_id = uuid4()
+    _script_recovery_candidates(
+        conn,
+        [
+            _recovery_candidate_row(
+                _RECEIPT_ID,
+                task_agent_session_id=connecting_session_id,
+                provisional_external_session_id="ext-init-9",
+            )
+        ],
+    )
+    _script_establishment_receipts(
+        conn,
+        _EstablishmentReceiptRows(
+            rows={"ext-init-9": _establishment_receipt_row(connecting_session_id, "ext-init-9")}
+        ),
+    )
+    backend = FakeClineSdkBackend()
+    # No positively classifiable record for the outstanding reference.
+    backend.queue_list_runs("ext-init-9", [])
+    settle = _RecoverySettleRecorder(TurnStatusClassificationKind.UNRESOLVED)
+    monkeypatch.setattr(
+        observation_module,
+        "settle_status_confirmed_initialization_outcome",
+        settle,
+        raising=True,
+    )
+    observer = _make_observer(conn, backends=[backend])
+
+    units = observer.reconcile_stranded_initialization_receipts(
+        workspace_id=_WORKSPACE_ID, repository_id=None
+    )
+
+    # Ambiguous evidence is never a settlement: nothing was applied, and the
+    # observation is retained rather than abandoned.
+    assert [(unit.receipt_id, unit.outcome) for unit in units] == [
+        (_RECEIPT_ID, InitializationRecoveryOutcome.UNRESOLVED)
+    ]
+    assert len(settle.calls) == 1  # the seam was consulted and left it unresolved
+    assert connecting_session_id in observer._sessions
+
+
+def test_recovery_pass_reports_an_unestablishable_observation() -> None:
+    conn = ScriptedConnection()
+    _script_recovery_candidates(
+        conn,
+        [
+            _recovery_candidate_row(
+                _RECEIPT_ID,
+                task_agent_session_id=_SESSION_ID,
+                provisional_external_session_id="ext-init-missing",
+            )
+        ],
+    )
+    _script_establishment_receipts(
+        conn,
+        _EstablishmentReceiptRows(rows={}),  # the provisional identity resolves nothing
+    )
+    backend = FakeClineSdkBackend()
+    observer = _make_observer(conn, backends=[backend])
+
+    units = observer.reconcile_stranded_initialization_receipts(
+        workspace_id=_WORKSPACE_ID, repository_id=uuid4()
+    )
+
+    # The registration gate refused the candidate: no consultation, no
+    # settlement, and the truthful unavailable outcome.
+    assert [(unit.receipt_id, unit.outcome) for unit in units] == [
+        (_RECEIPT_ID, InitializationRecoveryOutcome.UNAVAILABLE)
+    ]
+    assert [call.session_id for call in _subscribe_calls(backend)] == []
+    assert [call.session_id for call in _list_runs_calls(backend)] == []
+
+
+def test_the_recovery_pass_requires_a_running_host() -> None:
+    conn = ScriptedConnection()
+    observer = DetachedTurnObservationHost(
+        lambda: _pool(conn),
+        observation_source=ClineHubTurnObservationSource(backend_factory=FakeClineSdkBackend),
+        runtime_credential_resolver=_fake_credential_resolver,
+        control_endpoint_resolver=resolve_connection_control_endpoint,
+    )
+
+    with pytest.raises(ObservationRegistrationRefusedError) as unavailable:
+        observer.reconcile_stranded_initialization_receipts(
+            workspace_id=_WORKSPACE_ID, repository_id=None
+        )
+
+    assert unavailable.value.reason == ObservationRegistrationRefusalReason.OBSERVER_UNAVAILABLE
+    assert not conn.executed  # nothing was enumerated before the host ran
 
 
 # --- the Task-scoped presentation-interest lifecycle (issue #425) ------------------

@@ -45,6 +45,7 @@ from psycopg.types.json import Jsonb
 
 from openorc.domain.detached_turns import (
     DetachedTurnObservationKind,
+    InitializationRecoveryCandidate,
     OutstandingTurnObservationCandidate,
     TaskDetachedTurnEarlyCompletion,
     TaskDetachedTurnReceipt,
@@ -58,9 +59,6 @@ from openorc.persistence.pool import DatabasePool
 from openorc.persistence.time import normalize_utc
 from openorc.persistence.transactions import transaction
 
-# The stable storage encoding of the neutral terminal observation kinds:
-# OpenOrc's own durable tokens, unchanged since the receipts' introduction
-# (issue #322) and mapped at this boundary so a runtime integration's native
 # event vocabulary can never reach the stored encoding (issue #348).
 _OBSERVATION_KIND_TOKENS: Final[Mapping[DetachedTurnObservationKind, str]] = {
     DetachedTurnObservationKind.COMPLETED: "run.completed",
@@ -69,6 +67,14 @@ _OBSERVATION_KIND_TOKENS: Final[Mapping[DetachedTurnObservationKind, str]] = {
 _OBSERVATION_KINDS_BY_TOKEN: Final[Mapping[str, DetachedTurnObservationKind]] = {
     token: kind for kind, token in _OBSERVATION_KIND_TOKENS.items()
 }
+
+
+# The bounded stranded-initialization recovery candidate cap (issue #496): one
+# recovery pass enumerates at most this many admitted initialization receipts.
+# The outstanding-receipt population is structurally bounded by the session
+# admission capacity, so the cap is a defensive bound keeping one pass's work
+# bounded — never a paging mechanism and never a poll.
+MAX_INITIALIZATION_RECOVERY_CANDIDATES: Final[int] = 128
 
 __all__ = [
     "attach_task_detached_turn_acknowledgement",
@@ -80,6 +86,10 @@ __all__ = [
     "get_outstanding_task_detached_turn_receipt",
     "get_outstanding_task_detached_turn_receipt_for_update",
     "get_task_detached_turn_early_completion_for_update",
+    "get_task_detached_turn_receipt",
+    "get_task_detached_turn_receipt_for_update",
+    "list_outstanding_turn_observation_candidates",
+    "list_stranded_initialization_recovery_candidates",
     "list_outstanding_turn_observation_candidates",
     "get_task_detached_turn_receipt",
     "get_task_detached_turn_receipt_for_update",
@@ -500,6 +510,73 @@ def list_outstanding_turn_observation_candidates(
                 if row[5] == PendingTaskRuntimeInteractionOperation.SESSION_INITIALIZATION.value
                 else None
             ),
+        )
+        for row in rows
+    ]
+
+
+def list_stranded_initialization_recovery_candidates(
+    pool: DatabasePool,
+    *,
+    workspace_id: UUID,
+    repository_id: UUID | None,
+    limit: int,
+) -> list[InitializationRecoveryCandidate]:
+    """List the Workspace scope's stranded-initialization recovery candidates.
+
+    The bounded stranded-initialization recovery read (issue #496): every
+    outstanding ``admitted`` ``session_initialization`` receipt in the
+    addressed Workspace joined to its exact authoritative
+    ``task_agent_sessions`` binding and its Task row — the join supplies the
+    Connection identity and the Task currency the receipts table deliberately
+    does not carry. Only current (non-archived, non-terminal) Tasks
+    participate, so settled, terminal, and archived history is never
+    recovered; a repository-scoped refresh narrows the read to that
+    repository's Tasks. The candidate projects exactly the facts the
+    recovery consultation consumes: the receipt identity, its binding's
+    Connection, the provisional ``created_external_session_id``, and the
+    receipt's acknowledged turn reference. Deterministically ordered; the
+    hard ``limit`` keeps one pass bounded — never a table scan and never a
+    poll.
+    """
+    _require_uuid(workspace_id, "workspace_id")
+    if repository_id is not None:
+        _require_uuid(repository_id, "repository_id")
+    if type(limit) is not int or limit < 1:
+        raise ValueError(
+            "stranded-initialization recovery candidate listing limit must be a positive integer"
+        )
+    with transaction(pool) as conn:
+        rows = conn.execute(
+            "select r.id, r.workspace_id, r.task_id, r.task_agent_session_id, "
+            "s.connection_id, r.created_external_session_id, r.run_id "
+            "from openorc.task_hub_run_receipts r "
+            "join openorc.task_agent_sessions s "
+            "on s.id = r.task_agent_session_id "
+            "and s.task_id = r.task_id and s.workspace_id = r.workspace_id "
+            "join openorc.tasks t on t.id = r.task_id "
+            "where r.workspace_id = %s "
+            "and r.operation = 'session_initialization' "
+            "and r.status = 'admitted' "
+            "and r.contradicted_at is null "
+            "and r.run_id is not null "
+            "and r.created_external_session_id is not null "
+            "and t.archived_at is null "
+            "and t.status not in ('cancelled', 'completed') "
+            "and (%s::uuid is null or t.repository_id = %s) "
+            "order by r.claimed_at, r.id "
+            "limit %s",
+            (workspace_id, repository_id, repository_id, limit),
+        ).fetchall()
+    return [
+        InitializationRecoveryCandidate(
+            receipt_id=row[0],
+            workspace_id=row[1],
+            task_id=row[2],
+            task_agent_session_id=row[3],
+            connection_id=row[4],
+            provisional_external_session_id=row[5],
+            admitted_turn_reference=row[6],
         )
         for row in rows
     ]

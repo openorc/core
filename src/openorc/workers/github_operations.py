@@ -41,7 +41,10 @@ from collections.abc import Mapping
 from typing import Any, cast
 from uuid import UUID
 
-from openorc.services.github_reconciliation_recovery import run_github_reconciliation_sweep
+from openorc.services.github_reconciliation_recovery import (
+    InitializationRecoveryPass,
+    run_github_reconciliation_sweep,
+)
 from openorc.services.github_refresh import (
     RefreshExecutionSubmission,
     RefreshSubmissionOutcome,
@@ -52,6 +55,7 @@ from openorc.services.github_webhook_dispatch import (
     dispatch_github_webhook_delivery,
 )
 from openorc.workers.invocation import (
+    ExecutionModeDependencyError,
     OperationDependencies,
     OperationHandler,
     OperationInvocation,
@@ -124,7 +128,35 @@ def _run_github_reconciliation_sweep_handler(
         terminal_finalization_submission=F1TerminalFinalizationSubmission(
             dependencies.continuation_submitter()
         ),
+        initialization_recovery=_initialization_recovery_pass(dependencies),
     )
+
+
+def _initialization_recovery_pass(
+    dependencies: OperationDependencies,
+) -> InitializationRecoveryPass | None:
+    """Resolve the executing process's stranded-initialization recovery pass.
+
+    The refresh execution's independent runtime unit (issue #496), resolved
+    from the process's own detached-turn observation seam: regular mode's
+    serving process runs the pass through its own observation host, and
+    queue mode's dispatch worker carries the bounded pass to the hosting
+    API/control-plane process through the private authenticated
+    reconciliation handshake (issue #346's transport). An observation seam
+    without the pass resolves no runtime unit — the GitHub reconciliation is
+    unaffected — and the pass is resolved lazily inside the executing
+    process, never before an RQ fork and never in a submitting request.
+    """
+    try:
+        observer = dependencies.detached_turn_observer()
+    except ExecutionModeDependencyError:
+        # A composition without the observation seam resolves no runtime
+        # unit: the GitHub reconciliation is unaffected.
+        return None
+    pass_method = getattr(observer, "reconcile_stranded_initialization_receipts", None)
+    if not callable(pass_method):
+        return None
+    return cast(InitializationRecoveryPass, observer)
 
 
 def build_github_operation_handlers() -> Mapping[OperationKind, OperationHandler]:

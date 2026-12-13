@@ -48,14 +48,19 @@ Response mapping:
 from __future__ import annotations
 
 import hmac
-from typing import Annotated, Literal
+from collections.abc import Callable, Sequence
+from typing import Annotated, Literal, cast
 
 from fastapi import APIRouter, Header, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import UUID4, BaseModel, ConfigDict
 from starlette.responses import JSONResponse
 
-from openorc.config import QUEUE_OBSERVER_REGISTRATION_PATH, Settings
+from openorc.config import (
+    QUEUE_OBSERVER_RECONCILIATION_PATH,
+    QUEUE_OBSERVER_REGISTRATION_PATH,
+    Settings,
+)
 from openorc.services.errors import (
     AuthenticationError,
     IntegrationNotConfiguredError,
@@ -63,11 +68,13 @@ from openorc.services.errors import (
 )
 from openorc.services.task_detached_turn_observation import (
     DetachedTurnObservationRegistrar,
+    InitializationRecoveryUnit,
 )
 
 router = APIRouter(tags=["internal-queue-observer"])
 
 _REGISTRATION_PATH = QUEUE_OBSERVER_REGISTRATION_PATH
+_RECONCILIATION_PATH = QUEUE_OBSERVER_RECONCILIATION_PATH
 
 _UNAUTHENTICATED_MESSAGE = (
     "authentication failed: the deployment registration credential is missing or invalid"
@@ -176,3 +183,92 @@ async def register_detached_turn_observation(
             content={"acknowledged": False, "refusal_reason": error.reason},
         )
     return JSONResponse(status_code=200, content={"acknowledged": True})
+
+
+class StrandedInitializationRecoveryRequest(BaseModel):
+    """The strictly-shaped recovery handshake payload (issue #496).
+
+    Only the durable refresh scope's own identity — the Worker carries no
+    authorization, no candidate identities, and no runtime material across
+    this transport; the hosting host re-derives every subject from durable
+    state inside the scope. Unknown fields are rejected so the shape stays
+    closed.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    workspace_id: UUID4
+    repository_id: UUID4 | None = None
+
+
+def _reconcile_stranded_initialization(
+    observer: object,
+    recovery: StrandedInitializationRecoveryRequest,
+) -> list[dict[str, str]]:
+    """Run the blocking recovery pass through the duck-typed host seam.
+
+    Executed in the worker thread: the host's pass re-derives its candidates
+    from durable state, re-proves them through the registration gates, and
+    consults the runtime — blocking work that never runs on the event loop.
+    An observer without the pass (an un-upgraded composition) is the same
+    unavailable-host refusal, never a guessed success.
+    """
+    pass_method = cast(
+        Callable[..., Sequence[InitializationRecoveryUnit]] | None,
+        getattr(observer, "reconcile_stranded_initialization_receipts", None),
+    )
+    if pass_method is None:
+        raise ObservationRegistrationRefusedError(
+            "the hosting observer does not serve the stranded-initialization recovery pass",
+            reason="observer_unavailable",
+        )
+    units = pass_method(
+        workspace_id=recovery.workspace_id,
+        repository_id=recovery.repository_id,
+    )
+    return [
+        {
+            "receipt_id": str(unit.receipt_id),
+            "task_id": str(unit.task_id),
+            "outcome": unit.outcome.value,
+        }
+        for unit in units
+    ]
+
+
+@router.post(_RECONCILIATION_PATH, include_in_schema=False)
+async def reconcile_stranded_initialization_receipts(
+    request: Request,
+    recovery: StrandedInitializationRecoveryRequest,
+    authorization: Annotated[str | None, Header()] = None,
+) -> JSONResponse:
+    """Serve one bounded stranded-initialization recovery pass (issue #496).
+
+    The queue-mode refresh execution's runtime unit is carried to the hosting
+    observation host over this private authenticated deployment-only
+    handshake: the same shared secret, the same uniform detail-free
+    authentication failures, and the same fail-closed unavailable-host
+    refusal as the registration handshake. The route owns HTTP mechanics
+    only — the observation host and the shared settlement seam own every
+    semantic, and the response projects only the closed per-receipt outcome
+    tokens and their safe stable identifiers.
+    """
+    settings: Settings = request.app.state.settings
+    _authenticate_deployment_registration(settings, authorization)
+    observer = getattr(request.app.state, "detached_turn_observer", None)
+    if observer is None:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "acknowledged": False,
+                "refusal_reason": "observer_unavailable",
+            },
+        )
+    try:
+        outcomes = await run_in_threadpool(_reconcile_stranded_initialization, observer, recovery)
+    except ObservationRegistrationRefusedError as error:
+        return JSONResponse(
+            status_code=409,
+            content={"acknowledged": False, "refusal_reason": error.reason},
+        )
+    return JSONResponse(status_code=200, content={"outcomes": outcomes})

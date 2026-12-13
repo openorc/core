@@ -240,6 +240,7 @@ def test_the_status_resource_presents_the_stored_truth(
             "repository_id": None,
             "github_issue_id": 9,
             "delivery_guid": None,
+            "task_id": None,
         }
     ]
     assert seam["reads"] == [

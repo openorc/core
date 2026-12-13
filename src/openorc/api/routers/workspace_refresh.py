@@ -187,6 +187,7 @@ def get_workspace_refresh_status(
                 repository_id=error.repository_id,
                 github_issue_id=error.github_issue_id,
                 delivery_guid=error.delivery_guid,
+                task_id=error.task_id,
             )
             for error in projection.errors
         ],

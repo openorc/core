@@ -40,9 +40,14 @@ from collections.abc import Callable
 from typing import Final
 from uuid import UUID
 
-from openorc.config import QUEUE_OBSERVER_REGISTRATION_PATH
+from openorc.config import (
+    QUEUE_OBSERVER_RECONCILIATION_PATH,
+    QUEUE_OBSERVER_REGISTRATION_PATH,
+)
 from openorc.services.errors import ObservationRegistrationRefusedError
 from openorc.services.task_detached_turn_observation import (
+    InitializationRecoveryOutcome,
+    InitializationRecoveryUnit,
     ObservationRegistrationRefusalReason,
 )
 
@@ -68,6 +73,11 @@ RegistrationTransport = Callable[[urllib.request.Request, float], tuple[int, byt
 _REFUSAL_MESSAGE: Final[str] = (
     "positive detached-turn observation could not be attested through the "
     "queue registration transport"
+)
+
+_RECONCILIATION_MESSAGE: Final[str] = (
+    "the bounded stranded-initialization recovery pass could not be carried "
+    "to the hosting detached-turn observation host"
 )
 
 _KNOWN_REFUSAL_REASONS: Final[frozenset[str]] = frozenset(
@@ -112,6 +122,51 @@ def _closed_refusal_reason(document: dict[str, object] | None) -> str | None:
     return None
 
 
+_OUTCOME_TOKENS: Final[frozenset[str]] = frozenset(
+    member.value for member in InitializationRecoveryOutcome
+)
+
+
+def _decode_recovery_units(
+    document: dict[str, object] | None,
+) -> tuple[InitializationRecoveryUnit, ...]:
+    """Decode the host's bounded recovery outcomes, refusing anything else.
+
+    Only the closed outcome tokens and the two safe stable identifiers are
+    accepted; a missing, malformed, or foreign-shaped entry is an unusable
+    response — never a guessed success and never a partial trust.
+    """
+    if document is None:
+        raise QueueDetachedTurnObservationRegistrar._static_refusal()
+    raw_outcomes = document.get("outcomes")
+    if not isinstance(raw_outcomes, list):
+        raise QueueDetachedTurnObservationRegistrar._static_refusal()
+    units: list[InitializationRecoveryUnit] = []
+    for entry in raw_outcomes:
+        if not isinstance(entry, dict):
+            raise QueueDetachedTurnObservationRegistrar._static_refusal()
+        receipt_id = entry.get("receipt_id")
+        task_id = entry.get("task_id")
+        outcome = entry.get("outcome")
+        try:
+            parsed_receipt = UUID(str(receipt_id)) if isinstance(receipt_id, str) else None
+            parsed_task = UUID(str(task_id)) if isinstance(task_id, str) else None
+        except ValueError:
+            raise QueueDetachedTurnObservationRegistrar._static_refusal() from None
+        if parsed_receipt is None or parsed_task is None:
+            raise QueueDetachedTurnObservationRegistrar._static_refusal()
+        if not isinstance(outcome, str) or outcome not in _OUTCOME_TOKENS:
+            raise QueueDetachedTurnObservationRegistrar._static_refusal()
+        units.append(
+            InitializationRecoveryUnit(
+                receipt_id=parsed_receipt,
+                task_id=parsed_task,
+                outcome=InitializationRecoveryOutcome(outcome),
+            )
+        )
+    return tuple(units)
+
+
 class QueueDetachedTurnObservationRegistrar:
     """The queue-mode remote registration proxy over the private handshake.
 
@@ -135,6 +190,7 @@ class QueueDetachedTurnObservationRegistrar:
         if not base:
             raise ValueError("the queue observer registration base URL must be a non-empty URL")
         self._registration_url = f"{base}{QUEUE_OBSERVER_REGISTRATION_PATH}"
+        self._reconciliation_url = f"{base}{QUEUE_OBSERVER_RECONCILIATION_PATH}"
         self._registration_secret = registration_secret
         self._timeout_seconds = timeout_seconds
         self._transport = transport if transport is not None else _default_transport
@@ -176,6 +232,63 @@ class QueueDetachedTurnObservationRegistrar:
             connection_id=connection_id,
             external_session_id=external_session_id,
         )
+
+    def reconcile_stranded_initialization_receipts(
+        self,
+        *,
+        workspace_id: UUID,
+        repository_id: UUID | None,
+    ) -> tuple[InitializationRecoveryUnit, ...]:
+        """Carry the bounded stranded-initialization recovery pass to the host.
+
+        The queue-mode half of the refresh execution's runtime unit (issue
+        #496): the worker sends only the durable refresh scope's identity —
+        never authorization, never candidate identities — and the hosting
+        API/control-plane process's observation host re-derives the
+        candidates from durable state, re-proves them through its own
+        registration gates, consults the runtime's status-only evidence, and
+        settles the positively classified outcomes. The response projects one
+        closed outcome per recovered receipt; every non-acknowledged outcome
+        raises the same typed refusal taxonomy as the registration handshake,
+        and the refresh execution's own containment owns it.
+        """
+        payload = {
+            "workspace_id": str(workspace_id),
+            "repository_id": None if repository_id is None else str(repository_id),
+        }
+        request = urllib.request.Request(
+            self._reconciliation_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                # The deployment-level shared credential; never logged and
+                # never reflected in any error message.
+                "Authorization": f"Bearer {self._registration_secret}",
+            },
+            method="POST",
+        )
+        try:
+            status, body = self._transport(request, self._timeout_seconds)
+        except Exception as error:  # noqa: BLE001 - transport failures are typed refusals
+            logger.warning(
+                "the queue-mode stranded-initialization reconciliation transport "
+                "failed (%s); the refresh execution's own containment owns the "
+                "runtime unit",
+                type(error).__name__,
+            )
+            raise self._refusal(ObservationRegistrationRefusalReason.OBSERVER_UNAVAILABLE) from None
+        document = _decode_json_object(body)
+        if status == 200:
+            return _decode_recovery_units(document)
+        reason = _closed_refusal_reason(document)
+        if status == 409 and reason is not None:
+            raise self._refusal(ObservationRegistrationRefusalReason(reason))
+        logger.warning(
+            "the queue-mode stranded-initialization reconciliation was not "
+            "acknowledged (status %s)",
+            status,
+        )
+        raise self._refusal(ObservationRegistrationRefusalReason.OBSERVER_UNAVAILABLE)
 
     def _register(
         self,
@@ -245,3 +358,10 @@ class QueueDetachedTurnObservationRegistrar:
         self, reason: ObservationRegistrationRefusalReason
     ) -> ObservationRegistrationRefusedError:
         return ObservationRegistrationRefusedError(_REFUSAL_MESSAGE, reason=reason.value)
+
+    @staticmethod
+    def _static_refusal() -> ObservationRegistrationRefusedError:
+        return ObservationRegistrationRefusedError(
+            _RECONCILIATION_MESSAGE,
+            reason=ObservationRegistrationRefusalReason.OBSERVER_UNAVAILABLE.value,
+        )
