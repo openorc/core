@@ -46,6 +46,8 @@ import pytest
 from psycopg import Connection
 
 from openorc.domain.detached_turns import (
+    SETTLEMENT_OBSERVED_FAILURE,
+    SETTLEMENT_OUTCOME_LABEL_KEY,
     DetachedTurnObservationKind,
     NativeTurnEvidence,
     ObservedTurnEvidence,
@@ -212,7 +214,7 @@ def test_a_failed_plan_dispatch_accounts_the_claim_blocks_the_task_and_permits_c
     settled_receipt = get_task_detached_turn_receipt(pool, receipt_id=facts["receipt"].id)
     assert settled_receipt is not None
     assert settled_receipt.status.value == "settled"
-    assert settled_receipt.outcome["settlement_outcome"] == "observed_failure"
+    assert settled_receipt.outcome[SETTLEMENT_OUTCOME_LABEL_KEY] == SETTLEMENT_OBSERVED_FAILURE
 
     # The exact original claim is truthfully accounted terminal failed —
     # not the pre-effect non-delivery form — with its settlement stamp.
