@@ -623,13 +623,15 @@ def test_the_stranded_initialization_recovery_enumeration_is_scoped_and_current(
     )
 
     def _connecting_session(task: Any, role: str) -> Any:
+        # A CONNECTING binding deliberately carries all four initialization
+        # facts NULL (the table's initialization-coherence CHECK enforces
+        # it); the provisional identity lives on the receipt alone.
         session_id = uuid.uuid4()
         conn.execute(
             "insert into openorc.task_agent_sessions "
-            "(id, workspace_id, task_id, role, connection_id, lifecycle_status, "
-            "effective_config_snapshot) "
-            "values (%s, %s, %s, %s, %s, 'connecting', %s)",
-            (session_id, workspace_id, task, connection_id, Jsonb({"adapter": "cline"})),
+            "(id, workspace_id, task_id, role, connection_id, lifecycle_status) "
+            "values (%s, %s, %s, %s, %s, 'connecting')",
+            (session_id, workspace_id, task, connection_id),
         )
         return session_id
 
