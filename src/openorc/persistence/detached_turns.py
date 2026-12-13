@@ -45,6 +45,7 @@ from psycopg.types.json import Jsonb
 
 from openorc.domain.detached_turns import (
     DetachedTurnObservationKind,
+    InitializationRecoveryCandidate,
     OutstandingTurnObservationCandidate,
     TaskDetachedTurnEarlyCompletion,
     TaskDetachedTurnReceipt,
@@ -84,6 +85,7 @@ __all__ = [
     "get_task_detached_turn_receipt",
     "get_task_detached_turn_receipt_for_update",
     "list_outstanding_session_initialization_receipts",
+    "list_stranded_initialization_recovery_candidates",
     "list_task_detached_turn_receipts",
     "list_task_detached_turn_receipts_for_original_attempt",
     "mark_task_detached_turn_admission_attempted",
@@ -441,6 +443,64 @@ def list_outstanding_session_initialization_receipts(
             (task_id,),
         ).fetchall()
     return [_receipt_from_row(row) for row in rows]
+
+
+def list_stranded_initialization_recovery_candidates(
+    pool: DatabasePool,
+    *,
+    workspace_id: UUID,
+    task_id: UUID,
+) -> list[InitializationRecoveryCandidate]:
+    """List one exact Task's stranded-initialization maintenance candidates.
+
+    The controlled stranded-initialization maintenance read (issue #496):
+    every outstanding ``admitted`` ``session_initialization`` receipt of the
+    exact internal Workspace/Task identity, joined to its authoritative
+    ``task_agent_sessions`` binding and its Task row — the join supplies the
+    Connection identity the receipts table deliberately does not carry. Only
+    a current (non-archived, non-terminal) Task participates, so settled,
+    terminal, and archived history is never recovered; a candidate requires
+    the provisional external identity and an acknowledged turn reference,
+    and never reports a contradicted receipt. The candidate projects exactly
+    the facts the maintenance consultation consumes; the row population is
+    structurally bounded by one receipt per role binding, so the read needs
+    no paging and is never a poll.
+    """
+    _require_uuid(workspace_id, "workspace_id")
+    _require_uuid(task_id, "task_id")
+    with transaction(pool) as conn:
+        rows = conn.execute(
+            "select r.id, r.workspace_id, r.task_id, r.task_agent_session_id, "
+            "s.connection_id, r.created_external_session_id, r.run_id "
+            "from openorc.task_hub_run_receipts r "
+            "join openorc.task_agent_sessions s "
+            "on s.id = r.task_agent_session_id "
+            "and s.task_id = r.task_id and s.workspace_id = r.workspace_id "
+            "join openorc.tasks t on t.id = r.task_id "
+            "where r.workspace_id = %s "
+            "and r.task_id = %s "
+            "and r.operation = 'session_initialization' "
+            "and r.status = 'admitted' "
+            "and r.contradicted_at is null "
+            "and r.run_id is not null "
+            "and r.created_external_session_id is not null "
+            "and t.archived_at is null "
+            "and t.status not in ('cancelled', 'completed') "
+            "order by r.claimed_at, r.id",
+            (workspace_id, task_id),
+        ).fetchall()
+    return [
+        InitializationRecoveryCandidate(
+            receipt_id=row[0],
+            workspace_id=row[1],
+            task_id=row[2],
+            task_agent_session_id=row[3],
+            connection_id=row[4],
+            provisional_external_session_id=row[5],
+            admitted_turn_reference=row[6],
+        )
+        for row in rows
+    ]
 
 
 def list_outstanding_turn_observation_candidates(

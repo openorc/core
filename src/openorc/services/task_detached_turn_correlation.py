@@ -200,6 +200,7 @@ __all__ = [
     "classify_acknowledged_turn_status",
     "record_task_detached_turn_receipt",
     "settle_observed_turn_completion",
+    "settle_status_confirmed_initialization_outcome",
 ]
 
 logger = logging.getLogger(__name__)
@@ -3188,6 +3189,166 @@ def classify_acknowledged_turn_status(
                 error_code=OperationalFailureCode.EXTERNAL_OPERATION_FAILED,
                 failure_kind=OBSERVED_RUN_FAILURE_KIND,
             )
+        if outcome.kind is TurnSettlementKind.SETTLED_OBSERVED_FAILURE:
+            return TurnStatusClassification(
+                kind=TurnStatusClassificationKind.CLASSIFIED_FAILURE,
+                receipt=outcome.receipt,
+                disposition=outcome.disposition,
+            )
+        if outcome.kind is TurnSettlementKind.SETTLED_RESULT_NOT_APPLIED:
+            return TurnStatusClassification(
+                kind=TurnStatusClassificationKind.RESULT_NOT_APPLIED,
+                receipt=outcome.receipt,
+            )
+        return TurnStatusClassification(
+            kind=TurnStatusClassificationKind.UNRESOLVED, receipt=outcome.receipt
+        )
+
+
+# The safe failure-classification token the maintenance settlement records for a
+# status-only consultation that positively classifies the outstanding admitted
+# initialization turn's run as terminally completed while no attributable
+# formal result exists (issue #496): the run is over, the receipt carries no
+# staged or delivered attributable completion, and a status-only completion
+# cannot manufacture a formal result. The settlement is the truthful classified
+# failure/uncertainty disposition — never a success, never a fabricated
+# ``session_ready``, and never a re-dispatch.
+_RECOVERY_TERMINAL_WITHOUT_RESULT_FAILURE_KIND: Final[str] = (
+    "status_confirmed_terminal_without_attributable_result"
+)
+
+_RECOVERY_STATUS_SPAN_NAME: Final[str] = (
+    "task_detached_turn_correlation.settle_status_confirmed_initialization_outcome"
+)
+
+
+def settle_status_confirmed_initialization_outcome(
+    pool: DatabasePool,
+    *,
+    classifier: TurnEvidenceClassifier,
+    workspace_id: UUID,
+    task_id: UUID,
+    receipt_id: UUID,
+    status_evidence: NativeTurnEvidence,
+) -> TurnStatusClassification:
+    """Settle one stranded initialization receipt from its status-only evidence.
+
+    The controlled stranded-initialization maintenance's bounded consultation
+    (issue #496): the exact outstanding admitted initialization receipt is
+    classified from the runtime integration's own status-only records for its
+    acknowledged turn reference, and a positively classified outcome settles
+    truthfully through the existing establishment failure machinery:
+
+    - ``FAILURE_EVIDENCE`` routes through the same establishment failure
+      settlement the live status reconciliation uses (the initialization
+      genuinely failed; the binding stays ``CONNECTING``; Level 2 under the
+      bootstrap claim's established family).
+    - ``COMPLETION_WITHOUT_RESULT_EVIDENCE`` is the maintenance's explicit
+      refinement: a positively terminal run whose formal outcome is
+      unavailable is **not** successful initialization — the original
+      admission is preserved (the receipt settles ``observed_failure``), the
+      disposition records the unavailable-formal-outcome classification, and
+      the failure routes through the same Level 2/3 machinery. This
+      settlement is deliberately bounded to this maintenance entrypoint: the
+      live observation reconciliation's completed-status semantics (never
+      success or result evidence) are unchanged.
+    - Every other observed shape — a missing record, an ambiguous duplicate,
+      an unclassified state, or a receipt that moved on before the
+      settlement — leaves the evidence honestly unresolved; unsafe
+      advancement and cancellation stay refused.
+
+    The maintenance runs only under the operator-established exclusive window
+    (no Core execution, admission, or observation process can act on the
+    deployment), so no live competing observer exists; the settlement still
+    re-proves the receipt under the exclusive row lock inside the settlement
+    transaction as the one-shot safety net, and it never bypasses existing
+    durable completion evidence: a staged early completion on the receipt
+    leaves the receipt for the existing consume path, and a contradicted
+    receipt can never settle through the existing CAS.
+    """
+    _require_uuid_command(workspace_id, "workspace_id")
+    _require_uuid_command(task_id, "task_id")
+    _require_uuid_command(receipt_id, "receipt_id")
+    if not isinstance(status_evidence, NativeTurnEvidence):
+        raise InvalidCommandError("status_evidence must be a NativeTurnEvidence carrier")
+    with application_span(_SERVICE_TRACER_SCOPE, _RECOVERY_STATUS_SPAN_NAME) as span:
+        annotate_span(
+            span,
+            operation=_RECOVERY_STATUS_SPAN_NAME,
+            workspace_id=str(workspace_id),
+            task_id=str(task_id),
+        )
+        receipt = turn_records.get_task_detached_turn_receipt(pool, receipt_id=receipt_id)
+        if (
+            receipt is None
+            or receipt.workspace_id != workspace_id
+            or receipt.task_id != task_id
+            or receipt.status is not TaskDetachedTurnReceiptStatus.ADMITTED
+        ):
+            return TurnStatusClassification(
+                kind=TurnStatusClassificationKind.NOT_CLASSIFIABLE, receipt=receipt
+            )
+        assert receipt.admitted_turn_reference is not None  # narrowed by the admitted coherence
+        verdict = classifier.classify_turn_statuses(
+            status_evidence, outstanding_turn_reference=receipt.admitted_turn_reference
+        )
+        if verdict is TurnStatusEvidenceVerdict.UNRESOLVED_EVIDENCE:
+            # Missing record, ambiguous duplicate identity, or an unclassified
+            # state: honest unknown, never a classification guess, never a
+            # maintenance settlement.
+            return TurnStatusClassification(
+                kind=TurnStatusClassificationKind.UNRESOLVED, receipt=receipt
+            )
+        with composed_transaction(pool) as transaction_pool:
+            locked = turn_records.get_task_detached_turn_receipt_for_update(
+                transaction_pool, receipt_id=receipt.id
+            )
+            if locked is None or locked.status is not TaskDetachedTurnReceiptStatus.ADMITTED:
+                # The receipt moved on between the consultation and the
+                # settlement; the existing machinery owns it, nothing is
+                # applied.
+                return TurnStatusClassification(
+                    kind=TurnStatusClassificationKind.NOT_CLASSIFIABLE, receipt=locked or receipt
+                )
+            staged = turn_records.get_task_detached_turn_early_completion_for_update(
+                transaction_pool, receipt_id=locked.id
+            )
+            if staged is not None:
+                # Durable attributable completion evidence already exists: the
+                # existing staged-completion consume path owns the outcome.
+                # The maintenance never settles over it.
+                logger.warning(
+                    "the stranded-initialization maintenance found a staged early "
+                    "completion on receipt %s; leaving the receipt to the existing "
+                    "consume path",
+                    locked.id,
+                )
+                return TurnStatusClassification(
+                    kind=TurnStatusClassificationKind.UNRESOLVED, receipt=locked
+                )
+            if verdict is TurnStatusEvidenceVerdict.FAILURE_EVIDENCE:
+                outcome = _settle_establishment_failure(
+                    transaction_pool,
+                    workspace_id=workspace_id,
+                    task_id=task_id,
+                    receipt=locked,
+                    ordering_marker=None,
+                    error_code=OperationalFailureCode.EXTERNAL_OPERATION_FAILED,
+                    failure_kind=OBSERVED_RUN_FAILURE_KIND,
+                )
+            else:
+                outcome = _settle_bootstrap_claim_failure(
+                    transaction_pool,
+                    workspace_id=workspace_id,
+                    task_id=task_id,
+                    receipt=locked,
+                    ordering_marker=None,
+                    error_code=OperationalFailureCode.RUNTIME_PROTOCOL,
+                    failure_kind=_RECOVERY_TERMINAL_WITHOUT_RESULT_FAILURE_KIND,
+                    diagnostic_observation=(
+                        "maintenance_status_confirmed_terminal_without_attributable_result"
+                    ),
+                )
         if outcome.kind is TurnSettlementKind.SETTLED_OBSERVED_FAILURE:
             return TurnStatusClassification(
                 kind=TurnStatusClassificationKind.CLASSIFIED_FAILURE,
