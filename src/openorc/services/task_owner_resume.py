@@ -156,6 +156,7 @@ from openorc.services import event_coordination
 from openorc.services import task_detached_turn_correlation as turn_correlation
 from openorc.services.errors import (
     ApplicationError,
+    AuthorizationError,
     ConflictError,
     ExternalOperationFailedError,
     ExternalOperationRejectedError,
@@ -1264,12 +1265,27 @@ def _dispatch_authorized_resume_detached(
         # escalation's Type B blocking gate (issue #343 review).
         try:
             runtime = attachment_stack.enter_context(factory_cm())
-        except ApplicationError:
+        except ApplicationError as error:
             _refuse_resume_dispatch_quietly(
                 pool, receipt, refusal_kind=_RESUME_ATTACHMENT_REFUSAL_KIND
             )
             _record_non_delivered(refusal="runtime_attachment_failed")
-            raise
+            if isinstance(error, (StaleOperationError, InvalidCommandError, AuthorizationError)):
+                # A genuine authority or stale-operation refusal is a Level 1
+                # workflow-semantic outcome: it propagates unchanged and is
+                # never triaged (issue #509).
+                raise
+            # The attachment boundary's positively attributed operational
+            # refusal (the attachability/lifecycle configuration class and a
+            # missing connection/binding subject) is normalized into the
+            # typed operational class at this Level 1 boundary — the same
+            # conversion the presentation boundary applies (issue #504) —
+            # so the coordinator triages it under the record's own family
+            # instead of the failure escaping triage as a semantic refusal.
+            raise ExternalOperationFailedError(
+                "the session-resume runtime attachment was refused before any "
+                "admission; the receipt is refused and the instruction never dispatched"
+            ) from error
         except Exception as error:
             logger.warning(
                 "the session-resume runtime attachment failed (%s) before any "

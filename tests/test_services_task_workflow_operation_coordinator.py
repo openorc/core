@@ -1868,3 +1868,186 @@ def test_an_implementation_presentation_failure_over_a_changes_requested_iterati
 
     assert triage.call_count == 0
     assert excinfo.value is error
+
+
+# --- the session-resume dispatch family (F8g, issues #292/#509) ------------------
+
+
+_RESUME_RECORD_ID = UUID("0f1c2d3e-4a5b-6c7d-8e9f-00000000000e")
+
+
+def _fake_resume_record(**overrides: Any) -> Any:
+    from types import SimpleNamespace
+
+    from openorc.domain.intents import TaskResumeIntentStatus
+
+    facts: dict[str, Any] = {
+        "id": _RESUME_RECORD_ID,
+        "workspace_id": _WORKSPACE_ID,
+        "task_id": _TASK_ID,
+        "task_agent_session_id": UUID("0f1c2d3e-4a5b-6c7d-8e9f-00000000000f"),
+        "status": TaskResumeIntentStatus.NON_DELIVERED,
+        "routing": {"operation": "implementation_execution"},
+    }
+    facts.update(overrides)
+    return SimpleNamespace(**facts)
+
+
+def _patch_resume_record(monkeypatch: pytest.MonkeyPatch, record: Any) -> None:
+    monkeypatch.setattr(
+        coordinator.intent_records,
+        "get_task_resume_intent",
+        lambda _pool, *, task_resume_intent_id: record,
+    )
+
+
+def _session_resume_level_one(error: BaseException) -> Any:
+    from openorc.domain.intents import TaskResumeIntentStatus  # noqa: F401 - parity with service
+
+    def level_one(evidence: InvocationAttemptEvidence) -> None:
+        evidence.record_task_token(_PAYLOAD_TOKEN)
+        evidence.record_attempt(
+            family=PendingTaskRuntimeInteractionOperation.SESSION_RESUME,
+            original_attempt_kind=OriginalAttemptKind.OWNER_CONTROL_INTENT,
+            original_attempt_id=_RESUME_RECORD_ID,
+            phase="session_resume_dispatch",
+        )
+        raise error
+
+    return level_one
+
+
+def test_a_session_resume_non_delivery_reaches_triage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A proven pre-effect resume-dispatch refusal reports under the record's
+    own SESSION_RESUME family with the committed non-delivery evidence — the
+    omitted family is wired (issue #509) and escalates through F4's standard
+    fallback."""
+    from openorc.domain.intents import TaskResumeIntentStatus
+
+    record = _fake_resume_record(status=TaskResumeIntentStatus.NON_DELIVERED)
+    _patch_resume_record(monkeypatch, record)
+    triage = RecordingTriage(result=_blocked_disposition())
+    error = ExternalOperationFailedError(
+        "the session-resume observation registration was refused before any admission"
+    )
+
+    with pytest.raises(ExternalOperationFailedError) as excinfo:
+        _coordinate(
+            level_one=_session_resume_level_one(error),
+            triage=triage,
+            expected_status=TaskStatus.IMPLEMENTING,
+        )
+
+    assert triage.call_count == 1
+    call = triage.calls[0]
+    assert call["expected_state_token"] is _PAYLOAD_TOKEN
+    assert call["expected_status"] is TaskStatus.IMPLEMENTING
+    operation = call["operation"]
+    assert operation.family is PendingTaskRuntimeInteractionOperation.SESSION_RESUME
+    assert operation.original_attempt_kind is OriginalAttemptKind.OWNER_CONTROL_INTENT
+    assert operation.original_attempt_id == record.id
+    canonical_failure_subject(dict(operation.subject))
+    report = call["report"]
+    assert report.reporting_attempt_kind is OperationalFailureSourceKind.ORIGINAL
+    assert report.reporting_attempt_id == record.id
+    assert report.error_code is OperationalFailureCode.EXTERNAL_OPERATION_FAILED
+    assert report.effect_evidence is FailureEffectEvidence.PRE_EFFECT_NOT_APPLIED
+    assert excinfo.value is error
+
+
+def test_an_uncertain_resume_admission_stays_effect_unclassified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An uncertain admission leaves the record conservatively dispatched:
+    the report keeps the truthful unclassified evidence and the uncertain
+    code, and F4 escalates it."""
+    from openorc.domain.intents import TaskResumeIntentStatus
+
+    record = _fake_resume_record(status=TaskResumeIntentStatus.DISPATCHED)
+    _patch_resume_record(monkeypatch, record)
+    triage = RecordingTriage(result=_blocked_disposition())
+    error = ExternalOperationUncertainError(
+        "the outcome of the session-resume admission is unknown"
+    )
+
+    with pytest.raises(ExternalOperationUncertainError):
+        _coordinate(
+            level_one=_session_resume_level_one(error),
+            triage=triage,
+            expected_status=TaskStatus.IMPLEMENTING,
+        )
+
+    assert triage.call_count == 1
+    report = triage.calls[0]["report"]
+    assert report.error_code is OperationalFailureCode.EXTERNAL_OPERATION_UNCERTAIN
+    assert report.effect_evidence is FailureEffectEvidence.EFFECT_UNCLASSIFIED
+
+
+def test_a_terminal_resumed_turn_failure_reports_known_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A record whose resumed run already reached its truthful terminal
+    ``failed`` outcome reports post-effect ``KNOWN_FAILED`` evidence."""
+    from openorc.domain.intents import TaskResumeIntentStatus
+
+    record = _fake_resume_record(status=TaskResumeIntentStatus.FAILED)
+    _patch_resume_record(monkeypatch, record)
+    triage = RecordingTriage(result=_blocked_disposition())
+    error = ExternalOperationFailedError("the session-resume admission was refused")
+
+    with pytest.raises(ExternalOperationFailedError):
+        _coordinate(
+            level_one=_session_resume_level_one(error),
+            triage=triage,
+            expected_status=TaskStatus.IMPLEMENTING,
+        )
+
+    assert triage.call_count == 1
+    report = triage.calls[0]["report"]
+    assert report.effect_evidence is FailureEffectEvidence.KNOWN_FAILED
+
+
+def test_a_settled_resume_record_fails_closed_without_triage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A settled record means the resumed turn's result was durably
+    processed by its original workflow owner: no failure report about the
+    dispatch is current, so the evidence resolution fails closed."""
+    from openorc.domain.intents import TaskResumeIntentStatus
+
+    record = _fake_resume_record(status=TaskResumeIntentStatus.SETTLED)
+    _patch_resume_record(monkeypatch, record)
+    triage = RecordingTriage(result=_blocked_disposition())
+    error = ExternalOperationFailedError("the session-resume admission was refused")
+
+    with pytest.raises(ExternalOperationFailedError):
+        _coordinate(
+            level_one=_session_resume_level_one(error),
+            triage=triage,
+            expected_status=TaskStatus.IMPLEMENTING,
+        )
+
+    assert triage.call_count == 0
+
+
+def test_a_foreign_scope_resume_record_fails_closed_without_triage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openorc.domain.intents import TaskResumeIntentStatus
+
+    record = _fake_resume_record(
+        status=TaskResumeIntentStatus.NON_DELIVERED,
+        workspace_id=UUID("0f1c2d3e-4a5b-6c7d-8e9f-000000000010"),
+    )
+    _patch_resume_record(monkeypatch, record)
+    triage = RecordingTriage(result=_blocked_disposition())
+    error = ExternalOperationFailedError("the session-resume admission was refused")
+
+    with pytest.raises(ExternalOperationFailedError):
+        _coordinate(
+            level_one=_session_resume_level_one(error),
+            triage=triage,
+            expected_status=TaskStatus.IMPLEMENTING,
+        )
+
+    assert triage.call_count == 0

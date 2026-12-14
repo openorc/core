@@ -118,7 +118,11 @@ from openorc.domain.detached_turns import (
     TurnTerminalOutcome,
 )
 from openorc.domain.events import WorkflowEventActor
-from openorc.domain.intents import TaskResumeIntent, TaskResumeIntentStatus
+from openorc.domain.intents import (
+    TaskInterruptIntent,
+    TaskResumeIntent,
+    TaskResumeIntentStatus,
+)
 from openorc.domain.operational_failures import (
     FailureEffectEvidence,
     OperationalFailureCode,
@@ -131,6 +135,7 @@ from openorc.domain.send_claims import TaskRuntimeSendClaimStatus
 from openorc.domain.sessions import TaskSessionLifecycleStatus
 from openorc.domain.tasks import TaskPlanningBootstrapStage, TaskStatus
 from openorc.observability import annotate_span, application_span
+from openorc.persistence import blocks as block_records
 from openorc.persistence import detached_turns as turn_records
 from openorc.persistence import executions as execution_records
 from openorc.persistence import gates as gate_records
@@ -327,6 +332,35 @@ _TERMINAL_CLEANUP_SETTLEMENT_FAMILIES: Final[frozenset[PendingTaskRuntimeInterac
 # therefore never a safe-retry basis).
 _MALFORMED_RUN_RESULT_FAILURE_KIND: Final[str] = "malformed_run_result"
 
+# The safe failure-classification token the settlement records for a
+# positively established unexpected interruption (issue #509): an
+# attributed turn whose own native terminal evidence positively
+# identified it as ended by interruption with no governing stop episode
+# — post-effect evidence, never a pre-effect classification, and
+# therefore never a safe-retry basis.
+_OBSERVED_TURN_INTERRUPTION_FAILURE_KIND: Final[str] = "observed_turn_interruption"
+
+# The families whose unexpected interruption receives failure
+# accounting (issue #509): the Level 2 operational-failure families
+# with detached settlement routing, plus the session-resume family the
+# Owner Resume authorization continues. Discussion, terminal-cleanup,
+# and session-initialization receipts keep their existing quiet
+# interrupted settlement.
+_UNEXPECTED_INTERRUPT_FAILURE_FAMILIES: Final[frozenset[PendingTaskRuntimeInteractionOperation]] = (
+    frozenset(
+        {
+            PendingTaskRuntimeInteractionOperation.IMPLEMENTATION_EXECUTION,
+            PendingTaskRuntimeInteractionOperation.PR_REMEDIATION_EXECUTION,
+            PendingTaskRuntimeInteractionOperation.INITIAL_PLAN_DISPATCH,
+            PendingTaskRuntimeInteractionOperation.PLANNING_REVISE_DISPATCH,
+            PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
+            PendingTaskRuntimeInteractionOperation.PR_COMPOSE_DISPATCH,
+            PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE,
+            PendingTaskRuntimeInteractionOperation.SESSION_RESUME,
+        }
+    )
+)
+
 # The openorc actor of the settlement's Level 2 report: the classification is
 # OpenOrc's own typed observation, never a runtime- or Owner-attributed
 # decision.
@@ -494,6 +528,15 @@ def _settlement_outcome(label: str, ordering_marker: int | None) -> dict[str, ob
         # reconciliation reads to reject already-consumed notifications.
         outcome[SETTLEMENT_OUTCOME_SEQUENCE_KEY] = ordering_marker
     return outcome
+
+
+def _failure_settlement_kind(settlement_label: str) -> TurnSettlementKind:
+    """The typed settlement classification of one failure settlement label."""
+    return (
+        TurnSettlementKind.SETTLED_INTERRUPTED_TURN
+        if settlement_label == SETTLEMENT_INTERRUPTED_TURN
+        else TurnSettlementKind.SETTLED_OBSERVED_FAILURE
+    )
 
 
 # --- the dispatch-side receipt companion ---------------------------------------
@@ -763,17 +806,57 @@ def _route_observed_terminal(
         )
         return TurnSettlementOutcome(kind=TurnSettlementKind.LEFT_UNRESOLVED, receipt=receipt)
     if outcome.interrupted:
-        # The positive interrupted-turn routing (issue #342), checked before
-        # every family routing: an interrupted turn's terminal evidence
-        # settles the receipt and the session's registered Interrupt intent
-        # — never a result application, never a Level 2 failure report,
-        # never a synthetic block.
+        # The positive interrupted-turn routing (issue #342, narrowed by
+        # issue #509), checked before every family routing: a governed
+        # interruption settles the receipt and the session's registered
+        # Interrupt intent; a positively attributed unexpected interruption
+        # of current operational work additionally receives truthful
+        # failure accounting. Never a result application, never a
+        # synthetic formal result.
         return _route_interrupted_terminal(
             transaction_pool,
             workspace_id=workspace_id,
             task_id=task_id,
             receipt=receipt,
+            outcome=outcome,
             ordering_marker=ordering_marker,
+        )
+    return _route_family_terminal(
+        transaction_pool,
+        workspace_id=workspace_id,
+        task_id=task_id,
+        receipt=receipt,
+        outcome=outcome,
+        ordering_marker=ordering_marker,
+        unexpected_interrupt_failure=False,
+    )
+
+
+def _route_family_terminal(
+    transaction_pool: DatabasePool,
+    *,
+    workspace_id: UUID,
+    task_id: UUID,
+    receipt: TaskDetachedTurnReceipt,
+    outcome: TurnTerminalOutcome,
+    ordering_marker: int | None,
+    unexpected_interrupt_failure: bool,
+) -> TurnSettlementOutcome:
+    """Dispatch one attributed terminal observation to its family routing.
+
+    The single family-dispatch seam shared by the ordinary completion
+    routing and the unexpected-interruption failure accounting (issue
+    #509): every family router keeps its own congruence/currentness
+    reproof, so an incongruent receipt can never mutate another operation.
+    An unexpected interruption is delegated only to the Level 2 failure
+    families; any other delegated family shape fails closed.
+    """
+    if unexpected_interrupt_failure and (
+        receipt.operation not in _UNEXPECTED_INTERRUPT_FAILURE_FAMILIES
+    ):
+        raise ConflictError(
+            "the receipt's family carries no unexpected-interruption failure "
+            "accounting; the observation is left unresolved"
         )
     if receipt.operation in _EXECUTION_SETTLEMENT_FAMILIES:
         return _route_execution_terminal(
@@ -783,6 +866,7 @@ def _route_observed_terminal(
             receipt=receipt,
             outcome=outcome,
             ordering_marker=ordering_marker,
+            unexpected_interrupt_failure=unexpected_interrupt_failure,
         )
     if receipt.operation is PendingTaskRuntimeInteractionOperation.SESSION_INITIALIZATION:
         return _route_establishment_terminal(
@@ -801,6 +885,7 @@ def _route_observed_terminal(
             receipt=receipt,
             outcome=outcome,
             ordering_marker=ordering_marker,
+            unexpected_interrupt_failure=unexpected_interrupt_failure,
         )
     if receipt.operation in _PLAN_SETTLEMENT_FAMILIES:
         return _route_plan_terminal(
@@ -810,6 +895,7 @@ def _route_observed_terminal(
             receipt=receipt,
             outcome=outcome,
             ordering_marker=ordering_marker,
+            unexpected_interrupt_failure=unexpected_interrupt_failure,
         )
     if receipt.operation in _REVIEW_SETTLEMENT_FAMILIES:
         return _route_review_terminal(
@@ -819,6 +905,7 @@ def _route_observed_terminal(
             receipt=receipt,
             outcome=outcome,
             ordering_marker=ordering_marker,
+            unexpected_interrupt_failure=unexpected_interrupt_failure,
         )
     if receipt.operation in _PR_COMPOSE_SETTLEMENT_FAMILIES:
         return _route_pr_compose_terminal(
@@ -828,6 +915,7 @@ def _route_observed_terminal(
             receipt=receipt,
             outcome=outcome,
             ordering_marker=ordering_marker,
+            unexpected_interrupt_failure=unexpected_interrupt_failure,
         )
     if receipt.operation is PendingTaskRuntimeInteractionOperation.SESSION_RESUME:
         return _route_session_resume_terminal(
@@ -837,6 +925,7 @@ def _route_observed_terminal(
             receipt=receipt,
             outcome=outcome,
             ordering_marker=ordering_marker,
+            unexpected_interrupt_failure=unexpected_interrupt_failure,
         )
     if receipt.operation in _DISCUSSION_SETTLEMENT_FAMILIES:
         return _route_discussion_terminal(
@@ -862,74 +951,71 @@ def _route_observed_terminal(
     )
 
 
-def _route_interrupted_terminal(
+def _stop_episode_governs_receipt(
+    transaction_pool: DatabasePool,
+    *,
+    task_id: UUID,
+    receipt: TaskDetachedTurnReceipt,
+) -> bool:
+    """Whether a recorded stop episode governs the observed turn (issue #509).
+
+    With no unsettled Interrupt intent for the exact session, the durable
+    episode linkage decides: the session's recorded intents govern the
+    observed turn exactly when one is bound to the Task's current unresolved
+    blocking composition — the same #299 current-episode match the
+    cancellation settlement exemption applies. A historical intent bound to
+    an earlier resolved episode — or predating the linkage with a NULL block
+    — is never current-episode evidence and never suppresses the failure
+    accounting of a positively attributed unexpected interruption of
+    current autonomous work.
+    """
+    current_blocks = block_records.list_current_task_blocks(transaction_pool, task_id=task_id)
+    if len(current_blocks) != 1:
+        # At most one unresolved block per Task is the durable invariant;
+        # any other shape exempts nothing (fail closed to the failure path).
+        return False
+    current_block = current_blocks[0]
+    return any(
+        intent.task_block_id == current_block.id
+        for intent in intent_records.list_task_interrupt_intents(transaction_pool, task_id=task_id)
+        if intent.task_agent_session_id == receipt.task_agent_session_id
+    )
+
+
+def _settle_governed_interrupted_terminal(
     transaction_pool: DatabasePool,
     *,
     workspace_id: UUID,
     task_id: UUID,
     receipt: TaskDetachedTurnReceipt,
     ordering_marker: int | None,
+    annotate_intent: TaskInterruptIntent | None,
 ) -> TurnSettlementOutcome:
-    """Route one attributed terminal observation that positively ended by
-    interruption (issue #342).
+    """Settle one governed interrupted terminal quietly (issue #342).
 
-    Called inside the caller's composition with the receipt row locked,
-    before any family routing. The turn's own native evidence positively
-    identified it as ended by interruption — the same normalized signal the
-    blocking-send path classifies as ``AgentRuntimeInterruptedTurnError`` —
-    so this routing records exactly two durable facts in one short
-    transaction and defers everything else:
-
-    - The receipt settles truthfully with the ``interrupted_turn`` label,
-      consuming the observation's ordering marker: the turn's terminal
-      resolution is the receipt's own evidence, independent of any intent
-      bookkeeping. Nothing is applied to any subject — no result, no
-      failure finalization, no Level 2 report, no block — and the original
-      Execution/ReviewIteration/claim identity and its historic audit stay
-      exactly as they are, available for later Owner Resume or Cancel.
-    - The exact session's unsettled Interrupt intent — the one outstanding
-      interruption a registered Abort (Owner or cost composition) recorded
-      for this binding — gains the same durable ``observed_resolution``
-      observation the executing-service correlation records, when exactly
-      one such intent exists. Zero matches (the intent already settled
-      through its own branch, was durably recorded failed/unknown, or is
-      the victim of a concurrent settlement) leave the intent untouched;
-      an unexpected multiple is an unexpected durable shape that fails the
-      whole observation closed instead of guessing which intent matched.
-
-    The adapter's D6b guard settlement is deliberately NOT part of this
-    composition: it is process-local best-effort hygiene, it runs strictly
-    after this composition commits through the composition-rooted
-    settlement seam (``settle_annotated_task_interrupt``), and the durable
-    intent remains the authority either way.
+    The stop episode governs the observed turn, so the existing quiet
+    settlement applies: the exact session's unsettled Interrupt intent —
+    when one is outstanding — gains the same durable ``observed_resolution``
+    observation; a SESSION_RESUME receipt records the record's truthful
+    terminal ``interrupted`` outcome (a newer Owner decision's episode
+    governs, the resolved gate stays history, and the record stops holding
+    the session's continuation authorization); and the receipt settles
+    ``interrupted_turn`` consuming the observation's ordering marker.
+    Nothing is applied to any subject — no result, no failure finalization,
+    no Level 2 report, no block.
     """
-    intents = [
-        intent
-        for intent in intent_records.list_unsettled_task_interrupt_intents(
-            transaction_pool, task_id=task_id
-        )
-        if intent.task_agent_session_id == receipt.task_agent_session_id
-    ]
-    if len(intents) > 1:
-        logger.warning(
-            "the interrupted turn's session carries more than one unsettled "
-            "Interrupt intent; the observation is left unresolved"
-        )
-        return TurnSettlementOutcome(kind=TurnSettlementKind.LEFT_UNRESOLVED, receipt=receipt)
-    if len(intents) == 1:
+    if annotate_intent is not None:
         intent_records.annotate_unsettled_task_interrupt_intent(
             transaction_pool,
-            task_interrupt_intent_id=intents[0].id,
+            task_interrupt_intent_id=annotate_intent.id,
             outcome={"observed_resolution": "interrupted_turn"},
         )
     if receipt.operation is PendingTaskRuntimeInteractionOperation.SESSION_RESUME:
         # The resumed turn itself was positively interrupted (issue #343):
         # the resume record settles its truthful terminal ``interrupted``
-        # outcome in the same composition — a newer Owner decision's episode
-        # governs, the resolved gate stays history, and the record stops
-        # holding the session's continuation authorization while keeping its
-        # truthful provenance. An already-terminal record is an unexpected
-        # durable shape under the locked admitted receipt: fail closed.
+        # outcome in the same composition. An already-terminal record is an
+        # unexpected durable shape under the locked admitted receipt: fail
+        # closed.
         recorded = intent_records.record_task_resume_intent_outcome(
             transaction_pool,
             task_resume_intent_id=receipt.original_attempt_id,
@@ -956,6 +1042,110 @@ def _route_interrupted_terminal(
     return TurnSettlementOutcome(kind=TurnSettlementKind.SETTLED_INTERRUPTED_TURN, receipt=settled)
 
 
+def _route_interrupted_terminal(
+    transaction_pool: DatabasePool,
+    *,
+    workspace_id: UUID,
+    task_id: UUID,
+    receipt: TaskDetachedTurnReceipt,
+    outcome: TurnTerminalOutcome,
+    ordering_marker: int | None,
+) -> TurnSettlementOutcome:
+    """Route one attributed terminal observation that positively ended by
+    interruption (issues #342/#509).
+
+    Called inside the caller's composition with the receipt row locked,
+    before any family routing. The turn's own native evidence positively
+    identified it as ended by interruption — the same normalized signal the
+    blocking-send path classifies as ``AgentRuntimeInterruptedTurnError``.
+    Whether a stop episode governs the turn decides everything:
+
+    - **Governed** — exactly one unsettled Interrupt intent for the exact
+      session, or a resolved intent bound to the Task's current unresolved
+      blocking composition (the #299 episode linkage): the existing quiet
+      settlement applies unchanged. The receipt settles truthfully with the
+      ``interrupted_turn`` label, the exact session's unsettled Interrupt
+      intent gains the durable ``observed_resolution`` observation, and a
+      SESSION_RESUME receipt records the record's terminal ``interrupted``
+      outcome. Nothing is applied to any subject — no result, no failure
+      finalization, no Level 2 report, no block — and the original attempt
+      identity and its historic audit stay exactly as they are, available
+      for later Owner Resume or Cancel.
+    - **Ungoverned** — no unsettled intent and no current-episode intent
+      lineage for the exact session: the interruption is not explained by
+      any Owner or cost stop episode. A positively attributed unexpected
+      interruption of a Level 2 failure family (including the
+      session-resume family) receives truthful failure accounting through
+      the family's own congruence-proved failure settlement — the receipt
+      keeps its exact ``interrupted_turn`` terminal evidence and the
+      applicable failure reports through the existing Level 2/3 path, so
+      the original attempt is truthfully finalized and a disposition is
+      durably recorded rather than silently stranding the Task. Discussion,
+      terminal-cleanup, and session-initialization receipts keep their
+      existing quiet interrupted settlement. The missing intent alone is
+      never the proof — the turn's own positive interrupted terminal
+      evidence is; silence, normal completion, and acknowledgement are
+      never interruption evidence.
+    - **Ambiguous** — more than one unsettled Interrupt intent for the
+      exact session is an unexpected durable shape that fails the whole
+      observation closed instead of guessing which intent matched.
+
+    The adapter's D6b guard settlement is deliberately NOT part of this
+    composition: it is process-local best-effort hygiene, it runs strictly
+    after this composition commits through the composition-rooted
+    settlement seam (``settle_annotated_task_interrupt``), and the durable
+    intent remains the authority either way.
+    """
+    intents = [
+        intent
+        for intent in intent_records.list_unsettled_task_interrupt_intents(
+            transaction_pool, task_id=task_id
+        )
+        if intent.task_agent_session_id == receipt.task_agent_session_id
+    ]
+    if len(intents) > 1:
+        logger.warning(
+            "the interrupted turn's session carries more than one unsettled "
+            "Interrupt intent; the observation is left unresolved"
+        )
+        return TurnSettlementOutcome(kind=TurnSettlementKind.LEFT_UNRESOLVED, receipt=receipt)
+    if len(intents) == 1 or _stop_episode_governs_receipt(
+        transaction_pool, task_id=task_id, receipt=receipt
+    ):
+        # The stop episode governs the observed turn: the existing quiet
+        # settlement applies unchanged.
+        return _settle_governed_interrupted_terminal(
+            transaction_pool,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            receipt=receipt,
+            ordering_marker=ordering_marker,
+            annotate_intent=intents[0] if intents else None,
+        )
+    if receipt.operation in _UNEXPECTED_INTERRUPT_FAILURE_FAMILIES:
+        # The unexpected interruption (issue #509): the family's own
+        # congruence-proved failure settlement applies, with the exact
+        # ``interrupted_turn`` receipt evidence retained for the
+        # cancellation accounting (repair 4/7, issue #510).
+        return _route_family_terminal(
+            transaction_pool,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            receipt=receipt,
+            outcome=outcome,
+            ordering_marker=ordering_marker,
+            unexpected_interrupt_failure=True,
+        )
+    return _settle_governed_interrupted_terminal(
+        transaction_pool,
+        workspace_id=workspace_id,
+        task_id=task_id,
+        receipt=receipt,
+        ordering_marker=ordering_marker,
+        annotate_intent=None,
+    )
+
+
 def _route_plan_terminal(
     transaction_pool: DatabasePool,
     *,
@@ -964,6 +1154,7 @@ def _route_plan_terminal(
     receipt: TaskDetachedTurnReceipt,
     outcome: TurnTerminalOutcome,
     ordering_marker: int | None,
+    unexpected_interrupt_failure: bool = False,
 ) -> TurnSettlementOutcome:
     """Route one attributed terminal observation onto the plan dispatch claim.
 
@@ -1003,6 +1194,21 @@ def _route_plan_terminal(
             "binding; the observation is left unresolved"
         )
         return TurnSettlementOutcome(kind=TurnSettlementKind.LEFT_UNRESOLVED, receipt=receipt)
+    if unexpected_interrupt_failure:
+        # The unexpected interruption (issue #509): the family's
+        # existing failure settlement applies — its congruence checks
+        # just ran — with the exact interrupted_turn receipt evidence
+        # retained.
+        return _settle_observed_turn_failure(
+            transaction_pool,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            receipt=receipt,
+            ordering_marker=ordering_marker,
+            error_code=OperationalFailureCode.EXTERNAL_OPERATION_FAILED,
+            failure_kind=_OBSERVED_TURN_INTERRUPTION_FAILURE_KIND,
+            settlement_label=SETTLEMENT_INTERRUPTED_TURN,
+        )
     if outcome.kind is DetachedTurnObservationKind.FAILED:
         return _settle_observed_turn_failure(
             transaction_pool,
@@ -1083,6 +1289,7 @@ def _route_review_terminal(
     receipt: TaskDetachedTurnReceipt,
     outcome: TurnTerminalOutcome,
     ordering_marker: int | None,
+    unexpected_interrupt_failure: bool = False,
 ) -> TurnSettlementOutcome:
     """Route one attributed terminal observation onto the reserved iteration.
 
@@ -1139,6 +1346,21 @@ def _route_review_terminal(
             "session binding; the observation is left unresolved"
         )
         return TurnSettlementOutcome(kind=TurnSettlementKind.LEFT_UNRESOLVED, receipt=receipt)
+    if unexpected_interrupt_failure:
+        # The unexpected interruption (issue #509): the family's
+        # existing failure settlement applies — its congruence checks
+        # just ran — with the exact interrupted_turn receipt evidence
+        # retained.
+        return _settle_observed_turn_failure(
+            transaction_pool,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            receipt=receipt,
+            ordering_marker=ordering_marker,
+            error_code=OperationalFailureCode.EXTERNAL_OPERATION_FAILED,
+            failure_kind=_OBSERVED_TURN_INTERRUPTION_FAILURE_KIND,
+            settlement_label=SETTLEMENT_INTERRUPTED_TURN,
+        )
     if outcome.kind is DetachedTurnObservationKind.FAILED:
         return _settle_observed_turn_failure(
             transaction_pool,
@@ -1237,6 +1459,7 @@ def _route_pr_compose_terminal(
     receipt: TaskDetachedTurnReceipt,
     outcome: TurnTerminalOutcome,
     ordering_marker: int | None,
+    unexpected_interrupt_failure: bool = False,
 ) -> TurnSettlementOutcome:
     """Route one attributed terminal observation onto the PR_COMPOSE claim.
 
@@ -1278,6 +1501,21 @@ def _route_pr_compose_terminal(
             "binding; the observation is left unresolved"
         )
         return TurnSettlementOutcome(kind=TurnSettlementKind.LEFT_UNRESOLVED, receipt=receipt)
+    if unexpected_interrupt_failure:
+        # The unexpected interruption (issue #509): the family's
+        # existing failure settlement applies — its congruence checks
+        # just ran — with the exact interrupted_turn receipt evidence
+        # retained.
+        return _settle_observed_turn_failure(
+            transaction_pool,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            receipt=receipt,
+            ordering_marker=ordering_marker,
+            error_code=OperationalFailureCode.EXTERNAL_OPERATION_FAILED,
+            failure_kind=_OBSERVED_TURN_INTERRUPTION_FAILURE_KIND,
+            settlement_label=SETTLEMENT_INTERRUPTED_TURN,
+        )
     if outcome.kind is DetachedTurnObservationKind.FAILED:
         return _settle_observed_turn_failure(
             transaction_pool,
@@ -1653,6 +1891,7 @@ def _route_session_resume_terminal(
     receipt: TaskDetachedTurnReceipt,
     outcome: TurnTerminalOutcome,
     ordering_marker: int | None,
+    unexpected_interrupt_failure: bool = False,
 ) -> TurnSettlementOutcome:
     """Route one attributed terminal observation onto the resumed turn.
 
@@ -1768,6 +2007,29 @@ def _route_session_resume_terminal(
             )
         return None
 
+    if unexpected_interrupt_failure:
+        # The unexpected interruption of a resumed turn (issue #509): the
+        # same truthful failure path as every family — for a
+        # send-claim-backed resumed operation the exact original claim
+        # records its terminal ``known_failed`` outcome first (issue
+        # #502), the record settles ``failed`` with the interrupted
+        # provenance, and the report runs under the SESSION_RESUME family
+        # — with the exact interrupted_turn receipt evidence retained.
+        conflict = _account_resumed_dispatch_claim_failure(
+            failure_kind=_OBSERVED_TURN_INTERRUPTION_FAILURE_KIND
+        )
+        if conflict is not None:
+            return conflict
+        return _settle_observed_turn_failure(
+            transaction_pool,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            receipt=receipt,
+            ordering_marker=ordering_marker,
+            error_code=OperationalFailureCode.EXTERNAL_OPERATION_FAILED,
+            failure_kind=_OBSERVED_TURN_INTERRUPTION_FAILURE_KIND,
+            settlement_label=SETTLEMENT_INTERRUPTED_TURN,
+        )
     if outcome.kind is DetachedTurnObservationKind.FAILED:
         # The resumed run's positively observed terminal failure: the same
         # truthful failure path as every family, reported under the
@@ -2130,10 +2392,14 @@ def _settle_observed_turn_failure(
     ordering_marker: int | None,
     error_code: OperationalFailureCode,
     failure_kind: str,
+    settlement_label: str = SETTLEMENT_OBSERVED_FAILURE,
 ) -> TurnSettlementOutcome:
     """Settle one positively established genuine detached-turn failure.
 
-    The receipt settles truthfully (``observed_failure``) and the failure
+    The receipt settles truthfully with the caller's settlement label (the
+    ordinary ``observed_failure``, or the exact ``interrupted_turn``
+    terminal evidence an unexpected interruption retains, issue #509) and
+    the failure
     reports through the existing typed operation-failure path (Level 2)
     under the receipt's own family — the same family the blocking dispatch's
     failures have always reported under, whose dispositions are escalation
@@ -2168,7 +2434,7 @@ def _settle_observed_turn_failure(
         receipt_id=receipt.id,
         task_id=task_id,
         workspace_id=workspace_id,
-        outcome=_settlement_outcome(SETTLEMENT_OBSERVED_FAILURE, ordering_marker),
+        outcome=_settlement_outcome(settlement_label, ordering_marker),
     )
     if receipt.operation is PendingTaskRuntimeInteractionOperation.SESSION_RESUME:
         recorded = intent_records.record_task_resume_intent_outcome(
@@ -2260,7 +2526,7 @@ def _settle_observed_turn_failure(
         report=report,
     )
     return TurnSettlementOutcome(
-        kind=TurnSettlementKind.SETTLED_OBSERVED_FAILURE,
+        kind=_failure_settlement_kind(settlement_label),
         receipt=settled,
         disposition=disposition,
     )
@@ -2274,6 +2540,7 @@ def _route_execution_terminal(
     receipt: TaskDetachedTurnReceipt,
     outcome: TurnTerminalOutcome,
     ordering_marker: int | None,
+    unexpected_interrupt_failure: bool = False,
 ) -> TurnSettlementOutcome:
     """Route one attributed terminal observation onto the execution attempt.
 
@@ -2301,6 +2568,22 @@ def _route_execution_terminal(
             "binding; the observation is left unresolved"
         )
         return TurnSettlementOutcome(kind=TurnSettlementKind.LEFT_UNRESOLVED, receipt=receipt)
+    if unexpected_interrupt_failure:
+        # The unexpected interruption (issue #509): the turn positively
+        # ended by interruption with no governing stop episode. The
+        # family's existing failure settlement applies — its congruence
+        # checks just ran — with the exact interrupted_turn receipt
+        # evidence retained.
+        return _settle_execution_failure(
+            transaction_pool,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            receipt=receipt,
+            ordering_marker=ordering_marker,
+            error_code=OperationalFailureCode.EXTERNAL_OPERATION_FAILED,
+            failure_kind=_OBSERVED_TURN_INTERRUPTION_FAILURE_KIND,
+            settlement_label=SETTLEMENT_INTERRUPTED_TURN,
+        )
     if outcome.kind is DetachedTurnObservationKind.FAILED:
         return _settle_execution_failure(
             transaction_pool,
@@ -2454,6 +2737,7 @@ def _settle_execution_failure(
     ordering_marker: int | None,
     error_code: OperationalFailureCode,
     failure_kind: str,
+    settlement_label: str = SETTLEMENT_OBSERVED_FAILURE,
 ) -> TurnSettlementOutcome:
     """Settle one positively established genuine turn failure.
 
@@ -2493,7 +2777,7 @@ def _settle_execution_failure(
         receipt_id=receipt.id,
         task_id=task_id,
         workspace_id=workspace_id,
-        outcome=_settlement_outcome(SETTLEMENT_OBSERVED_FAILURE, ordering_marker),
+        outcome=_settlement_outcome(settlement_label, ordering_marker),
     )
     current = task_records.get_task(transaction_pool, task_id=task_id)
     if current is None or current.workspace_id != workspace_id:
@@ -2542,7 +2826,7 @@ def _settle_execution_failure(
         report=report,
     )
     return TurnSettlementOutcome(
-        kind=TurnSettlementKind.SETTLED_OBSERVED_FAILURE,
+        kind=_failure_settlement_kind(settlement_label),
         receipt=settled,
         disposition=disposition,
     )
@@ -2696,6 +2980,7 @@ def _settle_bootstrap_claim_failure(
     error_code: OperationalFailureCode,
     failure_kind: str,
     diagnostic_observation: str,
+    settlement_label: str = SETTLEMENT_OBSERVED_FAILURE,
 ) -> TurnSettlementOutcome:
     """Settle one positively established genuine bootstrap-claim turn failure.
 
@@ -2718,7 +3003,7 @@ def _settle_bootstrap_claim_failure(
         receipt_id=receipt.id,
         task_id=task_id,
         workspace_id=workspace_id,
-        outcome=_settlement_outcome(SETTLEMENT_OBSERVED_FAILURE, ordering_marker),
+        outcome=_settlement_outcome(settlement_label, ordering_marker),
     )
     current = task_records.get_task(transaction_pool, task_id=task_id)
     if current is None or current.workspace_id != workspace_id:
@@ -2755,7 +3040,7 @@ def _settle_bootstrap_claim_failure(
         report=report,
     )
     return TurnSettlementOutcome(
-        kind=TurnSettlementKind.SETTLED_OBSERVED_FAILURE,
+        kind=_failure_settlement_kind(settlement_label),
         receipt=settled,
         disposition=disposition,
     )
@@ -2813,6 +3098,7 @@ def _route_bootstrap_prepare_terminal(
     receipt: TaskDetachedTurnReceipt,
     outcome: TurnTerminalOutcome,
     ordering_marker: int | None,
+    unexpected_interrupt_failure: bool = False,
 ) -> TurnSettlementOutcome:
     """Route one attributed terminal observation onto the PREPARE control.
 
@@ -2877,6 +3163,22 @@ def _route_bootstrap_prepare_terminal(
         )
         return TurnSettlementOutcome(
             kind=TurnSettlementKind.SETTLED_RESULT_NOT_APPLIED, receipt=settled
+        )
+    if unexpected_interrupt_failure:
+        # The unexpected interruption (issue #509): the family's
+        # existing failure settlement applies — its congruence checks
+        # just ran — with the exact interrupted_turn receipt evidence
+        # retained.
+        return _settle_bootstrap_claim_failure(
+            transaction_pool,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            receipt=receipt,
+            ordering_marker=ordering_marker,
+            error_code=OperationalFailureCode.EXTERNAL_OPERATION_FAILED,
+            failure_kind=_OBSERVED_TURN_INTERRUPTION_FAILURE_KIND,
+            diagnostic_observation="observed_turn_interruption",
+            settlement_label=SETTLEMENT_INTERRUPTED_TURN,
         )
     if outcome.kind is DetachedTurnObservationKind.FAILED:
         return _settle_bootstrap_claim_failure(
