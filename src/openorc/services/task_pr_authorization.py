@@ -73,6 +73,19 @@ Authority boundaries (continuing the merged E5/E6 contracts):
   requirements change stays the existing ``github_source_changed`` block
   path — a workflow-semantic outcome that never reaches triage.
 
+  At this authorized, positively attributed reconciliation boundary the
+  GitHub integration's normalized access condition — a missing/inaccessible
+  branch or lost repository access that the shared read seams translate to
+  ``AuthorizationError`` (issue #504) — is an operational failure of the
+  presentation attempt, never a semantic authorization refusal: Owner
+  authorization was already proven at admission. The boundary re-raises it
+  as the applicable ``ExternalOperationFailedError`` with the typed
+  original chained as evidence, so the F5b coordinator triages it and F4
+  escalates the non-transport code through the existing Level 3 Type B
+  fallback — the Task receives a durable disposition instead of stranding
+  pre-gate. Unattributed invocations and every genuine authorization,
+  stale-subject, or drift-block refusal keep their plain typed outcomes.
+
 No universal dispatcher, operation outbox, branch scheduler, generic gate
 engine, database transaction spanning GitHub/network I/O, or record of all
 observed branch heads is built here. Telemetry carries only the safe
@@ -121,7 +134,9 @@ from openorc.protocol.models import IMPLEMENTATION_RESULT_FAMILY, SCHEMA_VERSION
 from openorc.services import event_coordination
 from openorc.services.canonical_branch import observe_routed_repository_branch
 from openorc.services.errors import (
+    AuthorizationError,
     ConflictError,
+    ExternalOperationFailedError,
     InvalidCommandError,
     NotFoundError,
     StaleOperationError,
@@ -755,9 +770,14 @@ def open_pr_authorization(
     ``github_source_changed`` block path (TaskBlock + pending exceptional
     ``GITHUB_ISSUE_CHANGE`` gate + ``blocked`` transition + audits in one
     transaction, issue #289) and fails closed; a closed source
-    issue, a stable-identity mismatch, lost access, known provider failure,
+    issue, a stable-identity mismatch, known provider failure,
     and uncertain outcomes are typed fail-closed refusals that fabricate no
-    drift, no block, and no gate. Replay/race can never create a second
+    drift, no block, and no gate. A positively attributed GitHub integration
+    access condition at the reconciliation reads — a missing/inaccessible
+    branch or lost repository access (issue #504) — is reported as the
+    presentation family's applicable operational failure and escalates
+    through the existing Level 2/3 dispositions; unattributed invocations
+    keep the plain typed refusal. Replay/race can never create a second
     current gate or an orphaned branch bind.
     """
     _require_uuid_command(profile_id, "profile_id")
@@ -803,19 +823,42 @@ def open_pr_authorization(
             )
         # --- Phase B: fresh GitHub reconciliation (no transaction open). ---
         require_canonical_branch_authority(task=claim.task, claimed_branch=claim.claimed_branch)
-        _verify_source_authority(pool, github, claim=claim)
-        subject_branch = (
-            claim.task.canonical_feature_branch
-            if claim.task.canonical_feature_branch is not None
-            else claim.claimed_branch
-        )
-        branch_observation = observe_routed_repository_branch(
-            pool,
-            github,
-            workspace_id=workspace_id,
-            repository_id=claim.task.repository_id,
-            subject_branch=subject_branch,
-        )
+        try:
+            _verify_source_authority(pool, github, claim=claim)
+            subject_branch = (
+                claim.task.canonical_feature_branch
+                if claim.task.canonical_feature_branch is not None
+                else claim.claimed_branch
+            )
+            branch_observation = observe_routed_repository_branch(
+                pool,
+                github,
+                workspace_id=workspace_id,
+                repository_id=claim.task.repository_id,
+                subject_branch=subject_branch,
+            )
+        except AuthorizationError as error:
+            if attempt_evidence is None:
+                # No positive attribution: keep the plain typed refusal.
+                raise
+            # Issue #504: at this authorized, positively attributed
+            # reconciliation boundary the GitHub integration's normalized
+            # access condition — a missing/inaccessible branch or lost
+            # repository access that the shared read seams translate to
+            # ``AuthorizationError`` — is an operational failure of the
+            # presentation attempt, never a semantic authorization refusal
+            # (Owner authorization was proven at admission). Converted into
+            # the applicable external-operation vocabulary with the typed
+            # original chained as evidence, so the F5b coordinator triages
+            # it: F4 escalates the non-transport code through the existing
+            # Level 3 Type B fallback and the Task receives a durable
+            # disposition instead of stranding pre-gate. Genuine
+            # authorization, stale-subject, and drift-block refusals are
+            # different error types and pass through unchanged.
+            raise ExternalOperationFailedError(
+                "the authorized github reconciliation for the pr authorization "
+                "presentation failed as a github integration access condition"
+            ) from error
         # --- Phase C: the atomic bind + exact-head gate presentation. ---
         return present_pr_authorization_gate(
             pool,

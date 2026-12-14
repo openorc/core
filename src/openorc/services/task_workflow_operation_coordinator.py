@@ -101,7 +101,13 @@ inventory keys off this):
   Execution identity with ``PRIOR_AUTHORIZED``. The retry-eligible code is
   ONLY the recognized transient GitHub transport subclass in the B3/B7 read
   error's bounded cause chain; every other uncertain outcome and every
-  known provider failure keeps its escalating code.
+  known provider failure keeps its escalating code. The presentation
+  boundary itself (issue #504) converts its positively attributed GitHub
+  integration access condition — the shared read seams' normalized
+  missing/inaccessible-branch ``AuthorizationError`` — into
+  ``ExternalOperationFailedError`` chained from the typed original, so the
+  report reaches this handoff and escalates instead of escaping triage as
+  an unhandled semantic refusal.
 """
 
 from __future__ import annotations

@@ -1721,6 +1721,124 @@ def test_the_completion_handoff_ignores_a_missing_implementation_task(
     assert submitter.submissions == []
 
 
+def test_the_completion_handoff_implementation_route_reports_a_failing_presentation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The implementation route's exact-head presentation runs under the F5b
+    coordinator with the invocation's own attempt-evidence collector threaded
+    through (issue #269): a successful implementation followed by an
+    attributable GitHub branch-verification failure — the shared read seam's
+    normalized access condition that the authorized presentation boundary
+    reports as the applicable operational failure (issue #504) — reaches the
+    Level 2 triage under the presentation's own family with the successful
+    Execution as its durable attribution identity, so the Task receives a
+    durable escalation disposition instead of stranding ``implementing``
+    without a current gate."""
+    from openorc.domain.executions import ExecutionStatus
+    from openorc.domain.operational_failures import (
+        OriginalAttemptKind,
+        PRAuthorizationPresentationOperation,
+    )
+    from openorc.services import task_workflow_operation_coordinator as coordinator_module
+    from openorc.services.errors import AuthorizationError
+
+    dependencies, submitter = make_dependencies()
+    task = SimpleNamespace(
+        id=_TASK_ID,
+        workspace_id=_WORKSPACE_ID,
+        state_token=_NEXT_TOKEN,
+        status=TaskStatus.IMPLEMENTING,
+        current_owner_gate_id=None,
+    )
+    monkeypatch.setattr(
+        task_workflow.task_records,
+        "get_task",
+        lambda _pool, *, task_id: task if task_id == _TASK_ID else None,
+    )
+    monkeypatch.setattr(
+        task_workflow,
+        "get_workspace",
+        lambda _pool, workspace_id: SimpleNamespace(owner_profile_id=_PROFILE_ID),
+    )
+    presentations: list[dict[str, Any]] = []
+
+    def failing_open_pr(pool: Any, github: Any, **kwargs: Any) -> Any:
+        presentations.append(dict(kwargs))
+        # The real service's Level 1 shape (issue #504): the qualifying
+        # successful Execution's identity is recorded at the Phase-A
+        # admission before the GitHub reconciliation reads, and the
+        # integration's normalized access condition is re-raised there as
+        # the applicable external-operation failure chaining the typed
+        # original.
+        evidence = kwargs["attempt_evidence"]
+        assert evidence is not None
+        evidence.record_task_token(_NEXT_TOKEN)
+        evidence.record_attempt(
+            family=PRAuthorizationPresentationOperation.EXACT_HEAD_PR_AUTHORIZATION_PRESENTATION,
+            original_attempt_kind=OriginalAttemptKind.EXECUTION,
+            original_attempt_id=_EXECUTION_ID,
+            phase="pr_authorization_presentation",
+        )
+        error = ExternalOperationFailedError(
+            "the authorized github reconciliation for the pr authorization "
+            "presentation failed as a github integration access condition"
+        )
+        error.__cause__ = AuthorizationError(
+            "the addressed repository or branch is not accessible through the "
+            "routed github installation"
+        )
+        raise error
+
+    monkeypatch.setattr(task_workflow, "open_pr_authorization", failing_open_pr)
+    reports: list[Any] = []
+
+    def recording_triage(_pool: Any, **kwargs: Any) -> Any:
+        reports.append(kwargs)
+        return SimpleNamespace(kind=SimpleNamespace(value="blocked"))
+
+    monkeypatch.setattr(coordinator_module, "triage_operational_failure", recording_triage)
+    # The coordinator's own identity verification reads the durable rows the
+    # recorded identity names: the still-SUCCEEDED implementation Execution
+    # under the still-current pre-gate Task state is the committed evidence
+    # (the presentation's single durable effect would have installed the
+    # gate and rotated the token).
+    monkeypatch.setattr(
+        coordinator_module.execution_records,
+        "get_execution",
+        lambda _pool, *, execution_id: SimpleNamespace(
+            id=execution_id,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            status=ExecutionStatus.SUCCEEDED,
+            review_iteration_id=None,
+        ),
+    )
+
+    handoff = task_workflow.build_detached_completion_handoff(dependencies)
+    with pytest.raises(ExternalOperationFailedError):
+        handoff.handoff_settled_completion(
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            operation=PendingTaskRuntimeInteractionOperation.IMPLEMENTATION_EXECUTION,
+        )
+
+    # The failing presentation was attempted exactly once with the collected
+    # evidence, and the typed report reached the Level 2 triage under the
+    # presentation's own family with the successful Execution as the episode
+    # root — the durable escalation disposition, never a silent stranding.
+    assert len(presentations) == 1
+    assert presentations[0]["attempt_evidence"] is not None
+    assert len(reports) == 1
+    operation = reports[0]["operation"]
+    assert operation.family.value == "exact_head_pr_authorization_presentation"
+    assert operation.original_attempt_kind.value == "execution"
+    assert reports[0]["expected_status"] is TaskStatus.IMPLEMENTING
+    assert reports[0]["report"].error_code.value == "external_operation_failed"
+    assert reports[0]["report"].effect_evidence.value == "pre_effect_not_applied"
+    # A blocked disposition is never a submission authorization.
+    assert submitter.submissions == []
+
+
 def test_authorized_implementation_composition_dispatches_detached_in_regular_mode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

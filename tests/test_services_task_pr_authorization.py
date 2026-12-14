@@ -1939,6 +1939,78 @@ def test_a_github_transport_failure_still_carries_the_recorded_identity(
     assert _count(conn, _GATES_INSERT) == 0
     assert _count(conn, _STATUS_UPDATE) == 0
 
+    # No durable presentation effect was applied: no bind, no gate, no
+    # transition — the pre-gate implementing state is untouched.
+    assert _count(conn, _BRANCH_BIND) == 0
+    assert _count(conn, _GATES_INSERT) == 0
+    assert _count(conn, _STATUS_UPDATE) == 0
+
+
+def test_an_attributed_missing_branch_failure_becomes_the_applicable_operational_error() -> None:
+    """Issue #504: at the authorized, positively attributed presentation
+    boundary, the GitHub integration's normalized access condition — the
+    shared read seam's missing/inaccessible-branch ``AuthorizationError`` —
+    is the presentation attempt's applicable operational failure (chained
+    from the typed original), not a semantic authorization refusal: the F5b
+    coordinator can triage it and the Task receives a durable disposition
+    instead of stranding pre-gate. The successful Execution's episode root,
+    the recorded currentness, and the truthful no-effect state stay exactly
+    intact."""
+    conn = ScriptedConnection()
+    _script_open_success(conn)
+    pool = _pool(conn)
+    github = _fake_github(
+        cast(FakePool, pool), branch_error=GitHubAuthorizationRejectedError("missing branch")
+    )
+    evidence = InvocationAttemptEvidence()
+
+    with pytest.raises(ExternalOperationFailedError) as excinfo:
+        _open_call(pool, github, attempt_evidence=evidence)
+
+    assert isinstance(excinfo.value.__cause__, AuthorizationError)
+    identity = evidence.latest_identity
+    assert identity is not None
+    assert (
+        identity.family
+        is PRAuthorizationPresentationOperation.EXACT_HEAD_PR_AUTHORIZATION_PRESENTATION
+    )
+    assert identity.original_attempt_kind is OriginalAttemptKind.EXECUTION
+    assert identity.original_attempt_id == _EXECUTION_1_ID
+    assert identity.effect_attempt_id is None
+    assert evidence.current_task_token == _STATE_TOKEN
+    # No durable presentation effect was applied: no bind, no gate, no
+    # transition — the pre-gate implementing state is untouched.
+    assert _count(conn, _BRANCH_BIND) == 0
+    assert _count(conn, _GATES_INSERT) == 0
+    assert _count(conn, _STATUS_UPDATE) == 0
+    assert _event_types(conn) == []
+
+
+def test_an_attributed_source_access_loss_becomes_the_applicable_operational_error() -> None:
+    """The B3 reconciliation's access loss at the attributed boundary is the
+    same applicable operational failure with the typed original chained; the
+    branch read never ran and no durable effect was applied."""
+    conn = ScriptedConnection()
+    _script_open_success(conn)
+    pool = _pool(conn)
+    github = _fake_github(
+        cast(FakePool, pool), issue_error=GitHubAuthorizationRejectedError("lost access")
+    )
+    evidence = InvocationAttemptEvidence()
+
+    with pytest.raises(ExternalOperationFailedError) as excinfo:
+        _open_call(pool, github, attempt_evidence=evidence)
+
+    assert isinstance(excinfo.value.__cause__, AuthorizationError)
+    identity = evidence.latest_identity
+    assert identity is not None
+    assert identity.original_attempt_id == _EXECUTION_1_ID
+    assert evidence.current_task_token == _STATE_TOKEN
+    assert github.branch_calls == []
+    assert _count(conn, _BRANCH_BIND) == 0
+    assert _count(conn, _GATES_INSERT) == 0
+    assert _event_types(conn) == []
+
 
 def test_the_drift_block_path_stays_a_workflow_semantic_outcome(
     monkeypatch: pytest.MonkeyPatch,
