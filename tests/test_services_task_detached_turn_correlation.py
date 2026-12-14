@@ -1334,6 +1334,7 @@ def _interrupt_intent_row(
     status: str = "unsettled",
     outcome: dict[str, Any] | None = None,
     task_agent_session_id: UUID = _SESSION_ID,
+    task_block_id: UUID | None = None,
 ) -> tuple[Any, ...]:
     """The 12-column ``task_interrupt_intents`` projection row."""
     return (
@@ -1341,7 +1342,7 @@ def _interrupt_intent_row(
         _WORKSPACE_ID,
         _TASK_ID,
         task_agent_session_id,
-        None,
+        task_block_id,
         WorkflowRole.PRODUCER.value,
         _EXTERNAL_SESSION,
         uuid4(),
@@ -1354,6 +1355,24 @@ def _interrupt_intent_row(
 
 def _script_interrupt_intents(conn: ScriptedConnection, intents: list[tuple[Any, ...]]) -> None:
     conn.on(_INTENTS_LIST, intents)
+
+
+_BLOCKS_LIST = _sql_has("from openorc.task_blocks", "resolved_at is null")
+_EARLIER_BLOCK_ID = uuid4()
+_CURRENT_BLOCK_ID = uuid4()
+
+
+def _task_block_row(*, block_id: UUID) -> tuple[Any, ...]:
+    """The 7-column ``task_blocks`` projection row of one unresolved block."""
+    return (
+        block_id,
+        _WORKSPACE_ID,
+        _TASK_ID,
+        "unknown",
+        {},
+        None,
+        _OBSERVED,
+    )
 
 
 def test_an_interrupted_terminal_settles_the_receipt_and_annotates_the_single_intent(
@@ -1425,18 +1444,128 @@ def test_a_failed_interrupted_terminal_never_reports_level_2(
     assert triage.calls == []
 
 
-def test_an_interrupted_terminal_without_a_matching_intent_settles_the_receipt_only(
+def test_an_unexpected_interrupted_execution_receives_truthful_failure_accounting(
     triage: _RecordingTriage,
 ) -> None:
-    """No unsettled intent for the exact binding — the interruption already
-    settled through its own branch, was durably recorded failed/unknown, or
-    raced away — leaves the intent untouched while the turn's own terminal
-    evidence still settles the receipt truthfully."""
+    """No unsettled Interrupt intent and no current-episode stop lineage for
+    the exact session (issue #509): the interruption is not governed by any
+    Owner or cost stop episode, so the receipt keeps its exact
+    ``interrupted_turn`` terminal evidence while the family's existing
+    failure settlement finalizes the Execution truthfully and reports Level 2
+    with ``KNOWN_FAILED`` evidence — never silently stranding the Task."""
     conn = ScriptedConnection()
     _script_binding_lookup(conn)
     _script_outstanding_receipt(conn, _admitted_row())
     _script_last_consumed_sequence(conn, None)
-    _script_interrupt_intents(conn, [])
+    _script_interrupt_intents(conn, [])  # the unsettled-intent query
+    _script_interrupt_intents(conn, [])  # the full intent-history query
+    conn.on(_BLOCKS_LIST, [])
+    _script_execution_read(conn, _execution_row())
+    _script_task_lock(conn)
+    _script_implementation_subject(conn)
+    _script_execution_lock(conn, _execution_row())
+    _script_fail_execution(conn)
+    _script_event_insert(
+        conn,
+        event_type=WorkflowEventType.EXECUTION_FAILED,
+        failure_kind="observed_turn_interruption",
+    )
+    _script_settle(conn, _settled_row(SETTLEMENT_INTERRUPTED_TURN))
+    _script_current_task(conn)
+    _script_failure_binding_lookup(conn, None)
+    outcome = settle_observed_turn_completion(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        connection_id=_CONNECTION_ID,
+        classifier=_CLASSIFIER,
+        evidence=_terminal_evidence(interrupted=True),
+    )
+    assert outcome.kind is TurnSettlementKind.SETTLED_INTERRUPTED_TURN
+    assert outcome.receipt is not None
+    assert outcome.receipt.outcome[SETTLEMENT_OUTCOME_LABEL_KEY] == SETTLEMENT_INTERRUPTED_TURN
+    assert len(triage.calls) == 1
+    call = triage.calls[0]
+    assert (
+        call["operation"].family is PendingTaskRuntimeInteractionOperation.IMPLEMENTATION_EXECUTION
+    )
+    assert call["report"].error_code is OperationalFailureCode.EXTERNAL_OPERATION_FAILED
+    assert call["report"].effect_evidence is FailureEffectEvidence.KNOWN_FAILED
+
+
+def test_a_historical_settled_intent_from_an_earlier_episode_never_governs(
+    triage: _RecordingTriage,
+) -> None:
+    """A settled intent bound to an earlier resolved blocking episode is
+    historical evidence on the same persistent session (issue #299 linkage):
+    it never governs a later, independently interrupted turn of current
+    autonomous work, which receives the truthful failure accounting."""
+    conn = ScriptedConnection()
+    _script_binding_lookup(conn)
+    _script_outstanding_receipt(conn, _admitted_row())
+    _script_last_consumed_sequence(conn, None)
+    _script_interrupt_intents(conn, [])  # the unsettled-intent query
+    _script_interrupt_intents(
+        conn,
+        [
+            _interrupt_intent_row(
+                status="settled",
+                outcome={"observed_resolution": "interrupted_turn"},
+                task_block_id=_EARLIER_BLOCK_ID,
+            )
+        ],  # the full intent-history query
+    )
+    conn.on(_BLOCKS_LIST, [])
+    _script_execution_read(conn, _execution_row())
+    _script_task_lock(conn)
+    _script_implementation_subject(conn)
+    _script_execution_lock(conn, _execution_row())
+    _script_fail_execution(conn)
+    _script_event_insert(
+        conn,
+        event_type=WorkflowEventType.EXECUTION_FAILED,
+        failure_kind="observed_turn_interruption",
+    )
+    _script_settle(conn, _settled_row(SETTLEMENT_INTERRUPTED_TURN))
+    _script_current_task(conn)
+    _script_failure_binding_lookup(conn, None)
+    outcome = settle_observed_turn_completion(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        connection_id=_CONNECTION_ID,
+        classifier=_CLASSIFIER,
+        evidence=_terminal_evidence(interrupted=True),
+    )
+    assert outcome.kind is TurnSettlementKind.SETTLED_INTERRUPTED_TURN
+    assert len(triage.calls) == 1
+    assert not any(
+        "update openorc.task_interrupt_intents" in " ".join(sql.split()) for sql, _ in conn.executed
+    )
+
+
+def test_an_interrupted_terminal_governed_by_the_current_episode_stays_quiet(
+    triage: _RecordingTriage,
+) -> None:
+    """A resolved intent bound to the Task's current unresolved blocking
+    composition governs the observed turn — the same #299 current-episode
+    match the cancellation settlement exemption applies — so the existing
+    quiet settlement applies unchanged: the receipt settles
+    ``interrupted_turn`` and no failure is reported."""
+    conn = ScriptedConnection()
+    _script_binding_lookup(conn)
+    _script_outstanding_receipt(conn, _admitted_row())
+    _script_last_consumed_sequence(conn, None)
+    _script_interrupt_intents(conn, [])  # the unsettled-intent query
+    _script_interrupt_intents(
+        conn,
+        [
+            _interrupt_intent_row(
+                status="failed",
+                outcome={"dispatch": "failed"},
+                task_block_id=_CURRENT_BLOCK_ID,
+            )
+        ],  # the full intent-history query
+    )
+    conn.on(_BLOCKS_LIST, [_task_block_row(block_id=_CURRENT_BLOCK_ID)])
     _script_settle(conn, _settled_row(SETTLEMENT_INTERRUPTED_TURN))
     outcome = settle_observed_turn_completion(
         _pool(conn),
@@ -1449,6 +1578,132 @@ def test_an_interrupted_terminal_without_a_matching_intent_settles_the_receipt_o
     assert not any(
         "update openorc.task_interrupt_intents" in " ".join(sql.split()) for sql, _ in conn.executed
     )
+    assert not any("from openorc.executions" in sql for sql, _ in conn.executed)
+    assert triage.calls == []
+
+
+def test_an_unexpected_interrupted_resumed_turn_receives_failure_disposition(
+    triage: _RecordingTriage,
+) -> None:
+    """An independently interrupted resumed turn with no governing stop
+    episode (issue #509) routes the SESSION_RESUME family's existing failure
+    settlement: the record settles ``failed`` with the interrupted
+    provenance — the record stops holding the continuation authorization and
+    stops vetoing Owner Cancel — and the Level 2 report keeps the exact
+    ``interrupted_turn`` receipt evidence."""
+    conn = ScriptedConnection()
+    _script_binding_lookup(conn)
+    _script_outstanding_receipt(conn, _resume_receipt_row(status="admitted"))
+    _script_last_consumed_sequence(conn, None)
+    _script_interrupt_intents(conn, [])  # the unsettled-intent query
+    _script_interrupt_intents(conn, [])  # the full intent-history query
+    conn.on(_BLOCKS_LIST, [])
+    _script_resume_record_read(conn, _resume_record_row(), repeat=True)
+    _script_resume_record_outcome(
+        conn,
+        _resume_record_row(
+            status="failed",
+            outcome={
+                "result": "observed_failure",
+                "failure_kind": "observed_turn_interruption",
+                "error_code": "external_operation_failed",
+            },
+        ),
+    )
+    _script_settle(conn, _resume_settled_row(SETTLEMENT_INTERRUPTED_TURN))
+    _script_current_task(conn, status="implementing")
+    outcome = settle_observed_turn_completion(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        connection_id=_CONNECTION_ID,
+        classifier=_CLASSIFIER,
+        evidence=_terminal_evidence(interrupted=True),
+    )
+    assert outcome.kind is TurnSettlementKind.SETTLED_INTERRUPTED_TURN
+    assert outcome.receipt is not None
+    assert outcome.receipt.outcome[SETTLEMENT_OUTCOME_LABEL_KEY] == SETTLEMENT_INTERRUPTED_TURN
+    assert len(triage.calls) == 1
+    call = triage.calls[0]
+    assert call["operation"].family is PendingTaskRuntimeInteractionOperation.SESSION_RESUME
+    assert call["operation"].original_attempt_kind is OriginalAttemptKind.OWNER_CONTROL_INTENT
+    assert call["report"].error_code is OperationalFailureCode.EXTERNAL_OPERATION_FAILED
+    assert call["report"].effect_evidence is FailureEffectEvidence.KNOWN_FAILED
+    assert any(
+        "update openorc.task_resume_intents" in " ".join(sql.split()) for sql, _ in conn.executed
+    )
+
+
+def test_an_unexpected_interrupted_discussion_turn_stays_quiet(
+    triage: _RecordingTriage,
+) -> None:
+    """The advisory discussion family carries no Level 2 operational-failure
+    semantics: an unexpected interruption of a discussion turn keeps the
+    existing quiet settlement."""
+    conn = ScriptedConnection()
+    _script_binding_lookup(conn)
+    _script_outstanding_receipt(
+        conn,
+        _receipt_row(
+            status="admitted",
+            admitted_turn_reference=_TURN_REFERENCE,
+            operation="owner_reviewer_discussion",
+            original_attempt_id=uuid4(),
+            original_attempt_kind="owner_gate_discussion",
+            expected_family="owner_reviewer_discussion",
+        ),
+    )
+    _script_last_consumed_sequence(conn, None)
+    _script_interrupt_intents(conn, [])  # the unsettled-intent query
+    _script_interrupt_intents(conn, [])  # the full intent-history query
+    conn.on(_BLOCKS_LIST, [])
+    _script_settle(
+        conn,
+        _settled_row(
+            SETTLEMENT_INTERRUPTED_TURN,
+            original_attempt_kind="owner_gate_discussion",
+            expected_family="owner_reviewer_discussion",
+        ),
+    )
+    outcome = settle_observed_turn_completion(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        connection_id=_CONNECTION_ID,
+        classifier=_CLASSIFIER,
+        evidence=_terminal_evidence(interrupted=True),
+    )
+    assert outcome.kind is TurnSettlementKind.SETTLED_INTERRUPTED_TURN
+    assert triage.calls == []
+    assert not any("from openorc.owner_gates" in sql for sql, _ in conn.executed)
+
+
+def test_an_unexpected_interruption_of_an_incongruent_receipt_stays_unresolved(
+    triage: _RecordingTriage,
+) -> None:
+    """The unexpected-interruption failure accounting routes through the
+    family router's own congruence reproof: a receipt whose attempt binding
+    conflicts with the observed session can never mutate another operation —
+    the observation stays unresolved with nothing settled and nothing
+    reported."""
+    conn = ScriptedConnection()
+    _script_binding_lookup(conn)
+    _script_outstanding_receipt(conn, _admitted_row())
+    _script_last_consumed_sequence(conn, None)
+    _script_interrupt_intents(conn, [])  # the unsettled-intent query
+    _script_interrupt_intents(conn, [])  # the full intent-history query
+    conn.on(_BLOCKS_LIST, [])
+    _script_execution_read(
+        conn,
+        _execution_row(producer_session_id=uuid4()),
+    )
+    outcome = settle_observed_turn_completion(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        connection_id=_CONNECTION_ID,
+        classifier=_CLASSIFIER,
+        evidence=_terminal_evidence(interrupted=True),
+    )
+    assert outcome.kind is TurnSettlementKind.LEFT_UNRESOLVED
+    assert not any("set status = 'settled'" in sql for sql, _ in conn.executed)
     assert triage.calls == []
 
 

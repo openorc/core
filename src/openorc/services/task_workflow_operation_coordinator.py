@@ -108,6 +108,24 @@ inventory keys off this):
   ``ExternalOperationFailedError`` chained from the typed original, so the
   report reaches this handoff and escalates instead of escaping triage as
   an unhandled semantic refusal.
+- SESSION_RESUME (F8g, issues #292/#343; issue #509) — original identity:
+  the durable one-shot session-resume record (the owner-control-intent
+  identity the E10 intent identities reserve); effect evidence from the
+  record's own committed status: the proven ``non_delivered`` outcome is
+  ``PRE_EFFECT_NOT_APPLIED``, the terminal ``failed``/``interrupted``
+  outcomes are ``KNOWN_FAILED``, and a conservatively ``dispatched`` record
+  stays ``EFFECT_UNCLASSIFIED``. The dispatch boundary converts its
+  positively attributed operational attachment refusals (the attachment
+  composition's attachability/lifecycle ``ConflictError`` class and missing
+  connection/binding subjects) into ``ExternalOperationFailedError``
+  chained from the typed original — the same Level 1 normalization the
+  presentation boundary applies — so every narrowly typed resume dispatch
+  refusal triages under the record's own family instead of escaping as an
+  unhandled semantic refusal; genuine authority and stale-operation
+  refusals propagate unchanged. The family pairs with no retry-eligible
+  code: every current report escalates through F4's standard fallback,
+  never reopening the resolved Abort/Cost gate, never replaying the
+  original prompt, and never minting another session or attempt.
 """
 
 from __future__ import annotations
@@ -132,6 +150,7 @@ from openorc.adapters.github import (
     GitHubTransportUncertainError,
 )
 from openorc.domain.executions import ExecutionStatus
+from openorc.domain.intents import TaskResumeIntentStatus
 from openorc.domain.operational_failures import (
     FailureEffectEvidence,
     GitHubMergeOperation,
@@ -149,6 +168,7 @@ from openorc.domain.send_claims import TaskRuntimeSendClaimKind, TaskRuntimeSend
 from openorc.domain.tasks import TaskPlanningBootstrapStage, TaskStatus
 from openorc.observability import annotate_span, application_span
 from openorc.persistence import executions as execution_records
+from openorc.persistence import intents as intent_records
 from openorc.persistence import operational_failures as failure_records
 from openorc.persistence import reviews as review_records
 from openorc.persistence import send_claims as send_claim_records
@@ -998,6 +1018,74 @@ def _resolve_pr_authorization_retry_report(
     )
 
 
+def _resolve_session_resume_report(
+    pool: DatabasePool,
+    *,
+    workspace_id: UUID,
+    task_id: UUID,
+    identity: ProducedAttemptIdentity,
+    error: BaseException,
+) -> _ResolvedFailureReport | None:
+    """Verify and enrich one session-resume dispatch failure report (issue #509).
+
+    The committed evidence is the durable one-shot session-resume record
+    itself (issue #292): it must exist in the addressed scope, and a
+    ``settled`` or ``superseded`` record contradicts any failure report
+    about its dispatch (the operation completed or was positively
+    superseded) and fails closed. The record's own committed status
+    classifies the effect evidence: the proven pre-effect ``non_delivered``
+    outcome is positive non-delivery proof, the terminal ``failed`` /
+    ``interrupted`` outcomes are positive post-effect terminal-failure
+    proof, and a conservatively ``dispatched`` record (the uncertain
+    admission) stays effect-uncertain. The Level 2 service's own
+    ``_verify_resume_family`` re-proves the record and the addressed
+    binding under its Task lock; the family pairs with no retry-eligible
+    code, so every current report escalates.
+    """
+    record = intent_records.get_task_resume_intent(
+        pool, task_resume_intent_id=identity.original_attempt_id
+    )
+    if record is None or record.workspace_id != workspace_id or record.task_id != task_id:
+        return None
+    if record.status in (
+        TaskResumeIntentStatus.SETTLED,
+        TaskResumeIntentStatus.SUPERSEDED,
+    ):
+        return None
+    if record.status is TaskResumeIntentStatus.NON_DELIVERED:
+        effect_evidence = FailureEffectEvidence.PRE_EFFECT_NOT_APPLIED
+    elif record.status in (
+        TaskResumeIntentStatus.FAILED,
+        TaskResumeIntentStatus.INTERRUPTED,
+    ):
+        effect_evidence = FailureEffectEvidence.KNOWN_FAILED
+    else:
+        effect_evidence = FailureEffectEvidence.EFFECT_UNCLASSIFIED
+    operation = OperationalFailureOperation(
+        family=identity.family,
+        original_attempt_kind=identity.original_attempt_kind,
+        original_attempt_id=identity.original_attempt_id,
+        subject=_canonical_operation_subject(
+            {
+                "workspace_id": workspace_id,
+                "task_id": task_id,
+                "task_resume_intent_id": record.id,
+                "task_agent_session_id": record.task_agent_session_id,
+            }
+        ),
+    )
+    return _ResolvedFailureReport(
+        operation=operation,
+        report=OperationalFailureReport(
+            reporting_attempt_kind=OperationalFailureSourceKind.ORIGINAL,
+            reporting_attempt_id=identity.original_attempt_id,
+            error_code=_classify_failure_code(error),
+            effect_evidence=effect_evidence,
+            diagnostic_context=_diagnostic_context(identity, error),
+        ),
+    )
+
+
 def _resolve_failure_report(
     pool: DatabasePool,
     *,
@@ -1046,6 +1134,10 @@ def _resolve_failure_report(
         ImplementationAuthorizationPresentationOperation.EXACT_PLAN_IMPLEMENTATION_AUTHORIZATION_PRESENTATION
     ):
         return _resolve_implementation_authorization_presentation_report(
+            pool, workspace_id=workspace_id, task_id=task_id, identity=identity, error=error
+        )
+    if family is PendingTaskRuntimeInteractionOperation.SESSION_RESUME:
+        return _resolve_session_resume_report(
             pool, workspace_id=workspace_id, task_id=task_id, identity=identity, error=error
         )
     # The recorded identity names no supported v1 family: fail closed.

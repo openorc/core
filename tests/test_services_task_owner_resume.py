@@ -1165,3 +1165,198 @@ def test_a_capability_less_runtime_refuses_the_receipt_and_records_non_delivery(
     assert calls.refusals == [{"receipt_id": receipt.id, "refusal_kind": "no_detached_capability"}]
     assert calls.outcomes[-1]["status"] is TaskResumeIntentStatus.NON_DELIVERED
     assert calls.outcomes[-1]["outcome"]["refusal"] == "no_detached_capability"
+
+
+# --- the F5b coordinator's Level 2 enrollment of the resume dispatch (#509) -----
+
+
+def _dispatch_resume_for_coordination(
+    *,
+    calls: _RecordingCalls,
+    record: TaskResumeIntent,
+    registrar: _FakeRegistrar,
+    handoff: _FakeHandoff,
+    evidence: Any,
+) -> None:
+    """The coordinator's Level 1 invocation: the outcome is discarded."""
+    dispatch_authorized_task_resume(
+        _POOL,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        task_resume_intent_id=record.id,
+        profile_id=_OWNER_PROFILE_ID,
+        expected_state_token=_STATE_TOKEN,
+        producer_runtime_factory=calls.dispatch_factory,
+        reviewer_runtime_factory=cast(Any, None),
+        attempt_evidence=evidence,
+        observation_registrar=registrar,
+        completion_handoff=handoff,
+    )
+
+
+def _coordinate_resume_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    calls: _RecordingCalls,
+    record: TaskResumeIntent,
+    registrar: _FakeRegistrar,
+    handoff: _FakeHandoff,
+    triage: Any,
+) -> None:
+    """Run the failing resume dispatch under the real F5b coordinator with a
+    recording triage double standing in for F4."""
+    from types import SimpleNamespace
+
+    from openorc.services import task_workflow_operation_coordinator as coordinator_module
+    from openorc.services.task_operational_failure_triage import DispositionKind
+    from openorc.services.task_workflow_operation_coordinator import (
+        coordinate_task_workflow_operation,
+    )
+
+    def recording_triage(_pool: Any, **kwargs: Any) -> Any:
+        triage.append(kwargs)
+        return SimpleNamespace(kind=DispositionKind.BLOCKED, retry_attempt=None)
+
+    # The committed durable record at report time carries the terminal status
+    # the dispatch path just wrote (the harness's in-memory record stays at
+    # its claim-time state), so the read resolves lazily at report time.
+    monkeypatch.setattr(
+        coordinator_module.intent_records,
+        "get_task_resume_intent",
+        lambda _pool, *, task_resume_intent_id: replace(
+            record,
+            status=calls.outcomes[-1]["status"],
+            outcome=calls.outcomes[-1]["outcome"],
+        ),
+    )
+    coordinate_task_workflow_operation(
+        _POOL,
+        expected_status=TaskStatus.IMPLEMENTING,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        profile_id=_OWNER_PROFILE_ID,
+        expected_state_token=_STATE_TOKEN,
+        invoke_level_one=lambda evidence: _dispatch_resume_for_coordination(
+            calls=calls,
+            record=record,
+            registrar=registrar,
+            handoff=handoff,
+            evidence=evidence,
+        ),
+        triage=recording_triage,
+    )
+
+
+def test_a_refused_attachment_triages_under_the_record_family(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The attachment boundary's positively attributed operational refusal
+    (an attachability ConflictError) is normalized into the typed operational
+    class at the Level 1 boundary — never a genuine authority or stale
+    refusal — so the F5b coordinator reports it under the record's own
+    SESSION_RESUME family with the proven non-delivery evidence and F4
+    escalates it (issue #509)."""
+    from openorc.domain.operational_failures import (
+        FailureEffectEvidence,
+        OperationalFailureCode,
+    )
+
+    calls = _RecordingCalls()
+    record = _resume_record(TaskResumeIntentStatus.AUTHORIZED)
+    registrar = _FakeRegistrar()
+    handoff = _FakeHandoff()
+    receipt = _wire_detached_dispatch(
+        monkeypatch,
+        calls,
+        record=record,
+        task=_task(status=TaskStatus.IMPLEMENTING),
+        adapter=_FakeDetachedAdapter("ok"),
+        registrar=registrar,
+        handoff=handoff,
+        attach_outcome=None,
+    )
+
+    class _RefusingAttachment:
+        def __enter__(self) -> Any:
+            raise ConflictError(
+                "the connection routed for this task/role is not an enabled Cline connection"
+            )
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    calls.dispatch_factory = lambda: _RefusingAttachment()
+    triage_calls: list[dict[str, Any]] = []
+    with pytest.raises(Exception, match="runtime attachment was refused"):
+        _coordinate_resume_dispatch(
+            monkeypatch,
+            calls=calls,
+            record=record,
+            registrar=registrar,
+            handoff=handoff,
+            triage=triage_calls,
+        )
+    # The receipt is refused and the record carries its terminal
+    # non-delivery, exactly as before the normalization.
+    assert calls.refusals == [
+        {"receipt_id": receipt.id, "refusal_kind": "runtime_attachment_failed"}
+    ]
+    assert calls.outcomes[-1]["status"] is TaskResumeIntentStatus.NON_DELIVERED
+    assert calls.outcomes[-1]["outcome"]["refusal"] == "runtime_attachment_failed"
+    # And the coordinator triaged it under the record's own family.
+    assert len(triage_calls) == 1
+    operation = triage_calls[0]["operation"]
+    report = triage_calls[0]["report"]
+    assert operation.family is PendingTaskRuntimeInteractionOperation.SESSION_RESUME
+    assert operation.original_attempt_kind is OriginalAttemptKind.OWNER_CONTROL_INTENT
+    assert operation.original_attempt_id == record.id
+    assert report.error_code is OperationalFailureCode.EXTERNAL_OPERATION_FAILED
+    assert report.effect_evidence is FailureEffectEvidence.PRE_EFFECT_NOT_APPLIED
+
+
+def test_an_authority_refusal_propagates_without_triage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A genuine authority refusal at the attachment boundary propagates
+    unchanged — never normalized, never triaged — after the receipt refusal
+    and the record's terminal non-delivery are still recorded (issue #509)."""
+    from openorc.services.errors import AuthorizationError
+
+    calls = _RecordingCalls()
+    record = _resume_record(TaskResumeIntentStatus.AUTHORIZED)
+    registrar = _FakeRegistrar()
+    handoff = _FakeHandoff()
+    receipt = _wire_detached_dispatch(
+        monkeypatch,
+        calls,
+        record=record,
+        task=_task(status=TaskStatus.IMPLEMENTING),
+        adapter=_FakeDetachedAdapter("ok"),
+        registrar=registrar,
+        handoff=handoff,
+        attach_outcome=None,
+    )
+
+    class _AuthorityRefusingAttachment:
+        def __enter__(self) -> Any:
+            raise AuthorizationError("the caller is not permitted to attach this connection")
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    calls.dispatch_factory = lambda: _AuthorityRefusingAttachment()
+    triage_calls: list[dict[str, Any]] = []
+    with pytest.raises(AuthorizationError):
+        _coordinate_resume_dispatch(
+            monkeypatch,
+            calls=calls,
+            record=record,
+            registrar=registrar,
+            handoff=handoff,
+            triage=triage_calls,
+        )
+    assert calls.refusals == [
+        {"receipt_id": receipt.id, "refusal_kind": "runtime_attachment_failed"}
+    ]
+    assert calls.outcomes[-1]["status"] is TaskResumeIntentStatus.NON_DELIVERED
+    assert triage_calls == []
