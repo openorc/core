@@ -21,7 +21,9 @@ Fake-backed module-seam stubs prove the retry seam on its critical paths:
   evidence and NEVER the requirements-fingerprint source-changed vocabulary;
   an unavailable read settles the escalation block with the
   mutation-not-attempted context; a known access/credential refusal keeps
-  E10a's definitive-no-merge settlement;
+  E10a's definitive-no-merge settlement, and a failed reconciliation inside
+  that settlement settles the guarded BLOCK_RESOLUTION block with the
+  unconsumed-retry context (issue #512);
 - every post-consumption outcome has a defined disposition: the send's own
   unknown outcome propagates for the F5b Level 2 handoff (never settled
   here, never retried here); a plain pre-send uncertainty reports the
@@ -54,7 +56,7 @@ from openorc.domain.operational_failures import (
 )
 from openorc.domain.pull_requests import TaskPullRequestState
 from openorc.domain.tasks import TaskStatus
-from openorc.services import pull_request_merge
+from openorc.services import pull_request_merge, task_merge_lifecycle
 from openorc.services.errors import (
     AuthorizationError,
     ConflictError,
@@ -558,9 +560,84 @@ def test_a_known_preflight_access_refusal_keeps_the_e10a_settlement(
     settled = harness.definitive_settlement.calls[0]["kwargs"]
     assert settled["github_rejected"] is False
     assert settled["owner_gate_id"] == _GATE_ID
+    # The settlement's failed reconciliation fallback carries the truthful
+    # unconsumed-retry context (issue #512).
+    assert settled["reconciliation_failure_context"] == {"merge_retry_attempt_consumed": False}
     # Never consumed and never sent.
     assert len(harness.consume.calls) == 0
     assert len(harness.merge.calls) == 0
+
+
+def test_a_known_preflight_refusal_with_failed_reconciliation_settles_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #512: a known retry-preflight read refusal whose E10a settlement
+    reconciliation also fails installs the guarded BLOCK_RESOLUTION block
+    with the truthful unconsumed-retry context — the retry authorization is
+    never consumed and no merge mutation is sent."""
+    harness = _Harness(monkeypatch)
+    # The pre-send reconciliation read is refused (a known access condition).
+    harness.reconcile = _recording_error(
+        AuthorizationError("the repository is not accessible through the installation")
+    )
+    monkeypatch.setattr(
+        harness._service,
+        "task_pull_request_reconciliation",
+        SimpleNamespace(reconcile_task_pull_request=harness.reconcile),
+    )
+    # The settlement's own authoritative reconciliation fails too: the real
+    # E10a helper's guarded fallback applies over the lifecycle module's
+    # controlled seams.
+    real_helper = task_merge_lifecycle._settle_after_definitive_no_merge
+    helper_calls: list[dict[str, Any]] = []
+
+    def helper_proxy(pool: Any, github: Any, **kwargs: Any) -> Any:
+        helper_calls.append(kwargs)
+        return real_helper(pool, github, **kwargs)
+
+    monkeypatch.setattr(harness._service, "_settle_after_definitive_no_merge", helper_proxy)
+    monkeypatch.setattr(
+        task_merge_lifecycle,
+        "task_pull_request_reconciliation",
+        SimpleNamespace(
+            reconcile_task_pull_request=_recording_error(
+                ExternalOperationFailedError("the settlement reconciliation read failed")
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        task_merge_lifecycle, "require_owner_write_authorization", lambda *a, **k: None
+    )
+    monkeypatch.setattr(task_merge_lifecycle, "require_current_task", lambda *a, **k: harness.task)
+    monkeypatch.setattr(task_merge_lifecycle, "composed_transaction", lambda pool: _NullContext())
+    monkeypatch.setattr(task_merge_lifecycle, "install_exceptional_block_gate", harness.install)
+    monkeypatch.setattr(task_merge_lifecycle, "get_task_pull_request", harness.get_pr)
+
+    outcome = harness.run()
+
+    assert outcome.kind is TaskMergeOutcomeKind.BLOCKED_UNCERTAIN
+    # The real E10a helper ran with the retry context and installed the
+    # guarded Type B fallback.
+    assert len(helper_calls) == 1
+    assert helper_calls[0]["reconciliation_failure_context"] == {
+        "merge_retry_attempt_consumed": False
+    }
+    assert len(harness.install.calls) == 1
+    installed = harness.install.calls[0]["kwargs"]
+    assert installed["gate_type"] is OwnerGateType.BLOCK_RESOLUTION
+    assert installed["block_reason"] is TaskBlockReason.EXTERNAL_OPERATION_UNCERTAIN
+    context = dict(installed["block_context"])
+    assert context["settlement"] == "definitive_no_merge_reconciliation_unavailable"
+    assert context["merge_mutation_attempted"] is False
+    assert context["merge_retry_attempt_consumed"] is False
+    assert context["owner_gate_id"] == str(_GATE_ID)
+    assert context["task_pull_request_id"] == str(_PR_ID)
+    assert context["expected_head_sha"] == _HEAD_SHA
+    assert outcome.pull_request is harness.pull_request
+    # Never consumed and never sent.
+    assert len(harness.consume.calls) == 0
+    assert len(harness.merge.calls) == 0
+    assert harness.evidence.latest_identity is None
 
 
 def test_premature_wakeup_is_refused_before_any_effect(
@@ -726,6 +803,7 @@ def test_a_send_rejection_keeps_the_e10a_definitive_settlement(
     assert len(harness.definitive_settlement.calls) == 1
     settled = harness.definitive_settlement.calls[0]["kwargs"]
     assert settled["github_rejected"] is True
+    assert settled["reconciliation_failure_context"] == {"merge_retry_attempt_consumed": True}
     assert len(harness.triage.calls) == 0
 
 
@@ -741,6 +819,7 @@ def test_a_send_known_failure_keeps_the_e10a_definitive_settlement(
     assert outcome.kind is TaskMergeOutcomeKind.RETRY_GATE_INSTALLED
     settled = harness.definitive_settlement.calls[0]["kwargs"]
     assert settled["github_rejected"] is False
+    assert settled["reconciliation_failure_context"] == {"merge_retry_attempt_consumed": True}
     assert len(harness.triage.calls) == 0
 
 
