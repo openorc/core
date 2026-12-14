@@ -232,6 +232,7 @@ _ISSUE_READ_LOCKED = _sql_has("from openorc.github_issues", "for update")
 _ISSUE_FIND = _sql_lacks(_sql_has("from openorc.github_issues"), "for update")
 _ISSUE_UPDATE = _sql_has("update openorc.github_issues set")
 _BLOCK_INSERT = _sql_has("insert into openorc.task_blocks")
+_CURRENT_BLOCKS_READ = _sql_has("from openorc.task_blocks", "resolved_at is null")
 
 
 def _ws_row() -> tuple[Any, ...]:
@@ -789,6 +790,7 @@ def _script_cancellation(
     conn.on(_RESUME_INTENTS_OPEN, [])  # the veto's F8g resume-record read
     conn.on(_BOOTSTRAP_EVIDENCE_READ, [])  # the veto's planning-bootstrap read
     conn.on(_LOOPS_LIST, [])  # the veto's OPEN review-loop read
+    conn.on(_CURRENT_BLOCKS_READ, [])  # the veto's current-block read: no effect
     conn.on(_GATE_READ, gate)  # require_current_owner_gate
     conn.on(_GATE_READ, gate)  # the resolution's gate read
     conn.on(_TASK_READ_LOCKED, waiting)  # the resolution's Task row lock
@@ -1649,6 +1651,7 @@ def test_cancel_refuses_a_gate_that_lost_currency() -> None:
     conn.on(_RESUME_INTENTS_OPEN, [])  # the veto's F8g resume-record read
     conn.on(_BOOTSTRAP_EVIDENCE_READ, [])  # the veto's planning-bootstrap read
     conn.on(_LOOPS_LIST, [])  # the veto's OPEN review-loop read
+    conn.on(_CURRENT_BLOCKS_READ, [])  # the veto's current-block read
     conn.on(_GATE_READ, _gate_row())
 
     with pytest.raises(StaleOperationError, match="current gate"):

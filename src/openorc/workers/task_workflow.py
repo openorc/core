@@ -1302,8 +1302,11 @@ def _handoff_pr_compose_completion(
     exactly the submission the blocking compositions perform after a
     published PR. Every input is re-derived from committed durable state
     except the in-memory presentation; a failed or uncertain continuation
-    is transport information only, never Task truth, and never permits a
-    blind re-enqueue — the durable state owns recovery.
+    is transport information only at this surface — the owning service
+    durably disposes an attributable publication failure through the shared
+    guarded Level 3 foundation (issue #511) before the typed error
+    propagates — and the route never permits a blind re-enqueue; the
+    durable state owns recovery.
     """
     if not isinstance(validated_result, PrResult):
         # Fail-closed: the PR route's publication cannot run without the

@@ -69,7 +69,9 @@ from openorc.services.pull_request_publication import (
     ExternalOperationReconciliationRequiredError,
     ExternalOperationRecoveryRequiredError,
     PublicationCommand,
+    PublicationCreationOutcome,
     TaskPullRequestPublicationOutcome,
+    publication_effect_evidence,
     publish_task_pull_request,
 )
 from tests.fakes.task_rows import task_row
@@ -1328,3 +1330,180 @@ def test_a_create_401_whose_recovery_re_proof_is_rejected_fails_closed_without_a
     assert resolver.evict_calls == [_PROFILE_ID]
     assert resolver.resolve_calls == [_PROFILE_ID, _PROFILE_ID]
     assert len(github.validation_calls) == 2
+
+
+# --- issue #511: the publication-phase effect evidence -------------------------------
+
+
+def test_a_preflight_known_failure_carries_the_pre_create_evidence() -> None:
+    conn = ScriptedConnection()
+    _preflight_scripts(conn)
+    github = FakeGitHubAppClient(
+        pool=FakePool(conn),
+        repository_observation=_repository_observation(),
+        branch_error=GitHubRateLimitedError("rate limited", status_code=429),
+    )
+
+    with pytest.raises(ExternalOperationFailedError) as excinfo:
+        publish_task_pull_request(_pool(conn), github, _resolver(conn), _command())
+
+    evidence = publication_effect_evidence(excinfo.value)
+    assert evidence is not None
+    assert evidence.creation_outcome is PublicationCreationOutcome.NOT_ATTEMPTED
+    assert evidence.github_pr_id is None
+    assert evidence.pull_number is None
+    assert evidence.refused_as_existing is False
+    assert github.create_calls == []
+
+
+def test_a_preflight_uncertain_read_keeps_the_typed_uncertainty_without_creation() -> None:
+    conn = ScriptedConnection()
+    _preflight_scripts(conn)
+    github = FakeGitHubAppClient(
+        pool=FakePool(conn),
+        repository_observation=_repository_observation(),
+        branch_error=GitHubOutcomeUncertainError("the transport failed"),
+    )
+
+    with pytest.raises(ExternalOperationUncertainError) as excinfo:
+        publish_task_pull_request(_pool(conn), github, _resolver(conn), _command())
+
+    # The preflight read's uncertainty is NOT an uncertain create: no create
+    # call was attempted, and the evidence says exactly that (issue #511).
+    evidence = publication_effect_evidence(excinfo.value)
+    assert evidence is not None
+    assert evidence.creation_outcome is PublicationCreationOutcome.NOT_ATTEMPTED
+    assert github.create_calls == []
+
+
+def test_an_uncertain_create_carries_the_attempted_creation_evidence() -> None:
+    conn = ScriptedConnection()
+    _preflight_scripts(conn)
+    github = FakeGitHubAppClient(
+        pool=FakePool(conn),
+        repository_observation=_repository_observation(),
+        branch_observation=GitHubBranchObservation(branch_name=_BRANCH, head_sha=_HEAD_SHA),
+        create_error=GitHubOutcomeUncertainError("the transport failed"),
+    )
+
+    with pytest.raises(ExternalOperationUncertainError) as excinfo:
+        publish_task_pull_request(_pool(conn), github, _resolver(conn), _command())
+
+    evidence = publication_effect_evidence(excinfo.value)
+    assert evidence is not None
+    assert evidence.creation_outcome is PublicationCreationOutcome.UNCERTAIN
+    assert evidence.github_pr_id is None
+    assert len(github.create_calls) == 1
+
+
+def test_a_known_reconciliation_failure_preserves_the_confirmed_identity() -> None:
+    conn = ScriptedConnection()
+    _preflight_scripts(conn)
+    github = FakeGitHubAppClient(
+        pool=FakePool(conn),
+        repository_observation=_repository_observation(),
+        branch_observation=GitHubBranchObservation(branch_name=_BRANCH, head_sha=_HEAD_SHA),
+        create_result=_created_facts(),
+        pull_request_error=GitHubRateLimitedError("rate limited", status_code=429),
+    )
+
+    with pytest.raises(ExternalOperationReconciliationRequiredError) as excinfo:
+        publish_task_pull_request(_pool(conn), github, _resolver(conn), _command())
+
+    # The confirmed returned PR identity is preserved on the evidence even
+    # though the mandatory re-read failed (issue #511).
+    evidence = publication_effect_evidence(excinfo.value)
+    assert evidence is not None
+    assert evidence.creation_outcome is PublicationCreationOutcome.KNOWN
+    assert evidence.github_pr_id == _GITHUB_PR_ID
+    assert evidence.pull_number == _PR_NUMBER
+    assert len(github.create_calls) == 1
+
+
+def test_an_uncertain_post_create_read_still_preserves_the_confirmed_identity() -> None:
+    conn = ScriptedConnection()
+    _preflight_scripts(conn)
+    github = FakeGitHubAppClient(
+        pool=FakePool(conn),
+        repository_observation=_repository_observation(),
+        branch_observation=GitHubBranchObservation(branch_name=_BRANCH, head_sha=_HEAD_SHA),
+        create_result=_created_facts(),
+        pull_request_error=GitHubOutcomeUncertainError("the transport failed"),
+    )
+
+    with pytest.raises(ExternalOperationUncertainError) as excinfo:
+        publish_task_pull_request(_pool(conn), github, _resolver(conn), _command())
+
+    # The same exception class as an uncertain CREATE carries a different,
+    # truthful phase: the creation is KNOWN and its identity survives the
+    # failed read (issue #511).
+    evidence = publication_effect_evidence(excinfo.value)
+    assert evidence is not None
+    assert evidence.creation_outcome is PublicationCreationOutcome.KNOWN
+    assert evidence.github_pr_id == _GITHUB_PR_ID
+    assert evidence.pull_number == _PR_NUMBER
+    assert len(github.create_calls) == 1
+
+
+def test_a_non_adoption_conflict_carries_the_refusal_evidence() -> None:
+    conn = ScriptedConnection()
+    _preflight_scripts(conn)
+    github = FakeGitHubAppClient(
+        pool=FakePool(conn),
+        repository_observation=_repository_observation(),
+        branch_observation=GitHubBranchObservation(branch_name=_BRANCH, head_sha=_HEAD_SHA),
+        create_error=GitHubPullRequestExistsError("a pull request already exists", status_code=422),
+    )
+
+    with pytest.raises(ConflictError, match="never adopted") as excinfo:
+        publish_task_pull_request(_pool(conn), github, _resolver(conn), _command())
+
+    # The provider's refusal is this invocation's positively attributed
+    # non-adoption evidence — distinct from the Phase 1 replay conflict.
+    evidence = publication_effect_evidence(excinfo.value)
+    assert evidence is not None
+    assert evidence.creation_outcome is PublicationCreationOutcome.NOT_ATTEMPTED
+    assert evidence.refused_as_existing is True
+    assert len(github.create_calls) == 1
+
+
+def test_a_replayed_canonical_record_conflict_carries_no_publication_evidence() -> None:
+    conn = ScriptedConnection()
+    _preflight_scripts(conn, existing_pr=_pull_request_row())
+    github = FakeGitHubAppClient(
+        pool=FakePool(conn),
+        repository_observation=_repository_observation(),
+        branch_observation=GitHubBranchObservation(branch_name=_BRANCH, head_sha=_HEAD_SHA),
+    )
+
+    with pytest.raises(ConflictError, match="already satisfied") as excinfo:
+        publish_task_pull_request(_pool(conn), github, _resolver(conn), _command())
+
+    # The Phase 1 replay vocabulary carries no publication-attempt evidence:
+    # a duplicate delivery must never become a fresh disposition (issue #511).
+    assert publication_effect_evidence(excinfo.value) is None
+    assert github.create_calls == []
+
+
+def test_a_persistence_failure_after_known_creation_preserves_the_identity() -> None:
+    conn = ScriptedConnection()
+    _preflight_scripts(conn)
+    _write_phase_scripts(conn, task=_task_row(), created_row=None)
+    conn.on("insert into openorc.task_pull_requests", UniqueViolationStub())
+    github = FakeGitHubAppClient(
+        pool=FakePool(conn),
+        repository_observation=_repository_observation(),
+        branch_observation=GitHubBranchObservation(branch_name=_BRANCH, head_sha=_HEAD_SHA),
+        create_result=_created_facts(),
+        pull_request_observation=_pr_observation(),
+    )
+
+    with pytest.raises(ExternalOperationRecoveryRequiredError) as excinfo:
+        publish_task_pull_request(_pool(conn), github, _resolver(conn), _command())
+
+    evidence = publication_effect_evidence(excinfo.value)
+    assert evidence is not None
+    assert evidence.creation_outcome is PublicationCreationOutcome.KNOWN
+    assert evidence.github_pr_id == _GITHUB_PR_ID
+    assert evidence.pull_number == _PR_NUMBER
+    assert len(github.create_calls) == 1

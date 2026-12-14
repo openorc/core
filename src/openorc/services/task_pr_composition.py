@@ -136,7 +136,13 @@ from openorc.services.github_installations import require_observed_repository_me
 from openorc.services.github_user_authorization import ProfileUserAccessTokenResolver
 from openorc.services.operation_attempt_evidence import InvocationAttemptEvidence
 from openorc.services.profile_lifecycle_guard import require_account_operational
-from openorc.services.pull_request_publication import TaskPullRequestPublicationOutcome
+from openorc.services.pull_request_publication import (
+    PUBLICATION_EFFECT_CONTEXT_KEY,
+    PublicationCreationOutcome,
+    PublicationEffectEvidence,
+    TaskPullRequestPublicationOutcome,
+    publication_effect_evidence,
+)
 from openorc.services.task_completion_handoff import DetachedTurnCompletionHandoff
 from openorc.services.task_detached_turn_observation import (
     ObservationRegistrationRefusedError,
@@ -988,6 +994,11 @@ def _publish_and_finalize(
     blocks recoverably, or fails closed truthfully. The primitive's typed
     failures and uncertain outcomes propagate unchanged and are never
     replayed. No database transaction is ever held across the GitHub call.
+    An attributable failure carrying the primitive's publication-phase
+    effect evidence (issue #511) first receives the guarded direct Level 3
+    Type B disposition — the durable Owner gate — before the original typed
+    error still propagates; evidence-less boundary vocabulary (a moved-on
+    subject, an already-satisfied replay) applies nothing.
     """
     approved_head_sha = subjects.gate.subject_head_sha
     if approved_head_sha is None:
@@ -1009,9 +1020,33 @@ def _publish_and_finalize(
             issue_number=subjects.task.github_issue_number,
         ),
     )
-    publication = pull_request_publication.publish_task_pull_request(
-        pool, github, user_token_resolver, command
-    )
+    try:
+        publication = pull_request_publication.publish_task_pull_request(
+            pool, github, user_token_resolver, command
+        )
+    except ApplicationError as error:
+        # Issue #511: an attributable publication failure carries the
+        # primitive's publication-phase effect evidence and receives the
+        # guarded direct Level 3 Type B disposition — the durable Owner
+        # gate — before the original typed error still propagates.
+        # Evidence-less boundary vocabulary (a moved-on subject, an
+        # already-satisfied replay) applies nothing and propagates
+        # unchanged: stale and duplicate delivery never blocks healthy
+        # work.
+        evidence = publication_effect_evidence(error)
+        if evidence is not None:
+            _block_failed_publication_outcome(
+                pool,
+                profile_id=subjects.approving_profile_id,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                owner_gate_id=owner_gate_id,
+                expected_state_token=expected_state_token,
+                authorized_head_sha=approved_head_sha,
+                error=error,
+                evidence=evidence,
+            )
+        raise
     if publication.outcome is TaskPullRequestPublicationOutcome.PUBLISHED:
         published_pr = publication.pull_request
         return _finalize_or_block(
@@ -1257,6 +1292,108 @@ def _block_uncontinuable_pr_composition_continuation(
                     "owner_gate_id": str(owner_gate_id),
                 }
             )
+            gate_type = classify_blocking_case(None, block_context, reason)
+            installation = install_exceptional_block_gate(
+                transaction_pool,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                expected_state_token=expected_state_token,
+                expected_status=task.status,
+                expected_current_owner_gate_id=task.current_owner_gate_id,
+                gate_type=gate_type,
+                block_reason=reason,
+                block_context=block_context,
+                actor=_OPENORC_ACTOR,
+            )
+            return installation.task
+    except (NotFoundError, ConflictError, StaleOperationError):
+        # The subject moved on between the detection and the installation:
+        # the durable state is another seam's, and no block applies.
+        return None
+
+
+def _publication_failure_block_reason(
+    error: ApplicationError, evidence: PublicationEffectEvidence
+) -> tuple[TaskBlockReason, str]:
+    """The block reason and safe detection token of one publication failure (#511).
+
+    The ordinary operational-failure shape mirrors the established #508
+    read-failure mapping: an uncertain outcome keeps the typed uncertainty
+    reason, and a known failure is a durable diagnostic failure. A confirmed
+    creation whose reconciliation or persistence failed is the unresolved
+    consequential effect its own uncertainty reason names, carrying the
+    confirmed returned PR identity in the evidence. The detection token
+    names the failing publication phase only — never exception text.
+    ``PR_PUBLICATION_AUTHORITY_MISMATCH`` stays reserved for the positively
+    established authority mismatches the stale routes already prove.
+    """
+    if evidence.creation_outcome is PublicationCreationOutcome.KNOWN:
+        return TaskBlockReason.EXTERNAL_OPERATION_UNCERTAIN, "github_pr_creation_unreconciled"
+    if evidence.creation_outcome is PublicationCreationOutcome.UNCERTAIN:
+        return TaskBlockReason.EXTERNAL_OPERATION_UNCERTAIN, "github_pr_creation_uncertain"
+    if evidence.refused_as_existing:
+        return TaskBlockReason.UNKNOWN, "github_pr_publication_refused_existing"
+    if isinstance(error, ExternalOperationUncertainError):
+        return TaskBlockReason.EXTERNAL_OPERATION_UNCERTAIN, "github_pr_publication_uncertain"
+    if isinstance(error, AuthorizationError):
+        return TaskBlockReason.UNKNOWN, "github_pr_publication_access_failed"
+    return TaskBlockReason.UNKNOWN, "github_pr_publication_failed"
+
+
+def _block_failed_publication_outcome(
+    pool: DatabasePool,
+    *,
+    profile_id: UUID,
+    workspace_id: UUID,
+    task_id: UUID,
+    owner_gate_id: UUID,
+    expected_state_token: UUID,
+    authorized_head_sha: str,
+    error: ApplicationError,
+    evidence: PublicationEffectEvidence,
+) -> Task | None:
+    """Atomically block the Task on one attributable failed publication (#511).
+
+    The settled-composition handoff's bounded publication raised a typed
+    failure that carries the primitive's publication-phase effect evidence,
+    so the disposition mirrors the #508 guarded direct Level 3 pattern: one
+    short composed transaction re-proving the approving Profile's account
+    barrier and the exact authorized durable workflow subject through the
+    shared ``_revalidate_publication_subjects`` reproof — the same
+    entry/currentness guards the publication proved — then the ordinary
+    operational-failure Type B ``BLOCK_RESOLUTION`` fallback the Level 3
+    catalog selects; this caller never chooses a gate type. The block
+    context preserves the minimal publication-phase effect evidence: the
+    creation outcome, the confirmed returned PR identity when known, the
+    exact authorized head, and the originating gate identity. A subject
+    that already moved on applies nothing and returns ``None``: a stale,
+    foreign, or duplicate failure never blocks healthy work. The original
+    typed error still propagates to the caller for transport truthfulness.
+    """
+    try:
+        with composed_transaction(pool) as transaction_pool:
+            require_account_operational(transaction_pool, profile_id=profile_id)
+            task, _gate, _existing_pr = _revalidate_publication_subjects(
+                transaction_pool,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                owner_gate_id=owner_gate_id,
+                expected_state_token=expected_state_token,
+            )
+            reason, detection = _publication_failure_block_reason(error, evidence)
+            context: dict[str, object] = {
+                "detection": detection,
+                PUBLICATION_EFFECT_CONTEXT_KEY: evidence.creation_outcome.value,
+                "workspace_id": str(workspace_id),
+                "task_id": str(task_id),
+                "owner_gate_id": str(owner_gate_id),
+                "authorized_head_sha": authorized_head_sha,
+            }
+            if evidence.github_pr_id is not None:
+                context["github_pull_request_id"] = str(evidence.github_pr_id)
+            if evidence.pull_number is not None:
+                context["github_pr_number"] = str(evidence.pull_number)
+            block_context = canonical_task_block_context(context)
             gate_type = classify_blocking_case(None, block_context, reason)
             installation = install_exceptional_block_gate(
                 transaction_pool,

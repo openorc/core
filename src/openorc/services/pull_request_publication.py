@@ -52,6 +52,10 @@ Partial-success semantics are load-bearing:
 - A GitHub 'already exists' answer while OpenOrc holds no canonical record
   is an explicit non-adoption conflict: v1 never adopts an externally
   created PR as the canonical TaskPullRequest.
+- A typed failure raised at or after the create-attempt phase carries the
+  minimal in-memory publication-phase effect evidence (issue #511): the
+  creation outcome and the confirmed returned PR identity when known — the
+  workflow layer's disposition vocabulary, never durable state.
 
 All GitHub I/O occurs with no database transaction open; every durable
 write is a short separate transaction that reloads and revalidates current
@@ -63,7 +67,8 @@ content, provider response bodies, tokens, or credentials.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, StrEnum
+from typing import Final, Protocol, cast
 from uuid import UUID
 
 from openorc.adapters.github import (
@@ -117,11 +122,15 @@ from openorc.services.profile_lifecycle_guard import require_account_operational
 from openorc.services.transaction_composition import composed_transaction
 
 __all__ = [
+    "PUBLICATION_EFFECT_CONTEXT_KEY",
     "ExternalOperationReconciliationRequiredError",
     "ExternalOperationRecoveryRequiredError",
     "PublicationCommand",
+    "PublicationCreationOutcome",
+    "PublicationEffectEvidence",
     "TaskPullRequestPublication",
     "TaskPullRequestPublicationOutcome",
+    "publication_effect_evidence",
     "publish_task_pull_request",
 ]
 
@@ -151,6 +160,99 @@ class ExternalOperationReconciliationRequiredError(ExternalOperationFailedError)
     posture as a persistence failure, with the identical prohibition on
     automatic second creates.
     """
+
+
+class PublicationCreationOutcome(StrEnum):
+    """The creation-effect phase of one failed publication invocation (issue #511).
+
+    - ``NOT_ATTEMPTED`` — the failure happened strictly before this
+      invocation's create call (durable preflight, credential resolution,
+      the preflight read, or the provider's refusal of the create itself):
+      this invocation positively created nothing.
+    - ``UNCERTAIN`` — the create call was attempted and its outcome is
+      unknown: an unresolved consequential external effect that is never
+      resolved by a second create.
+    - ``KNOWN`` — the create returned known success and a later phase (the
+      authoritative re-read or the durable persistence) failed: the created
+      PR is a confirmed external fact carried by the evidence.
+    """
+
+    NOT_ATTEMPTED = "not_attempted"
+    UNCERTAIN = "uncertain"
+    KNOWN = "known"
+
+
+@dataclass(frozen=True, slots=True)
+class PublicationEffectEvidence:
+    """The minimal phase/effect evidence of one failed publication (issue #511).
+
+    Attached in memory to the typed exception at the actual publication
+    phase — never persisted, never a durable identity, and never a second
+    workflow ledger — so the workflow layer can route the attributable
+    failure through the existing Level 1/2/3 boundaries and distinguish the
+    required outcomes: a known pre-create refusal, an uncertain create, a
+    confirmed created identity whose reconciliation or persistence failed,
+    and the provider's positive non-adoption refusal. ``github_pr_id`` and
+    ``pull_number`` carry the confirmed returned PR identity exactly when
+    creation is known — even when the subsequent read is uncertain or binds
+    to an incompatible identity.
+    """
+
+    creation_outcome: PublicationCreationOutcome
+    github_pr_id: int | None = None
+    pull_number: int | None = None
+    refused_as_existing: bool = False
+
+
+class PublicationEffectEvidenceCarrier(Protocol):
+    """The runtime evidence attribute carried by this boundary's failures."""
+
+    effect_evidence: PublicationEffectEvidence
+
+
+def _with_effect_evidence(
+    error: ApplicationError, evidence: PublicationEffectEvidence
+) -> ApplicationError:
+    """Attach the phase evidence to the failing exception and return it (issue #511)."""
+    cast(PublicationEffectEvidenceCarrier, error).effect_evidence = evidence
+    return error
+
+
+def publication_effect_evidence(error: ApplicationError) -> PublicationEffectEvidence | None:
+    """The attached publication-phase effect evidence of one publication failure.
+
+    ``None`` means the error carries no publication-attempt evidence: it is
+    the boundary's own durable vocabulary (a moved-on subject, an
+    already-satisfied replay) that a stale or duplicate delivery must never
+    turn into a fresh disposition.
+    """
+    evidence = getattr(error, "effect_evidence", None)
+    return evidence if isinstance(evidence, PublicationEffectEvidence) else None
+
+
+# The recovery-context key under which the disposition layer records the
+# creation outcome of an attributable publication failure (issue #511); the
+# cancellation eligibility boundary reads the same exact evidence.
+PUBLICATION_EFFECT_CONTEXT_KEY: Final[str] = "creation_outcome"
+
+_PRE_CREATE_EFFECT_EVIDENCE = PublicationEffectEvidence(
+    creation_outcome=PublicationCreationOutcome.NOT_ATTEMPTED
+)
+_CREATE_UNCERTAIN_EFFECT_EVIDENCE = PublicationEffectEvidence(
+    creation_outcome=PublicationCreationOutcome.UNCERTAIN
+)
+_NON_ADOPTION_EFFECT_EVIDENCE = PublicationEffectEvidence(
+    creation_outcome=PublicationCreationOutcome.NOT_ATTEMPTED, refused_as_existing=True
+)
+
+
+def _known_creation_effect_evidence(facts: GitHubPullRequestFacts) -> PublicationEffectEvidence:
+    """The known-creation evidence preserving the confirmed returned identity."""
+    return PublicationEffectEvidence(
+        creation_outcome=PublicationCreationOutcome.KNOWN,
+        github_pr_id=facts.github_pr_id,
+        pull_number=facts.pull_number,
+    )
 
 
 _OBSERVED_STATES: dict[str, TaskPullRequestState] = {
@@ -661,9 +763,16 @@ def publish_task_pull_request(
         # validation proved current (issue #143) — with the user ×
         # installation × repository intersection proven for the exact
         # routed identities. ---
-        credential = resolve_owner_write_credential(
-            pool, user_token_resolver, github, profile_id=command.profile_id, route=route
-        )
+        try:
+            credential = resolve_owner_write_credential(
+                pool, user_token_resolver, github, profile_id=command.profile_id, route=route
+            )
+        except ApplicationError as error:
+            # A credential-resolution failure is a known pre-create refusal
+            # of this publication attempt (issue #511): no create call was
+            # made.
+            _with_effect_evidence(error, _PRE_CREATE_EFFECT_EVIDENCE)
+            raise
         # --- Phase 2: exact-head preflight (external, no transaction) ---
         try:
             preflight_repository, preflight_head_sha = _observe_repository_and_branch(
@@ -673,7 +782,9 @@ def publish_task_pull_request(
                 branch_name=canonical_branch,
             )
         except _GITHUB_READ_ERRORS as error:
-            raise _translate_github_outcome(error) from error
+            raise _with_effect_evidence(
+                _translate_github_outcome(error), _PRE_CREATE_EFFECT_EVIDENCE
+            ) from error
         if preflight_head_sha != command.authorized_head_sha:
             annotate_span(
                 span,
@@ -715,16 +826,34 @@ def publish_task_pull_request(
             # GitHub reports an open PR already exists for the head/base
             # while OpenOrc holds no canonical record: v1 never adopts an
             # externally created PR — an explicit conflict, never a silent
-            # adoption and never a retry.
-            raise ConflictError(
-                "a pull request already exists for the canonical branch and base; "
-                "external pull requests are never adopted"
+            # adoption and never a retry. The refusal is this invocation's
+            # positively attributed non-adoption evidence (issue #511).
+            raise _with_effect_evidence(
+                ConflictError(
+                    "a pull request already exists for the canonical branch and base; "
+                    "external pull requests are never adopted"
+                ),
+                _NON_ADOPTION_EFFECT_EVIDENCE,
             ) from error
         except _GITHUB_READ_ERRORS as error:
             # The user-authenticated create's own classification (issue
             # #143): honest about the accountable Profile's user credential,
             # never dressed up as a routed-installation credential failure.
-            raise _translate_user_write_outcome(error) from error
+            # The create call was attempted, so outcome uncertainty is the
+            # create's own (issue #511).
+            outcome = _translate_user_write_outcome(error)
+            raise _with_effect_evidence(
+                outcome,
+                _CREATE_UNCERTAIN_EFFECT_EVIDENCE
+                if isinstance(outcome, ExternalOperationUncertainError)
+                else _PRE_CREATE_EFFECT_EVIDENCE,
+            ) from error
+        except ApplicationError as error:
+            # A credential-recovery failure inside the create attempt is a
+            # known pre-create refusal of this attempt (issue #511): the
+            # provider did not perform the create.
+            _with_effect_evidence(error, _PRE_CREATE_EFFECT_EVIDENCE)
+            raise
         # --- Phase 4: immediate authoritative reconciliation of the created
         # PR (external, no transaction; compared to the same authorized
         # head). Once the create returned known success, a KNOWN failure of
@@ -745,31 +874,48 @@ def publish_task_pull_request(
             GitHubRateLimitedError,
             GitHubRequestRejectedError,
         ) as error:
-            raise ExternalOperationReconciliationRequiredError(
-                "the authoritative reconciliation of the created pull request failed as a "
-                "known provider condition; the created PR is un-reconciled and "
-                "authoritative reconciliation is required"
+            raise _with_effect_evidence(
+                ExternalOperationReconciliationRequiredError(
+                    "the authoritative reconciliation of the created pull request failed as a "
+                    "known provider condition; the created PR is un-reconciled and "
+                    "authoritative reconciliation is required"
+                ),
+                _known_creation_effect_evidence(created_facts),
             ) from error
         except _GITHUB_READ_ERRORS as error:
-            raise _translate_github_outcome(error) from error
+            raise _with_effect_evidence(
+                _translate_github_outcome(error),
+                _known_creation_effect_evidence(created_facts),
+            ) from error
         if observation.github_pr_id != created_facts.github_pr_id:
             # The re-read does not bind to the created PR's stable identity:
-            # an uninterpretable reconciliation, never an accepted fact.
-            raise ExternalOperationUncertainError(
-                "the authoritative re-read of the created pull request does not bind "
-                "to the created identity"
+            # an uninterpretable reconciliation, never an accepted fact. The
+            # confirmed returned identity is preserved on the evidence
+            # (issue #511) — never discarded with the failed read.
+            raise _with_effect_evidence(
+                ExternalOperationUncertainError(
+                    "the authoritative re-read of the created pull request does not bind "
+                    "to the created identity"
+                ),
+                _known_creation_effect_evidence(created_facts),
             )
         # --- Phase 5: durable persistence + currentness recheck (one short
         # write transaction) ---
-        write_result = _persist_created_pull_request(
-            pool,
-            workspace_id=command.workspace_id,
-            task_id=command.task_id,
-            repository_id=task.repository_id,
-            read_installation_id=route.installation_id,
-            expected_state_token=command.state_token,
-            observation=observation,
-        )
+        try:
+            write_result = _persist_created_pull_request(
+                pool,
+                workspace_id=command.workspace_id,
+                task_id=command.task_id,
+                repository_id=task.repository_id,
+                read_installation_id=route.installation_id,
+                expected_state_token=command.state_token,
+                observation=observation,
+            )
+        except ExternalOperationRecoveryRequiredError as error:
+            # The known creation's confirmed identity is preserved on the
+            # typed recovery-required failure (issue #511).
+            _with_effect_evidence(error, _known_creation_effect_evidence(created_facts))
+            raise
         if write_result.authority_stale:
             # The authority context moved on during the external calls —
             # the created PR is preserved and persisted, but the result is

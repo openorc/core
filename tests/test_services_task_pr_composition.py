@@ -67,13 +67,18 @@ from openorc.protocol.models import PR_RESULT_FAMILY, PrResult
 from openorc.protocol.parsing import parse_formal_response
 from openorc.services import pull_request_publication, task_pr_composition
 from openorc.services.errors import (
+    ApplicationError,
     AuthorizationError,
+    ConflictError,
     ExternalOperationFailedError,
     ExternalOperationUncertainError,
     StaleOperationError,
 )
 from openorc.services.pull_request_publication import (
+    ExternalOperationReconciliationRequiredError,
     PublicationCommand,
+    PublicationCreationOutcome,
+    PublicationEffectEvidence,
     TaskPullRequestPublication,
     TaskPullRequestPublicationOutcome,
 )
@@ -1655,5 +1660,246 @@ def test_a_moved_on_continuation_read_failure_installs_no_block(
             registrar=registrar,
             handoff=handoff,
         )
+
+    assert _count(conn, _BLOCK_INSERT) == 0
+
+
+# --- issue #511: the failed-publication dispositions ----------------------------------
+
+
+def _publication_failure(
+    *, error: ApplicationError, evidence: PublicationEffectEvidence
+) -> Exception:
+    """One evidence-carrying publication failure exactly as the primitive raises it."""
+    return pull_request_publication._with_effect_evidence(error, evidence)
+
+
+def _script_failed_publication_disposition(
+    conn: ScriptedConnection, *, reason: str = "external_operation_uncertain"
+) -> None:
+    """The guarded Type B disposition transaction's SQL (issue #511): the
+    account barrier and gate reproof ride the repeating reads, then the
+    locked Task/currentness/canonical-record reproof, the installer's locked
+    re-read and currentness re-proof, and the atomic block/gate/transition
+    writes."""
+    conn.on(_TASK_READ_LOCKED, _task_row())
+    conn.on(_TASK_READ, _task_row())
+    conn.on(_PR_READ, None)
+    conn.on(_TASK_READ_LOCKED, _task_row())
+    conn.on(_TASK_READ, _task_row())
+    conn.on(_BLOCK_INSERT, _block_row(reason=reason))
+    conn.on(_GATES_INSERT, _stale_publication_gate_row())
+    conn.on(
+        _TASK_GATE_WRITE,
+        _task_row(status="blocked", state_token=_ROTATED_TOKEN, gate_id=_STALE_GATE_ID),
+    )
+
+
+def _installed_block_context(conn: ScriptedConnection) -> dict[str, Any]:
+    """The recovery context of the one installed TaskBlock insert."""
+    (insert_params,) = [
+        params for sql, params in conn.executed if _BLOCK_INSERT(sql, None) and params
+    ]
+    return next(
+        getattr(param, "obj", param)
+        for param in insert_params
+        if isinstance(getattr(param, "obj", param), dict)
+    )
+
+
+def _run_settled_publication_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    conn: ScriptedConnection,
+    error: Exception,
+) -> None:
+    pool = _pool(conn)
+    github = _FakeGitHub(pool=cast(FakePool, pool))
+    _publication_fake(monkeypatch, error=error)
+    with pytest.raises(type(error)):
+        publish_settled_task_pr_composition(
+            pool,
+            github,
+            _FakeResolver(),
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            owner_gate_id=_PR_GATE_ID,
+            expected_state_token=_STATE_TOKEN,
+            pr_result=_validated_pr_result(),
+        )
+
+
+def test_a_known_pre_create_refusal_installs_the_type_b_disposition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A known pre-create publication refusal (issue #511) receives the
+    guarded direct Level 3 Type B ``BLOCK_RESOLUTION`` disposition — the
+    durable Owner gate — and the original typed error still propagates."""
+    conn = ScriptedConnection()
+    _script_settled_publication(conn, publication=TaskPullRequestPublicationOutcome.PUBLISHED)
+    _script_failed_publication_disposition(conn)
+
+    _run_settled_publication_failure(
+        monkeypatch,
+        conn,
+        _publication_failure(
+            error=ExternalOperationFailedError(
+                "the publication failed as a known provider condition"
+            ),
+            evidence=PublicationEffectEvidence(
+                creation_outcome=PublicationCreationOutcome.NOT_ATTEMPTED
+            ),
+        ),
+    )
+
+    assert _count(conn, _BLOCK_INSERT) == 1
+    assert _count(conn, _TASK_GATE_WRITE) == 1
+    assert not any(_STATUS_UPDATE(sql, None) for sql, _ in conn.executed)
+    context = _installed_block_context(conn)
+    assert context["creation_outcome"] == "not_attempted"
+    assert context["detection"] == "github_pr_publication_failed"
+
+
+def test_an_uncertain_create_installs_the_uncertain_effect_disposition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An uncertain create (issue #511) is the unresolved consequential
+    effect its own uncertainty reason names — never resolved by a second
+    create, and never silently stranded without a gate."""
+    conn = ScriptedConnection()
+    _script_settled_publication(conn, publication=TaskPullRequestPublicationOutcome.PUBLISHED)
+    _script_failed_publication_disposition(conn)
+
+    _run_settled_publication_failure(
+        monkeypatch,
+        conn,
+        _publication_failure(
+            error=ExternalOperationUncertainError("the create outcome is unknown"),
+            evidence=PublicationEffectEvidence(
+                creation_outcome=PublicationCreationOutcome.UNCERTAIN
+            ),
+        ),
+    )
+
+    assert _count(conn, _BLOCK_INSERT) == 1
+    context = _installed_block_context(conn)
+    assert context["creation_outcome"] == "uncertain"
+    assert context["detection"] == "github_pr_creation_uncertain"
+
+
+def test_a_confirmed_creation_preserves_its_identity_in_the_disposition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A confirmed created identity with a failed post-create read (issue
+    #511) keeps the confirmed returned PR identity in the block's evidence —
+    never discarded with the failed read, never review-unverified."""
+    conn = ScriptedConnection()
+    _script_settled_publication(conn, publication=TaskPullRequestPublicationOutcome.PUBLISHED)
+    _script_failed_publication_disposition(conn)
+
+    _run_settled_publication_failure(
+        monkeypatch,
+        conn,
+        _publication_failure(
+            error=ExternalOperationReconciliationRequiredError(
+                "the authoritative reconciliation of the created pull request failed"
+            ),
+            evidence=PublicationEffectEvidence(
+                creation_outcome=PublicationCreationOutcome.KNOWN,
+                github_pr_id=_GITHUB_PR_ID,
+                pull_number=_PR_NUMBER,
+            ),
+        ),
+    )
+
+    assert _count(conn, _BLOCK_INSERT) == 1
+    context = _installed_block_context(conn)
+    assert context["creation_outcome"] == "known"
+    assert context["detection"] == "github_pr_creation_unreconciled"
+    assert context["github_pull_request_id"] == str(_GITHUB_PR_ID)
+    assert context["github_pr_number"] == str(_PR_NUMBER)
+
+
+def test_a_non_adoption_refusal_installs_the_truthful_type_b_disposition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The provider's positive non-adoption refusal (issue #511) is a
+    current attributable failure with truthful evidence — never a stranded
+    handoff, never an adoption, and never a second create."""
+    conn = ScriptedConnection()
+    _script_settled_publication(conn, publication=TaskPullRequestPublicationOutcome.PUBLISHED)
+    _script_failed_publication_disposition(conn, reason="unknown")
+
+    _run_settled_publication_failure(
+        monkeypatch,
+        conn,
+        _publication_failure(
+            error=ConflictError(
+                "a pull request already exists for the canonical branch and base; "
+                "external pull requests are never adopted"
+            ),
+            evidence=PublicationEffectEvidence(
+                creation_outcome=PublicationCreationOutcome.NOT_ATTEMPTED,
+                refused_as_existing=True,
+            ),
+        ),
+    )
+
+    assert _count(conn, _BLOCK_INSERT) == 1
+    context = _installed_block_context(conn)
+    assert context["creation_outcome"] == "not_attempted"
+    assert context["detection"] == "github_pr_publication_refused_existing"
+
+
+def test_a_moved_on_subject_installs_no_publication_failure_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale, foreign, or duplicate failure never blocks healthy work that
+    has already moved on (issue #511)."""
+    conn = ScriptedConnection()
+    # Only the reads the settled path consumes strictly before the
+    # publication call, so the moved-on rows are the first handlers the
+    # disposition transaction's own reproof meets.
+    _script_repeating_reads(conn)
+    conn.on(_TASK_READ_LOCKED, _task_row())
+    conn.on(_TASK_READ, _task_row())
+    conn.on(_PR_READ, None)
+    conn.on(_TASK_READ, _task_row())
+    moved = _task_row(status="blocked", state_token=_ROTATED_TOKEN, gate_id=_STALE_GATE_ID)
+    conn.on(_TASK_READ_LOCKED, moved)
+    conn.on(_TASK_READ, moved)
+
+    _run_settled_publication_failure(
+        monkeypatch,
+        conn,
+        _publication_failure(
+            error=ExternalOperationFailedError(
+                "the publication failed as a known provider condition"
+            ),
+            evidence=PublicationEffectEvidence(
+                creation_outcome=PublicationCreationOutcome.NOT_ATTEMPTED
+            ),
+        ),
+    )
+
+    assert _count(conn, _BLOCK_INSERT) == 0
+    assert _count(conn, _TASK_GATE_WRITE) == 0
+
+
+def test_an_evidence_less_boundary_conflict_installs_no_disposition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The publication boundary's own evidence-less vocabulary — an
+    already-satisfied replay conflict — propagates unchanged and never
+    becomes a fresh disposition (issue #511)."""
+    conn = ScriptedConnection()
+    _script_settled_publication(conn, publication=TaskPullRequestPublicationOutcome.PUBLISHED)
+
+    _run_settled_publication_failure(
+        monkeypatch,
+        conn,
+        ConflictError(
+            "the task already has a canonical pull request; publication is already satisfied"
+        ),
+    )
 
     assert _count(conn, _BLOCK_INSERT) == 0
