@@ -3686,12 +3686,22 @@ def test_a_terminally_failed_prepare_dispatch_receipt_permits_cancel(
     assert _event_types(conn) == ["owner_gate_resolved"]
 
 
+@pytest.mark.parametrize(
+    "effect_evidence",
+    ["effect_unclassified", "pre_effect_not_applied"],
+)
 def test_a_refused_prepare_dispatch_receipt_permits_cancel(
     monkeypatch: pytest.MonkeyPatch,
+    effect_evidence: str,
 ) -> None:
     """A proven pre-effect refusal of the current bootstrap subject's PREPARE
     dispatch (issue #510): the refused receipt never ran, and the congruent
-    escalation accounts the definitively failed control."""
+    escalation accounts the definitively failed control. The coordinator's
+    bootstrap evidence classification recognizes only selected runtime
+    exception classes as positive pre-effect proof, so the registration
+    refusal escalates conservatively unclassified despite the durable REFUSED
+    receipt — the receipt is the positive accounting fact, never the
+    classification alone."""
     claim_token = uuid4()
     conn = ScriptedConnection()
     _script_blocked_cancel(conn)
@@ -3703,9 +3713,7 @@ def test_a_refused_prepare_dispatch_receipt_permits_cancel(
         episode=_bootstrap_escalation_episode(
             claim_token, family=PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE
         ),
-        escalated_block=_bootstrap_escalated_block(
-            claim_token, effect_evidence="pre_effect_not_applied"
-        ),
+        escalated_block=_bootstrap_escalated_block(claim_token, effect_evidence=effect_evidence),
         current_blocks=[_unresolved_block()],
         veto_gate=_bound_veto_gate(),
         block=_unresolved_block(),
@@ -3753,6 +3761,7 @@ def test_an_unsettled_prepare_dispatch_receipt_keeps_the_cancel_veto(
 
     for receipts, effect_evidence in (
         ([], "known_failed"),
+        ([], "effect_unclassified"),
         ([_prepare_receipt(status=TaskDetachedTurnReceiptStatus.CLAIMED)], "known_failed"),
         ([_prepare_receipt(status=TaskDetachedTurnReceiptStatus.ADMITTED)], "known_failed"),
         (
@@ -3863,33 +3872,61 @@ def test_an_uncertain_bootstrap_transition_failure_keeps_the_cancel_veto(
 
 
 @pytest.mark.parametrize(
-    ("receipt_status", "effect_evidence"),
+    ("producer_receipt_status", "effect_evidence"),
     [
+        # The registration-refusal shape: the failed first role's receipt is
+        # durably REFUSED and the coordinator's classification stays
+        # conservatively unclassified — the receipt is the positive fact.
+        (TaskDetachedTurnReceiptStatus.REFUSED, "effect_unclassified"),
         (TaskDetachedTurnReceiptStatus.REFUSED, "pre_effect_not_applied"),
+        # The positively settled first-role failure/success shapes.
         (TaskDetachedTurnReceiptStatus.SETTLED, "known_failed"),
+        # The definitive pre-allocation shape: the allocation boundary failed
+        # before any receipt was recorded, under the positive pre-effect
+        # classification (a proven unavailable runtime).
+        (None, "pre_effect_not_applied"),
     ],
 )
 def test_an_ordinary_attributable_initialization_failure_permits_cancel(
     monkeypatch: pytest.MonkeyPatch,
-    receipt_status: TaskDetachedTurnReceiptStatus,
+    producer_receipt_status: TaskDetachedTurnReceiptStatus | None,
     effect_evidence: str,
 ) -> None:
     """An ordinary attributable definitive establishment failure at the
-    pristine stage (issue #510): the claim-rooted episode terminally escalated
-    to the exact current blocking composition with a positive effect class,
-    the first role's initialization effect positively terminal — refused,
-    settled-failed, or successfully settled, each positive accounting
-    evidence that never advances the workflow by itself — and the
-    never-dispatched second role positively absent (the establishment claim
-    commits its receipt strictly before any external effect)."""
+    pristine stage (issue #510), over the actual bootstrap sequence: BOTH role
+    bindings are admitted before the bootstrap claim, the first role's
+    establishment effect is positively terminal — refused, settled-failed, or
+    successfully settled, each positive accounting evidence that never
+    advances the workflow by itself — and the never-dispatched second role's
+    CONNECTING binding carries no initialization receipt, accounted by the
+    escalated episode's attribution (the dispatch records its receipt after
+    the external allocation and strictly before any admission, so a
+    definitive pre-receipt failure or a never-reached role leaves none)."""
     claim_token = uuid4()
     producer_session_id = uuid4()
+    reviewer_session_id = uuid4()
     producer_binding = SimpleNamespace(
         id=producer_session_id,
         workspace_id=_WORKSPACE_ID,
         task_id=_TASK_ID,
         lifecycle_status="connecting",
     )
+    reviewer_binding = SimpleNamespace(
+        id=reviewer_session_id,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        lifecycle_status="connecting",
+    )
+    latest: dict[str, Any] = {}
+    if producer_receipt_status is not None:
+        latest[str(producer_session_id)] = SimpleNamespace(
+            id=uuid4(),
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            task_agent_session_id=producer_session_id,
+            status=producer_receipt_status,
+            outcome={},
+        )
     conn = ScriptedConnection()
     _script_blocked_cancel(conn)
     _wire(
@@ -3901,17 +3938,8 @@ def test_an_ordinary_attributable_initialization_failure_permits_cancel(
         veto_gate=_bound_veto_gate(),
         block=_unresolved_block(),
         initialization_receipts=[],
-        role_bindings={"producer": producer_binding},
-        latest_initialization_receipts={
-            str(producer_session_id): SimpleNamespace(
-                id=uuid4(),
-                workspace_id=_WORKSPACE_ID,
-                task_id=_TASK_ID,
-                task_agent_session_id=producer_session_id,
-                status=receipt_status,
-                outcome={},
-            )
-        },
+        role_bindings={"producer": producer_binding, "reviewer": reviewer_binding},
+        latest_initialization_receipts=latest,
     )
 
     outcome = _cancel_call(_pool(conn), _CloseGithub())
@@ -3924,14 +3952,22 @@ def test_an_uncertain_ordinary_initialization_failure_keeps_the_cancel_veto(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The ordinary initialization accounting is positive-evidence bound
-    (issue #510): uncertain escalation evidence, an outstanding (claimed or
-    admitted) role receipt, and a role binding without a terminal
-    initialization receipt all keep the veto — missing evidence is never
-    proof, and an admission is potentially active work."""
+    (issue #510): uncertain escalation evidence without any positively
+    terminal role effect — receipt absence alone is never the proof — an
+    outstanding (claimed or admitted) role receipt, and a Task-wide
+    outstanding initialization receipt all keep the veto; an admission is
+    potentially active work."""
     claim_token = uuid4()
     producer_session_id = uuid4()
+    reviewer_session_id = uuid4()
     producer_binding = SimpleNamespace(
         id=producer_session_id,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        lifecycle_status="connecting",
+    )
+    reviewer_binding = SimpleNamespace(
+        id=reviewer_session_id,
         workspace_id=_WORKSPACE_ID,
         task_id=_TASK_ID,
         lifecycle_status="connecting",
@@ -3953,17 +3989,23 @@ def test_an_uncertain_ordinary_initialization_failure_keeps_the_cancel_veto(
             current_blocks=[_unresolved_block()],
             veto_gate=_bound_veto_gate(),
             initialization_receipts=initialization_receipts,
-            role_bindings={"producer": producer_binding},
+            role_bindings={"producer": producer_binding, "reviewer": reviewer_binding},
             latest_initialization_receipts=latest,
         )
 
     for kwargs in (
+        # Uncertain classification with no positively terminal role effect:
+        # both admitted bindings carry no receipt, and receipt absence alone
+        # is never the proof.
         {"effect_evidence": "effect_unclassified", "initialization_receipts": [], "latest": {}},
+        # A Task-wide outstanding initialization receipt is conservatively
+        # outstanding runtime work.
         {
             "effect_evidence": "known_failed",
             "initialization_receipts": [object()],
             "latest": {},
         },
+        # An admitted role receipt is potentially active work.
         {
             "effect_evidence": "known_failed",
             "initialization_receipts": [],
@@ -3977,11 +4019,6 @@ def test_an_uncertain_ordinary_initialization_failure_keeps_the_cancel_veto(
                     outcome={},
                 )
             },
-        },
-        {
-            "effect_evidence": "known_failed",
-            "initialization_receipts": [],
-            "latest": {},
         },
     ):
         _wiring(**kwargs)

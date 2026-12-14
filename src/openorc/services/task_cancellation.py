@@ -909,18 +909,24 @@ def _ordinary_initialization_failure_accounted(
     The ordinary Owner-Cancel complement of the #496 maintenance exception,
     at the same pristine stage: the bootstrap-claim failure episode in the
     bootstrap's own family is terminally escalated to the Task's exact
-    current blocking composition with coherent identity evidence and a
-    positive effect class (the proven pre-effect non-application, or the
-    positively observed terminal failure), no initialization receipt of the
-    Task is still outstanding, and every role's establishment effect is
-    positively terminal — a successfully settled, settled-failed, or
-    refused initialization receipt is positive accounting evidence and
-    never vetoes by itself, while a role with no initialization receipt was
-    positively never dispatched (the establishment claim commits its
-    receipt strictly before any external effect) and a role whose binding
-    exists without a terminal receipt is unaccounted. A success never
-    advances the workflow by itself: the accounting reads the escalated
-    episode, not the receipt's success, as the disposition fact.
+    current blocking composition with coherent identity evidence, no
+    initialization receipt of the Task is still outstanding, and every
+    role's establishment effect is positively terminal. The actual
+    admitted-binding shape governs: both role bindings are admitted before
+    the bootstrap claim, so a binding normally exists for every role; its
+    establishment effect is positively terminal when its latest
+    initialization receipt is settled (a successful settlement is positive
+    accounting evidence that never advances the workflow by itself) or
+    refused (the proven pre-effect refusal). A role with no initialization
+    receipt was never dispatched to the receipt boundary — the establishment
+    dispatch records its receipt after the external allocation and strictly
+    before any admission, so a definitive pre-receipt failure (the
+    allocation boundary) or a never-reached role leaves none — accounted by
+    the escalated episode's positive attribution, never by receipt absence
+    alone: under the conservatively unclassified effect evidence the
+    accounting additionally requires at least one role carrying a terminal
+    receipt, the positively attributable failure fact. A missing, foreign,
+    or outstanding receipt keeps the veto.
     """
     if evidence.stage is not None:
         return False
@@ -932,32 +938,50 @@ def _ordinary_initialization_failure_accounted(
     )
     if escalated_block is None:
         return False
-    if escalated_block.context.get("effect_evidence") not in (
+    effect_evidence = escalated_block.context.get("effect_evidence")
+    if effect_evidence not in (
         FailureEffectEvidence.PRE_EFFECT_NOT_APPLIED.value,
         FailureEffectEvidence.KNOWN_FAILED.value,
+        FailureEffectEvidence.EFFECT_UNCLASSIFIED.value,
     ):
         return False
     if list_outstanding_session_initialization_receipts(transaction_pool, task_id=task.id):
         return False
+    terminal_receipt_seen = False
     for role in (WorkflowRole.PRODUCER, WorkflowRole.REVIEWER):
         binding = session_records.get_task_agent_session(
             transaction_pool, task_id=task.id, role=role
         )
         if binding is None:
-            # The role was never admitted or dispatched: no establishment
+            # No admission exists for the role at all: no establishment
             # claim, receipt, or allocation exists to account.
             continue
         receipt = get_latest_session_initialization_receipt(
             transaction_pool, task_agent_session_id=binding.id
         )
-        if (
-            receipt is None
-            or receipt.workspace_id != task.workspace_id
-            or receipt.task_id != task.id
-            or receipt.status
-            not in (TaskDetachedTurnReceiptStatus.SETTLED, TaskDetachedTurnReceiptStatus.REFUSED)
+        if receipt is None:
+            # The role was never dispatched to the receipt boundary: the
+            # establishment dispatch records its receipt after the external
+            # allocation and strictly before any admission, so a definitive
+            # pre-receipt failure or a never-reached role leaves none. The
+            # escalated episode's attribution — never the receipt absence
+            # alone — accounts it; the unclassified-effect gate below keeps
+            # the uncertain shapes vetoed.
+            continue
+        if receipt.workspace_id != task.workspace_id or receipt.task_id != task.id:
+            return False
+        if receipt.status not in (
+            TaskDetachedTurnReceiptStatus.SETTLED,
+            TaskDetachedTurnReceiptStatus.REFUSED,
         ):
             return False
+        terminal_receipt_seen = True
+    # The coordinator classifies registration/allocation-refusal error
+    # classes conservatively; without any positively terminal role effect
+    # the uncertain classification is not positive accounting (issue #510:
+    # uncertain effects veto).
+    if effect_evidence == FailureEffectEvidence.EFFECT_UNCLASSIFIED.value:
+        return terminal_receipt_seen
     return True
 
 
@@ -990,25 +1014,37 @@ def _prepare_dispatch_failure_accounted(
     )
     if escalated_block is None:
         return False
-    if escalated_block.context.get("effect_evidence") not in (
+    effect_evidence = escalated_block.context.get("effect_evidence")
+    if effect_evidence not in (
         FailureEffectEvidence.PRE_EFFECT_NOT_APPLIED.value,
         FailureEffectEvidence.KNOWN_FAILED.value,
+        FailureEffectEvidence.EFFECT_UNCLASSIFIED.value,
     ):
         return False
-    for receipt in _interrupted_turn_receipts_for_original_attempt(
+    receipts = _interrupted_turn_receipts_for_original_attempt(
         transaction_pool,
         task=task,
         original_attempt_kind=OriginalAttemptKind.PLANNING_BOOTSTRAP_CLAIM,
         original_attempt_id=evidence.claim_token,
         operation=PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE,
-    ):
-        if receipt.status is TaskDetachedTurnReceiptStatus.REFUSED:
-            return True
-        if receipt.status is TaskDetachedTurnReceiptStatus.SETTLED and receipt.outcome.get(
-            SETTLEMENT_OUTCOME_LABEL_KEY
-        ) in (SETTLEMENT_OBSERVED_FAILURE, SETTLEMENT_INTERRUPTED_TURN):
-            return True
-    return False
+    )
+    if effect_evidence == FailureEffectEvidence.EFFECT_UNCLASSIFIED.value:
+        # The coordinator's bootstrap evidence classification recognizes only
+        # selected runtime exception classes as positive pre-effect proof; a
+        # registration/admission refusal can therefore escalate conservatively
+        # unclassified despite the durable fact. The exact receipt-backed
+        # refusal is the positive pre-effect accounting (issue #510) — never
+        # the classification alone.
+        return any(receipt.status is TaskDetachedTurnReceiptStatus.REFUSED for receipt in receipts)
+    return any(
+        receipt.status is TaskDetachedTurnReceiptStatus.REFUSED
+        or (
+            receipt.status is TaskDetachedTurnReceiptStatus.SETTLED
+            and receipt.outcome.get(SETTLEMENT_OUTCOME_LABEL_KEY)
+            in (SETTLEMENT_OBSERVED_FAILURE, SETTLEMENT_INTERRUPTED_TURN)
+        )
+        for receipt in receipts
+    )
 
 
 def _prepare_transition_failure_accounted(
