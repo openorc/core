@@ -661,3 +661,60 @@ def test_a_malformed_command_body_is_the_framework_validation_error(
     response = client.post(_gate_path("resume-abort"), json={})
 
     assert response.status_code == 422
+
+
+# --- the refused-submission disposition (issue #513) -------------------------
+
+
+def test_a_refused_continue_submission_disposes_the_resume_record(
+    exceptional_seam: Any,
+    settings_factory: Any,
+    owner_profile: Profile,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #513: a definitively refused Resume/Continue submission is a
+    known non-delivery with no supported recovery path — the transport still
+    reports the committed authorization with its ``known_refused`` delivery
+    evidence, and the disposition seam disposes the unclaimed resume record
+    through the established non-delivery accounting with the exact
+    committed subject facts. An uncertain submission never disposes."""
+    from openorc.workers import task_workflow
+
+    dispositions: list[dict[str, Any]] = []
+
+    def _recording_disposition(_pool: Any, **kwargs: Any) -> None:
+        dispositions.append(kwargs)
+
+    for case in (
+        (SubmissionResult.refused(SubmissionRefusalReason.QUEUE_UNAVAILABLE), True),
+        (SubmissionResult.uncertain(), False),
+    ):
+        submission_result, expect_disposition = case
+        seen_before = len(dispositions)
+        submitter = _RecordingSubmitter(submission_result)
+        client = _client(settings_factory(), owner_profile, submitter)
+        seam = exceptional_seam(continue_result=_continue_outcome())
+        monkeypatch.setattr(
+            task_workflow, "dispose_refused_resume_submission", _recording_disposition
+        )
+
+        response = client.post(_gate_path("continue-cost-limit"), json=_COMMAND_BODY)
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["continuation_outcome"] == (
+            "known_refused" if expect_disposition else "uncertain"
+        )
+        assert len(seam["continues"]) == 1
+        if expect_disposition:
+            assert len(dispositions) == seen_before + 1
+            disposed = dispositions[-1]
+            assert disposed["workspace_id"] == _WORKSPACE_ID
+            assert disposed["task_id"] == _TASK_ID
+            assert disposed["profile_id"] == _OWNER_PROFILE_ID
+            assert disposed["expected_state_token"] == _ROTATED_STATE_TOKEN
+            assert disposed["restored_status"] is TaskStatus.IMPLEMENTING
+            assert disposed["refusal_reason"] == "queue_unavailable"
+            assert disposed["task_resume_intent_id"] == _RESUME_ID
+        else:
+            assert len(dispositions) == seen_before

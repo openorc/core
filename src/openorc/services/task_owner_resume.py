@@ -178,6 +178,9 @@ from openorc.services.task_subject_guards import (
     require_current_task,
     require_owner_gate_unresolved_block_subject,
 )
+from openorc.services.task_workflow_operation_coordinator import (
+    coordinate_task_workflow_operation,
+)
 from openorc.services.transaction_composition import composed_transaction
 from openorc.services.workspace_authorization import require_workspace_task
 
@@ -191,6 +194,7 @@ __all__ = [
     "SessionResumeOutcomeKind",
     "blocked_continuation_durably_offered",
     "dispatch_authorized_task_resume",
+    "dispose_refused_resume_submission",
     "resume_task_after_abort",
 ]
 
@@ -1099,6 +1103,144 @@ def dispatch_authorized_task_resume(
             observation_registrar=observation_registrar,
             completion_handoff=completion_handoff,
         )
+
+
+_RESUME_SUBMISSION_DISPOSITION_SPAN_NAME: Final[str] = (
+    "task_owner_resume.dispose_refused_resume_submission"
+)
+
+
+def dispose_refused_resume_submission(
+    pool: DatabasePool,
+    *,
+    workspace_id: UUID,
+    task_id: UUID,
+    task_resume_intent_id: UUID,
+    profile_id: UUID,
+    expected_state_token: UUID,
+    restored_status: TaskStatus,
+    refusal_reason: str,
+) -> None:
+    """Dispose one definitively refused session-resume continuation submission.
+
+    A ``KNOWN_REFUSED`` F1 submission of the authorized ``TASK_SESSION_RESUME``
+    continuation is a definitively known non-delivery of the committed
+    Resume/Continue authorization's continuation with no supported recovery
+    path: the dispatch will never run, so the record would otherwise stay
+    ``authorized`` forever — vetoing the Owner Cancel action behind the
+    cancellation accounting's non-terminal-resume guard. The disposition
+    reuses the established resume non-delivery accounting and Level 2/3
+    disposition composition exactly (issue #509 machinery); it never
+    fabricates a dispatch receipt, never attributes the refusal to another
+    invocation's claimed work, never reopens the resolved Abort/Cost gate or
+    block, and never replays the original prompt or mints another session.
+
+    Two boundaries:
+
+    - **The guarded unclaimed-record settlement** (one short composed
+      transaction under the Task row lock): the exact Task must still be
+      non-archived under the authorization's rotated token in its restored
+      status, and the addressed record must exist in the addressed scope and
+      still be ``authorized`` — never claimed, dispatched, or terminal. A
+      moved-on Task applies nothing (the stale refusal owns nothing), and a
+      record that a concurrent dispatch already claimed stays that
+      invocation's work with its own machinery. On the proven current
+      subject the record settles to the terminal ``non_delivered`` outcome
+      with truthful submission-seam provenance — explicitly distinct from
+      the dispatch-phase refusals, never a fabricated dispatch outcome.
+    - **The existing escalation composition** (strictly after the settlement
+      committed): the failure reports under the record's own
+      ``SESSION_RESUME`` family through the F5b coordinator's typed failure
+      handoff exactly as the established dispatch-failure route does — the
+      committed ``non_delivered`` outcome is the positive pre-effect
+      evidence, the family pairs with no retry-eligible code, so the Level 2
+      triage escalates through the standard Type B ``BLOCK_RESOLUTION``
+      fallback with the failure episode stamped to its exact TaskBlock. That
+      is exactly the accounting the Owner Cancel action's resume lineage
+      requires: the terminal record and its escalated episode keep Cancel
+      reachable when all other safety conditions hold, with every
+      independent cancellation veto intact.
+    """
+    _require_uuid_command(workspace_id, "workspace_id")
+    _require_uuid_command(task_id, "task_id")
+    _require_uuid_command(task_resume_intent_id, "task_resume_intent_id")
+    _require_uuid_command(profile_id, "profile_id")
+    _require_uuid_command(expected_state_token, "expected_state_token")
+    if not isinstance(restored_status, TaskStatus):
+        raise InvalidCommandError("restored_status must be a TaskStatus")
+    if not isinstance(refusal_reason, str) or not refusal_reason.strip():
+        raise InvalidCommandError("refusal_reason must be a non-empty string")
+    with application_span(_SERVICE_TRACER_SCOPE, _RESUME_SUBMISSION_DISPOSITION_SPAN_NAME) as span:
+        annotate_span(
+            span,
+            operation=_RESUME_SUBMISSION_DISPOSITION_SPAN_NAME,
+            workspace_id=str(workspace_id),
+            task_id=str(task_id),
+        )
+        with composed_transaction(pool) as transaction_pool:
+            locked = task_records.get_task_for_update(transaction_pool, task_id)
+            if locked is None or locked.workspace_id != workspace_id:
+                return
+            if (
+                locked.archived_at is not None
+                or locked.state_token != expected_state_token
+                or locked.status is not restored_status
+            ):
+                # The subject the committed authorization left has moved on:
+                # this stale refusal owns nothing and the durable state owns
+                # every later outcome.
+                return
+            record = get_task_resume_intent(
+                transaction_pool, task_resume_intent_id=task_resume_intent_id
+            )
+            if record is None or record.workspace_id != workspace_id or record.task_id != task_id:
+                return
+            if record.status is not TaskResumeIntentStatus.AUTHORIZED:
+                # A concurrent dispatch already claimed the record: its
+                # outcome belongs to that invocation's own machinery, never
+                # to this submission's refusal.
+                return
+            settled = record_task_resume_intent_outcome(
+                transaction_pool,
+                task_resume_intent_id=task_resume_intent_id,
+                status=TaskResumeIntentStatus.NON_DELIVERED,
+                outcome={"submission": "non_delivered", "refusal": refusal_reason},
+            )
+            if settled is None:  # pragma: no cover - guarded above under the Task row lock
+                return
+        # Strictly after the settlement committed: the report's committed
+        # evidence is the record's own terminal non-delivery. The
+        # coordinator reports the verified identity to the Level 2 triage
+        # once and re-raises this seam's own typed report unchanged; only
+        # that expected propagation is contained here.
+        report = ExternalOperationFailedError(
+            "the session-resume continuation submission was refused before "
+            "any delivery; the record carries its terminal non-delivery"
+        )
+
+        def report_refused_submission(evidence: InvocationAttemptEvidence) -> None:
+            evidence.record_task_token(expected_state_token)
+            evidence.record_attempt(
+                family=PendingTaskRuntimeInteractionOperation.SESSION_RESUME,
+                original_attempt_kind=OriginalAttemptKind.OWNER_CONTROL_INTENT,
+                original_attempt_id=task_resume_intent_id,
+                phase="session_resume_submission",
+            )
+            raise report
+
+        try:
+            coordinate_task_workflow_operation(
+                pool,
+                expected_status=restored_status,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                profile_id=profile_id,
+                expected_state_token=expected_state_token,
+                invoke_level_one=report_refused_submission,
+            )
+        except ExternalOperationFailedError as error:
+            if error is not report:
+                raise
 
 
 _RESUME_REGISTRATION_REFUSAL_KIND: Final[str] = "observation_registration_refused"

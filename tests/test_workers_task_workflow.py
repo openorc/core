@@ -932,7 +932,13 @@ def test_implementation_approval_continuation_submits_the_exact_invocation() -> 
     authorization = cast(
         Any,
         SimpleNamespace(
-            task=SimpleNamespace(id=_TASK_ID, workspace_id=_WORKSPACE_ID, state_token=_NEXT_TOKEN),
+            task=SimpleNamespace(
+                id=_TASK_ID,
+                workspace_id=_WORKSPACE_ID,
+                state_token=_NEXT_TOKEN,
+                status=TaskStatus.IMPLEMENTING,
+                current_owner_gate_id=None,
+            ),
             owner_gate=SimpleNamespace(id=_OWNER_GATE_ID),
         ),
     )
@@ -959,11 +965,18 @@ def test_pr_authorization_approval_continuation_submits_the_exact_invocation() -
     authorization = cast(
         Any,
         SimpleNamespace(
-            task=SimpleNamespace(id=_TASK_ID, workspace_id=_WORKSPACE_ID, state_token=_NEXT_TOKEN),
+            task=SimpleNamespace(
+                id=_TASK_ID,
+                workspace_id=_WORKSPACE_ID,
+                state_token=_NEXT_TOKEN,
+                status=TaskStatus.IMPLEMENTING,
+                current_owner_gate_id=None,
+            ),
             owner_gate=SimpleNamespace(id=_OWNER_GATE_ID),
         ),
     )
 
+    authorization.task.status = TaskStatus.WAITING_FOR_OWNER
     result = task_workflow.submit_pr_composition_after_approval(
         authorization, profile_id=_PROFILE_ID, dependencies=dependencies
     )
@@ -1472,6 +1485,7 @@ def test_the_completion_handoff_transitions_and_arranges_the_initial_plan(
         state_token=_NEXT_TOKEN,
         status=TaskStatus.PLANNING,
         current_plan_revision_id=None,
+        current_owner_gate_id=None,
     )
     claim_token = UUID("0f1c2d3e-4a5b-6c7d-8e9f-00000000000a")
     evidence = SimpleNamespace(
@@ -1962,6 +1976,7 @@ def test_the_completion_handoff_submits_the_planning_review_after_a_plan_result(
         state_token=_NEXT_TOKEN,
         status=TaskStatus.PLANNING,
         current_plan_revision_id=uuid4(),
+        current_owner_gate_id=None,
     )
     monkeypatch.setattr(
         task_workflow.task_records,
@@ -2662,7 +2677,13 @@ def test_pr_composition_composition_submits_the_pr_review_on_the_continuation_pa
     pull_request_id = uuid4()
     dispatched = SimpleNamespace(
         published=SimpleNamespace(
-            task=SimpleNamespace(state_token=published_token),
+            task=SimpleNamespace(
+                workspace_id=_WORKSPACE_ID,
+                id=_TASK_ID,
+                state_token=published_token,
+                status=TaskStatus.REVIEWING,
+                current_owner_gate_id=None,
+            ),
             pull_request=SimpleNamespace(id=pull_request_id),
         )
     )
@@ -2729,7 +2750,16 @@ def test_the_completion_handoff_publishes_the_pr_compose_family_and_submits_the_
     )
     pull_request_id = uuid4()
     published = SettledTaskPrPublication(
-        task=cast(Any, SimpleNamespace(state_token=_NEXT_TOKEN)),
+        task=cast(
+            Any,
+            SimpleNamespace(
+                workspace_id=_WORKSPACE_ID,
+                id=_TASK_ID,
+                state_token=_NEXT_TOKEN,
+                status=TaskStatus.REVIEWING,
+                current_owner_gate_id=None,
+            ),
+        ),
         pull_request=cast(Any, SimpleNamespace(id=pull_request_id)),
         approving_profile_id=_PROFILE_ID,
     )
@@ -3648,3 +3678,93 @@ def test_an_unreadable_or_moved_due_time_waits_nothing_and_still_invokes(
         )
     assert waits == []
     assert merge_retry.call_count == 1
+
+
+# --- the refused-continuation disposition (issue #513) -----------------------
+
+
+def _run_plan_result_handoff(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    outcomes: list[SubmissionResult],
+) -> tuple[list[OperationInvocation], list[dict[str, Any]]]:
+    """Run the plan-result route once over a scripted submitter, recording the
+    submitted invocations and the shared disposition service's calls."""
+    dependencies, submitter = make_queue_dependencies()
+    submitter.outcomes = list(outcomes)
+    task = SimpleNamespace(
+        id=_TASK_ID,
+        workspace_id=_WORKSPACE_ID,
+        state_token=_NEXT_TOKEN,
+        status=TaskStatus.PLANNING,
+        current_plan_revision_id=uuid4(),
+        current_owner_gate_id=None,
+    )
+    monkeypatch.setattr(
+        task_workflow.task_records,
+        "get_task",
+        lambda _pool, *, task_id: task if task_id == _TASK_ID else None,
+    )
+    monkeypatch.setattr(
+        task_workflow,
+        "get_workspace",
+        lambda _pool, workspace_id: SimpleNamespace(owner_profile_id=_PROFILE_ID),
+    )
+    dispositions: list[dict[str, Any]] = []
+
+    def _recording_disposition(_pool: Any, **kwargs: Any) -> None:
+        dispositions.append(kwargs)
+
+    monkeypatch.setattr(
+        task_workflow, "dispose_refused_workflow_continuation", _recording_disposition
+    )
+
+    handoff = task_workflow.build_detached_completion_handoff(dependencies)
+    handoff.handoff_settled_completion(
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        operation=PendingTaskRuntimeInteractionOperation.INITIAL_PLAN_DISPATCH,
+    )
+    return submitter.submissions, dispositions
+
+
+def test_a_refused_plan_result_review_submission_is_durably_disposed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #513: the plan-result route's refused ``TASK_PLANNING_REVIEW``
+    submission is a definitively known non-delivery with no supported
+    recovery path — the shared guarded disposition service disposes it with
+    the exact committed subject facts while the submission outcome stays
+    transport information only and the handoff still succeeds."""
+    submissions, dispositions = _run_plan_result_handoff(
+        monkeypatch, outcomes=[SubmissionResult.refused(SubmissionRefusalReason.QUEUE_UNAVAILABLE)]
+    )
+
+    assert len(submissions) == 1
+    assert len(dispositions) == 1
+    disposed = dispositions[0]
+    assert disposed["workspace_id"] == _WORKSPACE_ID
+    assert disposed["task_id"] == _TASK_ID
+    assert disposed["profile_id"] == _PROFILE_ID
+    assert disposed["expected_state_token"] == _NEXT_TOKEN
+    assert disposed["expected_status"] is TaskStatus.PLANNING
+    assert disposed["expected_current_owner_gate_id"] is None
+    assert disposed["invocation_kind"] == OperationKind.TASK_PLANNING_REVIEW.value
+    assert disposed["refusal_reason"] == "queue_unavailable"
+    assert disposed["subject"]["plan_revision_id"]
+
+
+def test_accepted_and_uncertain_continuation_submissions_never_dispose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a definitively known refusal disposes anything: an accepted
+    submission is delivery, and an uncertain submission is neither acceptance
+    nor proven non-delivery — neither is ever reported as non-delivery."""
+    for outcomes in (
+        [SubmissionResult.accepted()],
+        [SubmissionResult.uncertain()],
+    ):
+        submissions, dispositions = _run_plan_result_handoff(monkeypatch, outcomes=outcomes)
+
+        assert len(submissions) == 1
+        assert dispositions == []
