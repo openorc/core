@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import types
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, cast
 
 import pytest
@@ -41,6 +43,7 @@ from openorc.services.errors import (
 )
 from openorc.services.task_pr_remediation import (
     SettledPrRemediationVerification,
+    dispatch_pr_remediation_detached,
     verify_settled_pr_remediation_push,
 )
 from tests.fakes.agent_runtime import (
@@ -1108,3 +1111,206 @@ def test_an_attributed_access_failure_reconciliation_read_installs_the_level_3_b
     assert block_context["execution_id"] == str(execution_row[0])
     assert block_context["review_iteration_id"] == str(_REVIEW_ITERATION_ID)
     assert block_context["addressed_head_sha"] == _HEAD_SHA
+
+
+# --- issue #508: the detached remediation dispatch's attachment boundary -------------
+
+
+class _FailingAttachment:
+    """The zero-arg producer attachment factory that fails on acquisition."""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    def __call__(self) -> Any:
+        @contextmanager
+        def lease() -> Iterator[Any]:
+            raise self._error
+            yield  # pragma: no cover - unreachable
+
+        return lease()
+
+
+class _CapabilityMissingRuntime:
+    """A runtime lease without the detached-turn capability."""
+
+    def __enter__(self) -> _CapabilityMissingRuntime:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        return None
+
+
+def _remediation_dispatch_call(
+    conn: ScriptedConnection,
+    *,
+    factory: Any,
+    registrar: Any,
+    handoff: Any,
+) -> Any:
+    return dispatch_pr_remediation_detached(
+        _pool(conn),
+        profile_id=_OWNER_PROFILE_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        expected_state_token=_STATE_TOKEN,
+        addressed_iteration=_addressed_iteration_domain(),
+        producer_runtime_factory=factory,
+        observation_registrar=registrar,
+        completion_handoff=handoff,
+    )
+
+
+def _execution_failed_event_kinds(conn: ScriptedConnection) -> list[str]:
+    kinds: list[str] = []
+    for sql, params in conn.executed:
+        if _EVENT_INSERT(sql, None) and params is not None:
+            for value in params:
+                payload = getattr(value, "obj", value)
+                if isinstance(payload, dict):
+                    kind = payload.get("failure_kind")
+                    if kind in ("runtime_pre_effect", "authority_stale"):
+                        kinds.append(str(kind))
+    return kinds
+
+
+def test_a_known_remediation_attachment_failure_finalizes_the_claimed_attempt() -> None:
+    """The committed remediation reservation precedes the fallible attachment
+    boundary (issue #508): a known attachment failure refuses the receipt,
+    finalizes the claimed ``running`` attempt ``failed_transient`` with the
+    runtime-pre-effect label, and propagates the original typed error for
+    the F5b coordinator — the model turn was positively never submitted."""
+    conn = ScriptedConnection()
+    _script_claim(conn)
+    conn.on(_RECEIPT_INSERT, _remediation_receipt_row())
+    conn.on(_RECEIPT_REFUSE, _remediation_receipt_row(status="refused"))
+    conn.on(_EXECUTION_STATUS_UPDATE, _claimed_execution_row(status="failed_transient"))
+    conn.on(_EVENT_INSERT, _event_returned_row("execution_failed"))
+    registrar = _RecordingRegistrar()
+    handoff = _RecordingHandoff()
+
+    with pytest.raises(ExternalOperationFailedError, match="runtime attachment failed"):
+        _remediation_dispatch_call(
+            conn,
+            factory=_FailingAttachment(
+                ExternalOperationFailedError(
+                    "the cline runtime attachment failed before any workflow effect"
+                )
+            ),
+            registrar=registrar,
+            handoff=handoff,
+        )
+
+    assert any(_RECEIPT_REFUSE(sql, None) for sql, _ in conn.executed)
+    status_updates = [
+        params[0]
+        for sql, params in conn.executed
+        if _EXECUTION_STATUS_UPDATE(sql, params) and params is not None
+    ]
+    assert status_updates and status_updates[0] == "failed_transient"
+    assert _execution_failed_event_kinds(conn) == ["runtime_pre_effect"]
+    assert registrar.registrations == []
+    assert handoff.calls == []
+
+
+def test_an_uncertain_remediation_attachment_outcome_is_also_a_proven_non_delivery() -> None:
+    """Attachment uncertainty is not dispatch uncertainty (issue #508
+    review): attachment precedes registration and admission, so the turn is
+    positively not submitted — the claimed attempt finalizes truthfully
+    while the original typed uncertainty propagates for the coordinator."""
+    conn = ScriptedConnection()
+    _script_claim(conn)
+    conn.on(_RECEIPT_INSERT, _remediation_receipt_row())
+    conn.on(_RECEIPT_REFUSE, _remediation_receipt_row(status="refused"))
+    conn.on(_EXECUTION_STATUS_UPDATE, _claimed_execution_row(status="failed_transient"))
+    conn.on(_EVENT_INSERT, _event_returned_row("execution_failed"))
+    registrar = _RecordingRegistrar()
+    handoff = _RecordingHandoff()
+
+    with pytest.raises(ExternalOperationUncertainError, match="runtime attachment"):
+        _remediation_dispatch_call(
+            conn,
+            factory=_FailingAttachment(
+                ExternalOperationUncertainError(
+                    "the outcome of the cline runtime attachment is unknown"
+                )
+            ),
+            registrar=registrar,
+            handoff=handoff,
+        )
+
+    assert any(_RECEIPT_REFUSE(sql, None) for sql, _ in conn.executed)
+    status_updates = [
+        params[0]
+        for sql, params in conn.executed
+        if _EXECUTION_STATUS_UPDATE(sql, params) and params is not None
+    ]
+    assert status_updates and status_updates[0] == "failed_transient"
+    assert _execution_failed_event_kinds(conn) == ["runtime_pre_effect"]
+
+
+def test_a_missing_remediation_detached_capability_refuses_and_finalizes() -> None:
+    """A runtime without the detached-turn capability is a proven pre-effect
+    failure after the committed reservation: truthful failed_transient
+    accounting and the typed failure for the F5b coordinator."""
+    conn = ScriptedConnection()
+    _script_claim(conn)
+    conn.on(_RECEIPT_INSERT, _remediation_receipt_row())
+    conn.on(_RECEIPT_REFUSE, _remediation_receipt_row(status="refused"))
+    conn.on(_EXECUTION_STATUS_UPDATE, _claimed_execution_row(status="failed_transient"))
+    conn.on(_EVENT_INSERT, _event_returned_row("execution_failed"))
+    registrar = _RecordingRegistrar()
+    handoff = _RecordingHandoff()
+
+    with pytest.raises(ExternalOperationFailedError, match="detached turn"):
+        _remediation_dispatch_call(
+            conn,
+            factory=lambda: _CapabilityMissingRuntime(),
+            registrar=registrar,
+            handoff=handoff,
+        )
+
+    assert any(_RECEIPT_REFUSE(sql, None) for sql, _ in conn.executed)
+    status_updates = [
+        params[0]
+        for sql, params in conn.executed
+        if _EXECUTION_STATUS_UPDATE(sql, params) and params is not None
+    ]
+    assert status_updates and status_updates[0] == "failed_transient"
+    assert _execution_failed_event_kinds(conn) == ["runtime_pre_effect"]
+
+
+def test_a_post_attachment_authority_movement_finalizes_failed_final() -> None:
+    """Authority movement between the committed claim and the admission is a
+    typed semantic refusal, never a block and never triaged (issue #508):
+    the receipt is refused and the claimed attempt finalizes ``failed_final``
+    under the authority-stale label."""
+    conn = ScriptedConnection()
+    _script_claim(conn)
+    conn.on(_RECEIPT_INSERT, _remediation_receipt_row())
+    moved_row = _task_row(state_token=uuid.uuid4())
+    conn.on(_TASK_READ_LOCKED, moved_row)
+    conn.on(_TASK_READ, moved_row)
+    conn.on(_RECEIPT_REFUSE, _remediation_receipt_row(status="refused"))
+    conn.on(_EXECUTION_STATUS_UPDATE, _claimed_execution_row(status="failed_final"))
+    conn.on(_EVENT_INSERT, _event_returned_row("execution_failed"))
+    registrar = _RecordingRegistrar()
+    handoff = _RecordingHandoff()
+
+    with pytest.raises(StaleOperationError):
+        _remediation_dispatch_call(
+            conn,
+            factory=_producer_factory(_prepared_producer_adapter(FakePool(conn))),
+            registrar=registrar,
+            handoff=handoff,
+        )
+
+    assert any(_RECEIPT_REFUSE(sql, None) for sql, _ in conn.executed)
+    status_updates = [
+        params[0]
+        for sql, params in conn.executed
+        if _EXECUTION_STATUS_UPDATE(sql, params) and params is not None
+    ]
+    assert status_updates and status_updates[0] == "failed_final"
+    assert _execution_failed_event_kinds(conn) == ["authority_stale"]
+    assert registrar.registrations == []

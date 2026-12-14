@@ -112,6 +112,7 @@ from openorc.adapters.github import (
     GitHubRepositoryObservation,
     GitHubRequestRejectedError,
 )
+from openorc.domain.blocks import TaskBlockReason, canonical_task_block_context
 from openorc.domain.connections import WorkflowRole
 from openorc.domain.detached_turns import TaskDetachedTurnReceipt
 from openorc.domain.events import WorkflowEventActor, WorkflowEventType
@@ -134,6 +135,7 @@ from openorc.domain.tasks import Task, TaskStatus
 from openorc.observability import annotate_span, application_span
 from openorc.persistence import planning as planning_records
 from openorc.persistence import reviews as review_records
+from openorc.persistence import send_claims as send_claim_records
 from openorc.persistence import tasks as task_records
 from openorc.persistence.detached_turns import refuse_task_detached_turn_receipt
 from openorc.persistence.intents import record_task_resume_intent_outcome
@@ -172,6 +174,8 @@ from openorc.services.operation_attempt_evidence import InvocationAttemptEvidenc
 from openorc.services.profile_lifecycle_guard import require_account_operational
 from openorc.services.review_result_envelope import serialize_review_result
 from openorc.services.task_completion_handoff import DetachedTurnCompletionHandoff
+from openorc.services.task_exceptional_blocking import install_exceptional_block_gate
+from openorc.services.task_level3_blocking_catalog import classify_blocking_case
 from openorc.services.task_planning_bootstrap import TaskPlanningPreparationOutcome
 from openorc.services.task_runtime_send_claims import (
     RUNTIME_PRE_EFFECT_FAILURE_KIND,
@@ -998,6 +1002,7 @@ def _refuse_plan_dispatch_quietly(
     send_claim: TaskRuntimeSendClaim,
     *,
     refusal_kind: str,
+    failure_kind: str = RUNTIME_PRE_EFFECT_FAILURE_KIND,
 ) -> None:
     """Mark a claimed plan receipt refused and its claim known-nondelivery.
 
@@ -1032,7 +1037,7 @@ def _refuse_plan_dispatch_quietly(
             claim=send_claim,
             workspace_id=send_claim.workspace_id,
             task_id=send_claim.task_id,
-            failure_kind=RUNTIME_PRE_EFFECT_FAILURE_KIND,
+            failure_kind=failure_kind,
         )
     except Exception as error:  # noqa: BLE001 - containment, never masking
         logger.warning(
@@ -1042,12 +1047,226 @@ def _refuse_plan_dispatch_quietly(
         )
 
 
+# The safe failure-kind label of a claimed dispatch whose post-claim subject
+# reproof refused: an authority movement after the claim, before any effect
+# (issue #508) — never a runtime label and never a fabricated outcome.
+_AUTHORITY_STALE_FAILURE_KIND: Final[str] = "authority_stale"
+
+# The guarded Level 3 block of an uncontinuable attributed pre-reservation
+# read failure is an OpenOrc typed observation, never an Owner or runtime
+# attribution: it installs under the truthful OPENORC actor (issue #508).
+_OPENORC_ACTOR = event_coordination.WorkflowActorContext(WorkflowEventActor.OPENORC, None)
+
+
+def _github_read_failure_block_reason(error: ApplicationError) -> tuple[TaskBlockReason, str]:
+    """The block reason and safe detection token of one attributed GitHub read.
+
+    The #508 pre-reservation read disposition mirrors the established #507
+    verification-read shape: the shared seams' normalized access condition
+    and known provider failures are durable diagnostic failures, and an
+    uncertain read outcome keeps its typed uncertainty reason. The detection
+    token names the failing read site only — never exception text.
+    """
+    if isinstance(error, ExternalOperationUncertainError):
+        return TaskBlockReason.EXTERNAL_OPERATION_UNCERTAIN, "github_repository_base_uncertain"
+    if isinstance(error, AuthorizationError):
+        return TaskBlockReason.UNKNOWN, "github_repository_base_access_failed"
+    return TaskBlockReason.UNKNOWN, "github_repository_base_read_failed"
+
+
+def _block_uncontinuable_plan_dispatch(
+    pool: DatabasePool,
+    *,
+    profile_id: UUID,
+    workspace_id: UUID,
+    task_id: UUID,
+    expected_state_token: UUID,
+    error: ApplicationError,
+    prior_plan_revision_id: UUID | None,
+    review_iteration_id: UUID | None,
+) -> Task | None:
+    """Atomically block the Task on an uncontinuable plan dispatch (issue #508).
+
+    The repository-base observation failed before any claim or receipt
+    existed, so no Level 2 attempt identity is attributable and the failure
+    is routed directly through the shared Level 3 blocking foundation: one
+    short composed transaction re-proving the account barrier and the exact
+    authorized durable workflow subject under the Task row lock — the same
+    entry/currentness guards the dispatch proved — together with the
+    subject's not-yet-advanced protection (no current revision on the fresh
+    path, the routed change request still the latest unresolved one on the
+    REVISE path, and no committed send claim for the exact subject). The
+    failed observation is deliberately presented to the Level 3
+    blocking-case catalog as no supported condition, so the policy selects
+    the Type B ``BLOCK_RESOLUTION`` diagnostic gate; this caller never
+    chooses a gate type. A subject that already moved on or already
+    advanced — a rotated token, a superseded change request, a competing
+    committed claim — applies nothing and returns ``None``: a stale,
+    foreign, or duplicate failure never blocks healthy work that has
+    already advanced or reserved the corresponding operation.
+    """
+    try:
+        with composed_transaction(pool) as transaction_pool:
+            require_account_operational(transaction_pool, profile_id=profile_id)
+            locked = task_records.get_task_for_update(transaction_pool, task_id)
+            if locked is None or locked.workspace_id != workspace_id:
+                return None
+            task = require_current_task(
+                transaction_pool,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                expected_state_token=expected_state_token,
+            )
+            if task.status is not TaskStatus.PLANNING or task.current_owner_gate_id is not None:
+                return None
+            if review_iteration_id is None:
+                if task.current_plan_revision_id is not None:
+                    return None
+                existing_claim = send_claim_records.get_task_runtime_send_claim_for_subject(
+                    transaction_pool,
+                    task_id=task_id,
+                    kind=TaskRuntimeSendClaimKind.INITIAL_PLAN_DISPATCH,
+                )
+            else:
+                # Narrowed by the routed REVISE subject form: a dispatched
+                # change request always carries its addressed revision.
+                assert prior_plan_revision_id is not None
+                prior_revision = require_current_plan_revision(
+                    transaction_pool,
+                    task=task,
+                    plan_revision_id=prior_plan_revision_id,
+                )
+                _require_routed_review_iteration(
+                    transaction_pool,
+                    workspace_id=workspace_id,
+                    task_id=task_id,
+                    review_iteration_id=review_iteration_id,
+                    prior_revision=prior_revision,
+                )
+                existing_claim = send_claim_records.get_task_runtime_send_claim_for_subject(
+                    transaction_pool,
+                    task_id=task_id,
+                    kind=TaskRuntimeSendClaimKind.PLANNING_REVISE_DISPATCH,
+                    review_iteration_id=review_iteration_id,
+                )
+            if existing_claim is not None:
+                return None
+            reason, detection = _github_read_failure_block_reason(error)
+            block_context = canonical_task_block_context(
+                {
+                    "detection": detection,
+                    "workspace_id": str(workspace_id),
+                    "task_id": str(task_id),
+                    **(
+                        {"review_iteration_id": str(review_iteration_id)}
+                        if review_iteration_id is not None
+                        else {}
+                    ),
+                }
+            )
+            gate_type = classify_blocking_case(None, block_context, reason)
+            installation = install_exceptional_block_gate(
+                transaction_pool,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                expected_state_token=expected_state_token,
+                expected_status=task.status,
+                expected_current_owner_gate_id=task.current_owner_gate_id,
+                gate_type=gate_type,
+                block_reason=reason,
+                block_context=block_context,
+                actor=_OPENORC_ACTOR,
+            )
+            return installation.task
+    except (NotFoundError, StaleOperationError):
+        # The subject moved on between the detection and the installation:
+        # the durable state is another seam's, and no block applies.
+        return None
+
+
+def _revalidate_plan_dispatch_subjects(
+    transaction_pool: DatabasePool,
+    *,
+    workspace_id: UUID,
+    task_id: UUID,
+    expected_state_token: UUID,
+    producer: TaskAgentSession,
+    prior_plan_revision_id: UUID | None,
+    review_iteration_id: UUID | None,
+) -> None:
+    """The post-attachment authority reproof before registration (issue #508).
+
+    The committed reservation precedes the fallible runtime-attachment
+    boundary, so the exact authorized subjects are re-proven under the Task
+    row lock after the attachment is acquired and before any registration
+    or admission: the exact current non-archived ``planning`` Task at the
+    caller's token with no current gate and — per continuation kind — still
+    no current revision, or the prior revision still current with the
+    routed change request still the latest-numbered one for it, together
+    with the exact prepared READY Producer binding. A moved-on subject is a
+    typed semantic refusal the caller's containment treats as a never-
+    dispatched continuation; it is never a block and never triaged.
+    """
+    # The Task row lock serializes this reproof against every composed Task
+    # transition (an Owner Abort, blocking, or cancellation that wins the
+    # lock first is a moved-on subject, never a raced reproof).
+    locked = task_records.get_task_for_update(transaction_pool, task_id)
+    if locked is None or locked.workspace_id != workspace_id:
+        raise NotFoundError("the requested task is not available in this workspace")
+    task = require_current_task(
+        transaction_pool,
+        workspace_id=workspace_id,
+        task_id=task_id,
+        expected_state_token=expected_state_token,
+    )
+    if task.status is not TaskStatus.PLANNING:
+        raise ConflictError(
+            "the addressed task is no longer in its coarse planning state; "
+            "the dispatched continuation is stale"
+        )
+    if task.current_owner_gate_id is not None:
+        raise ConflictError(
+            "the task carries a current owner gate; the dispatched continuation is stale"
+        )
+    _require_prepared_binding(
+        transaction_pool,
+        workspace_id=workspace_id,
+        task_id=task_id,
+        role=WorkflowRole.PRODUCER,
+        expected=producer,
+    )
+    if review_iteration_id is None:
+        if task.current_plan_revision_id is not None:
+            raise StaleOperationError(
+                "the task already has a current plan revision; the first-plan continuation is stale"
+            )
+        return
+    # Narrowed by the routed REVISE subject form: a dispatched change
+    # request always carries its addressed revision.
+    assert prior_plan_revision_id is not None
+    prior_revision = require_current_plan_revision(
+        transaction_pool,
+        task=task,
+        plan_revision_id=prior_plan_revision_id,
+    )
+    _require_routed_review_iteration(
+        transaction_pool,
+        workspace_id=workspace_id,
+        task_id=task_id,
+        review_iteration_id=review_iteration_id,
+        prior_revision=prior_revision,
+    )
+
+
 def _dispatch_plan_turn(
     pool: DatabasePool,
     *,
     workspace_id: UUID,
     task_id: UUID,
     producer: TaskAgentSession,
+    expected_state_token: UUID,
+    prior_plan_revision_id: UUID | None,
+    review_iteration_id: UUID | None,
     operation: PendingTaskRuntimeInteractionOperation,
     compose_claim_and_receipt: Callable[
         [DatabasePool], tuple[TaskRuntimeSendClaim, TaskDetachedTurnReceipt]
@@ -1061,22 +1280,32 @@ def _dispatch_plan_turn(
     """Admit one canonical plan instruction as one detached agent turn.
 
     The shared detached-dispatch mechanics of both plan families (issue
-    #335), mirroring the established detached-dispatch shape: the runtime
-    lease and the detached capability are acquired and duck-typed fail-closed
-    BEFORE any durable dispatch effect, the exact one-shot claim (with its
-    observed repository-base context) and the detached-turn receipt companion
-    commit in ONE short transaction strictly before any runtime effect, one
-    positively-required observation registration gates the admission, one
-    detached-turn admission carries the composed canonical instruction
-    verbatim, and the acknowledgement attach consumes any staged early
-    completion exactly once. No ``send`` and no blocking wait exists in this
-    path, and no database transaction is ever held across a runtime call.
+    #335; reordered by issue #508): the exact one-shot claim (with its
+    observed repository-base context) and the detached-turn receipt
+    companion commit in ONE short transaction FIRST — strictly before the
+    fallible runtime-attachment boundary and any runtime effect, so an
+    attachment or capability failure is positively attributable to the
+    committed claim identity the F5b coordinator triages — then the
+    runtime lease and the detached capability are acquired and duck-typed
+    fail-closed, the post-attachment authority reproof re-proves the exact
+    reserved subjects under the Task row lock, one positively-required
+    observation registration gates the admission, one detached-turn
+    admission carries the composed canonical instruction verbatim, and the
+    acknowledgement attach consumes any staged early completion exactly
+    once. No ``send`` and no blocking wait exists in this path, and no
+    database transaction is ever held across a runtime call.
 
-    Proven pre-effect failures refuse the receipt and record the claim's
-    known non-delivery, then raise the typed operational-failure classes the
-    F5b coordinator triages under the claim's own family. An uncertain
-    admission leaves the claim and receipt conservatively claimed and is
-    never re-dispatched. The dispatching worker returns after the
+    Attachment occurs before registration and admission, so the model turn
+    is positively not submitted by this invocation: a known or uncertain
+    attachment outcome is a proven non-delivery of the turn — the receipt
+    is refused and the claim records its known non-delivery, then the
+    original typed error propagates unchanged for the F5b coordinator. An
+    uncertain ADMISSION (after registration) is different: the turn may
+    have been submitted, so the claim and receipt stay conservatively
+    claimed and are never re-dispatched. Proven pre-effect failures refuse
+    the receipt and record the claim's known non-delivery, then raise the
+    typed operational-failure classes the F5b coordinator triages under the
+    claim's own family. The dispatching worker returns after the
     acknowledgement attach; the observed completion owns the settlement.
     """
     producer_external_session_id = producer.external_session_id
@@ -1089,35 +1318,81 @@ def _dispatch_plan_turn(
             "established-session registration seam"
         )
     with ExitStack() as attachment_stack:
-        runtime = attachment_stack.enter_context(producer_runtime_factory())
-        # The detached capability is duck-typed fail-closed BEFORE any durable
-        # dispatch effect: a runtime without it cannot serve the detached
-        # dispatch, and no claim or receipt was ever recorded.
-        admit = getattr(runtime, "admit_detached_turn", None)
-        if not callable(admit):
-            raise ExternalOperationFailedError(
-                "the producer runtime does not implement the detached turn "
-                "capability; the plan dispatch failed before any effect"
-            )
-        admit_detached_turn = cast(Callable[[str, str], AgentTurnAdmission], admit)
-
-        # --- The one short dispatch transaction: the exact pre-send claim
-        # (with its observed repository-base context) and the detached-turn
-        # receipt companion, committed atomically strictly before any runtime
-        # effect. A replayed or raced continuation never claims or dispatches
-        # again: the claim's one-shot subject guard and the
+        # --- The one short dispatch transaction commits FIRST (issue #508):
+        # the exact pre-send claim (with its observed repository-base
+        # context) and the detached-turn receipt companion, atomically
+        # strictly before the fallible runtime-attachment boundary and any
+        # runtime effect, so an attachment or capability failure is
+        # positively attributable to the committed claim identity the F5b
+        # coordinator triages. A replayed or raced continuation never claims
+        # or dispatches again: the claim's one-shot subject guard and the
         # single-outstanding-receipt invariant are durable from here. ---
         with composed_transaction(pool) as transaction_pool:
             send_claim, receipt = compose_claim_and_receipt(transaction_pool)
         if attempt_evidence is not None:
             # The F5b coordinator's handoff fact: this invocation's committed
-            # dispatch claim identity (#262).
+            # dispatch claim identity (#262). Recorded immediately after the
+            # commit, before anything below can fail (issue #268).
             attempt_evidence.record_attempt(
                 family=operation,
                 original_attempt_kind=OriginalAttemptKind.RUNTIME_SEND_CLAIM,
                 original_attempt_id=send_claim.id,
                 phase=operation.value,
             )
+        # --- The fallible runtime-attachment boundary: the lease and the
+        # detached capability are acquired after the committed reservation.
+        # Attachment precedes registration and admission, so the model turn
+        # is positively not submitted by this invocation — a known or
+        # uncertain attachment outcome is a proven non-delivery of the turn:
+        # the receipt is refused and the claim records its known
+        # non-delivery, then the original typed error propagates unchanged
+        # for the F5b coordinator (issue #508). ---
+        try:
+            runtime = attachment_stack.enter_context(producer_runtime_factory())
+        except Exception:
+            _refuse_plan_dispatch_quietly(
+                pool, receipt, send_claim, refusal_kind=_ADMISSION_REFUSAL_KIND
+            )
+            raise
+        # The detached capability is duck-typed fail-closed after the
+        # committed reservation: a runtime without it cannot serve the
+        # detached dispatch, and the refusal is contained truthfully.
+        admit = getattr(runtime, "admit_detached_turn", None)
+        if not callable(admit):
+            _refuse_plan_dispatch_quietly(
+                pool, receipt, send_claim, refusal_kind=_ADMISSION_REFUSAL_KIND
+            )
+            raise ExternalOperationFailedError(
+                "the producer runtime does not implement the detached turn "
+                "capability; the plan dispatch failed before any effect"
+            )
+        admit_detached_turn = cast(Callable[[str, str], AgentTurnAdmission], admit)
+        # --- The post-attachment authority reproof (issue #508): the exact
+        # reserved subjects re-proven under the Task row lock after
+        # acquisition and before any registration. Authority movement after
+        # the claim is a never-dispatched continuation: the receipt is
+        # refused, the claim records its known non-delivery, and the typed
+        # semantic refusal propagates — never a block, never triaged. ---
+        try:
+            with composed_transaction(pool) as transaction_pool:
+                _revalidate_plan_dispatch_subjects(
+                    transaction_pool,
+                    workspace_id=workspace_id,
+                    task_id=task_id,
+                    expected_state_token=expected_state_token,
+                    producer=producer,
+                    prior_plan_revision_id=prior_plan_revision_id,
+                    review_iteration_id=review_iteration_id,
+                )
+        except (NotFoundError, ConflictError, StaleOperationError):
+            _refuse_plan_dispatch_quietly(
+                pool,
+                receipt,
+                send_claim,
+                refusal_kind=_ADMISSION_REFUSAL_KIND,
+                failure_kind=_AUTHORITY_STALE_FAILURE_KIND,
+            )
+            raise
 
         # --- The positive pre-admission observation registration: the
         # positively-required gate. A refusal is a proven pre-effect failure:
@@ -1306,8 +1581,30 @@ def dispatch_initial_plan_detached(
                 preparation=preparation,
             )
 
-        # --- Phase 2: authoritative repository-base audit observation. ---
-        repository_observation, base_sha = _observe_repository_base(github, route)
+        # --- Phase 2: authoritative repository-base audit observation. The
+        # observation supplies the claim's required base context, so the
+        # read-before-reservation order is retained (issue #508): a failed,
+        # uncertain, or attributed access read reaches the guarded direct
+        # Level 3 Type B disposition; a subject that already moved on or
+        # advanced applies nothing. ---
+        try:
+            repository_observation, base_sha = _observe_repository_base(github, route)
+        except (
+            AuthorizationError,
+            ExternalOperationFailedError,
+            ExternalOperationUncertainError,
+        ) as error:
+            _block_uncontinuable_plan_dispatch(
+                pool,
+                profile_id=profile_id,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                expected_state_token=task.state_token,
+                error=error,
+                prior_plan_revision_id=None,
+                review_iteration_id=None,
+            )
+            raise
 
         def compose_claim_and_receipt(
             transaction_pool: DatabasePool,
@@ -1337,6 +1634,9 @@ def dispatch_initial_plan_detached(
             workspace_id=workspace_id,
             task_id=task_id,
             producer=producer,
+            expected_state_token=task.state_token,
+            prior_plan_revision_id=None,
+            review_iteration_id=None,
             operation=PendingTaskRuntimeInteractionOperation.INITIAL_PLAN_DISPATCH,
             compose_claim_and_receipt=compose_claim_and_receipt,
             message=_initial_plan_message(task, workspace, repository_observation),
@@ -1407,8 +1707,30 @@ def dispatch_planning_revise_detached(
                 )
             )
 
-        # --- Phase 2: authoritative repository-base audit observation. ---
-        repository_observation, base_sha = _observe_repository_base(github, route)
+        # --- Phase 2: authoritative repository-base audit observation. The
+        # observation supplies the claim's required base context, so the
+        # read-before-reservation order is retained (issue #508): a failed,
+        # uncertain, or attributed access read reaches the guarded direct
+        # Level 3 Type B disposition; a superseded or moved-on continuation
+        # applies nothing. ---
+        try:
+            repository_observation, base_sha = _observe_repository_base(github, route)
+        except (
+            AuthorizationError,
+            ExternalOperationFailedError,
+            ExternalOperationUncertainError,
+        ) as error:
+            _block_uncontinuable_plan_dispatch(
+                pool,
+                profile_id=profile_id,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                expected_state_token=task.state_token,
+                error=error,
+                prior_plan_revision_id=prior_plan_revision_id,
+                review_iteration_id=review_iteration_id,
+            )
+            raise
         review_result = _review_result_from_iteration(iteration)
         message = serialize_review_result(review_result)
 
@@ -1441,6 +1763,9 @@ def dispatch_planning_revise_detached(
             workspace_id=workspace_id,
             task_id=task_id,
             producer=producer,
+            expected_state_token=task.state_token,
+            prior_plan_revision_id=prior_plan_revision_id,
+            review_iteration_id=review_iteration_id,
             operation=PendingTaskRuntimeInteractionOperation.PLANNING_REVISE_DISPATCH,
             compose_claim_and_receipt=compose_claim_and_receipt,
             message=message,

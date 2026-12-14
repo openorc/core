@@ -45,9 +45,13 @@ from openorc.adapters.agent_runtime.errors import (
 from openorc.adapters.agent_runtime.results import AgentSessionCreationRequest
 from openorc.adapters.github import (
     GitHubAppClient,
+    GitHubAuthorizationRejectedError,
     GitHubBranchObservation,
+    GitHubOutcomeUncertainError,
     GitHubRepositoryObservation,
+    GitHubRequestRejectedError,
 )
+from openorc.domain.blocks import TaskBlockReason
 from openorc.domain.connections import WorkflowRole
 from openorc.domain.send_claims import (
     TaskRuntimeSendClaim,
@@ -60,6 +64,7 @@ from openorc.persistence.pool import DatabasePool
 from openorc.protocol.interaction import PlanInteraction
 from openorc.protocol.models import PlanResult
 from openorc.services.errors import (
+    AuthorizationError,
     ExternalOperationFailedError,
     ExternalOperationRejectedError,
     ExternalOperationUncertainError,
@@ -1047,7 +1052,9 @@ def _script_claim_and_receipt(
     The locked Task re-read, the Producer binding reproof, the per-kind
     subject reproof (the routed iteration for the REVISE kind), the
     exact-subject pre-check (``None`` means unclaimed), the committed claim
-    row, and the committed detached-turn receipt companion."""
+    row, and the committed detached-turn receipt companion — followed by the
+    post-attachment R1 authority reproof's identical subject re-reads
+    (issue #508)."""
     conn.on(_TASK_READ_LOCKED, task_row)
     conn.on(_role_is(_sql_has("from openorc.task_agent_sessions"), "producer"), producer_row)
     if iteration_row is not None:
@@ -1063,6 +1070,26 @@ def _script_claim_and_receipt(
     conn.on(_CLAIM_PRECHECK, existing_claim)
     conn.on(_CLAIM_INSERT, claim_row if claim_row is not None else _claim_row())
     conn.on(_RECEIPT_INSERT, receipt_row if receipt_row is not None else _detached_receipt_row())
+    # The post-attachment R1 authority reproof (issue #508) re-reads the
+    # reserved subjects under the Task row lock immediately after the claim
+    # commit, before any registration.
+    conn.on(_TASK_READ_LOCKED, task_row)
+    conn.on(_TASK_READ, task_row)
+    conn.on(_role_is(_sql_has("from openorc.task_agent_sessions"), "producer"), producer_row)
+    if iteration_row is not None:
+        conn.on(
+            _sql_has("from openorc.plan_revisions where id"),
+            _revision_row(revision_id=_REVISION_1_ID, number=1),
+        )
+        conn.on(_sql_has("from openorc.review_iterations where id"), iteration_row)
+        conn.on(
+            _sql_has("from openorc.review_loops where id"),
+            loop_row if loop_row is not None else _loop_row(),
+        )
+        conn.on(
+            _sql_has("review_iterations where review_loop_id"),
+            loop_iterations if loop_iterations is not None else [iteration_row],
+        )
 
 
 def _script_attach(conn: ScriptedConnection, *, staged: Any = None) -> None:
@@ -1427,3 +1454,446 @@ def test_settlement_of_a_claim_without_its_dispatch_base_fails_closed() -> None:
         )
 
     _assert_no_consequential_write(conn)
+
+
+# --- the #508 dispatch-failure dispositions -----------------------------------------
+
+
+class _FailingAttachment:
+    """The zero-arg producer attachment factory that fails on acquisition."""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    def __call__(self) -> Any:
+        @contextmanager
+        def lease() -> Iterator[FakeAgentRuntimeAdapter]:
+            raise self._error
+            yield  # pragma: no cover - unreachable
+
+        return lease()
+
+
+class _CapabilityMissingRuntime:
+    """A runtime lease without the detached-turn capability."""
+
+    def __enter__(self) -> _CapabilityMissingRuntime:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        return None
+
+
+_BLOCK_INSERT = _sql_has("insert into openorc.task_blocks")
+_GATES_INSERT = _sql_has("insert into openorc.owner_gates")
+_TASK_GATE_WRITE = _sql_has("update openorc.tasks set current_owner_gate_id")
+
+
+def _nondelivery_updates(conn: ScriptedConnection) -> list[tuple[Any, ...]]:
+    return [
+        params
+        for sql, params in conn.executed
+        if _known_nondelivery_update(sql, params) and params is not None
+    ]
+
+
+def _nondelivery_failure_kinds(conn: ScriptedConnection) -> list[str]:
+    kinds: list[str] = []
+    for params in _nondelivery_updates(conn):
+        assert params is not None
+        outcome = getattr(params[1], "obj", params[1])
+        assert isinstance(outcome, dict)
+        kinds.append(str(outcome["failure_kind"]))
+    return kinds
+
+
+def _plan_block_row() -> tuple[Any, ...]:
+    return (uuid.uuid4(), _WORKSPACE_ID, _TASK_ID, "unknown", {}, None, _OBSERVED)
+
+
+def _plan_block_gate_row() -> tuple[Any, ...]:
+    """The pending Type B ``BLOCK_RESOLUTION`` gate the guarded foundation
+    installs, bound to its fresh TaskBlock subject."""
+    return (
+        uuid.uuid4(),
+        _WORKSPACE_ID,
+        _TASK_ID,
+        "block_resolution",
+        "pending",
+        None,
+        None,
+        None,
+        uuid.uuid4(),
+        None,
+        _OBSERVED,
+    )
+
+
+def _script_plan_dispatch_block(
+    conn: ScriptedConnection,
+    *,
+    task_row: tuple[Any, ...],
+    claim_precheck: tuple[Any, ...] | None = None,
+    revision_row: tuple[Any, ...] | None = None,
+    iteration_row: tuple[Any, ...] | None = None,
+    loop_row: tuple[Any, ...] | None = None,
+    loop_iterations: list[tuple[Any, ...]] | None = None,
+) -> None:
+    """The guarded Level 3 block installation's canned sequence (issue #508):
+    the account barrier, the helper's locked currentness re-proof, the
+    exact-subject not-yet-advanced protection (the routed iteration's
+    currentness on the REVISE path), and the F3 foundation's own guarded
+    re-proof plus its block/gate/transition/audit composition."""
+    conn.on(_sql_has("from openorc.profiles", "for key share"), (None, None, None))
+    conn.on(_TASK_READ_LOCKED, task_row)
+    conn.on(_TASK_READ, task_row)
+    if iteration_row is not None:
+        conn.on(_sql_has("from openorc.plan_revisions where id"), revision_row)
+        conn.on(_sql_has("from openorc.review_iterations where id"), iteration_row)
+        conn.on(
+            _sql_has("from openorc.review_loops where id"),
+            loop_row if loop_row is not None else _loop_row(),
+        )
+        conn.on(
+            _sql_has("review_iterations where review_loop_id"),
+            loop_iterations if loop_iterations is not None else [iteration_row],
+        )
+    conn.on(_CLAIM_PRECHECK, claim_precheck)
+    # The F3 foundation's own guarded currentness re-proof.
+    conn.on(_TASK_READ_LOCKED, task_row)
+    conn.on(_TASK_READ, task_row)
+    conn.on(_BLOCK_INSERT, _plan_block_row())
+    conn.on(_GATES_INSERT, _plan_block_gate_row())
+    conn.on(_TASK_GATE_WRITE, task_row)
+    conn.on(_EVENT_INSERT, _event_row("task_blocked", _TASK_ID))
+    conn.on(_EVENT_INSERT, _event_row("owner_gate_created", _TASK_ID))
+
+
+@pytest.mark.parametrize(
+    ("repository_error", "expected_error", "expected_reason", "expected_detection"),
+    [
+        (
+            GitHubOutcomeUncertainError("the repository-base read is unknown"),
+            ExternalOperationUncertainError,
+            TaskBlockReason.EXTERNAL_OPERATION_UNCERTAIN,
+            "github_repository_base_uncertain",
+        ),
+        (
+            GitHubRequestRejectedError("the repository-base read was rejected"),
+            ExternalOperationFailedError,
+            TaskBlockReason.UNKNOWN,
+            "github_repository_base_read_failed",
+        ),
+        (
+            GitHubAuthorizationRejectedError("the repository is not accessible"),
+            AuthorizationError,
+            TaskBlockReason.UNKNOWN,
+            "github_repository_base_access_failed",
+        ),
+    ],
+)
+def test_an_attributed_repository_base_read_failure_installs_the_type_b_block(
+    repository_error: Exception,
+    expected_error: type[Exception],
+    expected_reason: TaskBlockReason,
+    expected_detection: str,
+) -> None:
+    """A failed, uncertain, or attributed-access authoritative
+    repository-base observation reaches the guarded direct Level 3 Type B
+    ``BLOCK_RESOLUTION`` disposition (issue #508): no send claim exists yet,
+    so the F5b coordinator cannot triage the failure and the Task is never
+    stranded without an actionable Owner gate; the original typed error
+    still propagates."""
+    env = _Production(repository_error=repository_error)
+    _script_initial_entry(
+        env.conn,
+        task_row=_task_row(),
+        producer_row=_production_ready_row(),
+        reviewer_row=_review_ready_row(),
+    )
+    _script_plan_dispatch_block(env.conn, task_row=_task_row())
+    runtime = _detached_initial_runtime()
+    registrar = _RecordingRegistrar()
+    handoff = _RecordingHandoff()
+
+    with pytest.raises(expected_error):
+        _dispatch_initial_call(env.pool, env.github, runtime, registrar=registrar, handoff=handoff)
+
+    assert _count_blocks(env.conn) == 1
+    block_params_list = [params for sql, params in env.conn.executed if _BLOCK_INSERT(sql, None)]
+    (block_params,) = block_params_list
+    assert block_params is not None
+    assert block_params[2] == expected_reason.value
+    block_context = getattr(block_params[3], "obj", block_params[3])
+    assert block_context["detection"] == expected_detection
+    # The attributed read failure never reaches the claim, the registration,
+    # or the admission.
+    assert not any(_CLAIM_INSERT(sql, None) for sql, _ in env.conn.executed)
+    assert runtime.detached_admissions() == ()
+    assert registrar.registrations == []
+
+
+def _count_blocks(conn: ScriptedConnection) -> int:
+    return sum(1 for sql, _ in conn.executed if _BLOCK_INSERT(sql, None))
+
+
+def test_a_competing_committed_claim_never_receives_the_read_failure_block() -> None:
+    """A duplicate invocation's attributed read failure cannot block healthy
+    work whose send claim already committed (issue #508 acceptance 2): the
+    guarded foundation's not-yet-advanced protection applies nothing."""
+    env = _Production(
+        repository_error=GitHubOutcomeUncertainError("the repository-base read is unknown")
+    )
+    _script_initial_entry(
+        env.conn,
+        task_row=_task_row(),
+        producer_row=_production_ready_row(),
+        reviewer_row=_review_ready_row(),
+    )
+    _script_plan_dispatch_block(env.conn, task_row=_task_row(), claim_precheck=_claim_row())
+    runtime = _detached_initial_runtime()
+    registrar = _RecordingRegistrar()
+    handoff = _RecordingHandoff()
+
+    with pytest.raises(ExternalOperationUncertainError):
+        _dispatch_initial_call(env.pool, env.github, runtime, registrar=registrar, handoff=handoff)
+
+    assert _count_blocks(env.conn) == 0
+    assert runtime.detached_admissions() == ()
+
+
+def test_a_superseded_revise_read_failure_installs_no_block() -> None:
+    """A superseded continuation's attributed read failure never blocks the
+    healthy work that already advanced (issue #508 acceptance 2): the routed
+    iteration's currentness protection applies nothing."""
+    current_row = _task_row(current_plan_revision_id=_REVISION_1_ID)
+    iteration_row = _iteration_row()
+    newer_iteration_row = _iteration_row(iteration_id=_ITERATION_2_ID, number=2)
+    env = _Production(
+        repository_error=GitHubAuthorizationRejectedError("the repository is not accessible")
+    )
+    _script_revise_entry(
+        env.conn,
+        task_row=current_row,
+        revision_row=_revision_row(revision_id=_REVISION_1_ID, number=1),
+        iteration_row=iteration_row,
+        loop_row=_loop_row(),
+        producer_row=_production_ready_row(),
+    )
+    env.conn.on(_sql_has("from openorc.profiles", "for key share"), (None, None, None))
+    env.conn.on(_TASK_READ_LOCKED, current_row)
+    env.conn.on(_TASK_READ, current_row)
+    env.conn.on(
+        _sql_has("from openorc.plan_revisions where id"),
+        _revision_row(revision_id=_REVISION_1_ID, number=1),
+    )
+    env.conn.on(_sql_has("from openorc.review_iterations where id"), iteration_row)
+    env.conn.on(_sql_has("from openorc.review_loops where id"), _loop_row())
+    env.conn.on(
+        _sql_has("review_iterations where review_loop_id"),
+        [iteration_row, newer_iteration_row],
+    )
+    runtime = _detached_initial_runtime()
+    registrar = _RecordingRegistrar()
+    handoff = _RecordingHandoff()
+
+    with pytest.raises(AuthorizationError):
+        _dispatch_revise_call(env.pool, env.github, runtime, registrar=registrar, handoff=handoff)
+
+    assert _count_blocks(env.conn) == 0
+
+
+def test_a_revise_read_failure_installs_the_type_b_block_for_the_routed_iteration() -> None:
+    """A REVISE's attributed repository-base observation failure receives the
+    same guarded direct Level 3 Type B disposition, addressed to the routed
+    change request (issue #508); a superseded continuation installs
+    nothing."""
+    current_row = _task_row(current_plan_revision_id=_REVISION_1_ID)
+    iteration_row = _iteration_row()
+    env = _Production(
+        repository_error=GitHubAuthorizationRejectedError("the repository is not accessible")
+    )
+    _script_revise_entry(
+        env.conn,
+        task_row=current_row,
+        revision_row=_revision_row(revision_id=_REVISION_1_ID, number=1),
+        iteration_row=iteration_row,
+        loop_row=_loop_row(),
+        producer_row=_production_ready_row(),
+    )
+    _script_plan_dispatch_block(
+        env.conn,
+        task_row=current_row,
+        revision_row=_revision_row(revision_id=_REVISION_1_ID, number=1),
+        iteration_row=iteration_row,
+    )
+    runtime = _detached_initial_runtime()
+    registrar = _RecordingRegistrar()
+    handoff = _RecordingHandoff()
+
+    with pytest.raises(AuthorizationError):
+        _dispatch_revise_call(env.pool, env.github, runtime, registrar=registrar, handoff=handoff)
+
+    assert _count_blocks(env.conn) == 1
+    block_params_list = [
+        params
+        for sql, params in env.conn.executed
+        if _BLOCK_INSERT(sql, None) and params is not None
+    ]
+    (block_params,) = block_params_list
+    block_context = getattr(block_params[3], "obj", block_params[3])
+    assert block_context["detection"] == "github_repository_base_access_failed"
+    assert block_context["review_iteration_id"] == str(_ITERATION_ID)
+
+
+def test_a_known_attachment_failure_is_a_proven_non_delivery_of_the_turn() -> None:
+    """The committed reservation precedes the fallible attachment boundary
+    (issue #508): a known attachment failure refuses the receipt, records
+    the claim's known non-delivery with the runtime-pre-effect label, and
+    propagates the original typed error for the F5b coordinator — the turn
+    was positively never submitted."""
+    env = _Production()
+    _script_initial_entry(
+        env.conn,
+        task_row=_task_row(),
+        producer_row=_production_ready_row(),
+        reviewer_row=_review_ready_row(),
+    )
+    _script_claim_and_receipt(env.conn, task_row=_task_row(), producer_row=_production_ready_row())
+    env.conn.on(_RECEIPT_REFUSE, _detached_receipt_row(status="refused"))
+    env.conn.on(_known_nondelivery_update, _claim_row(status="known_nondelivery"))
+    registrar = _RecordingRegistrar()
+    handoff = _RecordingHandoff()
+
+    with pytest.raises(ExternalOperationFailedError, match="runtime attachment failed"):
+        dispatch_initial_plan_detached(
+            env.pool,
+            env.github,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            profile_id=_OWNER_PROFILE_ID,
+            preparation=_preparation(),
+            producer_runtime_factory=_FailingAttachment(
+                ExternalOperationFailedError(
+                    "the cline runtime attachment failed before any workflow effect"
+                )
+            ),
+            observation_registrar=registrar,  # type: ignore[arg-type]
+            completion_handoff=handoff,  # type: ignore[arg-type]
+        )
+
+    assert any(_RECEIPT_REFUSE(sql, None) for sql, _ in env.conn.executed)
+    assert _nondelivery_failure_kinds(env.conn) == ["runtime_pre_effect"]
+    assert registrar.registrations == []
+
+
+def test_an_uncertain_attachment_outcome_is_also_a_proven_non_delivery() -> None:
+    """Attachment uncertainty is not dispatch uncertainty (issue #508
+    review): attachment precedes registration and admission, so the model
+    turn is positively not submitted — the receipt is refused and the claim
+    records its known non-delivery, while the original typed uncertainty
+    propagates for the coordinator's classification."""
+    env = _Production()
+    _script_initial_entry(
+        env.conn,
+        task_row=_task_row(),
+        producer_row=_production_ready_row(),
+        reviewer_row=_review_ready_row(),
+    )
+    _script_claim_and_receipt(env.conn, task_row=_task_row(), producer_row=_production_ready_row())
+    env.conn.on(_RECEIPT_REFUSE, _detached_receipt_row(status="refused"))
+    env.conn.on(_known_nondelivery_update, _claim_row(status="known_nondelivery"))
+    registrar = _RecordingRegistrar()
+    handoff = _RecordingHandoff()
+
+    with pytest.raises(ExternalOperationUncertainError, match="runtime attachment"):
+        dispatch_initial_plan_detached(
+            env.pool,
+            env.github,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            profile_id=_OWNER_PROFILE_ID,
+            preparation=_preparation(),
+            producer_runtime_factory=_FailingAttachment(
+                ExternalOperationUncertainError(
+                    "the outcome of the cline runtime attachment is unknown"
+                )
+            ),
+            observation_registrar=registrar,  # type: ignore[arg-type]
+            completion_handoff=handoff,  # type: ignore[arg-type]
+        )
+
+    assert any(_RECEIPT_REFUSE(sql, None) for sql, _ in env.conn.executed)
+    assert _nondelivery_failure_kinds(env.conn) == ["runtime_pre_effect"]
+
+
+def test_a_missing_detached_capability_refuses_the_receipt_and_records_non_delivery() -> None:
+    """A runtime without the detached-turn capability is a proven pre-effect
+    failure after the committed reservation: truthful non-delivery accounting
+    and the typed failure for the F5b coordinator."""
+    env = _Production()
+    _script_initial_entry(
+        env.conn,
+        task_row=_task_row(),
+        producer_row=_production_ready_row(),
+        reviewer_row=_review_ready_row(),
+    )
+    _script_claim_and_receipt(env.conn, task_row=_task_row(), producer_row=_production_ready_row())
+    env.conn.on(_RECEIPT_REFUSE, _detached_receipt_row(status="refused"))
+    env.conn.on(_known_nondelivery_update, _claim_row(status="known_nondelivery"))
+    registrar = _RecordingRegistrar()
+    handoff = _RecordingHandoff()
+
+    with pytest.raises(ExternalOperationFailedError, match="detached turn"):
+        dispatch_initial_plan_detached(
+            env.pool,
+            env.github,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            profile_id=_OWNER_PROFILE_ID,
+            preparation=_preparation(),
+            producer_runtime_factory=lambda: _CapabilityMissingRuntime(),  # type: ignore[arg-type,return-value]
+            observation_registrar=registrar,  # type: ignore[arg-type]
+            completion_handoff=handoff,  # type: ignore[arg-type]
+        )
+
+    assert any(_RECEIPT_REFUSE(sql, None) for sql, _ in env.conn.executed)
+    assert _nondelivery_failure_kinds(env.conn) == ["runtime_pre_effect"]
+
+
+def test_a_post_attachment_subject_movement_is_a_never_dispatched_continuation() -> None:
+    """Authority movement between the committed claim and the admission is a
+    typed semantic refusal, never a block and never triaged (issue #508):
+    the receipt is refused and the claim records its known non-delivery
+    under the authority-stale label."""
+    env = _Production()
+    moved_row = _task_row(state_token=_NEXT_TOKEN, status="implementing")
+    conn = env.conn
+    _script_initial_entry(
+        conn,
+        task_row=_task_row(),
+        producer_row=_production_ready_row(),
+        reviewer_row=_review_ready_row(),
+    )
+    conn.on(_TASK_READ_LOCKED, _task_row())
+    conn.on(
+        _role_is(_sql_has("from openorc.task_agent_sessions"), "producer"), _production_ready_row()
+    )
+    conn.on(_CLAIM_PRECHECK, None)
+    conn.on(_CLAIM_INSERT, _claim_row())
+    conn.on(_RECEIPT_INSERT, _detached_receipt_row())
+    # The post-attachment R1 reproof reads the moved-on subject.
+    conn.on(_TASK_READ_LOCKED, moved_row)
+    conn.on(_TASK_READ, moved_row)
+    conn.on(_RECEIPT_REFUSE, _detached_receipt_row(status="refused"))
+    conn.on(_known_nondelivery_update, _claim_row(status="known_nondelivery"))
+    runtime = _detached_initial_runtime()
+    registrar = _RecordingRegistrar()
+    handoff = _RecordingHandoff()
+
+    with pytest.raises(StaleOperationError):
+        _dispatch_initial_call(env.pool, env.github, runtime, registrar=registrar, handoff=handoff)
+
+    assert any(_RECEIPT_REFUSE(sql, None) for sql, _ in conn.executed)
+    assert _nondelivery_failure_kinds(conn) == ["authority_stale"]
+    assert runtime.detached_admissions() == ()

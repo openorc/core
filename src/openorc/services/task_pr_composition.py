@@ -76,7 +76,7 @@ import re
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Final, cast
 from uuid import UUID
 
 from openorc.adapters.agent_runtime.contract import AgentRuntimeAdapter
@@ -87,7 +87,7 @@ from openorc.adapters.agent_runtime.errors import (
 )
 from openorc.adapters.github import GitHubAppClient
 from openorc.domain.blocking_cases import Level3BlockingCondition
-from openorc.domain.blocks import TaskBlockReason
+from openorc.domain.blocks import TaskBlockReason, canonical_task_block_context
 from openorc.domain.connections import WorkflowRole
 from openorc.domain.detached_turns import TaskDetachedTurnReceipt
 from openorc.domain.events import WorkflowEvent, WorkflowEventActor, WorkflowEventType
@@ -1144,6 +1144,7 @@ def _refuse_pr_compose_dispatch_quietly(
     send_claim: TaskRuntimeSendClaim,
     *,
     refusal_kind: str,
+    failure_kind: str = RUNTIME_PRE_EFFECT_FAILURE_KIND,
 ) -> None:
     """Mark a claimed PR_COMPOSE receipt refused and its claim non-delivered.
 
@@ -1178,13 +1179,144 @@ def _refuse_pr_compose_dispatch_quietly(
             claim=send_claim,
             workspace_id=send_claim.workspace_id,
             task_id=send_claim.task_id,
-            failure_kind=RUNTIME_PRE_EFFECT_FAILURE_KIND,
+            failure_kind=failure_kind,
         )
     except Exception as error:  # noqa: BLE001 - containment, never masking
         logger.warning(
             "the refused pr-composition claim could not be durably marked (%s); "
             "the claimed claim stays the honest unresolved state",
             type(error).__name__,
+        )
+
+
+# The safe failure-kind label of a claimed dispatch whose post-attachment
+# subject reproof refused: an authority movement after the claim, before any
+# effect (issue #508) — never a runtime label and never a fabricated outcome.
+_AUTHORITY_STALE_FAILURE_KIND: Final[str] = "authority_stale"
+
+
+def _github_read_failure_block_reason(error: ApplicationError) -> tuple[TaskBlockReason, str]:
+    """The block reason and safe detection token of one attributed B7 read.
+
+    The #508 pre-reservation read disposition mirrors the established #507
+    verification-read shape: the shared seams' normalized access condition
+    and known provider failures are durable diagnostic failures, and an
+    uncertain read outcome keeps its typed uncertainty reason. The detection
+    token names the failing read site only — never exception text.
+    """
+    if isinstance(error, ExternalOperationUncertainError):
+        return TaskBlockReason.EXTERNAL_OPERATION_UNCERTAIN, "github_reconciliation_uncertain"
+    if isinstance(error, AuthorizationError):
+        return TaskBlockReason.UNKNOWN, "github_reconciliation_access_failed"
+    return TaskBlockReason.UNKNOWN, "github_reconciliation_read_failed"
+
+
+def _block_uncontinuable_pr_composition_continuation(
+    pool: DatabasePool,
+    *,
+    profile_id: UUID,
+    workspace_id: UUID,
+    task_id: UUID,
+    owner_gate_id: UUID,
+    expected_state_token: UUID,
+    error: ApplicationError,
+) -> Task | None:
+    """Atomically block the Task on an uncontinuable composition continuation.
+
+    The narrow continuation's authoritative reconciliation read failed
+    before any claim or receipt existed (the continuation carries no durable
+    attempt identity), so the attributed failure is routed directly through
+    the shared Level 3 blocking foundation: one short composed transaction
+    re-proving the approving Profile's account barrier and the exact
+    authorized durable workflow subject through the shared
+    ``_revalidate_publication_subjects`` reproof — the same
+    entry/currentness guards the continuation proved. The failed observation
+    is deliberately presented to the Level 3 blocking-case catalog as no
+    supported condition, so the policy selects the Type B
+    ``BLOCK_RESOLUTION`` diagnostic gate; this caller never chooses a gate
+    type. A subject that already moved on — a rotated token, a different
+    status, a current gate — applies nothing and returns ``None``: a stale,
+    foreign, or duplicate failure never blocks healthy work.
+    """
+    try:
+        with composed_transaction(pool) as transaction_pool:
+            require_account_operational(transaction_pool, profile_id=profile_id)
+            task, gate, _existing_pr = _revalidate_publication_subjects(
+                transaction_pool,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                owner_gate_id=owner_gate_id,
+                expected_state_token=expected_state_token,
+            )
+            reason, detection = _github_read_failure_block_reason(error)
+            block_context = canonical_task_block_context(
+                {
+                    "detection": detection,
+                    "workspace_id": str(workspace_id),
+                    "task_id": str(task_id),
+                    "owner_gate_id": str(owner_gate_id),
+                }
+            )
+            gate_type = classify_blocking_case(None, block_context, reason)
+            installation = install_exceptional_block_gate(
+                transaction_pool,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                expected_state_token=expected_state_token,
+                expected_status=task.status,
+                expected_current_owner_gate_id=task.current_owner_gate_id,
+                gate_type=gate_type,
+                block_reason=reason,
+                block_context=block_context,
+                actor=_OPENORC_ACTOR,
+            )
+            return installation.task
+    except (NotFoundError, ConflictError, StaleOperationError):
+        # The subject moved on between the detection and the installation:
+        # the durable state is another seam's, and no block applies.
+        return None
+
+
+def _revalidate_pr_compose_subjects_for_send(
+    transaction_pool: DatabasePool,
+    *,
+    workspace_id: UUID,
+    task_id: UUID,
+    owner_gate_id: UUID,
+    expected_state_token: UUID,
+    approving_profile_id: UUID,
+    producer_session: TaskAgentSession,
+) -> None:
+    """The post-attachment authority reproof before registration (issue #508).
+
+    The committed reservation precedes the fallible runtime-attachment
+    boundary, so the exact authorized subjects are re-proven under the Task
+    row lock after the attachment is acquired and before any registration
+    or admission: the approving Profile's account barrier, the shared
+    publication-subject reproof (the exact current ``waiting_for_owner``
+    Task, the durably approved exact-head gate, the canonical branch), and
+    the exact READY Producer binding. A moved-on subject is a typed semantic
+    refusal the caller's containment treats as a never-dispatched
+    continuation; it is never a block and never triaged.
+    """
+    require_account_operational(transaction_pool, profile_id=approving_profile_id)
+    _revalidate_publication_subjects(
+        transaction_pool,
+        workspace_id=workspace_id,
+        task_id=task_id,
+        owner_gate_id=owner_gate_id,
+        expected_state_token=expected_state_token,
+    )
+    binding = session_records.get_task_agent_session(
+        transaction_pool, task_id=task_id, role=WorkflowRole.PRODUCER
+    )
+    if (
+        binding is None
+        or binding.id != producer_session.id
+        or binding.lifecycle_status is not TaskSessionLifecycleStatus.READY
+    ):
+        raise StaleOperationError(
+            "the producer session binding has moved on; the pr composition dispatch is stale"
         )
 
 
@@ -1257,10 +1389,29 @@ def dispatch_pr_compose_detached(
             # The narrow continuation (issue #83): the authoritative
             # reconciliation with no transaction open, then the same atomic
             # finalization-or-block. No model turn exists to detach and no
-            # claim is created.
-            task_pull_request_reconciliation.reconcile_task_pull_request(
-                pool, github, workspace_id=workspace_id, task_id=task_id
-            )
+            # claim is created. The reconciliation read supplies no
+            # reservation here, so a failed, uncertain, or attributed access
+            # read reaches the guarded direct Level 3 Type B disposition
+            # (issue #508); a moved-on subject applies nothing.
+            try:
+                task_pull_request_reconciliation.reconcile_task_pull_request(
+                    pool, github, workspace_id=workspace_id, task_id=task_id
+                )
+            except (
+                AuthorizationError,
+                ExternalOperationFailedError,
+                ExternalOperationUncertainError,
+            ) as error:
+                _block_uncontinuable_pr_composition_continuation(
+                    pool,
+                    profile_id=profile_id,
+                    workspace_id=workspace_id,
+                    task_id=task_id,
+                    owner_gate_id=owner_gate_id,
+                    expected_state_token=expected_state_token,
+                    error=error,
+                )
+                raise
             published = _finalize_or_block(
                 pool,
                 subjects=subjects,
@@ -1301,6 +1452,7 @@ def dispatch_pr_compose_detached(
             producer_runtime_factory,
             workspace_id=workspace_id,
             task_id=task_id,
+            owner_gate_id=owner_gate_id,
             subjects=subjects,
             producer_session=producer_session,
             message=message,
@@ -1316,6 +1468,7 @@ def _dispatch_pr_compose_turn(
     *,
     workspace_id: UUID,
     task_id: UUID,
+    owner_gate_id: UUID,
     subjects: _PublicationSubjects,
     producer_session: TaskAgentSession,
     message: str,
@@ -1326,24 +1479,32 @@ def _dispatch_pr_compose_turn(
     """Admit the canonical PR_COMPOSE instruction as one detached agent turn.
 
     The shared detached-dispatch mechanics of the fresh composition path
-    (issue #337), mirroring the established detached-dispatch shape: the
-    runtime lease and the detached capability are acquired and duck-typed
-    fail-closed BEFORE any durable dispatch effect, the exact one-shot claim
-    and the detached-turn receipt companion commit in ONE short transaction
-    strictly before any runtime effect (the claim's own subject reproof
-    under the Task row lock is the fresh path's post-attachment R1
-    revalidation), one positively-required observation registration gates
-    the admission, one detached-turn admission carries the composed
-    canonical instruction verbatim, and the acknowledgement attach consumes
-    any staged early completion exactly once. No ``realize_control`` and no
-    blocking wait exists in this path, and no database transaction is ever
-    held across a runtime call.
+    (issue #337; reordered by issue #508): the exact one-shot claim and the
+    detached-turn receipt companion commit in ONE short transaction FIRST —
+    strictly before the fallible runtime-attachment boundary and any
+    runtime effect, so an attachment or capability failure is positively
+    attributable to the committed claim identity the F5b coordinator
+    triages — then the runtime lease and the detached capability are
+    acquired and duck-typed fail-closed, the post-attachment authority
+    reproof re-proves the exact reserved subjects under the Task row lock,
+    one positively-required observation registration gates the admission,
+    one detached-turn admission carries the composed canonical instruction
+    verbatim, and the acknowledgement attach consumes any staged early
+    completion exactly once. No ``realize_control`` and no blocking wait
+    exists in this path, and no database transaction is ever held across a
+    runtime call.
 
-    Proven pre-effect failures refuse the receipt and record the claim's
-    known non-delivery, then raise the typed operational-failure classes the
-    F5b coordinator triages under the claim's own family. An uncertain
-    admission leaves the claim and receipt conservatively claimed and is
-    never re-dispatched. The dispatching worker returns after the
+    Attachment occurs before registration and admission, so the model turn
+    is positively not submitted by this invocation: a known or uncertain
+    attachment outcome is a proven non-delivery of the turn — the receipt
+    is refused and the claim records its known non-delivery, then the
+    original typed error propagates unchanged for the F5b coordinator. An
+    uncertain ADMISSION (after registration) is different: the turn may
+    have been submitted, so the claim and receipt stay conservatively
+    claimed and are never re-dispatched. Proven pre-effect failures refuse
+    the receipt and record the claim's known non-delivery, then raise the
+    typed operational-failure classes the F5b coordinator triages under the
+    claim's own family. The dispatching worker returns after the
     acknowledgement attach; the observed completion owns the settlement.
     """
     producer_external_session_id = producer_session.external_session_id
@@ -1351,24 +1512,13 @@ def _dispatch_pr_compose_turn(
         raise ConflictError("the producer session binding carries no external session identity")
     runtime_factory = _require_producer_factory(producer_runtime_factory)
     with ExitStack() as attachment_stack:
-        runtime = attachment_stack.enter_context(runtime_factory())
-        # The detached capability is duck-typed fail-closed BEFORE any durable
-        # dispatch effect: a runtime without it cannot serve the detached
-        # dispatch, and no claim or receipt was ever recorded.
-        admit = getattr(runtime, "admit_detached_turn", None)
-        if not callable(admit):
-            raise ExternalOperationFailedError(
-                "the producer runtime does not implement the detached turn "
-                "capability; the pr composition dispatch failed before any effect"
-            )
-        admit_detached_turn = cast(Callable[[str, str], AgentTurnAdmission], admit)
-
-        # --- The one short dispatch transaction: the exact pre-send claim and
-        # the detached-turn receipt companion, committed atomically strictly
-        # before any runtime effect. The claim's own subject reproof under the
-        # Task row lock is the fresh path's post-attachment R1 revalidation.
-        # A replayed or raced continuation never claims or dispatches again.
-        # ---
+        # --- The one short dispatch transaction commits FIRST (issue #508):
+        # the exact pre-send claim and the detached-turn receipt companion,
+        # atomically strictly before the fallible runtime-attachment boundary
+        # and any runtime effect, so an attachment or capability failure is
+        # positively attributable to the committed claim identity the F5b
+        # coordinator triages. A replayed or raced continuation never claims
+        # or dispatches again. ---
         with composed_transaction(pool) as transaction_pool:
             send_claim = claim_pr_compose_send(
                 transaction_pool,
@@ -1390,13 +1540,68 @@ def _dispatch_pr_compose_turn(
             )
         if attempt_evidence is not None:
             # The F5b coordinator's handoff fact: this invocation's committed
-            # dispatch claim identity (issue #262).
+            # dispatch claim identity (issue #262). Recorded immediately
+            # after the commit, before anything below can fail (issue #268).
             attempt_evidence.record_attempt(
                 family=PendingTaskRuntimeInteractionOperation.PR_COMPOSE_DISPATCH,
                 original_attempt_kind=OriginalAttemptKind.RUNTIME_SEND_CLAIM,
                 original_attempt_id=send_claim.id,
                 phase=PendingTaskRuntimeInteractionOperation.PR_COMPOSE_DISPATCH.value,
             )
+        # --- The fallible runtime-attachment boundary: the lease and the
+        # detached capability are acquired after the committed reservation.
+        # Attachment precedes registration and admission, so the model turn
+        # is positively not submitted by this invocation — a known or
+        # uncertain attachment outcome is a proven non-delivery of the turn:
+        # the receipt is refused and the claim records its known
+        # non-delivery, then the original typed error propagates unchanged
+        # for the F5b coordinator (issue #508). ---
+        try:
+            runtime = attachment_stack.enter_context(runtime_factory())
+        except Exception:
+            _refuse_pr_compose_dispatch_quietly(
+                pool, receipt, send_claim, refusal_kind=_ADMISSION_REFUSAL_KIND
+            )
+            raise
+        # The detached capability is duck-typed fail-closed after the
+        # committed reservation: a runtime without it cannot serve the
+        # detached dispatch, and the refusal is contained truthfully.
+        admit = getattr(runtime, "admit_detached_turn", None)
+        if not callable(admit):
+            _refuse_pr_compose_dispatch_quietly(
+                pool, receipt, send_claim, refusal_kind=_ADMISSION_REFUSAL_KIND
+            )
+            raise ExternalOperationFailedError(
+                "the producer runtime does not implement the detached turn "
+                "capability; the pr composition dispatch failed before any effect"
+            )
+        admit_detached_turn = cast(Callable[[str, str], AgentTurnAdmission], admit)
+        # --- The post-attachment authority reproof (issue #508): the exact
+        # reserved subjects re-proven under the Task row lock after
+        # acquisition and before any registration. Authority movement after
+        # the claim is a never-dispatched continuation: the receipt is
+        # refused, the claim records its known non-delivery, and the typed
+        # semantic refusal propagates — never a block, never triaged. ---
+        try:
+            with composed_transaction(pool) as transaction_pool:
+                _revalidate_pr_compose_subjects_for_send(
+                    transaction_pool,
+                    workspace_id=workspace_id,
+                    task_id=task_id,
+                    owner_gate_id=owner_gate_id,
+                    expected_state_token=subjects.task.state_token,
+                    approving_profile_id=subjects.approving_profile_id,
+                    producer_session=producer_session,
+                )
+        except (NotFoundError, ConflictError, StaleOperationError):
+            _refuse_pr_compose_dispatch_quietly(
+                pool,
+                receipt,
+                send_claim,
+                refusal_kind=_ADMISSION_REFUSAL_KIND,
+                failure_kind=_AUTHORITY_STALE_FAILURE_KIND,
+            )
+            raise
 
         # --- The positive pre-admission observation registration: the
         # positively-required gate. A refusal is a proven pre-effect failure:
