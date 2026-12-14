@@ -34,6 +34,7 @@ from openorc.domain.connections import WorkflowRole
 from openorc.persistence.pool import DatabasePool
 from openorc.services import task_pr_remediation
 from openorc.services.errors import (
+    AuthorizationError,
     ExternalOperationFailedError,
     ExternalOperationUncertainError,
     StaleOperationError,
@@ -1051,3 +1052,59 @@ def test_a_known_failed_reconciliation_read_installs_the_level_3_block(
     assert block_params[2] == "unknown"
     block_context = getattr(block_params[3], "obj", block_params[3])
     assert block_context["detection"] == "github_reconciliation_read_failed"
+
+
+def test_an_attributed_access_failure_reconciliation_read_installs_the_level_3_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The B7 read's normalized GitHub integration access condition (issue
+    #507) is an attributable integration failure at the verification read,
+    never a semantic authorization refusal: it receives the same guarded
+    failed-observation disposition under the escalation vocabulary's coarse
+    ``unknown`` reason, with the exact Execution, iteration, and
+    addressed-head context — the succeeded Execution is never rewritten and
+    no review is dispatched on an unverified head."""
+    conn = ScriptedConnection()
+    execution_row = _execution_row(
+        execution_number=2,
+        status="succeeded",
+        result_payload=dict(_IMPLEMENTATION_PAYLOAD),
+        claimed_iteration_id=_REVIEW_ITERATION_ID,
+    )
+    fake_pool = _verification_pool_setup(
+        conn,
+        execution_row=execution_row,
+        iteration_rows=[_addressed_iteration_row()],
+        observed_head=None,
+    )
+    _script_verification_block(conn)
+    pool = _pool(conn)
+    github = _GitHubClient(fake_pool, observed_head=_NEW_HEAD_SHA)
+
+    def _access_failed_reconcile(*args: Any, **kwargs: Any) -> Any:
+        raise AuthorizationError("the addressed repository is not accessible")
+
+    monkeypatch.setattr(
+        task_pr_remediation, "reconcile_task_pull_request", _access_failed_reconcile
+    )
+
+    continuation = verify_settled_pr_remediation_push(
+        pool,
+        github.as_client(),
+        profile_id=_OWNER_PROFILE_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        expected_state_token=_STATE_TOKEN,
+    )
+
+    assert continuation is None
+    assert _count(conn, _BLOCK_INSERT) == 1
+    block_params_list = [params for sql, params in conn.executed if _BLOCK_INSERT(sql, None)]
+    (block_params,) = block_params_list
+    assert block_params is not None
+    assert block_params[2] == "unknown"
+    block_context = getattr(block_params[3], "obj", block_params[3])
+    assert block_context["detection"] == "github_reconciliation_access_failed"
+    assert block_context["execution_id"] == str(execution_row[0])
+    assert block_context["review_iteration_id"] == str(_REVIEW_ITERATION_ID)
+    assert block_context["addressed_head_sha"] == _HEAD_SHA

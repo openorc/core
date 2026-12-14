@@ -863,11 +863,15 @@ def _resolve_implementation_authorization_presentation_report(
     decision's committed acceptance is the durable identity root, never a
     contradiction of it. The committed evidence is that iteration row (same
     scope, finalized ACCEPTED, bound to the Task's exact current plan
-    revision) plus the Task still ``planning`` with no current gate. That
-    state structurally proves ``PRE_EFFECT_NOT_APPLIED``: the presentation
-    commits exactly one durable effect — the guarded final composed
-    transaction whose gate becomes current and whose Task token rotates —
-    so the pre-gate state proves the effect never applied.
+    revision) plus the Task still in one of its two authorized pre-gate
+    shapes with no current gate (issue #507): the ordinary E3b acceptance's
+    ``planning`` state and the mediated E3c settlement's
+    ``waiting_for_owner`` state with its settled REVIEW_RESOLUTION gate's
+    pointer cleared. Either state structurally proves
+    ``PRE_EFFECT_NOT_APPLIED``: the presentation commits exactly one durable
+    effect — the guarded final composed transaction whose gate becomes
+    current and whose Task token rotates — so the pre-gate state proves the
+    effect never applied.
 
     Any incoherent recorded identity (foreign scope, a non-ACCEPTED or
     superseded iteration, moved-on Task, current gate) fails closed without
@@ -889,9 +893,17 @@ def _resolve_implementation_authorization_presentation_report(
         return None
     if iteration.plan_revision_id != task.current_plan_revision_id:
         return None
-    if task.status is not TaskStatus.PLANNING or task.current_owner_gate_id is not None:
+    if (
+        task.status not in (TaskStatus.PLANNING, TaskStatus.WAITING_FOR_OWNER)
+        or task.current_owner_gate_id is not None
+    ):
         # The presentation effect applied, or the workflow moved on: the
-        # report no longer addresses outstanding pre-gate work.
+        # report no longer addresses outstanding pre-gate work. Both
+        # authorized pre-gate shapes stay current (issue #507): the
+        # ordinary E3b acceptance's ``planning`` state and the mediated E3c
+        # settlement's ``waiting_for_owner`` state with its settled gate's
+        # pointer cleared — either proves the single presentation effect
+        # never applied.
         return None
     subject_identifiers: dict[str, object] = {
         "workspace_id": workspace_id,

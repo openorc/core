@@ -52,15 +52,23 @@ from openorc.adapters.github import (
 )
 from openorc.domain.gates import OwnerGateStatus, OwnerGateType
 from openorc.domain.github_issues import github_issue_requirements_fingerprint
+from openorc.domain.operational_failures import (
+    ImplementationAuthorizationPresentationOperation,
+    OriginalAttemptKind,
+)
 from openorc.domain.reviews import ReviewLoopStatus, ReviewOutcome
 from openorc.domain.tasks import TaskStatus
 from openorc.persistence.pool import DatabasePool
+from openorc.services import task_implementation_authorization
 from openorc.services.errors import (
+    AuthorizationError,
     ConflictError,
+    ExternalOperationFailedError,
     InvalidCommandError,
     NotFoundError,
     StaleOperationError,
 )
+from openorc.services.operation_attempt_evidence import InvocationAttemptEvidence
 from openorc.services.task_implementation_authorization import (
     approve_implementation_authorization,
     cancel_implementation_authorization,
@@ -632,18 +640,27 @@ def _script_presentation(
     installed_task_row: tuple[Any, ...] | None = None,
     waiting_task_row: tuple[Any, ...] | None = None,
     issue_row: tuple[Any, ...] | None = None,
+    record_identity: bool = False,
 ) -> None:
     """The three-phase gate-presentation composition in call order.
 
     ``waiting_task_row=None`` scripts the E3c shape (the Task is already
     ``waiting_for_owner`` and no status write may happen); any unexpected
     extra statement fails the script with a handler-miss assertion.
+    ``record_identity`` scripts the Phase-A attribution reads of an
+    evidence-threaded invocation (both accepted shapes record the same
+    presentation identity, issue #507).
     """
     _script_repeating_reads(conn)
     # --- Phase A: admission and the baseline context. ---
     conn.on(_TASK_READ, task_row)  # workspace guard task read
     conn.on(_TASK_READ_LOCKED, task_row)  # get_task_for_update
     conn.on(_TASK_READ, task_row)  # require_current_task
+    if record_identity:
+        conn.on(_LOOPS_LIST, [_loop_row()] if loops is None else loops)
+        conn.on(_LOOP_READ_LOCKED, _loop_row())
+        conn.on(_REVISION_READ, revision_row)
+        conn.on(_ITERATIONS_LIST, iterations)
     # --- Phase B: the fresh B3 reconciliation (no transaction open). ---
     _script_b3_reconciliation(conn, locked_issue_row=issue_row)
     # --- Phase C: the presentation transaction. ---
@@ -802,6 +819,7 @@ def _open_call(
     github: Any | None = None,
     *,
     expected_state_token: Any = _STATE_TOKEN,
+    attempt_evidence: Any = None,
 ) -> Any:
     return open_implementation_authorization(
         pool,
@@ -810,6 +828,7 @@ def _open_call(
         workspace_id=_WORKSPACE_ID,
         task_id=_TASK_ID,
         expected_state_token=expected_state_token,
+        attempt_evidence=attempt_evidence,
     )
 
 
@@ -922,6 +941,138 @@ def test_a_settled_acceptance_presents_the_gate_without_a_status_write() -> None
     assert _count(conn, _STATUS_UPDATE) == 0
     assert _count(conn, _GATES_INSERT) == 1
     assert _event_types(conn) == ["owner_gate_created", "plan_ready"]
+
+
+def test_a_successful_presentation_records_the_attempt_identity_at_admission() -> None:
+    """The Phase-A admission proves the accepted review's durable attribution
+    identity BEFORE any GitHub I/O (issue #336): the finalized ACCEPTED
+    planning iteration is the episode identity and the proven Task token is
+    the recorded currentness; the successful presentation itself is
+    unchanged."""
+    conn = ScriptedConnection()
+    _script_presentation(
+        conn,
+        task_row=_task_row(status="planning"),
+        revision_row=_revision_row(revision_id=_REVISION_1_ID, number=1),
+        iterations=[_accepted_iteration()],
+        installed_task_row=_task_row(status="planning", state_token=_TOKEN_2, gate_id=_GATE_1_ID),
+        waiting_task_row=_task_row(
+            status="waiting_for_owner", state_token=_TOKEN_3, gate_id=_GATE_1_ID
+        ),
+        record_identity=True,
+    )
+    evidence = InvocationAttemptEvidence()
+
+    _open_call(_pool(conn), attempt_evidence=evidence)
+
+    identity = evidence.latest_identity
+    assert identity is not None
+    expected_family = (  # noqa: E501
+        ImplementationAuthorizationPresentationOperation.EXACT_PLAN_IMPLEMENTATION_AUTHORIZATION_PRESENTATION
+    )
+    assert identity.family is expected_family
+    assert identity.original_attempt_kind is OriginalAttemptKind.REVIEW_ITERATION
+    assert identity.original_attempt_id == _ITERATION_1_ID
+    assert identity.effect_attempt_id is None
+    assert identity.phase == "implementation_authorization_presentation"
+    assert evidence.current_task_token == _STATE_TOKEN
+    assert _count(conn, _GATES_INSERT) == 1
+
+
+def test_a_settled_acceptance_records_the_same_presentation_identity() -> None:
+    """The E3c settlement's committed accepted iteration roots the same
+    presentation family (issue #507): the mediated acceptance is this
+    family's authorized presentation subject, so a presentation failure
+    after the settlement is triaged instead of stranding the accepted plan
+    without its next gate."""
+    conn = ScriptedConnection()
+    _script_presentation(
+        conn,
+        task_row=_task_row(status="waiting_for_owner", gate_id=None),
+        revision_row=_revision_row(revision_id=_REVISION_1_ID, number=1),
+        iterations=[
+            _changes_iteration(_ITERATION_1_ID, number=1),
+            _accepted_iteration(_ITERATION_2_ID, number=2),
+        ],
+        record_identity=True,
+    )
+    evidence = InvocationAttemptEvidence()
+
+    _open_call(_pool(conn), attempt_evidence=evidence)
+
+    identity = evidence.latest_identity
+    assert identity is not None
+    assert identity.original_attempt_kind is OriginalAttemptKind.REVIEW_ITERATION
+    assert identity.original_attempt_id == _ITERATION_2_ID
+    assert evidence.current_task_token == _STATE_TOKEN
+    assert _count(conn, _GATES_INSERT) == 1
+    assert _count(conn, _STATUS_UPDATE) == 0
+
+
+def test_an_attributed_access_condition_becomes_the_applicable_operational_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #507: at this authorized, positively attributed reconciliation
+    boundary the GitHub integration's normalized access condition is an
+    operational failure of the presentation attempt, never a semantic
+    authorization refusal — re-raised as the applicable external-operation
+    vocabulary with the typed original chained as evidence, so the F5b
+    coordinator triages it. The accepted plan and settled receipt are
+    preserved; the drift block, stale, and genuine authorization refusals
+    keep their plain typed outcomes."""
+    conn = ScriptedConnection()
+    _script_presentation(
+        conn,
+        task_row=_task_row(status="waiting_for_owner", gate_id=None),
+        revision_row=_revision_row(revision_id=_REVISION_1_ID, number=1),
+        iterations=[_accepted_iteration(_ITERATION_2_ID, number=2)],
+        record_identity=True,
+    )
+    evidence = InvocationAttemptEvidence()
+
+    def _access_lost(*args: Any, **kwargs: Any) -> Any:
+        raise AuthorizationError("the addressed repository is not accessible")
+
+    monkeypatch.setattr(
+        task_implementation_authorization, "reconcile_repository_issue", _access_lost
+    )
+
+    with pytest.raises(ExternalOperationFailedError) as excinfo:
+        _open_call(_pool(conn), attempt_evidence=evidence)
+
+    assert isinstance(excinfo.value.__cause__, AuthorizationError)
+    # The identity was recorded strictly before the external read, so the
+    # failure is triageable under the presentation's own family.
+    assert evidence.latest_identity is not None
+    assert evidence.latest_identity.original_attempt_id == _ITERATION_2_ID
+    assert _count(conn, _GATES_INSERT) == 0
+
+
+def test_an_unattributed_access_condition_keeps_its_plain_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without positive attribution the GitHub integration access condition
+    keeps its plain typed refusal — never converted into an operational
+    failure."""
+    conn = ScriptedConnection()
+    _script_presentation(
+        conn,
+        task_row=_task_row(status="waiting_for_owner", gate_id=None),
+        revision_row=_revision_row(revision_id=_REVISION_1_ID, number=1),
+        iterations=[_accepted_iteration(_ITERATION_2_ID, number=2)],
+    )
+
+    def _access_lost(*args: Any, **kwargs: Any) -> Any:
+        raise AuthorizationError("the addressed repository is not accessible")
+
+    monkeypatch.setattr(
+        task_implementation_authorization, "reconcile_repository_issue", _access_lost
+    )
+
+    with pytest.raises(AuthorizationError):
+        _open_call(_pool(conn))
+
+    assert _count(conn, _GATES_INSERT) == 0
 
 
 def test_a_second_presentation_cannot_duplicate_the_current_gate() -> None:

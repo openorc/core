@@ -2201,6 +2201,167 @@ def test_the_completion_handoff_review_route_presents_the_implementation_gate(
     assert submitter.submissions == []
 
 
+def test_the_completion_handoff_discussion_route_presents_from_the_e3c_settlement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The mediated E3c settlement's committed accepted iteration (issue
+    #507): the discussion completion handoff routes the same exact-plan
+    presentation from the authorized ``waiting_for_owner`` pre-gate state —
+    no replay of the discussion, no new verdict, no Owner approval, and no
+    duplicate gate — and no Producer prompt is sent."""
+    from openorc.domain.reviews import ReviewLoopPurpose, ReviewLoopStatus, ReviewOutcome
+
+    dependencies, submitter = make_dependencies()
+    task = SimpleNamespace(
+        id=_TASK_ID,
+        workspace_id=_WORKSPACE_ID,
+        state_token=_NEXT_TOKEN,
+        status=TaskStatus.WAITING_FOR_OWNER,
+        current_plan_revision_id=_PR_RECORD_ID,
+        current_owner_gate_id=None,
+    )
+    loop = SimpleNamespace(
+        id=uuid4(),
+        workspace_id=_WORKSPACE_ID,
+        purpose=ReviewLoopPurpose.PLANNING,
+        status=ReviewLoopStatus.OPEN,
+    )
+    accepted = SimpleNamespace(
+        id=uuid4(), outcome=ReviewOutcome.ACCEPTED, plan_revision_id=_PR_RECORD_ID
+    )
+    monkeypatch.setattr(
+        task_workflow.task_records,
+        "get_task",
+        lambda _pool, *, task_id: task if task_id == _TASK_ID else None,
+    )
+    monkeypatch.setattr(
+        task_workflow.review_records,
+        "list_task_review_loops",
+        lambda _pool, *, task_id: [loop] if task_id == _TASK_ID else [],
+    )
+    monkeypatch.setattr(
+        task_workflow.review_records,
+        "list_review_loop_iterations",
+        lambda _pool, *, review_loop_id: [accepted] if review_loop_id == loop.id else [],
+    )
+    monkeypatch.setattr(
+        task_workflow,
+        "get_workspace",
+        lambda _pool, workspace_id: SimpleNamespace(owner_profile_id=_PROFILE_ID),
+    )
+    presentations: list[dict[str, Any]] = []
+    coordinated: list[dict[str, Any]] = []
+
+    def recording_coordinate(pool: Any, **kwargs: Any) -> None:
+        coordinated.append(dict(kwargs))
+        kwargs["invoke_level_one"](InvocationAttemptEvidence())
+
+    def recording_open_implementation(pool: Any, github: Any, **kwargs: Any) -> Any:
+        presentations.append(dict(kwargs))
+        return SimpleNamespace()
+
+    monkeypatch.setattr(task_workflow, "coordinate_task_workflow_operation", recording_coordinate)
+    monkeypatch.setattr(
+        task_workflow, "open_implementation_authorization", recording_open_implementation
+    )
+
+    handoff = task_workflow.build_detached_completion_handoff(dependencies)
+    handoff.handoff_settled_completion(
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        operation=PendingTaskRuntimeInteractionOperation.OWNER_REVIEWER_DISCUSSION,
+    )
+
+    # The presentation ran under the F5b coordinator with the E3c pre-gate
+    # status as the report's currentness and the settlement's rotated token.
+    assert coordinated[0]["expected_status"] is TaskStatus.WAITING_FOR_OWNER
+    assert coordinated[0]["profile_id"] == _PROFILE_ID
+    assert coordinated[0]["expected_state_token"] == _NEXT_TOKEN
+    assert presentations == [
+        {
+            "profile_id": _PROFILE_ID,
+            "workspace_id": _WORKSPACE_ID,
+            "task_id": _TASK_ID,
+            "expected_state_token": _NEXT_TOKEN,
+            "attempt_evidence": presentations[0]["attempt_evidence"],
+        }
+    ]
+    assert presentations[0]["attempt_evidence"] is not None
+    assert submitter.submissions == []
+
+
+def test_the_completion_handoff_review_route_never_dispatches_revise_from_the_e3c_pregate_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``waiting_for_owner`` pre-gate Task carries no REVISE continuation
+    (issue #507): the E3c settlement returns a disagreement to ``planning``
+    inside its own settlement transaction, so a non-ACCEPTED latest
+    iteration at that state routes nothing."""
+    from openorc.domain.reviews import ReviewLoopPurpose, ReviewLoopStatus, ReviewOutcome
+
+    dependencies, submitter = make_dependencies()
+    task = SimpleNamespace(
+        id=_TASK_ID,
+        workspace_id=_WORKSPACE_ID,
+        state_token=_NEXT_TOKEN,
+        status=TaskStatus.WAITING_FOR_OWNER,
+        current_plan_revision_id=_PR_RECORD_ID,
+        current_owner_gate_id=None,
+    )
+    loop = SimpleNamespace(
+        id=uuid4(),
+        workspace_id=_WORKSPACE_ID,
+        purpose=ReviewLoopPurpose.PLANNING,
+        status=ReviewLoopStatus.OPEN,
+    )
+    changes = SimpleNamespace(
+        id=uuid4(), outcome=ReviewOutcome.CHANGES_REQUESTED, plan_revision_id=_PR_RECORD_ID
+    )
+    monkeypatch.setattr(
+        task_workflow.task_records,
+        "get_task",
+        lambda _pool, *, task_id: task if task_id == _TASK_ID else None,
+    )
+    monkeypatch.setattr(
+        task_workflow.review_records,
+        "list_task_review_loops",
+        lambda _pool, *, task_id: [loop] if task_id == _TASK_ID else [],
+    )
+    monkeypatch.setattr(
+        task_workflow.review_records,
+        "list_review_loop_iterations",
+        lambda _pool, *, review_loop_id: [changes] if review_loop_id == loop.id else [],
+    )
+    monkeypatch.setattr(
+        task_workflow,
+        "get_workspace",
+        lambda _pool, workspace_id: SimpleNamespace(owner_profile_id=_PROFILE_ID),
+    )
+    coordinated: list[dict[str, Any]] = []
+    dispatches: list[dict[str, Any]] = []
+
+    def recording_coordinate(pool: Any, **kwargs: Any) -> None:
+        coordinated.append(dict(kwargs))
+
+    def recording_dispatch(pool: Any, github: Any, **kwargs: Any) -> Any:
+        dispatches.append(dict(kwargs))
+        return SimpleNamespace()
+
+    monkeypatch.setattr(task_workflow, "coordinate_task_workflow_operation", recording_coordinate)
+    monkeypatch.setattr(task_workflow, "dispatch_planning_revise_detached", recording_dispatch)
+
+    handoff = task_workflow.build_detached_completion_handoff(dependencies)
+    handoff.handoff_settled_completion(
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        operation=PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
+    )
+
+    assert coordinated == []
+    assert dispatches == []
+    assert submitter.submissions == []
+
+
 def test_the_completion_handoff_review_route_dispatches_the_revise_detached(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

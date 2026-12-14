@@ -114,6 +114,7 @@ from openorc.services import event_coordination
 from openorc.services import task_detached_turn_correlation as turn_correlation
 from openorc.services.errors import (
     ApplicationError,
+    AuthorizationError,
     ConflictError,
     ExternalOperationFailedError,
     ExternalOperationRejectedError,
@@ -1327,12 +1328,13 @@ def verify_settled_pr_remediation_push(
         return None
 
     # --- Phase 3: the authoritative head verification (GitHub I/O, no
-    # transaction held across it). A failed or uncertain reconciliation read
-    # is a guarded direct Level 3 disposition — the verification observation
-    # failed, so the round cannot continue and the Task is never stranded
-    # without an actionable Owner gate; the succeeded Execution is never the
-    # failure's subject and is never rewritten. A durable subject that moved
-    # on between the subject set and the read is a no-op. ---
+    # transaction held across it). A failed, uncertain, or positively
+    # attributed GitHub integration access condition at the reconciliation
+    # read is a guarded direct Level 3 disposition — the verification
+    # observation failed, so the round cannot continue and the Task is never
+    # stranded without an actionable Owner gate; the succeeded Execution is
+    # never the failure's subject and is never rewritten. A durable subject
+    # that moved on between the subject set and the read is a no-op. ---
     try:
         reconciliation: TaskPullRequestReconciliation = reconcile_task_pull_request(
             pool,
@@ -1366,6 +1368,31 @@ def verify_settled_pr_remediation_push(
             reason=TaskBlockReason.UNKNOWN,
             context={
                 "detection": "github_reconciliation_read_failed",
+                "execution_id": str(execution.id),
+                "review_iteration_id": str(addressed.id),
+                "addressed_head_sha": addressed.reviewed_head_sha or "",
+            },
+        )
+        return None
+    except AuthorizationError:
+        # Issue #507: the B7 read's normalized GitHub integration access
+        # condition — lost repository/pull-request access translated by the
+        # shared read seam — is an attributable integration failure at this
+        # verification read, never a semantic authorization refusal (the
+        # verification is a committed-state control guard with no owner
+        # authorization of its own to refuse). It receives the same guarded
+        # failed-observation disposition with the exact Execution, iteration,
+        # and addressed-head context; the succeeded Execution is never
+        # rewritten and no review is dispatched on an unverified head.
+        _block_uncontinuable_remediation_round(
+            pool,
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            expected_state_token=expected_state_token,
+            reason=TaskBlockReason.UNKNOWN,
+            context={
+                "detection": "github_reconciliation_access_failed",
                 "execution_id": str(execution.id),
                 "review_iteration_id": str(addressed.id),
                 "addressed_head_sha": addressed.reviewed_head_sha or "",

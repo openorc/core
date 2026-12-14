@@ -1962,9 +1962,11 @@ def _accepted_iteration_row() -> tuple[Any, ...]:
     )
 
 
-def _script_implementation_presentation_escalation(conn: ScriptedConnection) -> None:
+def _script_implementation_presentation_escalation(
+    conn: ScriptedConnection, *, task_status: str = "planning"
+) -> None:
     """The verified current report's escalation flow: F3 install + stamp."""
-    task_row = _task(status="planning", plan_revision=_REVISION_ID)
+    task_row = _task(status=task_status, plan_revision=_REVISION_ID)
     conn.on(_TASK_LOCKED, task_row)
     conn.on(_EPISODE_BY_ORIGINAL, None)
     conn.on(_ATTEMPT_BY_SOURCE, None)
@@ -2028,6 +2030,27 @@ def test_an_implementation_presentation_failure_escalates_through_f3() -> None:
     result = _triage(
         conn,
         status=TaskStatus.PLANNING,
+        operation=_implementation_presentation_operation(),
+        report=_implementation_presentation_report(),
+    )
+    assert result.kind is DispositionKind.BLOCKED
+    assert result.installation is not None
+    assert result.installation.task_block.id == _BLOCK_ID
+
+
+def test_an_implementation_presentation_failure_after_the_e3c_settlement_escalates_through_f3() -> (
+    None
+):
+    """Issue #507: the mediated E3c settlement's ``waiting_for_owner``
+    pre-gate state — its settled gate's pointer cleared — is equally current
+    for the exact-plan presentation family, so a presentation failure after
+    the settlement escalates through the same safe F3 installation instead
+    of stranding the accepted plan."""
+    conn = ScriptedConnection()
+    _script_implementation_presentation_escalation(conn, task_status="waiting_for_owner")
+    result = _triage(
+        conn,
+        status=TaskStatus.WAITING_FOR_OWNER,
         operation=_implementation_presentation_operation(),
         report=_implementation_presentation_report(),
     )

@@ -1462,9 +1462,12 @@ def _verify_implementation_authorization_presentation_family(
     subject, whose checks stay exactly intact for REVIEWER_REVIEW. The
     report stays current only while that iteration is still finalized
     ACCEPTED and bound to the Task's exact current plan revision, and the
-    Task is still in the pre-gate ``planning`` state with no current gate —
-    the structural pre-effect proof, since the presentation's single
-    durable effect would have installed the gate and rotated the token.
+    Task is still in one of its two authorized pre-gate shapes with no
+    current gate (issue #507): the ordinary E3b acceptance's ``planning``
+    state and the mediated E3c settlement's ``waiting_for_owner`` state
+    with its settled REVIEW_RESOLUTION gate's pointer cleared — the
+    structural pre-effect proof, since the presentation's single durable
+    effect would have installed the gate and rotated the token.
     The presentation performs no runtime interaction: like the merge and
     PR-authorization presentation families, there is no role/session
     binding to verify, so session loss is never its blocking fact.
@@ -1481,7 +1484,14 @@ def _verify_implementation_authorization_presentation_family(
         # a change-requested or otherwise-unfinalized iteration never roots
         # this family's episode.
         return _stale_no_op()
-    if task.status is not TaskStatus.PLANNING or task.current_owner_gate_id is not None:
+    if (
+        task.status not in (TaskStatus.PLANNING, TaskStatus.WAITING_FOR_OWNER)
+        or task.current_owner_gate_id is not None
+    ):
+        # Both authorized pre-gate shapes stay current (issue #507): the
+        # ordinary E3b acceptance's ``planning`` state and the mediated E3c
+        # settlement's ``waiting_for_owner`` state with its settled gate's
+        # pointer cleared.
         return _stale_no_op()
     if (
         task.current_plan_revision_id is None

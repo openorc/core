@@ -32,10 +32,13 @@ Authority boundaries (continuing the merged E5/E6 contracts):
   comparison policy (issue #289): the atomic ``github_source_changed``
   TaskBlock, its pending Level 3-selected ``GITHUB_ISSUE_CHANGE``
   OwnerGate, the ``implementing → blocked`` transition, and the two audits
-  commit or roll back together. A closed source issue, a stable-identity
-  mismatch, access loss, known provider failure, and uncertain outcomes
-  are the existing typed fail-closed refusals — never fabricated
-  requirements drift, never a gate. Recovery from the blocked state
+  commit or roll back together. A stable-identity mismatch, access loss,
+  known provider failure, and uncertain outcomes are the existing typed
+  fail-closed refusals — never fabricated requirements drift, never a
+  gate. Issue closure alone neither vetoes PR authorization nor blocks an
+  otherwise-unchanged Task (issue #507): the authoritative open-issue
+  condition remains the Owner merge request's, where a closed source issue
+  leaves its merge gate pending. Recovery from the blocked state
   belongs to the exceptional action services (#254), not this leaf.
 - **Approve and Cancel are the only Owner actions at this gate.**
   ``PR_AUTHORIZATION`` is the human accountability checkpoint for
@@ -106,7 +109,6 @@ from openorc.domain.connections import WorkflowRole
 from openorc.domain.events import WorkflowEventActor
 from openorc.domain.executions import Execution, ExecutionStatus
 from openorc.domain.gates import OwnerGate, OwnerGateStatus, OwnerGateType
-from openorc.domain.github_issues import GitHubIssueState
 from openorc.domain.operational_failures import (
     OriginalAttemptKind,
     PRAuthorizationPresentationOperation,
@@ -420,9 +422,11 @@ def _require_unchanged_source_state(transaction_pool: DatabasePool, *, task: Tas
     """Re-prove the durable source projection against the Task's baseline.
 
     The composition re-checks read durable state only: the projection must
-    exist under the Task's stable issue identity, be open, and carry the
-    exact baseline fingerprint. A drift observed here durably is reported
-    for a re-run that records the atomic ``github_source_changed`` block.
+    exist under the Task's stable issue identity and carry the exact
+    baseline fingerprint. A drift observed here durably is reported for a
+    re-run that records the atomic ``github_source_changed`` block. Issue
+    closure alone is deliberately not a condition here (issue #507):
+    openness is the Owner merge request's own approval condition.
     """
     projection = issue_records.find_github_issue(
         transaction_pool,
@@ -433,8 +437,6 @@ def _require_unchanged_source_state(transaction_pool: DatabasePool, *, task: Tas
         raise ConflictError(
             "the task's source issue projection is no longer available under its stable identity"
         )
-    if projection.state is GitHubIssueState.CLOSED:
-        raise ConflictError("the task's source github issue is closed; the presentation is stale")
     if projection.requirements_fingerprint != task.source_requirements_fingerprint:
         raise ConflictError(
             "the task's source requirements changed during presentation; re-run the "
@@ -451,7 +453,7 @@ def _unexplained_rejection() -> StaleOperationError:
 # The requirements-fingerprint comparison and the atomic drift-block
 # composition are the shared policy in
 # :mod:`openorc.services.task_source_requirements` (issue #289); this
-# boundary adds only its own closed-issue approval condition.
+# boundary adds only its own stable-issue-identity check.
 
 
 def _verify_source_authority(
@@ -461,14 +463,17 @@ def _verify_source_authority(
 
     The trusted B3 primitive performs the authoritative reads with no
     database transaction open and writes the refreshed projection. The
-    classification is reason-specific (issue #82): a closed source issue
-    and a stable-identity mismatch are typed fail-closed conflicts that
-    fabricate no drift, and the B3 outcome vocabulary (access loss, known
-    provider failure, uncertainty, stale route) passes through unchanged.
-    The requirements-fingerprint comparison and the atomic
+    classification is reason-specific (issue #82): a stable-identity
+    mismatch is a typed fail-closed conflict that fabricates no drift, and
+    the B3 outcome vocabulary (access loss, known provider failure,
+    uncertainty, stale route) passes through unchanged. The
+    requirements-fingerprint comparison and the atomic
     ``github_source_changed`` block path are the shared policy
-    (issue #289) — this boundary adds only its own closed-issue approval
-    condition. Nothing here produces a presentation gate.
+    (issue #289). Issue closure alone is deliberately not a condition here
+    (issue #507): closure neither vetoes PR authorization nor blocks an
+    otherwise-unchanged Task, and the authoritative open-issue condition
+    remains the Owner merge request's. Nothing here produces a presentation
+    gate.
     """
     task = claim.task
     reconciliation = reconcile_repository_issue(
@@ -482,10 +487,6 @@ def _verify_source_authority(
     if projection.identity.github_issue_id != task.github_issue_id:
         raise ConflictError(
             "the addressed github issue number resolves to a different stable issue identity"
-        )
-    if projection.state is GitHubIssueState.CLOSED:
-        raise ConflictError(
-            "the task's source github issue is closed; pr authorization is not available"
         )
     compare_source_fingerprint_or_block(
         pool,
@@ -769,10 +770,12 @@ def open_pr_authorization(
     A confirmed source-requirements change takes the shared atomic
     ``github_source_changed`` block path (TaskBlock + pending exceptional
     ``GITHUB_ISSUE_CHANGE`` gate + ``blocked`` transition + audits in one
-    transaction, issue #289) and fails closed; a closed source
-    issue, a stable-identity mismatch, known provider failure,
-    and uncertain outcomes are typed fail-closed refusals that fabricate no
-    drift, no block, and no gate. A positively attributed GitHub integration
+    transaction, issue #289) and fails closed; a stable-identity mismatch,
+    known provider failure, and uncertain outcomes are typed fail-closed
+    refusals that fabricate no drift, no block, and no gate. Issue closure
+    alone neither vetoes this presentation nor blocks the Task (issue
+    #507); the authoritative open-issue condition remains the Owner merge
+    request's. A positively attributed GitHub integration
     access condition at the reconciliation reads — a missing/inaccessible
     branch or lost repository access (issue #504) — is reported as the
     presentation family's applicable operational failure and escalates
