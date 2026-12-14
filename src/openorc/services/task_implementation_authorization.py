@@ -13,7 +13,12 @@ consequences of that boundary for the one current, non-archived Task:
   with no transaction open and compares its requirements fingerprint
   against the Task's stored comparison value; a confirmed change takes the
   shared atomic ``github_source_changed`` block path and refuses the
-  presentation. It then derives every clearance fact from the canonical
+  presentation. A positively attributed GitHub integration access condition
+  at that reconciliation read (issue #507) is an operational failure of the
+  presentation attempt, not a semantic authorization refusal: it is reported
+  as the presentation family's applicable operational failure and escalates
+  through the existing Level 2/3 dispositions, while genuine refusals keep
+  their plain typed outcomes. It then derives every clearance fact from the canonical
   tables inside one short composed transaction — never from a caller's
   free-text acceptance or a detached outcome object — and installs one
   pending exact-plan gate as the Task's current gate. Both accepted shapes
@@ -97,7 +102,9 @@ from openorc.persistence.gates import (
 from openorc.persistence.pool import DatabasePool
 from openorc.services import event_coordination
 from openorc.services.errors import (
+    AuthorizationError,
     ConflictError,
+    ExternalOperationFailedError,
     InvalidCommandError,
     NotFoundError,
     StaleOperationError,
@@ -350,7 +357,12 @@ def open_implementation_authorization(
     issue through the trusted B3 primitive and compares its requirements
     fingerprint against the Task's stored comparison value: a confirmed
     change takes the shared atomic ``github_source_changed`` block path and
-    refuses the presentation. Finally the database-only presentation
+    refuses the presentation. A positively attributed GitHub integration
+    access condition at that reconciliation read (issue #507) is re-raised
+    as the presentation family's applicable operational failure so the F5b
+    coordinator triages it; unattributed invocations and every genuine
+    stale, drift-block, or authorization refusal keep their plain typed
+    outcomes. Finally the database-only presentation
     composition re-proves every admission fact and the durable projection,
     then creates and installs one pending exact-plan
     IMPLEMENTATION_AUTHORIZATION gate as the Task's current gate, moves a
@@ -405,16 +417,25 @@ def open_implementation_authorization(
                     "the task carries no source requirements baseline; the "
                     "implementation authorization gate cannot be opened"
                 )
-            if attempt_evidence is not None and task.status is TaskStatus.PLANNING:
-                # The F5b handoff fact (issue #336): the ordinary E3b
-                # acceptance's durable attribution identity — the finalized
-                # ACCEPTED planning iteration the exact-plan gate presents
-                # from — derived here, strictly before the external
+            if attempt_evidence is not None and task.status in (
+                TaskStatus.PLANNING,
+                TaskStatus.WAITING_FOR_OWNER,
+            ):
+                # The F5b handoff fact (issue #336; extended by issue #507):
+                # the accepted review's durable attribution identity — the
+                # finalized ACCEPTED planning iteration the exact-plan gate
+                # presents from — derived here, strictly before the external
                 # source-requirements reconciliation can fail, so a detected
                 # presentation failure reports under the presentation's own
-                # family instead of stranding the accepted review. The E3c
-                # settlement path records no identity: its Owner-mediated
-                # acceptance is not this family's subject.
+                # family instead of stranding the accepted review. Both
+                # accepted shapes root the same family: the ordinary E3b
+                # acceptance (a still-``planning`` Task) and the mediated E3c
+                # settlement's committed accepted iteration (a
+                # ``waiting_for_owner`` Task whose settled REVIEW_RESOLUTION
+                # gate's pointer is cleared) — the exact committed acceptance
+                # is this family's presentation subject in either shape, so
+                # a failure after the settlement is triaged instead of
+                # leaving the accepted plan stranded without its next gate.
                 if task.current_plan_revision_id is None:
                     raise ConflictError(
                         "the task carries no current plan revision; the "
@@ -439,20 +460,46 @@ def open_implementation_authorization(
                     phase="implementation_authorization_presentation",
                 )
         # --- Phase B: the shared fresh source-requirements comparison. ---
-        reconciliation = reconcile_repository_issue(
-            pool,
-            github,
-            workspace_id=workspace_id,
-            repository_id=task.repository_id,
-            issue_number=task.github_issue_number,
-        )
-        compare_source_fingerprint_or_block(
-            pool,
-            task=task,
-            projection=reconciliation.issue,
-            profile_id=profile_id,
-            expected_state_token=expected_state_token,
-        )
+        try:
+            reconciliation = reconcile_repository_issue(
+                pool,
+                github,
+                workspace_id=workspace_id,
+                repository_id=task.repository_id,
+                issue_number=task.github_issue_number,
+            )
+            compare_source_fingerprint_or_block(
+                pool,
+                task=task,
+                projection=reconciliation.issue,
+                profile_id=profile_id,
+                expected_state_token=expected_state_token,
+            )
+        except AuthorizationError as error:
+            if attempt_evidence is None:
+                # No positive attribution: keep the plain typed refusal.
+                raise
+            # Issue #507: at this authorized, positively attributed
+            # reconciliation boundary the GitHub integration's normalized
+            # access condition — a lost repository/issue access that the
+            # shared read seam translates to ``AuthorizationError`` — is an
+            # operational failure of the presentation attempt, never a
+            # semantic authorization refusal (Owner authorization was proven
+            # at admission and the accepted plan is settled durable state).
+            # Re-raised as the applicable external-operation vocabulary with
+            # the typed original chained as evidence, so the F5b coordinator
+            # triages it and F4 escalates the non-transport code through the
+            # existing Level 3 Type B fallback — the accepted plan and
+            # settled receipt are preserved and the Task receives a durable
+            # disposition instead of stranding pre-gate. The confirmed
+            # requirements-drift block path (a workflow-semantic
+            # ``ConflictError``) and every genuine stale or authorization
+            # refusal are different error types and pass through unchanged.
+            raise ExternalOperationFailedError(
+                "the authorized github reconciliation for the implementation "
+                "authorization presentation failed as a github integration "
+                "access condition"
+            ) from error
         # --- Phase C: the database-only presentation composition. ---
         return present_implementation_authorization_gate(
             pool,

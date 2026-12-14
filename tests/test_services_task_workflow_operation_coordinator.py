@@ -1780,6 +1780,37 @@ def test_an_implementation_presentation_failure_reaches_triage(
     assert excinfo.value is error
 
 
+def test_an_implementation_presentation_failure_after_the_e3c_settlement_reaches_triage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #507: the mediated E3c settlement's ``waiting_for_owner``
+    pre-gate state with its settled gate's pointer cleared is the report's
+    equally current committed evidence — the settlement's accepted iteration
+    stays the durable attribution identity and the failure is triaged
+    instead of stranding the accepted plan without its next gate."""
+    triage = RecordingTriage(result=_blocked_disposition())
+    _patch_implementation_presentation_reads(
+        monkeypatch,
+        iteration=_accepted_clearance_iteration(),
+        task=_planning_pre_gate_task(status=TaskStatus.WAITING_FOR_OWNER),
+    )
+    error = ExternalOperationFailedError("the presentation reconciliation failed")
+
+    with pytest.raises(ExternalOperationFailedError) as excinfo:
+        _coordinate(
+            level_one=_implementation_presentation_level_one(error),
+            triage=triage,
+            expected_status=TaskStatus.WAITING_FOR_OWNER,
+        )
+
+    assert triage.call_count == 1
+    call = triage.calls[0]
+    assert call["expected_state_token"] is _PAYLOAD_TOKEN
+    assert call["expected_status"] is TaskStatus.WAITING_FOR_OWNER
+    assert call["expected_current_owner_gate_id"] is None
+    assert excinfo.value is error
+
+
 def test_an_implementation_presentation_failure_over_a_changes_requested_iteration_is_never_triaged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

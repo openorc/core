@@ -12,9 +12,11 @@ the E7 seams on their critical paths:
   any effect;
 - authoritative source/branch: the routed GitHub Repository supplies the
   issue reconciliation (B3) and the committed branch head (the shared B7
-  read seam); access loss, rate limits, uncertain reads, closed source
-  issues, and stable-identity mismatches are their own typed fail-closed
-  refusals — never a gate and never fabricated requirements drift;
+  read seam); access loss, rate limits, uncertain reads, and
+  stable-identity mismatches are their own typed fail-closed refusals —
+  never a gate and never fabricated requirements drift. A closed source
+  issue alone neither vetoes the presentation nor blocks the Task (issue
+  #507): openness is the Owner merge request's own approval condition;
 - the atomic drift block: confirmed fingerprint drift produces exactly one
   ``github_source_changed`` TaskBlock, the ``implementing → blocked``
   transition with a rotated token, and one ``task_blocked`` audit — no
@@ -1381,25 +1383,28 @@ def test_source_integration_failures_refuse_without_block_or_gate(
     assert excinfo
 
 
-def test_a_closed_source_issue_refuses_without_fabricating_drift() -> None:
+def test_a_closed_source_issue_does_not_veto_the_presentation() -> None:
+    """Issue #507: issue closure alone neither vetoes PR authorization nor
+    blocks an otherwise-unchanged Task. The closed-but-unchanged source
+    issue proceeds through the ordinary presentation — no drift is
+    fabricated (the fingerprint never changed), no block is installed, and
+    the exact-head gate is presented; openness remains the Owner merge
+    request's own approval condition."""
     conn = ScriptedConnection()
     _script_open_success(conn, issue_row=_issue_row(state="closed"))
     pool = _pool(conn)
     github = _fake_github(
         cast(FakePool, pool), issue_observation=_issue_observation(state="closed")
     )
-    with pytest.raises(ConflictError) as excinfo:
-        _open_call(pool, github)
-    # No drift was fabricated: the fingerprint never changed, so no block,
-    # no status transition, no gate, and no issue rewrite.
+
+    outcome = _open_call(pool, github)
+
     assert _count(conn, _BLOCK_INSERT) == 0
-    assert _count(conn, _ISSUE_UPDATE) == 0
-    assert _count(conn, _GATES_INSERT) == 0
-    assert _count(conn, _BRANCH_BIND) == 0
-    assert _count(conn, _STATUS_UPDATE) == 0
-    assert _event_types(conn) == []
-    assert github.branch_calls == []
-    assert excinfo
+    assert outcome.task.status is TaskStatus.WAITING_FOR_OWNER
+    assert outcome.task.current_owner_gate_id == _PR_GATE_ID
+    assert outcome.owner_gate.status is OwnerGateStatus.PENDING
+    assert outcome.owner_gate.gate_type is OwnerGateType.PR_AUTHORIZATION
+    assert outcome.owner_gate.subject_head_sha == _HEAD_SHA
 
 
 def test_a_stable_identity_mismatch_refuses_without_drift() -> None:

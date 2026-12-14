@@ -1102,17 +1102,20 @@ def _handoff_review_result_completion(
     carrying a current owner gate is owned by that gate's own seam: the
     exhausted/sticky change request's REVIEW_RESOLUTION gate stands and its
     Owner-mediated resolution sends no Producer prompt. A still-``planning``
-    Task with a published current plan revision routes on the OPEN planning
-    loop's latest finalized iteration: an ACCEPTED review presents the
-    exact-plan IMPLEMENTATION_AUTHORIZATION gate through the existing
-    presentation service (never approved here), and an in-budget
-    CHANGES_REQUESTED dispatches the new authorized Producer REVISE as one
-    detached agent turn through the existing #335 service using the
-    persisted iteration — after which the plan-result handoff route submits
-    the next typed planning REVIEW from committed state. Every input is
-    re-derived from committed durable state; a failed or uncertain
-    continuation is transport information only, never Task truth, and never
-    permits a blind re-enqueue — the durable state owns recovery.
+    Task — or, in the authorized E3c context (issue #507), a
+    ``waiting_for_owner`` Task whose settled REVIEW_RESOLUTION gate's
+    pointer is cleared — with a published current plan revision routes on
+    the OPEN planning loop's latest finalized iteration: an ACCEPTED review
+    presents the exact-plan IMPLEMENTATION_AUTHORIZATION gate through the
+    existing presentation service (never approved here), and — only from
+    the still-``planning`` state — an in-budget CHANGES_REQUESTED dispatches
+    the new authorized Producer REVISE as one detached agent turn through
+    the existing #335 service using the persisted iteration — after which
+    the plan-result handoff route submits the next typed planning REVIEW
+    from committed state. Every input is re-derived from committed durable
+    state; a failed or uncertain continuation is transport information
+    only, never Task truth, and never permits a blind re-enqueue — the
+    durable state owns recovery.
     """
     pool = dependencies.database_pool()
     task = task_records.get_task(pool, task_id=task_id)
@@ -1131,10 +1134,14 @@ def _handoff_review_result_completion(
             dependencies, workspace_id=workspace_id, task_id=task_id
         )
         return
-    if task.status is not TaskStatus.PLANNING or task.current_plan_revision_id is None:
+    if task.status not in (TaskStatus.PLANNING, TaskStatus.WAITING_FOR_OWNER):
         # The settled decision's own durable continuations are the only
         # authority; anything else is already resolved or owned by another
-        # path.
+        # path. The authorized E3c context (issue #507): a
+        # ``waiting_for_owner`` Task whose settled REVIEW_RESOLUTION gate's
+        # pointer is cleared is the settlement's committed pre-gate state.
+        return
+    if task.current_plan_revision_id is None:
         return
     loops = [
         loop
@@ -1173,7 +1180,19 @@ def _handoff_review_result_completion(
         # Owner command outside this module. The shared source-requirements
         # pre-check (issue #289) freshly verifies the authoritative issue
         # before the gate is presented; a confirmed requirements change
-        # blocks the Task through the shared atomic drift-block path.
+        # blocks the Task through the shared atomic drift-block path. The
+        # same route serves the mediated E3c settlement's committed accepted
+        # iteration from its ``waiting_for_owner`` pre-gate state (issue
+        # #507): no replay of the discussion, no new verdict, no Owner
+        # approval, and no duplicate gate — the settled gate's pointer stays
+        # cleared and the presentation's own guards refuse a second current
+        # gate.
+        expected_status = (
+            TaskStatus.PLANNING
+            if task.status is TaskStatus.PLANNING
+            else TaskStatus.WAITING_FOR_OWNER
+        )
+
         def invoke_level_one(evidence: InvocationAttemptEvidence) -> None:
             open_implementation_authorization(
                 pool,
@@ -1187,13 +1206,21 @@ def _handoff_review_result_completion(
 
         coordinate_task_workflow_operation(
             pool,
-            expected_status=TaskStatus.PLANNING,
+            expected_status=expected_status,
             workspace_id=workspace_id,
             task_id=task_id,
             profile_id=owner_profile_id,
             expected_state_token=expected_state_token,
             invoke_level_one=invoke_level_one,
         )
+        return
+
+    if task.status is not TaskStatus.PLANNING:
+        # Issue #507: a ``waiting_for_owner`` pre-gate Task carries no
+        # REVISE continuation — the E3c settlement returns a disagreement
+        # to ``planning`` inside its own settlement transaction, so a
+        # non-ACCEPTED latest iteration at that state is never this route's
+        # subject.
         return
 
     def invoke_level_one(evidence: InvocationAttemptEvidence) -> None:
@@ -1237,10 +1264,13 @@ def _handoff_discussion_completion(
     state derivations the ordinary review decisions use: a Task whose
     workflow resumed to ``planning`` presents the exact-plan
     IMPLEMENTATION_AUTHORIZATION on an accepted review or dispatches the new
-    authorized Producer REVISE as one detached turn; a Task back in
-    ``reviewing`` dispatches the in-budget PR remediation. A Task still
-    carrying a current OwnerGate is owned by that gate's own seam and sends
-    no Producer prompt.
+    authorized Producer REVISE as one detached turn; a Task whose
+    plan-subject REVIEW_RESOLUTION settlement committed a valid ACCEPTED and
+    left it ``waiting_for_owner`` with the settled gate's pointer cleared
+    presents the same exact-plan gate from that authorized pre-gate state
+    (issue #507); a Task back in ``reviewing`` dispatches the in-budget PR
+    remediation. A Task still carrying a current OwnerGate is owned by that
+    gate's own seam and sends no Producer prompt.
     """
     _handoff_review_result_completion(dependencies, workspace_id=workspace_id, task_id=task_id)
 
