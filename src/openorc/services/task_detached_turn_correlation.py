@@ -346,17 +346,19 @@ _OBSERVED_TURN_INTERRUPTION_FAILURE_KIND: Final[str] = "observed_turn_interrupti
 # Owner Resume authorization continues. Discussion, terminal-cleanup,
 # and session-initialization receipts keep their existing quiet
 # interrupted settlement.
-_UNEXPECTED_INTERRUPT_FAILURE_FAMILIES: Final[frozenset[PendingTaskRuntimeInteractionOperation]] = frozenset(
-    {
-        PendingTaskRuntimeInteractionOperation.IMPLEMENTATION_EXECUTION,
-        PendingTaskRuntimeInteractionOperation.PR_REMEDIATION_EXECUTION,
-        PendingTaskRuntimeInteractionOperation.INITIAL_PLAN_DISPATCH,
-        PendingTaskRuntimeInteractionOperation.PLANNING_REVISE_DISPATCH,
-        PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
-        PendingTaskRuntimeInteractionOperation.PR_COMPOSE_DISPATCH,
-        PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE,
-        PendingTaskRuntimeInteractionOperation.SESSION_RESUME,
-    }
+_UNEXPECTED_INTERRUPT_FAILURE_FAMILIES: Final[frozenset[PendingTaskRuntimeInteractionOperation]] = (
+    frozenset(
+        {
+            PendingTaskRuntimeInteractionOperation.IMPLEMENTATION_EXECUTION,
+            PendingTaskRuntimeInteractionOperation.PR_REMEDIATION_EXECUTION,
+            PendingTaskRuntimeInteractionOperation.INITIAL_PLAN_DISPATCH,
+            PendingTaskRuntimeInteractionOperation.PLANNING_REVISE_DISPATCH,
+            PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
+            PendingTaskRuntimeInteractionOperation.PR_COMPOSE_DISPATCH,
+            PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE,
+            PendingTaskRuntimeInteractionOperation.SESSION_RESUME,
+        }
+    )
 )
 
 # The openorc actor of the settlement's Level 2 report: the classification is
