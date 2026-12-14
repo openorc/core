@@ -688,29 +688,38 @@ def _dispatch_pr_remediation_turn(
     """Admit the canonical REVISE instruction as one detached agent turn.
 
     The detached dispatch mechanics of the E9 remediation family (issue
-    #338), mirroring the established plan-family dispatch shape: the runtime
-    lease and the detached capability are acquired and duck-typed fail-closed
-    BEFORE any durable dispatch effect, the exact one-shot E9 claim and its
+    #338; reordered by issue #508): the exact one-shot E9 claim and its
     detached-turn receipt companion (expecting the canonical
-    ``implementation_result`` family) commit in ONE short transaction
-    strictly before any runtime effect — so a receipt failure claims nothing
-    at all and the admission race and the single-outstanding-turn invariant
-    are durable from the first possible effect — one positively-required
-    observation registration gates the admission, one detached-turn admission
-    carries the composed canonical REVISE message verbatim on the exact Task
-    checkout, and the acknowledgement attach consumes any staged early
-    completion exactly once. No ``send`` and no blocking wait exists in this
-    path, and no database transaction is ever held across a runtime call.
+    ``implementation_result`` family) commit in ONE short transaction FIRST —
+    strictly before the fallible runtime-attachment boundary and any runtime
+    effect, so an attachment or capability failure is positively
+    attributable to the committed Execution identity the F5b coordinator
+    triages, a receipt failure claims nothing at all, and the admission race
+    and the single-outstanding-turn invariant are durable from the first
+    possible effect — then the runtime lease and the detached capability are
+    acquired and duck-typed fail-closed, the R1 authority revalidation
+    re-proves the exact reserved subjects under the Task row lock, one
+    positively-required observation registration gates the admission, one
+    detached-turn admission carries the composed canonical REVISE message
+    verbatim on the exact Task checkout, and the acknowledgement attach
+    consumes any staged early completion exactly once. No ``send`` and no
+    blocking wait exists in this path, and no database transaction is ever
+    held across a runtime call.
 
     The proven/uncertain failure classification is exactly the ordinary
     remediation dispatch's: only positively proven pre-effect failures refuse
     the receipt and finalize the claimed ``running`` attempt truthfully
     (``failed_transient``; an authority movement after the claim finalizes
-    ``failed_final``); an uncertain admission leaves the attempt
-    conservatively running and the receipt conservatively claimed and is
-    never re-dispatched. The dispatching worker returns after the
-    acknowledgement attach; the observed completion settles the attempt
-    through the existing #322 E9 execution-settlement route.
+    ``failed_final``). Attachment occurs before registration and admission,
+    so a known or uncertain attachment outcome is a proven non-delivery of
+    the turn and finalizes the attempt ``failed_transient`` with the
+    runtime-pre-effect label while the original typed error propagates
+    unchanged for the F5b coordinator; an uncertain ADMISSION (after
+    registration) leaves the attempt conservatively running and the receipt
+    conservatively claimed and is never re-dispatched. The dispatching
+    worker returns after the acknowledgement attach; the observed completion
+    settles the attempt through the existing #322 E9 execution-settlement
+    route.
     """
     register = getattr(observation_registrar, "register_session", None)
     if not callable(register):
@@ -719,36 +728,75 @@ def _dispatch_pr_remediation_turn(
             "established-session registration seam"
         )
     with ExitStack() as attachment_stack:
-        runtime = attachment_stack.enter_context(producer_runtime_factory())
-        # The detached capability is duck-typed fail-closed BEFORE any durable
-        # dispatch effect: a runtime without it cannot serve the detached
-        # dispatch, and no claim or receipt was ever recorded.
-        admit = getattr(runtime, "admit_detached_turn", None)
-        if not callable(admit):
-            raise ExternalOperationFailedError(
-                "the producer runtime does not implement the detached turn "
-                "capability; the remediation dispatch failed before any effect"
-            )
-        admit_detached_turn = cast(Callable[[str, str], AgentTurnAdmission], admit)
-
-        # --- The one short dispatch transaction: the exact one-shot E9 claim
-        # and its detached-turn receipt companion, committed atomically
-        # strictly before any runtime effect. A replayed or raced continuation
-        # never claims or dispatches again: the claim's one-shot subject guard
-        # and the single-outstanding-receipt invariant are durable from here,
-        # and a receipt failure rolls the whole claim back. ---
+        # --- The one short dispatch transaction commits FIRST (issue #508):
+        # the exact one-shot E9 claim and its detached-turn receipt companion,
+        # atomically strictly before the fallible runtime-attachment boundary
+        # and any runtime effect, so an attachment or capability failure is
+        # positively attributable to the committed remediation Execution
+        # identity the F5b coordinator triages. A replayed or raced
+        # continuation never claims or dispatches again: the claim's one-shot
+        # subject guard and the single-outstanding-receipt invariant are
+        # durable from here, and a receipt failure rolls the whole claim
+        # back. ---
         task, producer_session, execution, receipt = compose_claim_and_receipt(pool)
         if attempt_evidence is not None:
             # The F5b coordinator's handoff fact: this invocation's committed
             # remediation Execution identity (#262). Recorded immediately
             # after the claim-and-receipt commit, before anything below — the
-            # R1 revalidation included — can fail (issue #268).
+            # attachment boundary and the R1 revalidation included — can fail
+            # (issue #268).
             attempt_evidence.record_attempt(
                 family=PendingTaskRuntimeInteractionOperation.PR_REMEDIATION_EXECUTION,
                 original_attempt_kind=OriginalAttemptKind.EXECUTION,
                 original_attempt_id=execution.id,
                 phase="pr_remediation_execution",
             )
+        # --- The fallible runtime-attachment boundary: the lease and the
+        # detached capability are acquired after the committed reservation.
+        # Attachment precedes registration and admission, so the model turn
+        # is positively not submitted by this invocation — a known or
+        # uncertain attachment outcome is a proven non-delivery of the turn:
+        # the receipt is refused and the claimed attempt finalizes
+        # truthfully, then the original typed error propagates unchanged for
+        # the F5b coordinator (issue #508). ---
+        try:
+            runtime = attachment_stack.enter_context(producer_runtime_factory())
+        except Exception:
+            _refuse_pr_remediation_dispatch_quietly(
+                pool, receipt, refusal_kind=_ADMISSION_REFUSAL_KIND
+            )
+            _finalize_pre_effect_failure(
+                pool,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                execution_id=execution.id,
+                producer_session_id=producer_session.id,
+                next_status=ExecutionStatus.FAILED_TRANSIENT,
+                failure_kind=_RUNTIME_PRE_EFFECT_FAILURE_KIND,
+            )
+            raise
+        # The detached capability is duck-typed fail-closed after the
+        # committed reservation: a runtime without it cannot serve the
+        # detached dispatch, and the refusal is contained truthfully.
+        admit = getattr(runtime, "admit_detached_turn", None)
+        if not callable(admit):
+            _refuse_pr_remediation_dispatch_quietly(
+                pool, receipt, refusal_kind=_ADMISSION_REFUSAL_KIND
+            )
+            _finalize_pre_effect_failure(
+                pool,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                execution_id=execution.id,
+                producer_session_id=producer_session.id,
+                next_status=ExecutionStatus.FAILED_TRANSIENT,
+                failure_kind=_RUNTIME_PRE_EFFECT_FAILURE_KIND,
+            )
+            raise ExternalOperationFailedError(
+                "the producer runtime does not implement the detached turn "
+                "capability; the remediation dispatch failed before any effect"
+            )
+        admit_detached_turn = cast(Callable[[str, str], AgentTurnAdmission], admit)
         producer_external_session_id = producer_session.external_session_id
         if producer_external_session_id is None or not producer_external_session_id.strip():
             # Unreachable for the claim's own READY-Producer guard; kept

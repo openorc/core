@@ -104,8 +104,10 @@ from openorc.adapters.agent_runtime.errors import (
     AgentRuntimeUncertainOutcomeError,
 )
 from openorc.adapters.github import GitHubAppClient
+from openorc.domain.blocks import TaskBlockReason, canonical_task_block_context
 from openorc.domain.connections import WorkflowRole
 from openorc.domain.detached_turns import TaskDetachedTurnReceipt
+from openorc.domain.events import WorkflowEventActor
 from openorc.domain.gates import OwnerGateStatus, OwnerGateType
 from openorc.domain.operational_failures import OriginalAttemptKind
 from openorc.domain.ownership import Repository
@@ -123,6 +125,7 @@ from openorc.domain.tasks import Task, TaskStatus
 from openorc.observability import annotate_span, application_span
 from openorc.persistence import executions as execution_records
 from openorc.persistence import gates as gate_records
+from openorc.persistence import pull_requests as pull_request_records
 from openorc.persistence import reviews as review_records
 from openorc.persistence import tasks as task_records
 from openorc.persistence.detached_turns import refuse_task_detached_turn_receipt
@@ -136,9 +139,11 @@ from openorc.protocol.models import (
     SCHEMA_VERSION,
     ReviewResult,
 )
+from openorc.services import event_coordination
 from openorc.services import task_detached_turn_correlation as turn_correlation
 from openorc.services.errors import (
     ApplicationError,
+    AuthorizationError,
     ConflictError,
     ExternalOperationFailedError,
     ExternalOperationRejectedError,
@@ -152,6 +157,8 @@ from openorc.services.operation_attempt_evidence import InvocationAttemptEvidenc
 from openorc.services.profile_lifecycle_guard import require_account_operational
 from openorc.services.task_completion_handoff import DetachedTurnCompletionHandoff
 from openorc.services.task_detached_turn_observation import ObservationRegistrationRefusedError
+from openorc.services.task_exceptional_blocking import install_exceptional_block_gate
+from openorc.services.task_level3_blocking_catalog import classify_blocking_case
 from openorc.services.task_pull_request_reconciliation import (
     TaskPullRequestReconciliation,
     reconcile_task_pull_request,
@@ -747,6 +754,142 @@ class _ReservedPrReviewAttempt:
     message_payload: dict[str, object]
 
 
+# The guarded Level 3 block of an uncontinuable attributed pre-reservation
+# read failure is an OpenOrc typed observation, never an Owner or runtime
+# attribution: it installs under the truthful OPENORC actor (issue #508).
+_OPENORC_ACTOR = event_coordination.WorkflowActorContext(WorkflowEventActor.OPENORC, None)
+
+
+def _github_read_failure_block_reason(error: ApplicationError) -> tuple[TaskBlockReason, str]:
+    """The block reason and safe detection token of one attributed B7 read.
+
+    The #508 pre-reservation read disposition mirrors the established #507
+    verification-read shape: the shared seams' normalized access condition
+    and known provider failures are durable diagnostic failures, and an
+    uncertain read outcome keeps its typed uncertainty reason. The detection
+    token names the failing read site only — never exception text.
+    """
+    if isinstance(error, ExternalOperationUncertainError):
+        return TaskBlockReason.EXTERNAL_OPERATION_UNCERTAIN, "github_pr_reconciliation_uncertain"
+    if isinstance(error, AuthorizationError):
+        return TaskBlockReason.UNKNOWN, "github_pr_reconciliation_access_failed"
+    return TaskBlockReason.UNKNOWN, "github_pr_reconciliation_read_failed"
+
+
+def _block_uncontinuable_pr_review_dispatch(
+    pool: DatabasePool,
+    *,
+    profile_id: UUID,
+    workspace_id: UUID,
+    task_id: UUID,
+    expected_state_token: UUID,
+    expected_pull_request_id: UUID | None,
+    error: ApplicationError,
+) -> Task | None:
+    """Atomically block the Task on an uncontinuable PR-review dispatch.
+
+    The B7 reconciliation read failed before the exact-head ReviewIteration
+    reservation existed, and the read supplies the head SHA the reservation
+    requires — so the read-before-reservation order is retained and no Level
+    2 attempt identity is attributable. The attributed failure is routed
+    directly through the shared Level 3 blocking foundation: one short
+    composed transaction re-proving the account barrier and the FULL
+    existing subject set on durable state — the exact current non-archived
+    ``REVIEWING`` Task at the caller's token with no current OwnerGate, the
+    canonical pull request record, the triggering publication facts' exact
+    identity when carried, and the applicable duplicate/current-subject
+    protections (the OPEN ``PR_REVIEW`` loop, when it exists, carries no
+    unfinalized iteration and no iteration already binding the persisted
+    head). A foreign triggering PR identity, a demonstrably superseded or
+    already-reserved invocation, or any moved-on subject applies nothing and
+    returns ``None``: a stale, foreign, or duplicate failure never blocks
+    healthy work that has already advanced or reserved the review. No fresh
+    head is read on the failure path — only durable state. The failed
+    observation is deliberately presented to the Level 3 blocking-case
+    catalog as no supported condition, so the policy selects the Type B
+    ``BLOCK_RESOLUTION`` diagnostic gate; this caller never chooses a gate
+    type.
+    """
+    try:
+        with composed_transaction(pool) as transaction_pool:
+            require_account_operational(transaction_pool, profile_id=profile_id)
+            locked = task_records.get_task_for_update(transaction_pool, task_id)
+            if locked is None or locked.workspace_id != workspace_id:
+                return None
+            task = require_current_task(
+                transaction_pool,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                expected_state_token=expected_state_token,
+            )
+            if task.status is not TaskStatus.REVIEWING or task.current_owner_gate_id is not None:
+                return None
+            pull_request = pull_request_records.get_task_pull_request_for_task(
+                transaction_pool, task_id=task_id
+            )
+            if (
+                pull_request is None
+                or pull_request.task_id != task_id
+                or pull_request.workspace_id != workspace_id
+            ):
+                return None
+            if expected_pull_request_id is not None and pull_request.id != expected_pull_request_id:
+                # A foreign triggering publication identity is a stale
+                # invocation, never a block against the canonical record.
+                return None
+            existing_loops = [
+                loop
+                for loop in review_records.list_task_review_loops(transaction_pool, task_id=task_id)
+                if loop.purpose is ReviewLoopPurpose.PR_REVIEW
+            ]
+            if existing_loops:
+                if len(existing_loops) > 1 or existing_loops[0].status is not ReviewLoopStatus.OPEN:
+                    return None
+                iterations = review_records.list_review_loop_iterations(
+                    transaction_pool, review_loop_id=existing_loops[0].id
+                )
+                for iteration in iterations:
+                    if iteration.outcome is None:
+                        # An outstanding reserved attempt owns the review;
+                        # this failed report never blocks it.
+                        return None
+                    if (
+                        iteration.task_pull_request_id == pull_request.id
+                        and iteration.reviewed_head_sha == pull_request.head_sha
+                    ):
+                        # The persisted head is already reviewed: the
+                        # workflow advanced beyond this report.
+                        return None
+            reason, detection = _github_read_failure_block_reason(error)
+            block_context = canonical_task_block_context(
+                {
+                    "detection": detection,
+                    "workspace_id": str(workspace_id),
+                    "task_id": str(task_id),
+                    "pull_request_id": str(pull_request.id),
+                    "persisted_head_sha": pull_request.head_sha,
+                }
+            )
+            gate_type = classify_blocking_case(None, block_context, reason)
+            installation = install_exceptional_block_gate(
+                transaction_pool,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                expected_state_token=expected_state_token,
+                expected_status=task.status,
+                expected_current_owner_gate_id=task.current_owner_gate_id,
+                gate_type=gate_type,
+                block_reason=reason,
+                block_context=block_context,
+                actor=_OPENORC_ACTOR,
+            )
+            return installation.task
+    except (NotFoundError, StaleOperationError):
+        # The subject moved on between the detection and the installation:
+        # the durable state is another seam's, and no block applies.
+        return None
+
+
 def _reserve_pr_review_attempt(
     pool: DatabasePool,
     github: GitHubAppClient,
@@ -796,13 +939,34 @@ def _reserve_pr_review_attempt(
             task_id=task_id,
         )
 
-    # --- Phase A: authoritative reconciliation (no transaction open). ---
-    reconciliation: TaskPullRequestReconciliation = reconcile_task_pull_request(
-        pool,
-        github_client,
-        workspace_id=workspace_id,
-        task_id=task_id,
-    )
+    # --- Phase A: authoritative reconciliation (no transaction open). The
+    # reconciliation read supplies the head SHA the reservation requires, so
+    # the read-before-reservation order is retained (issue #508): a failed,
+    # uncertain, or attributed access read reaches the guarded direct Level
+    # 3 Type B disposition; a foreign, superseded, already-reserved, or
+    # moved-on invocation applies nothing. ---
+    try:
+        reconciliation: TaskPullRequestReconciliation = reconcile_task_pull_request(
+            pool,
+            github_client,
+            workspace_id=workspace_id,
+            task_id=task_id,
+        )
+    except (
+        AuthorizationError,
+        ExternalOperationFailedError,
+        ExternalOperationUncertainError,
+    ) as error:
+        _block_uncontinuable_pr_review_dispatch(
+            pool,
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            expected_state_token=expected_state_token,
+            expected_pull_request_id=expected_pull_request_id,
+            error=error,
+        )
+        raise
     reconciled = reconciliation.pull_request
     task = task_records.get_task(pool, task_id)
     if task is None or task.workspace_id != workspace_id:

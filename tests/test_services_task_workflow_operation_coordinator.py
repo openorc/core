@@ -559,6 +559,40 @@ def test_an_initial_plan_dispatch_failure_after_bootstrap_reports_the_send_claim
     assert excinfo.value is error
 
 
+def test_an_uncertain_attachment_failure_reports_pre_effect_evidence_and_its_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #508: an uncertain runtime-attachment outcome is a proven
+    non-delivery of the turn (the attachment precedes registration and
+    admission), so the claim's committed ``known_nondelivery`` fact carries
+    the positive pre-effect evidence while the typed uncertainty keeps its
+    own error code for F4's disposition."""
+    triage = RecordingTriage(result=_blocked_disposition())
+    _patch_persistence(monkeypatch, claim=_fake_claim(), with_claim=True)
+    error = ExternalOperationUncertainError(
+        "the outcome of the cline runtime attachment is unknown"
+    )
+
+    def level_one(evidence: InvocationAttemptEvidence) -> None:
+        evidence.record_attempt(
+            family=PendingTaskRuntimeInteractionOperation.INITIAL_PLAN_DISPATCH,
+            original_attempt_kind=OriginalAttemptKind.RUNTIME_SEND_CLAIM,
+            original_attempt_id=_CLAIM_ID,
+            phase="initial_plan_dispatch",
+        )
+        raise error
+
+    with pytest.raises(ExternalOperationUncertainError) as excinfo:
+        _coordinate(level_one=level_one, triage=triage, expected_status=TaskStatus.PLANNING)
+
+    assert triage.call_count == 1
+    report = triage.calls[0]["report"]
+    assert report.error_code is OperationalFailureCode.EXTERNAL_OPERATION_UNCERTAIN
+    assert report.effect_evidence is FailureEffectEvidence.PRE_EFFECT_NOT_APPLIED
+    assert triage.calls[0]["report"].reporting_attempt_id == _CLAIM_ID
+    assert excinfo.value is error
+
+
 def test_an_uncertain_send_outcome_stays_effect_unclassified(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -32,11 +32,22 @@ from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime
 from typing import Any, cast
 
+import pytest
+
 from openorc.adapters.agent_runtime.results import AgentSessionCreationRequest
-from openorc.adapters.github import GitHubPullRequestObservation, GitHubRepositoryObservation
+from openorc.adapters.github import (
+    GitHubAppClient,
+    GitHubPullRequestObservation,
+    GitHubRepositoryObservation,
+)
 from openorc.domain.connections import WorkflowRole
 from openorc.persistence.pool import DatabasePool
 from openorc.services import task_pr_review_dispatch
+from openorc.services.errors import (
+    AuthorizationError,
+    ExternalOperationFailedError,
+    ExternalOperationUncertainError,
+)
 from openorc.services.task_pr_composition import TaskPrPublished
 from tests.fakes.agent_runtime import (
     FakeAgentRuntimeAdapter,
@@ -794,3 +805,319 @@ def _script_detached_attach(conn: ScriptedConnection) -> None:
         _detached_receipt_row(status="admitted", admitted_turn_reference=_TURN_REFERENCE_DETACHED),
     )
     conn.on(_EARLY_COMPLETION_READ, None)
+
+
+# --- issue #508: the Phase-A reconciliation-read failure dispositions -----------------
+
+
+_BLOCK_INSERT = _sql_has("insert into openorc.task_blocks")
+_GATES_INSERT = _sql_has("insert into openorc.owner_gates")
+_TASK_GATE_WRITE = _sql_has("update openorc.tasks set current_owner_gate_id")
+_EVENT_INSERT = _sql_has("insert into openorc.workflow_events")
+
+
+def _pr_review_event_row(event_type: str) -> tuple[Any, ...]:
+    return (
+        uuid.uuid4(),
+        _WORKSPACE_ID,
+        _TASK_ID,
+        event_type,
+        "openorc",
+        None,
+        None,
+        None,
+        {},
+        _OBSERVED,
+    )
+
+
+def _pr_review_block_row() -> tuple[Any, ...]:
+    return (uuid.uuid4(), _WORKSPACE_ID, _TASK_ID, "unknown", {}, None, _OBSERVED)
+
+
+def _pr_review_block_gate_row() -> tuple[Any, ...]:
+    """The pending Type B ``BLOCK_RESOLUTION`` gate the guarded foundation
+    installs, bound to its fresh TaskBlock subject."""
+    return (
+        uuid.uuid4(),
+        _WORKSPACE_ID,
+        _TASK_ID,
+        "block_resolution",
+        "pending",
+        None,
+        None,
+        None,
+        uuid.uuid4(),
+        None,
+        _OBSERVED,
+    )
+
+
+def _count_blocks(conn: ScriptedConnection) -> int:
+    return _count(conn, _BLOCK_INSERT)
+
+
+def _script_pr_review_block(
+    conn: ScriptedConnection,
+    *,
+    loops: list[tuple[Any, ...]] | None = None,
+    iterations: list[tuple[Any, ...]] | None = None,
+) -> None:
+    """The guarded Level 3 block installation's canned sequence (issue #508):
+    the account barrier, the helper's locked currentness re-proof with the
+    full existing subject set, and the F3 foundation's own guarded re-proof
+    plus its block/gate/transition/audit composition."""
+    conn.on(_ACCOUNT_BARRIER, _ACCOUNT_OPERATIONAL_ROW)
+    conn.on(_TASK_READ_LOCKED, _task_row())
+    conn.on(_TASK_READ, _task_row())
+    conn.on(_PR_READ, _pr_row())
+    if loops is None:
+        conn.on(_LOOPS_LIST, [])
+    else:
+        assert iterations is not None
+        conn.on(_LOOPS_LIST, loops)
+        conn.on_repeat(_ITERATIONS_LIST, iterations)
+    # The F3 foundation's own guarded currentness re-proof.
+    conn.on(_TASK_READ_LOCKED, _task_row())
+    conn.on(_TASK_READ, _task_row())
+    conn.on(_BLOCK_INSERT, _pr_review_block_row())
+    conn.on(_GATES_INSERT, _pr_review_block_gate_row())
+    conn.on(_TASK_GATE_WRITE, _task_row(status="blocked", state_token=uuid.uuid4()))
+    conn.on(_EVENT_INSERT, _pr_review_event_row("task_blocked"))
+    conn.on(_EVENT_INSERT, _pr_review_event_row("owner_gate_created"))
+
+
+def _review_dispatch_call(
+    conn: ScriptedConnection,
+    *,
+    factory: Any,
+    registrar: Any,
+    handoff: Any,
+) -> Any:
+    fake_pool = FakePool(conn)
+    github = FakeGitHubClient(fake_pool, pull_request=_observation())
+    return task_pr_review_dispatch.dispatch_pr_review_detached(
+        cast(DatabasePool, fake_pool),
+        factory,
+        cast(GitHubAppClient, github),
+        profile_id=_OWNER_PROFILE_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        expected_state_token=_STATE_TOKEN,
+        observation_registrar=registrar,
+        completion_handoff=handoff,
+    )
+
+
+class _ProbeReviewerAttachment:
+    """The deferred Reviewer attachment that must never be acquired on the
+    pre-reservation read-failure path."""
+
+    def __init__(self) -> None:
+        self.acquisitions = 0
+
+    def __call__(self, binding: Any) -> AbstractContextManager[FakeAgentRuntimeAdapter]:
+        self.acquisitions += 1
+        raise AssertionError("the read-failure path never acquires the reviewer attachment")
+
+
+@pytest.mark.parametrize(
+    ("raised", "expected_error", "expected_reason", "expected_detection"),
+    [
+        (
+            ExternalOperationUncertainError("the authoritative read is unknown"),
+            ExternalOperationUncertainError,
+            "external_operation_uncertain",
+            "github_pr_reconciliation_uncertain",
+        ),
+        (
+            ExternalOperationFailedError("the authoritative read failed"),
+            ExternalOperationFailedError,
+            "unknown",
+            "github_pr_reconciliation_read_failed",
+        ),
+        (
+            AuthorizationError("the addressed repository is not accessible"),
+            AuthorizationError,
+            "unknown",
+            "github_pr_reconciliation_access_failed",
+        ),
+    ],
+)
+def test_a_phase_a_reconciliation_read_failure_installs_the_type_b_block(
+    monkeypatch: pytest.MonkeyPatch,
+    raised: Exception,
+    expected_error: type[Exception],
+    expected_reason: str,
+    expected_detection: str,
+) -> None:
+    """The B7 read supplies the head SHA the reservation requires, so the
+    read-before-reservation order is retained (issue #508) and the attributed
+    read failure reaches the guarded direct Level 3 Type B
+    ``BLOCK_RESOLUTION`` disposition; no reservation, no receipt, no
+    reviewer attachment, and the original typed error still propagates."""
+    conn = ScriptedConnection()
+    conn.on(_ACCOUNT_BARRIER, _ACCOUNT_OPERATIONAL_ROW)
+    conn.on(_WORKSPACE_READ, _ws_row())
+    conn.on(_TASK_READ, _task_row())
+    _script_pr_review_block(conn)
+    probe = _ProbeReviewerAttachment()
+
+    def _failing_reconcile(*args: Any, **kwargs: Any) -> Any:
+        raise raised
+
+    monkeypatch.setattr(task_pr_review_dispatch, "reconcile_task_pull_request", _failing_reconcile)
+
+    with pytest.raises(expected_error):
+        _review_dispatch_call(
+            conn,
+            factory=probe,
+            registrar=_NoRegistrar(),
+            handoff=_NoHandoff(),
+        )
+
+    assert _count_blocks(conn) == 1
+    block_params_list = [params for sql, params in conn.executed if _BLOCK_INSERT(sql, None)]
+    (block_params,) = block_params_list
+    assert block_params is not None and block_params[2] == expected_reason
+    block_context = getattr(block_params[3], "obj", block_params[3])
+    assert block_context["detection"] == expected_detection
+    assert not any(_RECEIPT_INSERT(sql, None) for sql, _ in conn.executed)
+    assert probe.acquisitions == 0
+
+
+class _NoRegistrar:
+    """The registrar seam that must never be reached on the failure path."""
+
+    def register_session(self, **_kwargs: Any) -> None:
+        raise AssertionError("the read-failure path never registers a session")
+
+
+class _NoHandoff:
+    """The completion handoff seam that must never be reached on the failure
+    path."""
+
+    def handoff_settled_completion(self, **_kwargs: Any) -> None:
+        raise AssertionError("the read-failure path never hands off")
+
+    def handoff_settled_interrupt(self, **_kwargs: Any) -> None:
+        raise AssertionError("the read-failure path never settles an interrupt")
+
+
+def test_an_already_reserved_review_never_receives_the_read_failure_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A duplicate invocation whose Phase-A read fails cannot block healthy
+    work whose review is already reserved (issue #508 acceptance 2): the
+    unresolved-attempt protection applies nothing."""
+    conn = ScriptedConnection()
+    conn.on(_ACCOUNT_BARRIER, _ACCOUNT_OPERATIONAL_ROW)
+    conn.on(_WORKSPACE_READ, _ws_row())
+    conn.on(_TASK_READ, _task_row())
+    conn.on(_ACCOUNT_BARRIER, _ACCOUNT_OPERATIONAL_ROW)
+    conn.on(_TASK_READ_LOCKED, _task_row())
+    conn.on(_TASK_READ, _task_row())
+    conn.on(_PR_READ, _pr_row())
+    conn.on(_LOOPS_LIST, [_loop_row()])
+    conn.on_repeat(_ITERATIONS_LIST, [_iteration_row(outcome=None)])
+    probe = _ProbeReviewerAttachment()
+
+    def _uncertain_reconcile(*args: Any, **kwargs: Any) -> Any:
+        raise ExternalOperationUncertainError("the authoritative read is unknown")
+
+    monkeypatch.setattr(
+        task_pr_review_dispatch, "reconcile_task_pull_request", _uncertain_reconcile
+    )
+
+    with pytest.raises(ExternalOperationUncertainError):
+        _review_dispatch_call(
+            conn,
+            factory=probe,
+            registrar=_NoRegistrar(),
+            handoff=_NoHandoff(),
+        )
+
+    assert _count_blocks(conn) == 0
+    assert probe.acquisitions == 0
+
+
+def test_an_already_reviewed_head_never_receives_the_read_failure_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A demonstrably superseded invocation — the persisted head already
+    reviewed — installs nothing (issue #508 acceptance 2)."""
+    conn = ScriptedConnection()
+    conn.on(_ACCOUNT_BARRIER, _ACCOUNT_OPERATIONAL_ROW)
+    conn.on(_WORKSPACE_READ, _ws_row())
+    conn.on(_TASK_READ, _task_row())
+    conn.on(_ACCOUNT_BARRIER, _ACCOUNT_OPERATIONAL_ROW)
+    conn.on(_TASK_READ_LOCKED, _task_row())
+    conn.on(_TASK_READ, _task_row())
+    conn.on(_PR_READ, _pr_row())
+    conn.on(_LOOPS_LIST, [_loop_row()])
+    conn.on_repeat(
+        _ITERATIONS_LIST,
+        [
+            _iteration_row(
+                outcome="changes_requested",
+                summary="Needs work",
+                findings=[{"summary": "a", "details": "b"}],
+                decided_at=_OBSERVED,
+            )
+        ],
+    )
+    probe = _ProbeReviewerAttachment()
+
+    def _failed_reconcile(*args: Any, **kwargs: Any) -> Any:
+        raise ExternalOperationFailedError("the authoritative read failed")
+
+    monkeypatch.setattr(task_pr_review_dispatch, "reconcile_task_pull_request", _failed_reconcile)
+
+    with pytest.raises(ExternalOperationFailedError):
+        _review_dispatch_call(
+            conn,
+            factory=probe,
+            registrar=_NoRegistrar(),
+            handoff=_NoHandoff(),
+        )
+
+    assert _count_blocks(conn) == 0
+
+
+def test_a_foreign_triggering_pr_identity_installs_no_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Triggering publication facts naming another pull request record are a
+    stale invocation, never a block against the canonical record (issue #508
+    review finding 2)."""
+    conn = ScriptedConnection()
+    conn.on(_ACCOUNT_BARRIER, _ACCOUNT_OPERATIONAL_ROW)
+    conn.on(_WORKSPACE_READ, _ws_row())
+    conn.on(_TASK_READ, _task_row())
+    conn.on(_ACCOUNT_BARRIER, _ACCOUNT_OPERATIONAL_ROW)
+    conn.on(_TASK_READ_LOCKED, _task_row())
+    conn.on(_TASK_READ, _task_row())
+    conn.on(_PR_READ, _pr_row())
+
+    def _access_failed_reconcile(*args: Any, **kwargs: Any) -> Any:
+        raise AuthorizationError("the addressed repository is not accessible")
+
+    monkeypatch.setattr(
+        task_pr_review_dispatch, "reconcile_task_pull_request", _access_failed_reconcile
+    )
+
+    with pytest.raises(AuthorizationError):
+        task_pr_review_dispatch._reserve_pr_review_attempt(
+            _pool(conn),
+            cast(
+                GitHubAppClient,
+                FakeGitHubClient(FakePool(conn), pull_request=_observation()),
+            ),
+            profile_id=_OWNER_PROFILE_ID,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            expected_state_token=_STATE_TOKEN,
+            expected_pull_request_id=uuid.uuid4(),
+        )
+
+    assert _count_blocks(conn) == 0

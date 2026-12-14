@@ -65,8 +65,10 @@ from openorc.domain.send_claims import (
 from openorc.persistence.pool import DatabasePool
 from openorc.protocol.models import PR_RESULT_FAMILY, PrResult
 from openorc.protocol.parsing import parse_formal_response
-from openorc.services import pull_request_publication
+from openorc.services import pull_request_publication, task_pr_composition
 from openorc.services.errors import (
+    AuthorizationError,
+    ExternalOperationFailedError,
     ExternalOperationUncertainError,
     StaleOperationError,
 )
@@ -78,6 +80,7 @@ from openorc.services.pull_request_publication import (
 from openorc.services.task_pr_composition import (
     ProducerRuntimeAttachmentFactory,
     SettledTaskPrPublication,
+    dispatch_pr_compose_detached,
     publish_settled_task_pr_composition,
     settle_observed_pr_compose_result,
 )
@@ -1405,3 +1408,252 @@ def test_the_settled_publication_continuation_propagates_publication_uncertainty
     # no pr_created event exist.
     assert not any(_STATUS_UPDATE(sql, None) for sql, _ in conn.executed)
     assert _event_types(conn) == []
+
+
+# --- issue #508: the dispatch-failure dispositions ------------------------------------
+
+
+class _FailingAttachment:
+    """The zero-arg producer attachment factory that fails on acquisition."""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    def __call__(self) -> Any:
+        @contextmanager
+        def lease() -> Iterator[Any]:
+            raise self._error
+            yield  # pragma: no cover - unreachable
+
+        return lease()
+
+
+class _CapabilityMissingRuntime:
+    """A runtime lease without the detached-turn capability."""
+
+    def __enter__(self) -> _CapabilityMissingRuntime:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        return None
+
+
+_KNOWN_NONDELIVERY = _sql_has("update openorc.task_runtime_send_claims", "settled_at = now()")
+
+
+def _nondelivery_failure_kind(conn: ScriptedConnection) -> str:
+    updates = [
+        params
+        for sql, params in conn.executed
+        if _KNOWN_NONDELIVERY(sql, params)
+        and params is not None
+        and params[0] == "known_nondelivery"
+    ]
+    assert len(updates) == 1
+    (params,) = updates
+    outcome = getattr(params[1], "obj", params[1])
+    assert isinstance(outcome, dict)
+    return str(outcome["failure_kind"])
+
+
+def _compose_dispatch_call(
+    conn: ScriptedConnection,
+    *,
+    factory: Any,
+    registrar: Any,
+    handoff: Any,
+) -> Any:
+    return dispatch_pr_compose_detached(
+        _pool(conn),
+        cast(Any, object()),
+        cast(Any, object()),
+        factory,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        profile_id=_OWNER_PROFILE_ID,
+        owner_gate_id=_PR_GATE_ID,
+        expected_state_token=_STATE_TOKEN,
+        observation_registrar=registrar,
+        completion_handoff=handoff,
+    )
+
+
+def test_a_fresh_compose_attachment_failure_is_a_proven_non_delivery_of_the_turn() -> None:
+    """The committed PR_COMPOSE reservation precedes the fallible attachment
+    boundary (issue #508): a known attachment failure refuses the receipt,
+    records the claim's known non-delivery with the runtime-pre-effect
+    label, and propagates the original typed error for the F5b
+    coordinator — the model turn was positively never submitted."""
+    conn = ScriptedConnection()
+    _script_repeating_reads(conn)
+    _script_admission_pass(conn, task_row=_task_row(), pr_read=None)
+    _script_pr_compose_claim(conn)
+    conn.on(_RECEIPT_INSERT, _detached_pr_receipt_row())
+    conn.on(_RECEIPT_REFUSE, _detached_pr_receipt_row(status="refused"))
+    conn.on(_KNOWN_NONDELIVERY, _claim_row(status="known_nondelivery"))
+    registrar = _RecordingRegistrar()
+    handoff = _RecordingHandoff()
+
+    with pytest.raises(ExternalOperationFailedError, match="runtime attachment failed"):
+        _compose_dispatch_call(
+            conn,
+            factory=_FailingAttachment(
+                ExternalOperationFailedError(
+                    "the cline runtime attachment failed before any workflow effect"
+                )
+            ),
+            registrar=registrar,
+            handoff=handoff,
+        )
+
+    assert any(_RECEIPT_REFUSE(sql, None) for sql, _ in conn.executed)
+    assert _nondelivery_failure_kind(conn) == "runtime_pre_effect"
+    assert registrar.registrations == []
+    assert handoff.calls == []
+
+
+def test_an_uncertain_compose_attachment_outcome_is_also_a_proven_non_delivery() -> None:
+    """Attachment uncertainty is not dispatch uncertainty (issue #508
+    review): attachment precedes registration and admission, so the turn is
+    positively not submitted — the same truthful non-delivery accounting
+    applies while the original typed uncertainty propagates."""
+    conn = ScriptedConnection()
+    _script_repeating_reads(conn)
+    _script_admission_pass(conn, task_row=_task_row(), pr_read=None)
+    _script_pr_compose_claim(conn)
+    conn.on(_RECEIPT_INSERT, _detached_pr_receipt_row())
+    conn.on(_RECEIPT_REFUSE, _detached_pr_receipt_row(status="refused"))
+    conn.on(_KNOWN_NONDELIVERY, _claim_row(status="known_nondelivery"))
+    registrar = _RecordingRegistrar()
+    handoff = _RecordingHandoff()
+
+    with pytest.raises(ExternalOperationUncertainError, match="runtime attachment"):
+        _compose_dispatch_call(
+            conn,
+            factory=_FailingAttachment(
+                ExternalOperationUncertainError(
+                    "the outcome of the cline runtime attachment is unknown"
+                )
+            ),
+            registrar=registrar,
+            handoff=handoff,
+        )
+
+    assert any(_RECEIPT_REFUSE(sql, None) for sql, _ in conn.executed)
+    assert _nondelivery_failure_kind(conn) == "runtime_pre_effect"
+
+
+def test_a_missing_detached_compose_capability_refuses_and_records_non_delivery() -> None:
+    """A runtime without the detached-turn capability is a proven pre-effect
+    failure after the committed reservation: truthful non-delivery accounting
+    and the typed failure for the F5b coordinator."""
+    conn = ScriptedConnection()
+    _script_repeating_reads(conn)
+    _script_admission_pass(conn, task_row=_task_row(), pr_read=None)
+    _script_pr_compose_claim(conn)
+    conn.on(_RECEIPT_INSERT, _detached_pr_receipt_row())
+    conn.on(_RECEIPT_REFUSE, _detached_pr_receipt_row(status="refused"))
+    conn.on(_KNOWN_NONDELIVERY, _claim_row(status="known_nondelivery"))
+    registrar = _RecordingRegistrar()
+    handoff = _RecordingHandoff()
+
+    with pytest.raises(ExternalOperationFailedError, match="detached turn"):
+        _compose_dispatch_call(
+            conn,
+            factory=lambda: _CapabilityMissingRuntime(),
+            registrar=registrar,
+            handoff=handoff,
+        )
+
+    assert any(_RECEIPT_REFUSE(sql, None) for sql, _ in conn.executed)
+    assert _nondelivery_failure_kind(conn) == "runtime_pre_effect"
+
+
+def test_an_uncontinuable_continuation_read_installs_the_type_b_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The narrow continuation's authoritative reconciliation read failed
+    before any claim existed (issue #508): the attributed failure reaches the
+    guarded direct Level 3 Type B ``BLOCK_RESOLUTION`` disposition through
+    the shared publication-subject reproof, and no runtime lease is ever
+    acquired."""
+    conn = ScriptedConnection()
+    _script_repeating_reads(conn)
+    _script_admission_pass(conn, task_row=_task_row(), pr_read=_pr_row())
+    conn.on(_TASK_READ_LOCKED, _task_row())
+    conn.on(_TASK_READ, _task_row())
+    conn.on(_PR_READ, _pr_row())
+    # The F3 foundation's own guarded currentness re-proof.
+    conn.on(_TASK_READ_LOCKED, _task_row())
+    conn.on(_TASK_READ, _task_row())
+    conn.on(_BLOCK_INSERT, _block_row(reason="unknown"))
+    conn.on(_GATES_INSERT, _stale_publication_gate_row())
+    conn.on(
+        _TASK_GATE_WRITE,
+        _task_row(status="blocked", state_token=_ROTATED_TOKEN, gate_id=_STALE_GATE_ID),
+    )
+    conn.on_repeat(_EVENT_INSERT, _event_row())
+    invocations: list[int] = []
+    registrar = _RecordingRegistrar()
+    handoff = _RecordingHandoff()
+
+    def _access_failed_reconcile(*args: Any, **kwargs: Any) -> Any:
+        raise AuthorizationError("the addressed repository is not accessible")
+
+    monkeypatch.setattr(
+        task_pr_composition.task_pull_request_reconciliation,
+        "reconcile_task_pull_request",
+        _access_failed_reconcile,
+    )
+
+    with pytest.raises(AuthorizationError):
+        _compose_dispatch_call(
+            conn,
+            factory=_runtime_factory(_prepared_adapter(), invocations),
+            registrar=registrar,
+            handoff=handoff,
+        )
+
+    assert _count(conn, _BLOCK_INSERT) == 1
+    block_params_list = [params for sql, params in conn.executed if _BLOCK_INSERT(sql, None)]
+    (block_params,) = block_params_list
+    assert block_params is not None and block_params[2] == "unknown"
+    block_context = getattr(block_params[3], "obj", block_params[3])
+    assert block_context["detection"] == "github_reconciliation_access_failed"
+    assert invocations == []
+    assert registrar.registrations == []
+
+
+def test_a_moved_on_continuation_read_failure_installs_no_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A moved-on subject applies nothing on the continuation read-failure
+    path: the shared publication-subject reproof refuses the block and the
+    typed error propagates (issue #508)."""
+    conn = ScriptedConnection()
+    moved_row = _task_row(state_token=_ROTATED_TOKEN, status="reviewing")
+    _script_repeating_reads(conn)
+    _script_admission_pass(conn, task_row=_task_row(), pr_read=_pr_row())
+    conn.on(_TASK_READ_LOCKED, moved_row)
+    conn.on(_TASK_READ, moved_row)
+    registrar = _RecordingRegistrar()
+    handoff = _RecordingHandoff()
+
+    def _uncertain_reconcile(*args: Any, **kwargs: Any) -> Any:
+        raise ExternalOperationUncertainError("the authoritative read is unknown")
+
+    monkeypatch.setattr(
+        task_pr_composition.task_pull_request_reconciliation,
+        "reconcile_task_pull_request",
+        _uncertain_reconcile,
+    )
+
+    with pytest.raises(ExternalOperationUncertainError):
+        _compose_dispatch_call(
+            conn,
+            factory=_runtime_factory(_prepared_adapter()),
+            registrar=registrar,
+            handoff=handoff,
+        )
+
+    assert _count(conn, _BLOCK_INSERT) == 0
