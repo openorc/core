@@ -917,16 +917,20 @@ def _ordinary_initialization_failure_accounted(
     establishment effect is positively terminal when its latest
     initialization receipt is settled (a successful settlement is positive
     accounting evidence that never advances the workflow by itself) or
-    refused (the proven pre-effect refusal). A role with no initialization
-    receipt was never dispatched to the receipt boundary — the establishment
-    dispatch records its receipt after the external allocation and strictly
-    before any admission, so a definitive pre-receipt failure (the
-    allocation boundary) or a never-reached role leaves none — accounted by
-    the escalated episode's positive attribution, never by receipt absence
-    alone: under the conservatively unclassified effect evidence the
-    accounting additionally requires at least one role carrying a terminal
-    receipt, the positively attributable failure fact. A missing, foreign,
-    or outstanding receipt keeps the veto.
+    refused (the proven pre-effect refusal recorded when observation
+    registration or admission fails before the turn runs). A role with no
+    initialization receipt was never dispatched to the receipt boundary —
+    the establishment dispatch records its receipt after the external
+    allocation and strictly before any admission, so a definitive pre-receipt
+    failure (the allocation boundary) or a never-reached role leaves none —
+    accounted by the escalated episode's positive attribution, never by
+    receipt absence alone: under the conservatively unclassified effect
+    evidence the accounting additionally requires at least one role carrying
+    a REFUSED initialization receipt — the positively attributable
+    registration/admission refusal of the actual failing operation. A
+    successfully settled receipt accounts only its own role and can never
+    establish another role's unaccounted allocation outcome; a missing,
+    foreign, or outstanding receipt keeps the veto.
     """
     if evidence.stage is not None:
         return False
@@ -947,7 +951,7 @@ def _ordinary_initialization_failure_accounted(
         return False
     if list_outstanding_session_initialization_receipts(transaction_pool, task_id=task.id):
         return False
-    terminal_receipt_seen = False
+    refused_receipt_seen = False
     for role in (WorkflowRole.PRODUCER, WorkflowRole.REVIEWER):
         binding = session_records.get_task_agent_session(
             transaction_pool, task_id=task.id, role=role
@@ -975,13 +979,17 @@ def _ordinary_initialization_failure_accounted(
             TaskDetachedTurnReceiptStatus.REFUSED,
         ):
             return False
-        terminal_receipt_seen = True
-    # The coordinator classifies registration/allocation-refusal error
-    # classes conservatively; without any positively terminal role effect
-    # the uncertain classification is not positive accounting (issue #510:
-    # uncertain effects veto).
+        if receipt.status is TaskDetachedTurnReceiptStatus.REFUSED:
+            refused_receipt_seen = True
     if effect_evidence == FailureEffectEvidence.EFFECT_UNCLASSIFIED.value:
-        return terminal_receipt_seen
+        # The coordinator classifies registration/allocation-refusal error
+        # classes conservatively; the positively attributable registration/
+        # admission refusal of the actual failing operation — the durable
+        # REFUSED receipt — is the positive accounting fact (issue #510). A
+        # successfully settled or otherwise terminal receipt accounts only
+        # its own role and can never establish another role's unaccounted
+        # allocation outcome, so uncertain effects keep the veto without it.
+        return refused_receipt_seen
     return True
 
 

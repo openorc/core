@@ -3952,11 +3952,13 @@ def test_an_uncertain_ordinary_initialization_failure_keeps_the_cancel_veto(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The ordinary initialization accounting is positive-evidence bound
-    (issue #510): uncertain escalation evidence without any positively
-    terminal role effect — receipt absence alone is never the proof — an
-    outstanding (claimed or admitted) role receipt, and a Task-wide
-    outstanding initialization receipt all keep the veto; an admission is
-    potentially active work."""
+    (issue #510): uncertain escalation evidence without the failing
+    operation's own positively attributable refusal receipt keeps the veto —
+    a successfully settled receipt accounts only its own role and can never
+    establish another role's unaccounted allocation outcome — as do an
+    outstanding (claimed or admitted) role receipt and a Task-wide
+    outstanding initialization receipt; an admission is potentially active
+    work."""
     claim_token = uuid4()
     producer_session_id = uuid4()
     reviewer_session_id = uuid4()
@@ -3994,7 +3996,26 @@ def test_an_uncertain_ordinary_initialization_failure_keeps_the_cancel_veto(
         )
 
     for kwargs in (
-        # Uncertain classification with no positively terminal role effect:
+        # The named uncertain-allocation shape: the Producer's initialization
+        # settled successfully, then the Reviewer's allocation raised the
+        # uncertain outcome before any receipt was recorded. The Producer's
+        # success receipt accounts only its own role — the Reviewer's
+        # allocation outcome is unaccounted and the veto holds.
+        {
+            "effect_evidence": "effect_unclassified",
+            "initialization_receipts": [],
+            "latest": {
+                str(producer_session_id): SimpleNamespace(
+                    id=uuid4(),
+                    workspace_id=_WORKSPACE_ID,
+                    task_id=_TASK_ID,
+                    task_agent_session_id=producer_session_id,
+                    status=TaskDetachedTurnReceiptStatus.SETTLED,
+                    outcome={},
+                )
+            },
+        },
+        # Uncertain classification with no positively attributable refusal:
         # both admitted bindings carry no receipt, and receipt absence alone
         # is never the proof.
         {"effect_evidence": "effect_unclassified", "initialization_receipts": [], "latest": {}},
