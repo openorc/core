@@ -4088,6 +4088,69 @@ def test_a_failed_pr_compose_terminal_reports_level_2_under_the_claim_family(
         if "update openorc.task_runtime_send_claims" in " ".join(sql.split()) and params is not None
     ]
     assert len(claim_writes) == 1
+
+
+def test_an_unexpected_interrupted_pr_compose_receives_failure_accounting(
+    triage: _RecordingTriage,
+) -> None:
+    """An unexpected interruption of a current PR_COMPOSE dispatch with no
+    governing stop episode (issue #509): the receipt keeps its exact
+    ``interrupted_turn`` terminal evidence, the original send claim records
+    its truthful terminal ``known_failed`` outcome (the #502 accounting),
+    and the Level 2 report runs under the claim's own family with
+    ``KNOWN_FAILED`` evidence — never silent stranding."""
+    conn = ScriptedConnection()
+    _script_binding_lookup(conn)
+    _script_outstanding_receipt(
+        conn, _pr_compose_receipt_row(status="admitted", admitted_turn_reference=_TURN_REFERENCE)
+    )
+    _script_last_consumed_sequence(conn, None)
+    _script_interrupt_intents(conn, [])  # the unsettled-intent query
+    _script_interrupt_intents(conn, [])  # the full intent-history query
+    conn.on(_BLOCKS_LIST, [])
+    conn.on(
+        _sql_has("from openorc.task_runtime_send_claims where id = %s"),
+        _pr_compose_claim_row(),
+    )
+    # The issue #502 terminal-failure claim accounting.
+    conn.on(
+        _sql_has("update openorc.task_runtime_send_claims", "settled_at = now()"),
+        _pr_compose_claim_row(status="known_failed"),
+    )
+    _script_settle(
+        conn,
+        _settled_row(
+            SETTLEMENT_INTERRUPTED_TURN,
+            original_attempt_id=_PR_CLAIM_ID,
+            original_attempt_kind="runtime_send_claim",
+            expected_family="pr_result",
+        ),
+    )
+    _script_current_task(conn, status="waiting_for_owner")
+    outcome = settle_observed_turn_completion(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        connection_id=_CONNECTION_ID,
+        classifier=_CLASSIFIER,
+        evidence=_terminal_evidence(interrupted=True),
+    )
+    assert outcome.kind is TurnSettlementKind.SETTLED_INTERRUPTED_TURN
+    assert outcome.receipt is not None
+    assert outcome.receipt.outcome[SETTLEMENT_OUTCOME_LABEL_KEY] == SETTLEMENT_INTERRUPTED_TURN
+    assert len(triage.calls) == 1
+    call = triage.calls[0]
+    assert call["expected_status"].value == "waiting_for_owner"
+    assert call["operation"].family.value == "pr_compose_dispatch"
+    assert call["operation"].original_attempt_kind.value == "runtime_send_claim"
+    assert call["operation"].original_attempt_id == _PR_CLAIM_ID
+    assert call["report"].error_code is OperationalFailureCode.EXTERNAL_OPERATION_FAILED
+    assert call["report"].effect_evidence is FailureEffectEvidence.KNOWN_FAILED
+    claim_writes = [
+        params
+        for sql, params in conn.executed
+        if "update openorc.task_runtime_send_claims" in " ".join(sql.split()) and params is not None
+    ]
+    assert len(claim_writes) == 1
     assert claim_writes[0][0] == "known_failed"
     assert claim_writes[0][2] == _PR_CLAIM_ID
 
