@@ -259,6 +259,7 @@ _TASK_GATE_WRITE = _sql_has("update openorc.tasks set current_owner_gate_id")
 _STATUS_UPDATE = _sql_has("update openorc.tasks set status", "queued_at = case")
 _COMMIT_WRITE = _sql_has("update openorc.tasks", "terminalization_outcome = %s")
 _BLOCK_INSERT = _sql_has("insert into openorc.task_blocks")
+_CURRENT_BLOCKS_READ = _sql_has("from openorc.task_blocks", "resolved_at is null")
 _EVENT_INSERT = _sql_has("insert into openorc.workflow_events")
 
 
@@ -1035,6 +1036,7 @@ def _script_cancel(
     conn.on(_RESUME_INTENTS_OPEN, [])  # the veto's F8g resume-record read
     conn.on(_BOOTSTRAP_EVIDENCE_READ, [])  # the veto's planning-bootstrap read
     conn.on(_LOOPS_LIST, [])  # the veto's OPEN review-loop read
+    conn.on(_CURRENT_BLOCKS_READ, [])  # the veto's current-block read: no effect
     conn.on(_GATE_READ, _pr_gate_row())  # require_current_owner_gate
     conn.on(_GATE_READ, _pr_gate_row())  # the resolution's gate read
     conn.on(_TASK_READ_LOCKED, waiting)  # the resolution's Task row lock

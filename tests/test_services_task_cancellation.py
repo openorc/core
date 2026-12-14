@@ -4122,3 +4122,135 @@ def test_an_interrupted_bootstrap_prepare_without_the_current_episode_settlement
             cast(DatabasePool, object()),
             task=_blocked_task(),
         )
+
+
+# --- issue #511: the narrow publication-effect veto -----------------------------------
+
+
+def _publication_effect_block(*, creation_outcome: str) -> Any:
+    """One settled-composition publication-failure block carrying the
+    publication primitive's phase evidence in its recovery context."""
+    return SimpleNamespace(
+        id=_BLOCK_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        reason="external_operation_uncertain",
+        context={
+            "detection": "github_pr_creation_uncertain",
+            "creation_outcome": creation_outcome,
+        },
+        resolved_at=None,
+        created_at=_OBSERVED,
+    )
+
+
+@pytest.mark.parametrize(
+    ("creation_outcome", "vetoed"),
+    [
+        ("uncertain", True),
+        ("known", True),
+        ("not_attempted", False),
+    ],
+)
+def test_the_publication_effect_veto_keys_on_the_exact_block_evidence(
+    monkeypatch: pytest.MonkeyPatch, creation_outcome: str, vetoed: bool
+) -> None:
+    """An uncertain create or a confirmed-but-unreconciled creation vetoes
+    Cancel on its own; a block that positively accounts a non-creation
+    (issue #511) does not."""
+    _wire(
+        monkeypatch,
+        current_blocks=[_publication_effect_block(creation_outcome=creation_outcome)],
+    )
+    if vetoed:
+        with pytest.raises(ConflictError, match="publication effect is unresolved"):
+            task_cancellation._require_runtime_work_accounted(
+                cast(DatabasePool, object()),
+                task=_blocked_task(),
+            )
+    else:
+        assert (
+            task_cancellation._require_runtime_work_accounted(
+                cast(DatabasePool, object()),
+                task=_blocked_task(),
+            )
+            == ()
+        )
+
+
+def test_a_foreign_current_block_carries_no_publication_veto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A current block without publication-effect evidence is not this
+    family's evidence and imposes no publication veto (issue #511)."""
+    _wire(
+        monkeypatch,
+        current_blocks=[SimpleNamespace(context={"detection": "something_else"})],
+    )
+
+    assert (
+        task_cancellation._require_runtime_work_accounted(
+            cast(DatabasePool, object()),
+            task=_blocked_task(),
+        )
+        == ()
+    )
+
+
+def test_the_unresolved_publication_effect_withholds_the_cancel_offer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The authorized read surface's action projection reuses the same
+    shared eligibility boundary, so an unresolved publication effect
+    withholds the Cancel offer exactly as it vetoes the command."""
+    _wire(
+        monkeypatch,
+        current_blocks=[_publication_effect_block(creation_outcome="uncertain")],
+    )
+
+    assert (
+        task_cancellation.cancellation_durably_offered(
+            cast(DatabasePool, object()),
+            task=_blocked_task(),
+        )
+        is False
+    )
+
+
+def test_the_accounted_non_creation_keeps_the_cancel_offer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A publication-failure block that positively accounts a non-creation
+    (issue #511) leaves the Cancel offer available, subject to the
+    independent guards."""
+    _wire(
+        monkeypatch,
+        current_blocks=[_publication_effect_block(creation_outcome="not_attempted")],
+    )
+
+    assert (
+        task_cancellation.cancellation_durably_offered(
+            cast(DatabasePool, object()),
+            task=_blocked_task(),
+        )
+        is True
+    )
+
+
+def test_the_unresolved_publication_effect_vetoes_the_cancel_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The shared Cancel command enforces the same publication-effect veto
+    inside its decision transaction and mutates nothing (issue #511)."""
+    conn = ScriptedConnection()
+    _script_authorization(conn, row=_task_values(status="blocked"))
+    _wire(
+        monkeypatch,
+        current_blocks=[_publication_effect_block(creation_outcome="known")],
+    )
+
+    with pytest.raises(ConflictError, match="publication effect is unresolved"):
+        _cancel_call(_pool(conn), _CloseGithub())
+
+    assert _count(conn, _COMMIT_WRITE) == 0
+    assert _event_types(conn) == []

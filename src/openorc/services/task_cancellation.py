@@ -33,7 +33,10 @@ prepared-context transition failure, an exact receipt-backed terminal
 Reviewer failure, and a claimed send/Review/PREPARE turn whose exact
 receipt carries the ``interrupted_turn`` terminal evidence under the
 settled current-episode stop or Resume lineage are positively accounted
-work, not vetoes.
+work, not vetoes. The narrow publication-effect veto (issue #511)
+composes alongside them: an unresolved PR-creation effect — an uncertain
+create or a confirmed-but-unreconciled creation — vetoes Cancel on its
+own, while a block that positively accounts a non-creation does not.
 
 The one settlement exemption (issue #299): a positively settled
 interruption is cessation evidence for exactly the Executions the current
@@ -206,6 +209,10 @@ from openorc.services.github_owner_write_authorization import (
 )
 from openorc.services.github_user_authorization import ProfileUserAccessTokenResolver
 from openorc.services.profile_lifecycle_guard import require_account_operational
+from openorc.services.pull_request_publication import (
+    PUBLICATION_EFFECT_CONTEXT_KEY,
+    PublicationCreationOutcome,
+)
 from openorc.services.task_merge_lifecycle import complete_confirmed_task_merge
 from openorc.services.task_pull_request_reconciliation import reconcile_task_pull_request
 from openorc.services.task_subject_guards import (
@@ -476,7 +483,12 @@ def _require_runtime_work_accounted(
     failure, a terminal or refused PREPARE dispatch, and a positively
     accounted prepared-context transition failure. Exact receipts and
     congruent current escalation are required everywhere; missing,
-    contradicted, uncertain, or foreign evidence keeps the veto.
+    contradicted, uncertain, or foreign evidence keeps the veto. The
+    narrow publication-effect veto (issue #511) is independent of these
+    families: a current block whose recovery context records an unresolved
+    PR-creation effect — an uncertain create or a confirmed-but-unreconciled
+    creation — vetoes Cancel on its own, while a block that positively
+    accounts a non-creation does not.
 
     Returns the accounted open Executions — the interrupted attempts the
     Owner Cancel is authorized to finalize terminal ``CANCELLED`` in the
@@ -558,7 +570,38 @@ def _require_runtime_work_accounted(
     _require_review_dispatches_accounted(
         transaction_pool, task=task, pull_request=pull_request, intents=intents
     )
+    # The narrow publication-effect veto (issue #511): the
+    # settled-composition publication failure blocks carry the publication
+    # primitive's own phase evidence, and an unresolved consequential GitHub
+    # creation effect vetoes Cancel independent of the runtime-work families
+    # above.
+    _require_publication_effect_accounted(transaction_pool, task=task)
     return tuple(accounted)
+
+
+def _require_publication_effect_accounted(transaction_pool: DatabasePool, *, task: Task) -> None:
+    """Veto cancellation while a publication effect is unresolved (issue #511).
+
+    The settled-composition publication failures' diagnostic blocks carry
+    the publication primitive's phase evidence in their exact recovery
+    context. A current block whose context records an uncertain creation or
+    a confirmed-but-unreconciled creation is an unresolved consequential
+    external effect: the Owner cancellation stays vetoed until that effect
+    is accounted. A block that positively accounts a non-creation (a known
+    refusal strictly before any create) imposes no publication veto, and
+    any other block shape is not this family's evidence. All independent
+    cancellation guards are unaffected.
+    """
+    for block in block_records.list_current_task_blocks(transaction_pool, task_id=task.id):
+        outcome = block.context.get(PUBLICATION_EFFECT_CONTEXT_KEY)
+        if outcome in (
+            PublicationCreationOutcome.UNCERTAIN.value,
+            PublicationCreationOutcome.KNOWN.value,
+        ):
+            raise ConflictError(
+                "the canonical pull request publication effect is unresolved; "
+                "the owner cancellation is unsafe until the effect is accounted"
+            )
 
 
 def _send_claim_subject_superseded(
