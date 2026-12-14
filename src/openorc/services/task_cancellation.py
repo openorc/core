@@ -26,7 +26,14 @@ current subject, an unsettled planning bootstrap, or a reserved
 unfinalized ReviewIteration still addressing the current subject without
 positively proven non-delivery evidence) vetoes Cancel. The veto composes
 every durable outstanding-work fact available in v1 (F2 #87 included);
-only truthfully superseded or positively accounted work permits Cancel.
+only truthfully superseded or positively accounted work permits Cancel
+(issue #510): an ordinary attributable bootstrap-establishment failure, a
+terminal or refused PREPARE dispatch, a positively accounted
+prepared-context transition failure, an exact receipt-backed terminal
+Reviewer failure, and a claimed send/Review/PREPARE turn whose exact
+receipt carries the ``interrupted_turn`` terminal evidence under the
+settled current-episode stop or Resume lineage are positively accounted
+work, not vetoes.
 
 The one settlement exemption (issue #299): a positively settled
 interruption is cessation evidence for exactly the Executions the current
@@ -122,7 +129,13 @@ from openorc.adapters.github import (
 )
 from openorc.domain.blocks import TaskBlock
 from openorc.domain.connections import WorkflowRole
-from openorc.domain.detached_turns import TaskDetachedTurnReceiptStatus
+from openorc.domain.detached_turns import (
+    SETTLEMENT_INTERRUPTED_TURN,
+    SETTLEMENT_OBSERVED_FAILURE,
+    SETTLEMENT_OUTCOME_LABEL_KEY,
+    TaskDetachedTurnReceipt,
+    TaskDetachedTurnReceiptStatus,
+)
 from openorc.domain.events import WorkflowEventActor
 from openorc.domain.executions import FINAL_EXECUTION_STATUSES, Execution, ExecutionStatus
 from openorc.domain.gates import OwnerGate, OwnerGateStatus, OwnerGateType
@@ -168,6 +181,7 @@ from openorc.persistence import tasks as task_records
 from openorc.persistence.detached_turns import (
     get_latest_session_initialization_receipt,
     list_outstanding_session_initialization_receipts,
+    list_task_detached_turn_receipts_for_original_attempt,
 )
 from openorc.persistence.ownership import get_workspace
 from openorc.persistence.pool import DatabasePool
@@ -453,6 +467,17 @@ def _require_runtime_work_accounted(
     unique index guarantees at most one unresolved block per Task; any
     other shape exempts nothing (fail closed).
 
+    The positive-accounting extensions (issue #510): the same current-block
+    linkage covers the non-Execution claimed subjects the settled stop
+    episode interrupted — a claimed send dispatch or PREPARE turn whose
+    exact receipt settled with the ``interrupted_turn`` terminal evidence
+    for a session with the settled current-episode intent, a Resume-lineage
+    subject (#292/#509), an ordinary attributable bootstrap-establishment
+    failure, a terminal or refused PREPARE dispatch, and a positively
+    accounted prepared-context transition failure. Exact receipts and
+    congruent current escalation are required everywhere; missing,
+    contradicted, uncertain, or foreign evidence keeps the veto.
+
     Returns the accounted open Executions — the interrupted attempts the
     Owner Cancel is authorized to finalize terminal ``CANCELLED`` in the
     same decision transaction. Empty for every fully-accounted Task.
@@ -484,7 +509,10 @@ def _require_runtime_work_accounted(
         current_blocks = block_records.list_current_task_blocks(transaction_pool, task_id=task.id)
         # The partial unique index admits at most one unresolved block per
         # Task; any other shape is an unexpected durable-state violation and
-        # exempts nothing.
+        # exempts nothing. The #299 Execution exemption and the #510
+        # positive-accounting lineage checks all key on this exact
+        # composition, which the #510 accounting helpers re-derive from
+        # durable state inside the same transaction.
         current_block = current_blocks[0] if len(current_blocks) == 1 else None
         episode_sessions = (
             {
@@ -523,9 +551,13 @@ def _require_runtime_work_accounted(
             raise ConflictError(
                 "the task has a pending runtime request; a runtime turn is unaccounted"
             )
-    _require_send_claims_accounted(transaction_pool, task=task, pull_request=pull_request)
-    _require_bootstrap_accounted(transaction_pool, task=task)
-    _require_review_dispatches_accounted(transaction_pool, task=task, pull_request=pull_request)
+    _require_send_claims_accounted(
+        transaction_pool, task=task, pull_request=pull_request, intents=intents
+    )
+    _require_bootstrap_accounted(transaction_pool, task=task, intents=intents)
+    _require_review_dispatches_accounted(
+        transaction_pool, task=task, pull_request=pull_request, intents=intents
+    )
     return tuple(accounted)
 
 
@@ -581,6 +613,7 @@ def _require_send_claims_accounted(
     *,
     task: Task,
     pull_request: TaskPullRequest | None,
+    intents: Sequence[TaskInterruptIntent],
 ) -> None:
     """Veto while an F2 send claim is conservatively claimed on its subject.
 
@@ -588,8 +621,9 @@ def _require_send_claims_accounted(
     result is still outstanding; ``settled``, ``known_nondelivery``, and
     ``known_failed`` (issue #502) are the positively accounted terminal
     forms. A claimed claim whose exact subject truthfully moved on is
-    superseded history and never vetoes; anything else cannot be safely
-    accounted for.
+    superseded history and never vetoes; a claim whose exact turn a settled
+    current-episode stop positively interrupted is accounted work (issue
+    #510); anything else cannot be safely accounted for.
     """
     for claim in send_claim_records.list_task_runtime_send_claims(
         transaction_pool, task_id=task.id
@@ -600,13 +634,140 @@ def _require_send_claims_accounted(
             transaction_pool, task=task, claim=claim, pull_request=pull_request
         ):
             continue
+        if _send_claim_stop_lineage_accounted(
+            transaction_pool, task=task, claim=claim, intents=intents
+        ):
+            continue
         raise ConflictError(
             "the task has an unsettled runtime send claim; its dispatch result "
             "is outstanding and the cancellation is unsafe"
         )
 
 
-def _require_bootstrap_accounted(transaction_pool: DatabasePool, *, task: Task) -> None:
+def _settled_current_episode_intent_for_session(
+    intents: Sequence[TaskInterruptIntent],
+    *,
+    session_id: UUID,
+    current_block: TaskBlock,
+) -> bool:
+    """Whether the exact session's settled Interrupt intent covers the current
+    blocking composition — the #299 episode linkage, session-exact."""
+    return any(
+        intent.status is TaskInterruptIntentStatus.SETTLED
+        and intent.task_agent_session_id == session_id
+        and intent.task_block_id == current_block.id
+        for intent in intents
+    )
+
+
+def _interrupted_turn_receipts_for_original_attempt(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    original_attempt_kind: OriginalAttemptKind,
+    original_attempt_id: UUID,
+    operation: PendingTaskRuntimeInteractionOperation,
+) -> list[TaskDetachedTurnReceipt]:
+    """The exact attempt's operation-congruent detached-turn receipts.
+
+    The receipts rooted at one durable attempt identity, filtered to the
+    addressed operation family — a foreign operation rooted at the same
+    identity is never congruent evidence for this subject.
+    """
+    return [
+        receipt
+        for receipt in list_task_detached_turn_receipts_for_original_attempt(
+            transaction_pool,
+            workspace_id=task.workspace_id,
+            task_id=task.id,
+            original_attempt_kind=original_attempt_kind,
+            original_attempt_id=original_attempt_id,
+        )
+        if receipt.operation is operation
+    ]
+
+
+def _settled_interrupted_turn_receipt_exists(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    original_attempt_kind: OriginalAttemptKind,
+    original_attempt_id: UUID,
+    operation: PendingTaskRuntimeInteractionOperation,
+) -> TaskDetachedTurnReceipt | None:
+    """The subject's exact receipt settled with the ``interrupted_turn``
+    terminal evidence, if one exists.
+
+    The turn's own positive interrupted terminal evidence (#342/#509) —
+    silence, normal completion, and acknowledgement are never interruption
+    evidence, and an unsettled (claimed/admitted) or differently settled
+    receipt never accounts anything.
+    """
+    for receipt in _interrupted_turn_receipts_for_original_attempt(
+        transaction_pool,
+        task=task,
+        original_attempt_kind=original_attempt_kind,
+        original_attempt_id=original_attempt_id,
+        operation=operation,
+    ):
+        if receipt.status is not TaskDetachedTurnReceiptStatus.SETTLED:
+            continue
+        if receipt.outcome.get(SETTLEMENT_OUTCOME_LABEL_KEY) == SETTLEMENT_INTERRUPTED_TURN:
+            return receipt
+    return None
+
+
+def _send_claim_stop_lineage_accounted(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    claim: send_claim_records.TaskRuntimeSendClaim,
+    intents: Sequence[TaskInterruptIntent],
+) -> bool:
+    """Whether a claimed send's turn was positively interrupted by a settled
+    stop or Resume episode (issue #510).
+
+    Two positive shapes account the claimed claim: a terminal session-resume
+    record whose immutable routing names EXACTLY this claim (the #292/#509
+    lineage, with its own settled original-episode intent), or the claim's
+    exact receipt settled with the ``interrupted_turn`` terminal evidence
+    for a session whose settled Interrupt intent is bound to the Task's
+    current unresolved blocking composition — the #299 episode linkage,
+    session-exact. One session's cessation never covers other work, a
+    missing or unsettled receipt never accounts anything, and a family with
+    no supported positively settled stop path invents none here.
+    """
+    if _resume_lineage_subject_accounted(
+        transaction_pool,
+        task=task,
+        subject_kind="runtime_send_claim",
+        subject_id=str(claim.id),
+    ):
+        return True
+    current_blocks = block_records.list_current_task_blocks(transaction_pool, task_id=task.id)
+    if len(current_blocks) != 1:
+        return False
+    current_block = current_blocks[0]
+    receipt = _settled_interrupted_turn_receipt_exists(
+        transaction_pool,
+        task=task,
+        original_attempt_kind=OriginalAttemptKind.RUNTIME_SEND_CLAIM,
+        original_attempt_id=claim.id,
+        operation=PendingTaskRuntimeInteractionOperation(claim.kind.value),
+    )
+    if receipt is None:
+        return False
+    return _settled_current_episode_intent_for_session(
+        intents, session_id=receipt.task_agent_session_id, current_block=current_block
+    )
+
+
+def _require_bootstrap_accounted(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    intents: Sequence[TaskInterruptIntent],
+) -> None:
     """Veto while the claimed planning bootstrap interaction is unsettled.
 
     The bootstrap's own stage/settlement evidence is its accounting fact: a
@@ -624,7 +785,23 @@ def _require_bootstrap_accounted(transaction_pool: DatabasePool, *, task: Task) 
     Task's exact current blocking composition (the sole current unresolved
     TaskBlock with its pending exceptional gate bound to it) with coherent
     identity evidence — is positively accounted work, so the existing Owner
-    Cancel path resolves it. Any other shape keeps the veto.
+    Cancel path resolves it. That maintenance contract is preserved
+    unchanged.
+
+    The ordinary positive-accounting forms (issue #510), all fail-closed on
+    missing, contradicted, uncertain, or foreign evidence: an ordinary
+    attributable definitive establishment failure at the pristine stage
+    (positive evidence for both roles and any allocations/admissions — a
+    successfully settled initialization receipt is positive accounting
+    evidence, and a role with no initialization receipt was positively
+    never dispatched because the establishment claim commits its receipt
+    strictly before any external effect); a terminal or refused PREPARE
+    dispatch receipt at ``prepare_dispatched``; a positively accounted
+    prepared-context transition failure at ``prepared`` (the successful
+    PREPARE settlement is the stage marker; the transition failure reports
+    under its own family); and a PREPARE turn positively interrupted by a
+    settled current-episode stop or Resume lineage. Uncertain
+    reconstruction or incarnation effects keep the veto.
     """
     evidence = task_records.get_task_planning_bootstrap_evidence(transaction_pool, task_id=task.id)
     if evidence is None:
@@ -635,9 +812,323 @@ def _require_bootstrap_accounted(transaction_pool: DatabasePool, *, task: Task) 
         return
     if _stranded_initialization_accounted(transaction_pool, task=task, evidence=evidence):
         return
+    if _ordinary_initialization_failure_accounted(transaction_pool, task=task, evidence=evidence):
+        return
+    if _prepare_dispatch_failure_accounted(transaction_pool, task=task, evidence=evidence):
+        return
+    if _prepare_transition_failure_accounted(transaction_pool, task=task, evidence=evidence):
+        return
+    if _bootstrap_stop_lineage_accounted(
+        transaction_pool, task=task, evidence=evidence, intents=intents
+    ):
+        return
     raise ConflictError(
         "the task's planning bootstrap is unsettled; the planning establishment "
         "is outstanding and the cancellation is unsafe"
+    )
+
+
+def _bootstrap_claim_escalation_block(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    claim_token: UUID,
+    family: PendingTaskRuntimeInteractionOperation,
+) -> TaskBlock | None:
+    """The congruent escalated blocking composition for a bootstrap-claim
+    failure episode in the named family, or ``None``.
+
+    The shared escalation-congruence shape (issues #496, #510): the episode
+    rooted at exactly this bootstrap claim, terminally escalated to a block
+    in this Task's scope that IS the Task's sole current unresolved
+    TaskBlock, with the Task's current pending exceptional OwnerGate bound
+    to exactly that block, and the escalated block's context coherently
+    identifying that episode, family, and claim identity. Missing, foreign,
+    or mismatched evidence returns ``None`` (fail closed); the caller
+    classifies the context's effect evidence.
+    """
+    episode = failure_records.get_operational_failure_episode_by_original_attempt(
+        transaction_pool,
+        original_attempt_kind=OriginalAttemptKind.PLANNING_BOOTSTRAP_CLAIM,
+        original_attempt_id=claim_token,
+    )
+    if (
+        episode is None
+        or episode.workspace_id != task.workspace_id
+        or episode.task_id != task.id
+        or episode.operation_family is not family
+        or episode.escalated_task_block_id is None
+    ):
+        return None
+    escalated_block = block_records.get_task_block(
+        transaction_pool, task_block_id=episode.escalated_task_block_id
+    )
+    if (
+        escalated_block is None
+        or escalated_block.workspace_id != task.workspace_id
+        or escalated_block.task_id != task.id
+    ):
+        return None
+    current_blocks = block_records.list_current_task_blocks(transaction_pool, task_id=task.id)
+    if len(current_blocks) != 1 or current_blocks[0].id != escalated_block.id:
+        return None
+    if task.current_owner_gate_id is None:
+        return None
+    current_gate = gate_records.get_owner_gate(
+        transaction_pool, owner_gate_id=task.current_owner_gate_id
+    )
+    if (
+        current_gate is None
+        or current_gate.workspace_id != task.workspace_id
+        or current_gate.task_id != task.id
+        or current_gate.status is not OwnerGateStatus.PENDING
+        or current_gate.task_block_id != escalated_block.id
+    ):
+        return None
+    context = escalated_block.context
+    if (
+        context.get("failure_episode_id") != str(episode.id)
+        or context.get("operation_family") != family.value
+        or context.get("original_attempt_kind")
+        != OriginalAttemptKind.PLANNING_BOOTSTRAP_CLAIM.value
+        or context.get("original_attempt_id") != str(claim_token)
+    ):
+        return None
+    return escalated_block
+
+
+def _ordinary_initialization_failure_accounted(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    evidence: TaskPlanningBootstrapEvidence,
+) -> bool:
+    """Whether an ordinary bootstrap-establishment failure is positively
+    accounted (issue #510).
+
+    The ordinary Owner-Cancel complement of the #496 maintenance exception,
+    at the same pristine stage: the bootstrap-claim failure episode in the
+    bootstrap's own family is terminally escalated to the Task's exact
+    current blocking composition with coherent identity evidence, no
+    initialization receipt of the Task is still outstanding, and every
+    role's establishment effect is positively terminal. The actual
+    admitted-binding shape governs: both role bindings are admitted before
+    the bootstrap claim, so a binding normally exists for every role; its
+    establishment effect is positively terminal when its latest
+    initialization receipt is settled (a successful settlement is positive
+    accounting evidence that never advances the workflow by itself) or
+    refused (the proven pre-effect refusal recorded when observation
+    registration or admission fails before the turn runs). A role with no
+    initialization receipt was never dispatched to the receipt boundary —
+    the establishment dispatch records its receipt after the external
+    allocation and strictly before any admission, so a definitive pre-receipt
+    failure (the allocation boundary) or a never-reached role leaves none —
+    accounted by the escalated episode's positive attribution, never by
+    receipt absence alone: under the conservatively unclassified effect
+    evidence the accounting additionally requires at least one role carrying
+    a REFUSED initialization receipt — the positively attributable
+    registration/admission refusal of the actual failing operation. A
+    successfully settled receipt accounts only its own role and can never
+    establish another role's unaccounted allocation outcome; a missing,
+    foreign, or outstanding receipt keeps the veto.
+    """
+    if evidence.stage is not None:
+        return False
+    escalated_block = _bootstrap_claim_escalation_block(
+        transaction_pool,
+        task=task,
+        claim_token=evidence.claim_token,
+        family=PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE,
+    )
+    if escalated_block is None:
+        return False
+    effect_evidence = escalated_block.context.get("effect_evidence")
+    if effect_evidence not in (
+        FailureEffectEvidence.PRE_EFFECT_NOT_APPLIED.value,
+        FailureEffectEvidence.KNOWN_FAILED.value,
+        FailureEffectEvidence.EFFECT_UNCLASSIFIED.value,
+    ):
+        return False
+    if list_outstanding_session_initialization_receipts(transaction_pool, task_id=task.id):
+        return False
+    refused_receipt_seen = False
+    for role in (WorkflowRole.PRODUCER, WorkflowRole.REVIEWER):
+        binding = session_records.get_task_agent_session(
+            transaction_pool, task_id=task.id, role=role
+        )
+        if binding is None:
+            # No admission exists for the role at all: no establishment
+            # claim, receipt, or allocation exists to account.
+            continue
+        receipt = get_latest_session_initialization_receipt(
+            transaction_pool, task_agent_session_id=binding.id
+        )
+        if receipt is None:
+            # The role was never dispatched to the receipt boundary: the
+            # establishment dispatch records its receipt after the external
+            # allocation and strictly before any admission, so a definitive
+            # pre-receipt failure or a never-reached role leaves none. The
+            # escalated episode's attribution — never the receipt absence
+            # alone — accounts it; the unclassified-effect gate below keeps
+            # the uncertain shapes vetoed.
+            continue
+        if receipt.workspace_id != task.workspace_id or receipt.task_id != task.id:
+            return False
+        if receipt.status not in (
+            TaskDetachedTurnReceiptStatus.SETTLED,
+            TaskDetachedTurnReceiptStatus.REFUSED,
+        ):
+            return False
+        if receipt.status is TaskDetachedTurnReceiptStatus.REFUSED:
+            refused_receipt_seen = True
+    if effect_evidence == FailureEffectEvidence.EFFECT_UNCLASSIFIED.value:
+        # The coordinator classifies registration/allocation-refusal error
+        # classes conservatively; the positively attributable registration/
+        # admission refusal of the actual failing operation — the durable
+        # REFUSED receipt — is the positive accounting fact (issue #510). A
+        # successfully settled or otherwise terminal receipt accounts only
+        # its own role and can never establish another role's unaccounted
+        # allocation outcome, so uncertain effects keep the veto without it.
+        return refused_receipt_seen
+    return True
+
+
+def _prepare_dispatch_failure_accounted(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    evidence: TaskPlanningBootstrapEvidence,
+) -> bool:
+    """Whether the dispatched PREPARE control's failure is positively
+    accounted (issue #510).
+
+    A ``prepare_dispatched`` bootstrap whose exact current-subject PREPARE
+    receipt — rooted at the same bootstrap claim, in the PREPARE family —
+    is terminal (settled with a positively observed terminal outcome, or
+    refused with proven pre-effect non-delivery), and whose bootstrap-claim
+    failure episode is terminally escalated to the Task's exact current
+    blocking composition with congruent identities and a positive effect
+    class, is positively accounted work. Claimed/admitted receipts,
+    uncertain evidence, foreign subjects, and mismatched escalation keep
+    the veto.
+    """
+    if evidence.stage is not TaskPlanningBootstrapStage.PREPARE_DISPATCHED:
+        return False
+    escalated_block = _bootstrap_claim_escalation_block(
+        transaction_pool,
+        task=task,
+        claim_token=evidence.claim_token,
+        family=PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE,
+    )
+    if escalated_block is None:
+        return False
+    effect_evidence = escalated_block.context.get("effect_evidence")
+    if effect_evidence not in (
+        FailureEffectEvidence.PRE_EFFECT_NOT_APPLIED.value,
+        FailureEffectEvidence.KNOWN_FAILED.value,
+        FailureEffectEvidence.EFFECT_UNCLASSIFIED.value,
+    ):
+        return False
+    receipts = _interrupted_turn_receipts_for_original_attempt(
+        transaction_pool,
+        task=task,
+        original_attempt_kind=OriginalAttemptKind.PLANNING_BOOTSTRAP_CLAIM,
+        original_attempt_id=evidence.claim_token,
+        operation=PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE,
+    )
+    if effect_evidence == FailureEffectEvidence.EFFECT_UNCLASSIFIED.value:
+        # The coordinator's bootstrap evidence classification recognizes only
+        # selected runtime exception classes as positive pre-effect proof; a
+        # registration/admission refusal can therefore escalate conservatively
+        # unclassified despite the durable fact. The exact receipt-backed
+        # refusal is the positive pre-effect accounting (issue #510) — never
+        # the classification alone.
+        return any(receipt.status is TaskDetachedTurnReceiptStatus.REFUSED for receipt in receipts)
+    return any(
+        receipt.status is TaskDetachedTurnReceiptStatus.REFUSED
+        or (
+            receipt.status is TaskDetachedTurnReceiptStatus.SETTLED
+            and receipt.outcome.get(SETTLEMENT_OUTCOME_LABEL_KEY)
+            in (SETTLEMENT_OBSERVED_FAILURE, SETTLEMENT_INTERRUPTED_TURN)
+        )
+        for receipt in receipts
+    )
+
+
+def _prepare_transition_failure_accounted(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    evidence: TaskPlanningBootstrapEvidence,
+) -> bool:
+    """Whether the prepared-context transition's failure is positively
+    accounted (issue #510).
+
+    A ``prepared`` bootstrap carries the successful PREPARE settlement as
+    its stage marker; the transition continuation reports its failures
+    under the bootstrap claim's own TRANSITION family. The positive
+    accounting shape is that claim-rooted transition-family failure episode
+    terminally escalated to the Task's exact current blocking composition
+    with congruent identities and a positive effect class. Uncertain
+    reconstruction or incarnation effects, and any other family or shape,
+    keep the veto.
+    """
+    if evidence.stage is not TaskPlanningBootstrapStage.PREPARED:
+        return False
+    escalated_block = _bootstrap_claim_escalation_block(
+        transaction_pool,
+        task=task,
+        claim_token=evidence.claim_token,
+        family=PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_TRANSITION,
+    )
+    if escalated_block is None:
+        return False
+    return escalated_block.context.get("effect_evidence") in (
+        FailureEffectEvidence.PRE_EFFECT_NOT_APPLIED.value,
+        FailureEffectEvidence.KNOWN_FAILED.value,
+    )
+
+
+def _bootstrap_stop_lineage_accounted(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    evidence: TaskPlanningBootstrapEvidence,
+    intents: Sequence[TaskInterruptIntent],
+) -> bool:
+    """Whether the bootstrap's outstanding PREPARE turn was positively
+    interrupted by a settled stop or Resume episode (issue #510).
+
+    A governed Owner or cost stop settles its Interrupt intents and quietly
+    settles the interrupted turn with the exact ``interrupted_turn``
+    evidence, leaving the bootstrap's stage and claim untouched; that
+    session-exact settled lineage accounts the claimed turn the same way it
+    accounts the Executions it interrupted (#299). A terminal session-resume
+    record whose routing names exactly this bootstrap claim is the #292/#509
+    lineage form. A missing or unsettled receipt, a session without the
+    current-episode settlement, and every other shape keep the veto.
+    """
+    if _resume_lineage_subject_accounted(
+        transaction_pool,
+        task=task,
+        subject_kind="planning_bootstrap_claim",
+        subject_id=str(evidence.claim_token),
+    ):
+        return True
+    current_blocks = block_records.list_current_task_blocks(transaction_pool, task_id=task.id)
+    if len(current_blocks) != 1:
+        return False
+    receipt = _settled_interrupted_turn_receipt_exists(
+        transaction_pool,
+        task=task,
+        original_attempt_kind=OriginalAttemptKind.PLANNING_BOOTSTRAP_CLAIM,
+        original_attempt_id=evidence.claim_token,
+        operation=PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE,
+    )
+    if receipt is None:
+        return False
+    return _settled_current_episode_intent_for_session(
+        intents, session_id=receipt.task_agent_session_id, current_block=current_blocks[0]
     )
 
 
@@ -765,6 +1256,22 @@ def _review_iteration_addresses_current_subject(
     )
 
 
+def _reviewer_review_receipts(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    iteration: ReviewIteration,
+) -> list[TaskDetachedTurnReceipt]:
+    """The iteration's exact REVIEW detached-turn receipts (issue #510)."""
+    return _interrupted_turn_receipts_for_original_attempt(
+        transaction_pool,
+        task=task,
+        original_attempt_kind=OriginalAttemptKind.REVIEW_ITERATION,
+        original_attempt_id=iteration.id,
+        operation=PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
+    )
+
+
 def _review_iteration_positively_accounted(
     transaction_pool: DatabasePool,
     *,
@@ -775,12 +1282,22 @@ def _review_iteration_positively_accounted(
 
     Escalation alone never settles a Reviewer interaction: F4 escalates
     positively proven pre-effect failures and uncertain-effect failures
-    alike. The one positive accounting fact is an operational-failure
+    alike. The positive accounting facts are an operational-failure
     episode rooted at exactly this iteration, terminally escalated to
     exactly the Task's current gate's bound TaskBlock, whose escalated
-    block context carries the positive pre-effect non-delivery evidence
-    (``pre_effect_not_applied``) with coherent identities. Missing,
-    uncertain, known-failed, or mismatched evidence is unsettled.
+    block context carries coherent identities, plus — keyed on the exact
+    durable evidence, never the failure classification alone (issue
+    #510) — the positive pre-effect non-delivery evidence
+    (``pre_effect_not_applied``) with congruent escalation, the exact
+    receipt-backed terminal accounting for the positively observed
+    post-effect terminal failure (``known_failed``: the iteration's REVIEW
+    receipt settled with an observed failure or the exact
+    ``interrupted_turn`` evidence), or the proven pre-effect admission
+    refusal (the receipt's ``refused`` status is positive proof even where
+    the coordinator's classification stayed conservatively unclassified).
+    Missing, uncertain without a receipt-backed terminal fact, or
+    mismatched evidence is unsettled; a verdict is never fabricated from
+    classification alone.
     """
     episode = failure_records.get_operational_failure_episode_by_original_attempt(
         transaction_pool,
@@ -811,18 +1328,38 @@ def _review_iteration_positively_accounted(
         != PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW.value
         or context.get("original_attempt_kind") != OriginalAttemptKind.REVIEW_ITERATION.value
         or context.get("original_attempt_id") != str(iteration.id)
-        or context.get("effect_evidence") != FailureEffectEvidence.PRE_EFFECT_NOT_APPLIED.value
     ):
         return False
     if task.current_owner_gate_id is None:
         return False
     gate = gate_records.get_owner_gate(transaction_pool, owner_gate_id=task.current_owner_gate_id)
-    return (
+    if not (
         gate is not None
         and gate.workspace_id == task.workspace_id
         and gate.task_id == task.id
         and gate.task_block_id == episode.escalated_task_block_id
-    )
+    ):
+        return False
+    effect_evidence = context.get("effect_evidence")
+    if effect_evidence == FailureEffectEvidence.PRE_EFFECT_NOT_APPLIED.value:
+        # The positive pre-effect proof is the accounting fact itself.
+        return True
+    receipts = _reviewer_review_receipts(transaction_pool, task=task, iteration=iteration)
+    if effect_evidence == FailureEffectEvidence.KNOWN_FAILED.value:
+        # The positively observed post-effect terminal failure: only the
+        # exact receipt-backed terminal accounting settles it.
+        return any(
+            receipt.status is TaskDetachedTurnReceiptStatus.SETTLED
+            and receipt.outcome.get(SETTLEMENT_OUTCOME_LABEL_KEY)
+            in (SETTLEMENT_OBSERVED_FAILURE, SETTLEMENT_INTERRUPTED_TURN)
+            for receipt in receipts
+        )
+    if effect_evidence == FailureEffectEvidence.EFFECT_UNCLASSIFIED.value:
+        # A proven pre-effect admission refusal never ran: the refused
+        # receipt is positive accounting even where the coordinator's
+        # classification stayed conservatively unclassified.
+        return any(receipt.status is TaskDetachedTurnReceiptStatus.REFUSED for receipt in receipts)
+    return False
 
 
 def _require_review_dispatches_accounted(
@@ -830,14 +1367,18 @@ def _require_review_dispatches_accounted(
     *,
     task: Task,
     pull_request: TaskPullRequest | None,
+    intents: Sequence[TaskInterruptIntent],
 ) -> None:
     """Veto while a reserved unfinalized ReviewIteration is current work.
 
     The latest-numbered unfinalized iteration of an OPEN loop is the
     E3a/E9a reserved attempt whose REVIEW send already happened or whose
     formal result is still outstanding; a newer attempt supersedes it and
-    a subject that moved on is history. Only positively accounted work
-    (see :func:`_review_iteration_positively_accounted`) permits Cancel.
+    a subject that moved on is history. Only positively accounted work —
+    the congruent escalation shapes (see
+    :func:`_review_iteration_positively_accounted`), the Resume lineage,
+    or the settled current-episode stop lineage that positively
+    interrupted the exact REVIEW turn (issue #510) — permits Cancel.
     """
     for loop in review_records.list_task_review_loops(
         transaction_pool, task_id=task.id, status=ReviewLoopStatus.OPEN
@@ -863,10 +1404,58 @@ def _require_review_dispatches_accounted(
             transaction_pool, task=task, iteration=latest
         ):
             continue
+        if _review_iteration_stop_lineage_accounted(
+            transaction_pool, task=task, iteration=latest, intents=intents
+        ):
+            continue
         raise ConflictError(
             "the task has an outstanding reviewer review dispatch; its formal "
             "result is unaccounted and the cancellation is unsafe"
         )
+
+
+def _review_iteration_stop_lineage_accounted(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    iteration: ReviewIteration,
+    intents: Sequence[TaskInterruptIntent],
+) -> bool:
+    """Whether the iteration's REVIEW turn was positively interrupted by a
+    settled stop or Resume episode (issue #510).
+
+    A governed Owner or cost stop settles its Interrupt intents and quietly
+    settles the interrupted turn with the exact ``interrupted_turn``
+    evidence, leaving the reserved iteration unfinalized; that session-exact
+    settled lineage accounts the claimed review turn the same way it
+    accounts the Executions it interrupted (#299). A terminal session-resume
+    record whose routing names exactly this iteration is the #292/#509
+    lineage form. A missing or unsettled receipt, a session without the
+    current-episode settlement, and every other shape keep the veto — one
+    session's cessation never covers other work.
+    """
+    if _resume_lineage_subject_accounted(
+        transaction_pool,
+        task=task,
+        subject_kind="review_iteration",
+        subject_id=str(iteration.id),
+    ):
+        return True
+    current_blocks = block_records.list_current_task_blocks(transaction_pool, task_id=task.id)
+    if len(current_blocks) != 1:
+        return False
+    receipt = _settled_interrupted_turn_receipt_exists(
+        transaction_pool,
+        task=task,
+        original_attempt_kind=OriginalAttemptKind.REVIEW_ITERATION,
+        original_attempt_id=iteration.id,
+        operation=PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
+    )
+    if receipt is None:
+        return False
+    return _settled_current_episode_intent_for_session(
+        intents, session_id=receipt.task_agent_session_id, current_block=current_blocks[0]
+    )
 
 
 def _resolve_close_obligation(
@@ -1863,34 +2452,33 @@ def _resume_episode_lineage_sessions(
     }
 
 
-def _review_iteration_resume_lineage_accounted(
+def _resume_lineage_subject_accounted(
     transaction_pool: DatabasePool,
     *,
     task: Task,
-    iteration: ReviewIteration,
+    subject_kind: str,
+    subject_id: str,
 ) -> bool:
-    """Whether the iteration is accounted through its Resume lineage (F8g).
+    """Whether a subject is accounted through its Resume lineage (F8g).
 
     The narrow composition the Owner Resume failure path requires: a
     terminal session-resume record whose immutable routing names EXACTLY
-    this iteration as its continued subject, whose failure episode is
+    this subject as its continued subject, whose failure episode is
     terminally escalated with the record's coherent effect evidence on the
     escalated block (the positive pre-effect non-delivery for a
     ``non_delivered`` record, the positively observed post-effect terminal
     failure for a ``failed`` record — issue #343), and whose ORIGINAL
     OWNER_ABORT episode is positively settled for the record's own session —
-    the interrupted review interaction the Owner's Resume was authorized to
-    continue never produced an accountable result. Every other state
-    vetoes: a dispatched or uncertain record is potentially active work,
-    and any unrelated review work keeps its own accounting.
+    the interrupted work the Owner's Resume was authorized to continue never
+    produced an accountable result. Every other state vetoes: a dispatched
+    or uncertain record is potentially active work, and any unrelated work
+    keeps its own accounting.
     """
     for record in intent_records.list_task_resume_intents(transaction_pool, task_id=task.id):
         if record.workspace_id != task.workspace_id:
             continue
         routing = record.routing
-        if routing.get("subject_kind") != "review_iteration" or routing.get("subject_id") != str(
-            iteration.id
-        ):
+        if routing.get("subject_kind") != subject_kind or routing.get("subject_id") != subject_id:
             continue
         if record.status is TaskResumeIntentStatus.NON_DELIVERED:
             expected_evidence: str = FailureEffectEvidence.PRE_EFFECT_NOT_APPLIED.value
@@ -1935,3 +2523,18 @@ def _review_iteration_resume_lineage_accounted(
         )
         return settled
     return False
+
+
+def _review_iteration_resume_lineage_accounted(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    iteration: ReviewIteration,
+) -> bool:
+    """Whether the iteration is accounted through its Resume lineage (F8g)."""
+    return _resume_lineage_subject_accounted(
+        transaction_pool,
+        task=task,
+        subject_kind="review_iteration",
+        subject_id=str(iteration.id),
+    )
