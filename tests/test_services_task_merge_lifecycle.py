@@ -18,7 +18,9 @@ GitHub-confirmed completion on their critical paths:
   proven no-merge state a NEW pending exact-head gate requires fresh Owner
   authorization; an expected-head mismatch blocks STALE_OPERATION; an
   uncertain or unconfirmable outcome blocks EXTERNAL_OPERATION_UNCERTAIN
-  and the merge request is never repeated;
+  and the merge request is never repeated; a failed settlement
+  reconciliation after a definitive refusal keeps the truthful no-merge
+  evidence and blocks EXTERNAL_OPERATION_UNCERTAIN (issue #512);
 - the issue-open guard refuses a closed source issue without consuming the
   pending gate and fails closed on unavailable/mismatched reads;
 - the shared completion reloads durable merged facts under lock, closes the
@@ -1110,6 +1112,128 @@ def test_pre_delivery_failure_records_no_github_refusal_but_installs_the_retry_g
     # fresh Owner authorization.
     assert _event_types(conn) == ["owner_gate_resolved", "merge_requested", "owner_gate_created"]
     assert len(merge.calls) == 1
+
+
+def test_github_refusal_with_failed_reconciliation_blocks_with_preserved_provenance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = ScriptedConnection()
+    pool = _pool(conn)
+    _script_phase_a(conn)
+    _script_issue_guard(conn)
+    _script_phase_d(conn)
+    conn.on(_EVENT_INSERT, _event_returned_row("merge_rejected_by_github"))
+    _script_block(
+        conn,
+        token=_POST_APPROVAL_TOKEN,
+        reason="external_operation_uncertain",
+        gate_type="block_resolution",
+    )
+    conn.on(_PR_READ, _pr_row_values())
+    reconcile = _ReconcileStub(
+        _reconciled(pull_request=_domain_pull_request()),
+        ExternalOperationFailedError("the settlement reconciliation read failed"),
+    )
+    merge = _MergePrimitiveStub(ExternalOperationRejectedError("GitHub refused the merge"))
+    _wire(monkeypatch, reconcile=reconcile, merge=merge)
+
+    outcome = request_task_merge(
+        pool,
+        _guard(issues=[_issue_observation()], repository=_repository_observation()),
+        _token_resolver(),
+        profile_id=_OWNER_PROFILE_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        owner_gate_id=_RETRY_GATE_ID,
+        expected_state_token=_STATE_TOKEN,
+        terminal_finalization_submission=_AcceptedFinalization(),
+    )
+
+    assert outcome.kind is TaskMergeOutcomeKind.BLOCKED_UNCERTAIN
+    assert outcome.task.status is TaskStatus.BLOCKED
+    assert outcome.task_block is not None
+    assert outcome.task_block.reason.value == "external_operation_uncertain"
+    assert outcome.pull_request.id == _PR_ID
+    # The GitHub-owned refusal provenance survives the failed settlement
+    # reconciliation; exactly one merge request was sent and no retry gate
+    # is minted from a failed read.
+    assert _event_types(conn) == [
+        "owner_gate_resolved",
+        "merge_requested",
+        "merge_rejected_by_github",
+        "task_blocked",
+        "owner_gate_created",
+    ]
+    assert len(merge.calls) == 1
+    (gate_insert,) = [params for sql, params in conn.executed if _GATE_INSERT(sql, None)]
+    assert gate_insert is not None
+    assert gate_insert[2] == "block_resolution"
+    assert gate_insert[3] == "pending"
+    block_inserts = [
+        params for sql, params in conn.executed if params is not None and _BLOCK_INSERT(sql, params)
+    ]
+    assert len(block_inserts) == 1
+    block_context = block_inserts[0][3].obj
+    assert block_context["settlement"] == "definitive_no_merge_reconciliation_unavailable"
+    assert block_context["merge_mutation_attempted"] is True
+    assert block_context["owner_gate_id"] == str(_RETRY_GATE_ID)
+    assert block_context["task_pull_request_id"] == str(_PR_ID)
+    assert block_context["expected_head_sha"] == _HEAD_SHA
+
+
+def test_pre_delivery_failure_with_failed_reconciliation_blocks_without_refusal_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = ScriptedConnection()
+    pool = _pool(conn)
+    _script_phase_a(conn)
+    _script_issue_guard(conn)
+    _script_phase_d(conn)
+    _script_block(
+        conn,
+        token=_POST_APPROVAL_TOKEN,
+        reason="external_operation_uncertain",
+        gate_type="block_resolution",
+    )
+    conn.on(_PR_READ, _pr_row_values())
+    reconcile = _ReconcileStub(
+        _reconciled(pull_request=_domain_pull_request()),
+        AuthorizationError("the settlement reconciliation read failed"),
+    )
+    merge = _MergePrimitiveStub(ExternalOperationFailedError("credential failure"))
+    _wire(monkeypatch, reconcile=reconcile, merge=merge)
+
+    outcome = request_task_merge(
+        pool,
+        _guard(issues=[_issue_observation()], repository=_repository_observation()),
+        _token_resolver(),
+        profile_id=_OWNER_PROFILE_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        owner_gate_id=_RETRY_GATE_ID,
+        expected_state_token=_STATE_TOKEN,
+        terminal_finalization_submission=_AcceptedFinalization(),
+    )
+
+    assert outcome.kind is TaskMergeOutcomeKind.BLOCKED_UNCERTAIN
+    assert outcome.task.status is TaskStatus.BLOCKED
+    # Proven non-delivery is NOT a GitHub-owned refusal: the truthful
+    # no-merge evidence is the one-shot MERGE_REQUESTED claim plus the
+    # guarded block, and no refusal event is fabricated.
+    assert _event_types(conn) == [
+        "owner_gate_resolved",
+        "merge_requested",
+        "task_blocked",
+        "owner_gate_created",
+    ]
+    assert len(merge.calls) == 1
+    block_inserts = [
+        params for sql, params in conn.executed if params is not None and _BLOCK_INSERT(sql, params)
+    ]
+    assert len(block_inserts) == 1
+    block_context = block_inserts[0][3].obj
+    assert block_context["settlement"] == "definitive_no_merge_reconciliation_unavailable"
+    assert block_context["merge_mutation_attempted"] is False
 
 
 def test_uncertain_outcome_blocks_and_is_never_repeated(

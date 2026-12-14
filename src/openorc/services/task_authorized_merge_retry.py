@@ -34,7 +34,9 @@ transaction ever spans a GitHub call):
      escalation block with the truthful ``merge_mutation_attempted: false``
      context; a known access/credential refusal keeps E10a's existing
      definitive-no-merge settlement (the fresh pending ``MERGE_DECISION``
-     gate is the retained E10a semantic for proven pre-delivery conditions).
+     gate is the retained E10a semantic for proven pre-delivery conditions),
+     and a failed reconciliation inside that settlement installs the same
+     guarded block with the truthful unconsumed-retry context (issue #512).
    - The routed source-issue guard: a GitHub-confirmed closed (or otherwise
      not-open) source issue installs the guarded ``BLOCK_RESOLUTION`` block
      with reason ``owner_action_required`` and the explicit closed-issue
@@ -76,7 +78,9 @@ transaction ever spans a GitHub call):
    seam; a confirmed-merge reconciliation-pending failure takes the existing
    known-success block (never resend); a GitHub-owned refusal, a known
    pre-delivery condition, and a stale head keep the E10a
-   definitive-no-merge/stale semantics; a plain uncertain pre-send outcome
+   definitive-no-merge/stale semantics — whose own failed settlement
+   reconciliation installs the guarded uncertain block with the truthful
+   consumed-retry context (issue #512); a plain uncertain pre-send outcome
    inside the primitive is reported truthfully to the episode (which
    escalates — the code can never be retry-eligible) instead of orphaning
    the consumed authorization.
@@ -394,7 +398,9 @@ def _settle_reconciliation_read_outcome(
     mutation was not attempted, and the escalation block is installed with
     the truthful context. A known access/credential refusal keeps E10a's
     existing definitive-no-merge settlement (the retained semantic for
-    proven pre-delivery conditions). Anything else is an unexpected typed
+    proven pre-delivery conditions), whose own failed reconciliation proof
+    installs the guarded uncertain block with the unconsumed-retry context
+    (issue #512). Anything else is an unexpected typed
     outcome and fails closed.
     """
     if isinstance(error, ExternalOperationUncertainError):
@@ -423,6 +429,7 @@ def _settle_reconciliation_read_outcome(
             task_pull_request_id=admission.task_pull_request_id,
             subject_head_sha=admission.subject_head_sha,
             github_rejected=False,
+            reconciliation_failure_context={"merge_retry_attempt_consumed": False},
             terminal_finalization_submission=terminal_finalization_submission,
         )
     raise error
@@ -449,7 +456,9 @@ def _settle_source_issue_guard_outcome(
     its Owner acknowledgment would be false provenance). An uncertain issue
     read settles as the mutation-not-attempted escalation block. A known
     access/credential refusal keeps E10a's existing definitive-no-merge
-    settlement. The routed guard revalidates issue openness before any
+    settlement, whose own failed reconciliation proof installs the guarded
+    uncertain block with the unconsumed-retry context (issue #512). The
+    routed guard revalidates issue openness before any
     subsequent merge mutation.
     """
     if isinstance(error, ConflictError):
@@ -494,6 +503,7 @@ def _settle_source_issue_guard_outcome(
             task_pull_request_id=admission.task_pull_request_id,
             subject_head_sha=admission.subject_head_sha,
             github_rejected=False,
+            reconciliation_failure_context={"merge_retry_attempt_consumed": False},
             terminal_finalization_submission=terminal_finalization_submission,
         )
     raise error
@@ -968,6 +978,7 @@ def execute_authorized_merge_retry(
                 task_pull_request_id=consumed_admission.task_pull_request_id,
                 subject_head_sha=consumed_admission.subject_head_sha,
                 github_rejected=True,
+                reconciliation_failure_context={"merge_retry_attempt_consumed": True},
                 terminal_finalization_submission=terminal_finalization_submission,
             )
         except (ExternalOperationFailedError, AuthorizationError):
@@ -985,6 +996,7 @@ def execute_authorized_merge_retry(
                 task_pull_request_id=consumed_admission.task_pull_request_id,
                 subject_head_sha=consumed_admission.subject_head_sha,
                 github_rejected=False,
+                reconciliation_failure_context={"merge_retry_attempt_consumed": True},
                 terminal_finalization_submission=terminal_finalization_submission,
             )
         except StaleOperationError:

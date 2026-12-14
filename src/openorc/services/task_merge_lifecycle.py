@@ -1014,6 +1014,7 @@ def _apply_uncertain_merge_block(
     task_pull_request_id: UUID,
     expected_head_sha: str,
     merge_commit_sha: str | None,
+    extra_context: dict[str, object] | None = None,
 ) -> tuple[TaskBlock, Task]:
     """Atomically block the current Task on an unconfirmable merge outcome (issue #227).
 
@@ -1035,18 +1036,25 @@ def _apply_uncertain_merge_block(
     gate, never a mismatch retry — the GITHUB_STATE_MISMATCH flow is
     retired (F8e, issue #290) — and #267's separate uncertain merge-SEND
     handling through Level 2 is untouched. The uncertain merge request is
-    never repeated; recovery belongs to the later F2/F4/F4b layers.
+    never repeated; recovery belongs to the later F2/F4/F4b layers. The
+    optional ``extra_context`` merges caller-supplied bounded settlement
+    facts (never overriding the exact durable subject keys), such as the
+    definitive-refusal provenance the #512 fallback records.
     """
     require_owner_write_authorization(
         pool, profile_id=profile_id, workspace_id=workspace_id, task_id=task_id
     )
-    block_context: dict[str, str] = {
+    block_context: dict[str, object] = {
         "owner_gate_id": str(owner_gate_id),
         "task_pull_request_id": str(task_pull_request_id),
         "expected_head_sha": expected_head_sha,
     }
     if merge_commit_sha is not None:
         block_context["merge_commit_sha"] = merge_commit_sha
+    for key, value in (extra_context or {}).items():
+        # Caller-supplied bounded settlement facts never override the exact
+        # durable subject keys.
+        block_context.setdefault(key, value)
     with composed_transaction(pool) as transaction_pool:
         task = require_current_task(
             transaction_pool,
@@ -1351,6 +1359,7 @@ def _settle_after_definitive_no_merge(
     task_pull_request_id: UUID,
     subject_head_sha: str,
     github_rejected: bool,
+    reconciliation_failure_context: dict[str, object] | None = None,
     terminal_finalization_submission: TerminalFinalizationSubmission | None = None,
 ) -> TaskMergeOutcome:
     """Settle a definitive no-merge outcome with truthful provenance (issue #227).
@@ -1365,8 +1374,17 @@ def _settle_after_definitive_no_merge(
     Reviewer acceptance ever transfers to the unreviewed head); only the
     same PR open/unmerged at the unchanged accepted head installs the NEW
     pending exact-head ``MERGE_DECISION`` gate requiring fresh Owner
-    authorization. A failing reconciliation proof fails closed and mints no
-    retry gate. The original accepted review evidence is preserved.
+    authorization. A failing reconciliation proof cannot authorize a fresh
+    gate (issue #512): every caller already operates under consumed original
+    merge authority, so the guarded unconfirmed-merge fallback applies — the
+    ``EXTERNAL_OPERATION_UNCERTAIN`` block with its Type B
+    ``BLOCK_RESOLUTION`` gate, durable context tied to the consumed gate,
+    PR, and head, plus the truthful settlement provenance (the recorded
+    GitHub-rejection event, or the proven pre-delivery non-delivery behind
+    the one-shot ``MERGE_REQUESTED`` claim) and any caller-supplied bounded
+    context such as the retry authorization's consumed state. A read failure
+    is never authoritative same-head proof, and no merge mutation is
+    repeated. The original accepted review evidence is preserved.
     """
     if github_rejected:
         event_coordination.record_merge_rejected_by_github_event(
@@ -1376,9 +1394,51 @@ def _settle_after_definitive_no_merge(
             task_pull_request_id=task_pull_request_id,
             actor=_GITHUB_ACTOR,
         )
-    reconciliation = task_pull_request_reconciliation.reconcile_task_pull_request(
-        pool, github, workspace_id=workspace_id, task_id=task_id
-    )
+    try:
+        reconciliation = task_pull_request_reconciliation.reconcile_task_pull_request(
+            pool, github, workspace_id=workspace_id, task_id=task_id
+        )
+    except ApplicationError as error:
+        # Issue #512: the settlement's authoritative read failed after the
+        # original merge authority was already consumed. A fresh
+        # ``MERGE_DECISION`` gate requires authoritative same-head proof a
+        # failed read can never supply, so the guarded unconfirmed-merge
+        # fallback applies: the ``EXTERNAL_OPERATION_UNCERTAIN`` block with
+        # its Type B ``BLOCK_RESOLUTION`` gate, durable context tied to the
+        # consumed gate, PR, and head, and the truthful no-merge provenance
+        # recorded above (or the proven pre-delivery non-delivery behind the
+        # one-shot ``MERGE_REQUESTED`` claim). No merge mutation is repeated.
+        settlement_context: dict[str, object] = {
+            "settlement": "definitive_no_merge_reconciliation_unavailable",
+            "merge_mutation_attempted": github_rejected,
+        }
+        if reconciliation_failure_context is not None:
+            settlement_context.update(reconciliation_failure_context)
+        uncertain_block, blocked = _apply_uncertain_merge_block(
+            pool,
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            expected_state_token=expected_state_token,
+            owner_gate_id=owner_gate_id,
+            task_pull_request_id=task_pull_request_id,
+            expected_head_sha=subject_head_sha,
+            merge_commit_sha=None,
+            extra_context=settlement_context,
+        )
+        classified_pull_request = get_task_pull_request(
+            pool, task_pull_request_id=task_pull_request_id
+        )
+        if classified_pull_request is None:
+            raise NotFoundError(
+                "the requested pull request record is not available for this task"
+            ) from error
+        return TaskMergeOutcome(
+            kind=TaskMergeOutcomeKind.BLOCKED_UNCERTAIN,
+            task=blocked,
+            pull_request=classified_pull_request,
+            task_block=uncertain_block,
+        )
     reconciled = reconciliation.pull_request
     if _is_confirmed_merged(reconciled):
         completion = complete_confirmed_task_merge(
