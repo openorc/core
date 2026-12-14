@@ -675,6 +675,7 @@ def _continuation_dependencies(request: Request) -> OperationDependencies:
     """
     return OperationDependencies(
         settings=request.app.state.settings,
+        database_pool_provider=lambda _settings: get_database_pool(request.app.state.settings),
         continuation_submitter_provider=lambda _settings: request.app.state.operation_submitter,
     )
 

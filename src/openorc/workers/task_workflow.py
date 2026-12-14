@@ -44,6 +44,7 @@ import logging
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import UUID
@@ -103,6 +104,9 @@ from openorc.services.task_authorized_retry_submission import (
     AuthorizedRetrySubmissionOutcome,
 )
 from openorc.services.task_completion_handoff import DetachedTurnCompletionHandoff
+from openorc.services.task_continuation_refusal_disposition import (
+    dispose_refused_workflow_continuation,
+)
 from openorc.services.task_implementation_authorization import (
     ImplementationAuthorization,
     open_implementation_authorization,
@@ -111,6 +115,7 @@ from openorc.services.task_owner_cost_continue import AuthorizedTaskCostContinue
 from openorc.services.task_owner_resume import (
     AuthorizedTaskResume,
     dispatch_authorized_task_resume,
+    dispose_refused_resume_submission,
 )
 from openorc.services.task_owner_reviewer_discussion import (
     admit_owner_reviewer_discussion_turn,
@@ -165,6 +170,7 @@ from openorc.workers.invocation import (
     OperationKind,
     OperationSubmitter,
     SubmissionOutcome,
+    SubmissionRefusalReason,
     SubmissionResult,
     TaskAuthorizedImplementationPayload,
     TaskAuthorizedImplementationRetryPayload,
@@ -380,8 +386,32 @@ def _reload_published_subjects(
 # --- continuation submission -------------------------------------------------
 
 
+@dataclass(frozen=True, slots=True)
+class ContinuationDisposition:
+    """The committed post-write subject facts one refused continuation disposes.
+
+    The typed descriptor a repairing ``_submit_continuation`` caller supplies
+    (issue #513): the exact post-write Task identity, the currentness seed,
+    the restored status and current-gate identity the committing operation
+    left, the accountable Owner Profile identity, and the subject-specific
+    safe identifiers the refusal's durable evidence must carry. Only a
+    definitively known refusal consumes it; an accepted or uncertain
+    submission never disposes anything.
+    """
+
+    workspace_id: UUID
+    task_id: UUID
+    profile_id: UUID
+    expected_state_token: UUID
+    expected_status: TaskStatus
+    expected_current_owner_gate_id: UUID | None
+    subject: Mapping[str, str]
+
+
 def _submit_continuation(
-    dependencies: OperationDependencies, invocation: OperationInvocation
+    dependencies: OperationDependencies,
+    invocation: OperationInvocation,
+    disposition: ContinuationDisposition | None = None,
 ) -> SubmissionResult:
     """Submit one authorized continuation for delivery in the executing process.
 
@@ -391,6 +421,13 @@ def _submit_continuation(
     is never converted into a known non-delivery: the workflow stays at its
     committed durable state and later leaves own recovery. The submission
     outcome and any queue/job IDs are never Task truth.
+
+    A caller whose continuation owns no applicable supported recovery path
+    supplies its :class:`ContinuationDisposition`; a definitively known
+    refusal of such a submission is then durably disposed through the owning
+    services (issue #513) while the returned outcome stays transport
+    information only. An accepted or uncertain submission never disposes
+    anything.
     """
     submitter = dependencies.continuation_submitter()
     result = submitter.submit(invocation)
@@ -401,7 +438,67 @@ def _submit_continuation(
             result.outcome.value,
             result.refusal_reason.value if result.refusal_reason is not None else "none",
         )
+    if result.outcome is SubmissionOutcome.KNOWN_REFUSED and disposition is not None:
+        _dispose_refused_continuation(dependencies, invocation, disposition, result.refusal_reason)
     return result
+
+
+def _dispose_refused_continuation(
+    dependencies: OperationDependencies,
+    invocation: OperationInvocation,
+    disposition: ContinuationDisposition,
+    refusal_reason: SubmissionRefusalReason | None,
+) -> None:
+    """Dispose one definitively refused authorized continuation (issue #513).
+
+    A ``KNOWN_REFUSED`` submission is a positively known non-delivery of the
+    authorized continuation. A repairing caller's disposition routes the
+    refusal to the owning services: the session-resume family through its
+    established record non-delivery accounting and Level 2/3 composition,
+    every other unrecovered continuation through the shared guarded Type B
+    fallback. The disposition is contained transport-side work: it never
+    fails or reverses the already-committed operation, never runs for an
+    accepted or uncertain submission, never attributes this invocation's
+    refusal to another invocation's claimed work (the services re-prove the
+    exact currentness under the Task row lock and apply nothing on stale
+    state), and its own failure never masks the committed outcome — the
+    durable state owns it either way.
+    """
+    reason = refusal_reason.value if refusal_reason is not None else "unspecified"
+    try:
+        pool = dependencies.database_pool()
+        if invocation.kind is OperationKind.TASK_SESSION_RESUME:
+            resume_payload = cast(TaskSessionResumePayload, invocation.payload)
+            dispose_refused_resume_submission(
+                pool,
+                workspace_id=disposition.workspace_id,
+                task_id=disposition.task_id,
+                task_resume_intent_id=UUID(resume_payload.task_resume_intent_id),
+                profile_id=disposition.profile_id,
+                expected_state_token=disposition.expected_state_token,
+                restored_status=TaskStatus(resume_payload.restored_status),
+                refusal_reason=reason,
+            )
+            return
+        dispose_refused_workflow_continuation(
+            pool,
+            workspace_id=disposition.workspace_id,
+            task_id=disposition.task_id,
+            profile_id=disposition.profile_id,
+            expected_state_token=disposition.expected_state_token,
+            expected_status=disposition.expected_status,
+            expected_current_owner_gate_id=disposition.expected_current_owner_gate_id,
+            invocation_kind=invocation.kind.value,
+            subject=disposition.subject,
+            refusal_reason=reason,
+        )
+    except Exception as error:  # noqa: BLE001 - contained transport-side disposition
+        logger.warning(
+            "the refused continuation's durable disposition did not complete "
+            "(kind=%s, error type %s); the committed state owns the outcome",
+            invocation.kind.value,
+            type(error).__name__,
+        )
 
 
 # The F12 family -> existing F1 retry operation kinds (issue #316): exactly
@@ -606,6 +703,19 @@ def submit_authorized_implementation_after_approval(
                 expected_state_token=str(authorization.task.state_token),
             ),
         ),
+        # Issue #513: the E5→E6 authorized implementation owns no supported
+        # recovery path for a refused first submission (the F4 retry
+        # machinery covers only Level 2-authorized retry attempts), so a
+        # definitively known refusal is durably disposed.
+        disposition=ContinuationDisposition(
+            workspace_id=authorization.task.workspace_id,
+            task_id=authorization.task.id,
+            profile_id=profile_id,
+            expected_state_token=authorization.task.state_token,
+            expected_status=authorization.task.status,
+            expected_current_owner_gate_id=authorization.task.current_owner_gate_id,
+            subject={"owner_gate_id": str(authorization.owner_gate.id)},
+        ),
     )
 
 
@@ -644,6 +754,20 @@ def submit_task_session_resume_after_authorization(
                 expected_state_token=str(authorized.task.state_token),
             ),
         ),
+        # Issue #513: the Resume/Continue continuation owns no supported
+        # recovery path for a refused submission, and an unsettled record
+        # would permanently veto the Owner Cancel action — a definitively
+        # known refusal routes through the resume record's own established
+        # non-delivery accounting and Level 2/3 disposition composition.
+        disposition=ContinuationDisposition(
+            workspace_id=authorized.task.workspace_id,
+            task_id=authorized.task.id,
+            profile_id=authorized.resume.requested_by_profile_id,
+            expected_state_token=authorized.task.state_token,
+            expected_status=authorized.task.status,
+            expected_current_owner_gate_id=authorized.task.current_owner_gate_id,
+            subject={"task_resume_intent_id": str(authorized.resume.id)},
+        ),
     )
 
 
@@ -678,6 +802,18 @@ def submit_pr_composition_after_approval(
                 owner_gate_id=str(authorization.owner_gate.id),
                 expected_state_token=str(authorization.task.state_token),
             ),
+        ),
+        # Issue #513: the E7→E8 PR composition owns no supported recovery
+        # path for a refused submission, so a definitively known refusal is
+        # durably disposed.
+        disposition=ContinuationDisposition(
+            workspace_id=authorization.task.workspace_id,
+            task_id=authorization.task.id,
+            profile_id=profile_id,
+            expected_state_token=authorization.task.state_token,
+            expected_status=authorization.task.status,
+            expected_current_owner_gate_id=authorization.task.current_owner_gate_id,
+            subject={"owner_gate_id": str(authorization.owner_gate.id)},
         ),
     )
 
@@ -1043,6 +1179,19 @@ def _handoff_bootstrap_prepare_completion(
                 expected_state_token=str(task.state_token),
             ),
         ),
+        # Issue #513: the post-transition initial-plan dispatch owns no
+        # supported recovery path (the settled ready_for_planning stage is
+        # outside the bounded unclaimed-bootstrap startup recovery), so a
+        # definitively known refusal is durably disposed.
+        disposition=ContinuationDisposition(
+            workspace_id=task.workspace_id,
+            task_id=task.id,
+            profile_id=workspace.owner_profile_id,
+            expected_state_token=task.state_token,
+            expected_status=task.status,
+            expected_current_owner_gate_id=task.current_owner_gate_id,
+            subject={"planning_bootstrap_claim_token": str(evidence.claim_token)},
+        ),
     )
 
 
@@ -1088,6 +1237,18 @@ def _handoff_plan_result_completion(
                 profile_id=str(workspace.owner_profile_id),
                 expected_state_token=str(task.state_token),
             ),
+        ),
+        # Issue #513: the settled plan result's review round owns no
+        # supported recovery path for a refused submission, so a
+        # definitively known refusal is durably disposed.
+        disposition=ContinuationDisposition(
+            workspace_id=task.workspace_id,
+            task_id=task.id,
+            profile_id=workspace.owner_profile_id,
+            expected_state_token=task.state_token,
+            expected_status=task.status,
+            expected_current_owner_gate_id=task.current_owner_gate_id,
+            subject={"plan_revision_id": str(task.current_plan_revision_id)},
         ),
     )
 
@@ -1379,6 +1540,18 @@ def _handoff_pr_compose_completion(
                 expected_state_token=str(published.task.state_token),
             ),
         ),
+        # Issue #513: the settled publication's PR review owns no supported
+        # recovery path for a refused submission, so a definitively known
+        # refusal is durably disposed.
+        disposition=ContinuationDisposition(
+            workspace_id=published.task.workspace_id,
+            task_id=published.task.id,
+            profile_id=published.approving_profile_id,
+            expected_state_token=published.task.state_token,
+            expected_status=published.task.status,
+            expected_current_owner_gate_id=published.task.current_owner_gate_id,
+            subject={"task_pull_request_id": str(published.pull_request.id)},
+        ),
     )
 
 
@@ -1534,6 +1707,18 @@ def _handoff_pr_remediation_completion(
                 task_pull_request_id=str(continuation.pull_request.id),
                 expected_state_token=str(continuation.task.state_token),
             ),
+        ),
+        # Issue #513: the verified remediation's PR review owns no supported
+        # recovery path for a refused submission, so a definitively known
+        # refusal is durably disposed.
+        disposition=ContinuationDisposition(
+            workspace_id=continuation.task.workspace_id,
+            task_id=continuation.task.id,
+            profile_id=owner_profile_id,
+            expected_state_token=continuation.task.state_token,
+            expected_status=continuation.task.status,
+            expected_current_owner_gate_id=continuation.task.current_owner_gate_id,
+            subject={"task_pull_request_id": str(continuation.pull_request.id)},
         ),
     )
 
@@ -1996,6 +2181,18 @@ def _compose_task_pr_composition(
                 task_pull_request_id=str(published.pull_request.id),
                 expected_state_token=str(published.task.state_token),
             ),
+        ),
+        # Issue #513: the finalized interrupted publication's PR review owns
+        # no supported recovery path for a refused submission, so a
+        # definitively known refusal is durably disposed.
+        disposition=ContinuationDisposition(
+            workspace_id=workspace_id,
+            task_id=task_id,
+            profile_id=profile_id,
+            expected_state_token=published.task.state_token,
+            expected_status=published.task.status,
+            expected_current_owner_gate_id=published.task.current_owner_gate_id,
+            subject={"task_pull_request_id": str(published.pull_request.id)},
         ),
     )
 

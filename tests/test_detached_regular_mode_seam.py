@@ -226,7 +226,7 @@ def test_the_planning_seam_walks_readiness_prepare_plan_and_the_review_revise_lo
 
     # 2. The settled workspace PREPARE → the same-session transition continuation
     #    under the F5b coordinator, then the next typed bootstrap invocation.
-    state.bootstrap_evidence = _task(stage=TaskPlanningBootstrapStage.PREPARED)
+    state.bootstrap_evidence = _task(stage=TaskPlanningBootstrapStage.PREPARED, claim_token=uuid4())
     transitions: list[dict[str, Any]] = []
     monkeypatch.setattr(
         task_workflow,
@@ -346,7 +346,13 @@ def test_the_pr_seam_walks_implementation_authorization_composition_review_and_r
     published = types.SimpleNamespace(
         approving_profile_id=_PROFILE_ID,
         pull_request=types.SimpleNamespace(id=uuid4()),
-        task=types.SimpleNamespace(state_token=uuid4()),
+        task=types.SimpleNamespace(
+            workspace_id=_WORKSPACE_ID,
+            id=_TASK_ID,
+            state_token=uuid4(),
+            status=TaskStatus.REVIEWING,
+            current_owner_gate_id=None,
+        ),
     )
 
     def recording_publish(pool: Any, github: Any, resolver: Any, **kwargs: Any) -> Any:
@@ -382,7 +388,13 @@ def test_the_pr_seam_walks_implementation_authorization_composition_review_and_r
     # 4. The settled remediation → the verified new head routes the next typed
     #    PR REVIEW through F1; a None verification owns no continuation.
     verification = types.SimpleNamespace(
-        task=types.SimpleNamespace(workspace_id=_WORKSPACE_ID, id=_TASK_ID, state_token=uuid4()),
+        task=types.SimpleNamespace(
+            workspace_id=_WORKSPACE_ID,
+            id=_TASK_ID,
+            state_token=uuid4(),
+            status=TaskStatus.REVIEWING,
+            current_owner_gate_id=None,
+        ),
         pull_request=types.SimpleNamespace(id=changes.task_pull_request_id),
     )
     monkeypatch.setattr(

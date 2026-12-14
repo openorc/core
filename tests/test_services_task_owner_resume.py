@@ -12,6 +12,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -56,6 +57,7 @@ from openorc.services.errors import (
 from openorc.services.task_owner_resume import (
     SessionResumeOutcomeKind,
     dispatch_authorized_task_resume,
+    dispose_refused_resume_submission,
     resume_task_after_abort,
 )
 
@@ -1360,3 +1362,280 @@ def test_an_authority_refusal_propagates_without_triage(
     ]
     assert calls.outcomes[-1]["status"] is TaskResumeIntentStatus.NON_DELIVERED
     assert triage_calls == []
+
+
+# --- the refused-submission disposition (issue #513) -------------------------
+
+
+def _wire_refused_submission_disposition(
+    monkeypatch: pytest.MonkeyPatch,
+    calls: _RecordingCalls,
+    *,
+    record: TaskResumeIntent,
+    task: Task,
+) -> None:
+    """Wire the guarded unclaimed-record settlement over recording fakes and
+    point the report-time durable reads at the settled record."""
+    from contextlib import contextmanager
+
+    from openorc.persistence import intents as intents_module
+
+    @contextmanager
+    def _fake_tx(pool: Any) -> Any:
+        yield pool
+
+    monkeypatch.setattr(resume_module, "composed_transaction", _fake_tx)
+    monkeypatch.setattr(
+        resume_module.task_records,
+        "get_task_for_update",
+        lambda pool, task_id: task if task_id == _TASK_ID else None,
+    )
+    # The settlement guard reads the pre-settlement record.
+    monkeypatch.setattr(
+        resume_module, "get_task_resume_intent", lambda pool, *, task_resume_intent_id: record
+    )
+
+    def _record_outcome(pool: Any, *, task_resume_intent_id: Any, status: Any, outcome: Any) -> Any:
+        calls.outcomes.append({"id": task_resume_intent_id, "status": status, "outcome": outcome})
+        return replace(record, status=status, outcome=dict(outcome))
+
+    monkeypatch.setattr(resume_module, "record_task_resume_intent_outcome", _record_outcome)
+
+    # The report-time reads (the coordinator's evidence resolution, the F4
+    # family verification, and the cancellation lineage) observe the record's
+    # settled state lazily, exactly as the dispatch-path harness does.
+    def _settled_read(_pool: Any, *, task_resume_intent_id: Any) -> Any:
+        if not calls.outcomes:
+            return record
+        latest = calls.outcomes[-1]
+        return replace(record, status=latest["status"], outcome=latest["outcome"])
+
+    monkeypatch.setattr(intents_module, "get_task_resume_intent", _settled_read)
+
+
+def _wire_real_triage_escalation(
+    monkeypatch: pytest.MonkeyPatch,
+    calls: dict[str, Any],
+    *,
+    task: Task,
+    original_attempt_id: Any,
+) -> None:
+    """Wire the real Level 2 triage escalation's durable seams over recording
+    fakes so the disposition runs the actual disposition composition."""
+    from contextlib import contextmanager as _cm
+
+    from openorc.services import task_operational_failure_triage as triage_module
+
+    @_cm
+    def _fake_triage_tx(pool: Any) -> Any:
+        yield pool
+
+    # The real triage composition opens its own composed transaction through
+    # its own module binding; the fake pool view serves it.
+    monkeypatch.setattr(triage_module, "composed_transaction", _fake_triage_tx)
+    episode = SimpleNamespace(
+        id=uuid.uuid4(),
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        operation_family=PendingTaskRuntimeInteractionOperation.SESSION_RESUME,
+        original_attempt_kind=OriginalAttemptKind.OWNER_CONTROL_INTENT,
+        original_attempt_id=original_attempt_id,
+        subject={
+            "workspace_id": str(_WORKSPACE_ID),
+            "task_id": str(_TASK_ID),
+            "task_resume_intent_id": str(original_attempt_id),
+            "task_agent_session_id": str(_SESSION_ID),
+        },
+    )
+    monkeypatch.setattr(
+        triage_module.task_records,
+        "get_task_for_update",
+        lambda pool, task_id: task if task_id == _TASK_ID else None,
+    )
+    monkeypatch.setattr(
+        triage_module.session_records,
+        "get_task_agent_session_for_update",
+        lambda pool, *, task_id, role: _session(),
+    )
+    monkeypatch.setattr(
+        triage_module.failure_records,
+        "get_operational_failure_episode_by_original_attempt",
+        lambda pool, *, original_attempt_kind, original_attempt_id: None,
+    )
+    monkeypatch.setattr(
+        triage_module.failure_records,
+        "get_operational_failure_attempt_by_source",
+        lambda pool, *, source_kind, source_attempt_id: None,
+    )
+    monkeypatch.setattr(
+        triage_module.failure_records,
+        "list_operational_failure_attempts",
+        lambda pool, *, episode_id: [],
+    )
+
+    def _create_episode(pool: Any, **kwargs: Any) -> Any:
+        calls["episode"] = kwargs
+        return episode
+
+    monkeypatch.setattr(
+        triage_module.failure_records, "create_operational_failure_episode", _create_episode
+    )
+
+    def _install(pool: Any, **kwargs: Any) -> Any:
+        calls["install"] = kwargs
+        blocked = replace(task, status=TaskStatus.BLOCKED, state_token=uuid.uuid4())
+        return SimpleNamespace(
+            task=blocked,
+            task_block=SimpleNamespace(id=_ESCALATED_BLOCK_ID),
+            owner_gate=SimpleNamespace(id=_ESCALATED_GATE_ID),
+        )
+
+    monkeypatch.setattr(triage_module, "install_exceptional_block_gate", _install)
+
+    def _mark(
+        pool: Any,
+        *,
+        episode_id: Any,
+        task_id: Any,
+        workspace_id: Any,
+        escalated_task_block_id: Any,
+    ) -> Any:
+        calls["escalated"] = {
+            "episode_id": episode_id,
+            "escalated_task_block_id": escalated_task_block_id,
+        }
+        return episode
+
+    monkeypatch.setattr(triage_module.failure_records, "mark_episode_escalated", _mark)
+
+
+_ESCALATED_BLOCK_ID = uuid.uuid4()
+_ESCALATED_GATE_ID = uuid.uuid4()
+
+
+def test_a_refused_resume_submission_settles_the_record_and_escalates_for_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #513: a definitively refused Resume/Continue submission settles
+    the still-unclaimed record to its truthful terminal non-delivery and
+    escalates through the existing Level 2/3 composition — the durable shape
+    the Owner Cancel action's resume-lineage accounting consumes, so the
+    blocked Task stays cancellable when all other safety conditions hold."""
+    from openorc.services import task_cancellation
+
+    calls = _RecordingCalls()
+    record = _resume_record(TaskResumeIntentStatus.AUTHORIZED)
+    task = _task(status=TaskStatus.IMPLEMENTING)
+    _wire_refused_submission_disposition(monkeypatch, calls, record=record, task=task)
+    escalation_calls: dict[str, Any] = {}
+    _wire_real_triage_escalation(
+        monkeypatch, escalation_calls, task=task, original_attempt_id=record.id
+    )
+
+    dispose_refused_resume_submission(
+        _POOL,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        task_resume_intent_id=record.id,
+        profile_id=_OWNER_PROFILE_ID,
+        expected_state_token=_STATE_TOKEN,
+        restored_status=TaskStatus.IMPLEMENTING,
+        refusal_reason="queue_unavailable",
+    )
+
+    # The unclaimed record settled truthfully: a submission-seam refusal with
+    # its own provenance, never a fabricated dispatch outcome.
+    assert calls.outcomes == [
+        {
+            "id": record.id,
+            "status": TaskResumeIntentStatus.NON_DELIVERED,
+            "outcome": {"submission": "non_delivered", "refusal": "queue_unavailable"},
+        }
+    ]
+    # The escalation ran the real Level 2 triage under the record's own
+    # family with the proven pre-effect evidence, and installed the Type B
+    # diagnostic block stamped to the failure episode.
+    install = escalation_calls["install"]
+    assert install["gate_type"] is OwnerGateType.BLOCK_RESOLUTION
+    assert install["block_reason"] is TaskBlockReason.UNKNOWN
+    context = install["block_context"]
+    assert context["operation_family"] == "session_resume"
+    assert context["original_attempt_kind"] == "owner_control_intent"
+    assert context["original_attempt_id"] == str(record.id)
+    assert context["effect_evidence"] == "pre_effect_not_applied"
+    assert escalation_calls["escalated"]["escalated_task_block_id"] == _ESCALATED_BLOCK_ID
+    # The Owner Cancel accounting's resume lineage resolves the interrupted
+    # session from exactly this durable shape — the terminal non-delivered
+    # record plus its escalated block — so Cancel stays reachable.
+    block = TaskBlock(
+        id=_ESCALATED_BLOCK_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        reason=TaskBlockReason.UNKNOWN,
+        context=dict(context),
+        resolved_at=None,
+        created_at=_NOW,
+    )
+    sessions = task_cancellation._resume_episode_lineage_sessions(
+        _POOL, current_block=block, intents=[_settled_intent()]
+    )
+    assert sessions == {_SESSION_ID}
+
+
+def test_a_moved_on_task_applies_no_resume_disposition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale refusal owns nothing: a Task that moved past the authorization's
+    restored status or token settles nothing and reports nothing."""
+    calls = _RecordingCalls()
+    record = _resume_record(TaskResumeIntentStatus.AUTHORIZED)
+    moved_task = _task(status=TaskStatus.PLANNING, token=uuid.uuid4())
+    _wire_refused_submission_disposition(monkeypatch, calls, record=record, task=moved_task)
+    escalation_calls: dict[str, Any] = {}
+    _wire_real_triage_escalation(
+        monkeypatch, escalation_calls, task=moved_task, original_attempt_id=record.id
+    )
+
+    dispose_refused_resume_submission(
+        _POOL,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        task_resume_intent_id=record.id,
+        profile_id=_OWNER_PROFILE_ID,
+        expected_state_token=_STATE_TOKEN,
+        restored_status=TaskStatus.IMPLEMENTING,
+        refusal_reason="queue_unavailable",
+    )
+
+    assert calls.outcomes == []
+    assert escalation_calls == {}
+
+
+def test_a_concurrently_claimed_record_is_never_disposed_by_the_submission_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A record a concurrent dispatch already claimed belongs to that
+    invocation's own machinery: the submission refusal settles nothing and
+    reports nothing about it."""
+    calls = _RecordingCalls()
+    record = _resume_record(TaskResumeIntentStatus.DISPATCHED)
+    task = _task(status=TaskStatus.IMPLEMENTING)
+    _wire_refused_submission_disposition(monkeypatch, calls, record=record, task=task)
+    escalation_calls: dict[str, Any] = {}
+    _wire_real_triage_escalation(
+        monkeypatch, escalation_calls, task=task, original_attempt_id=record.id
+    )
+
+    dispose_refused_resume_submission(
+        _POOL,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        task_resume_intent_id=record.id,
+        profile_id=_OWNER_PROFILE_ID,
+        expected_state_token=_STATE_TOKEN,
+        restored_status=TaskStatus.IMPLEMENTING,
+        refusal_reason="queue_unavailable",
+    )
+
+    assert calls.outcomes == []
+    assert escalation_calls == {}
