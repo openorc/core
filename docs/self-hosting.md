@@ -29,7 +29,7 @@ cd ../..
 
 Check the Node and npm versions against the selected release before running npm commands. Keep the Python environment, built bridge `dist/cli.js`, and its runtime Node dependencies available to the API process (and workers if used). The bridge is a child process, not a separately exposed service. A normal source checkout with Node on PATH does not require a bridge path override.
 
-Use the release's committed locks; do not resolve or upgrade dependencies as part of deployment. For 0.2.0 the bridge pins `@cline/sdk` 0.2.1; use a compatible Cline Hub rather than assuming an arbitrary newer runtime is supported.
+Use the release's committed locks; do not resolve or upgrade dependencies as part of deployment. Use the SDK version pinned by the selected release's bridge manifest and a compatible Cline Hub rather than assuming an arbitrary newer runtime is supported.
 
 ## Configure Supabase
 
@@ -160,4 +160,4 @@ The following checks are operator-run and are not a substitute for an end-to-end
 5. Using a Supabase access token obtained by GitHub sign-in, operate the versioned API according to the running instance's `/docs` and `/openapi.json` (also `/redoc`). Confirm authenticated Profile bootstrap, complete the separate GitHub App user authorization, configure a Workspace with an authorized GitHub installation/repository and an externally managed Cline Hub Connection, and configure the Producer/Reviewer role bindings using the API's supported contracts. The API stores runtime-control credentials via its scoped Connection/Vault boundary; do not inject runtime-owned provider/Git secrets into the backend.
 6. With an isolated fixture repository, validate the actual Owner-authorized issue-to-merge workflow, including Cline connectivity, plan/review, implementation, PR review and explicit Owner merge authority. Do not use a real production engineering issue merely to test infrastructure.
 
-Core 0.2.0 has passed backend infrastructure/deployment-flow qualification; the full deployed workflow and client/product qualification remain separate. A green health endpoint does not establish that a deployment is ready for unattended engineering work.
+The reference deployment has passed backend infrastructure/deployment-flow qualification and, with Core v0.3.17, two consecutive deployed regular-mode issue-to-merge happy-path runs with explicit Owner approvals and verified fixture restoration. This is evidence for the tested reference configuration, not certification of every self-hosted environment or unattended engineering work. Operators must verify their own deployment, runtime compatibility, credentials and workflow behavior; broader adverse-condition and client/product qualification remain separate. A green health endpoint alone does not establish engineering readiness.
