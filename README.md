@@ -10,7 +10,7 @@ Two independent AI agents autonomously plan, challenge, implement, review, and r
 
 **Agents do the work. Humans own the outcome.**
 
-> **Development status:** OpenOrc is under active development. Core 0.2.0 has passed production infrastructure and deployment-flow qualification. Full deployed end-to-end workflow validation and subsequent product development are still outstanding.
+> **Development status:** OpenOrc is under active development. Core v0.3.17 has passed repeated deployed headless issue-to-merge happy-path qualification. The conversational client, graphical frontend and broader production hardening remain ahead.
 
 ## Stop being the message bus between your AI agents
 
@@ -157,7 +157,7 @@ Core exposes shared application services through a versioned HTTP/OpenAPI comman
                               GitHub  Cline
 ```
 
-The web UI, CLI/SDK, and MCP interfaces are planned clients of the same control plane, not separate workflow engines.
+The web UI, public CLI/SDK, and MCP interfaces are planned clients of the same control plane, not separate workflow engines. The reference deployment already uses a maintained internal command-line regression client against the HTTP API.
 
 Postgres remains the durable workflow authority across both supported backend execution modes:
 
@@ -170,7 +170,7 @@ See the [developer guide](docs/development.md) for API contracts, execution mode
 
 ## Project status
 
-**OpenOrc Core 0.2.0 is under active development.**
+**OpenOrc Core is under active development.**
 
 The headless backend control plane is implemented, including:
 
@@ -181,9 +181,9 @@ The headless backend control plane is implemented, including:
 - Issue-to-merge workflow implementation.
 - Durable execution and workflow state.
 
-Production infrastructure and deployment-flow qualification have been completed.
+Production infrastructure and deployment-flow qualification have been completed. Core v0.3.17 also passed two consecutive real deployed issue-to-merge happy-path runs in regular execution mode, using independent agent planning and review, actual GitHub publication and merge, explicit human approvals, Task archival and verified fixture restoration without manual workflow intervention.
 
-Full deployed issue-to-merge workflow validation remains outstanding. The graphical frontend, CLI/SDK, and MCP clients are planned capabilities rather than shipped product interfaces.
+This establishes the headless happy-path baseline, not comprehensive failure, recovery, concurrency or queue-mode live qualification. The graphical frontend, public CLI/SDK, and MCP clients remain planned product interfaces.
 
 OpenOrc is not yet a complete end-to-end product ready for general onboarding.
 
