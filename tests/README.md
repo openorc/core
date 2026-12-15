@@ -23,7 +23,7 @@ The test suite grows alongside implementation. Ordinary tests are deterministic 
 - The concrete D4 bridge-process backend (`src/openorc/adapters/cline/bridge_process.py`, issue #73) is tested by `tests/test_adapters_cline_bridge_process.py`: deterministic scripted-child tests plus a small real Python-to-Node seam test over D3's `packages/cline-sdk-bridge/tests/spawn-harness.mjs`. The seam test runs whenever its prerequisites exist (`node` on PATH and the built `packages/cline-sdk-bridge/dist/`). With `OPENORC_BRIDGE_SEAM_REQUIRED=1` — set by CI's `python-checks` job, which builds the bridge before pytest — a missing prerequisite is a hard failure instead of a skip. Build first when testing locally: `cd packages/cline-sdk-bridge && npm ci && npm run build && cd ../.. && OPENORC_BRIDGE_SEAM_REQUIRED=1 .venv/bin/python -m pytest tests/test_adapters_cline_bridge_process.py`.
 - The `integration` marker is reserved for explicitly configured real-infrastructure suites. It is not used by the ordinary baseline, and the default pytest configuration (`pyproject.toml` `addopts`) deselects integration-marked tests, so ordinary local and CI runs never require live infrastructure. `pytest -m integration` overrides the default explicitly, and `--strict-markers` rejects unknown markers.
 
-Planned coverage layers include:
+The test strategy covers these layers:
 
 - domain and application-service behavior;
 - persistence constraints and repositories;
@@ -35,7 +35,13 @@ Planned coverage layers include:
 - GitHub reconciliation;
 - frontend component/state/API contracts;
 - developer/infra tooling contracts (for example, the Supabase migration tooling exercised through a stub CLI, and the devserver orchestrator exercised through Python-level process-runner fakes);
-- explicit real headless integration/E2E validation later in the implementation sequence.
+- explicit real headless integration/E2E validation, operated separately from ordinary CI.
+
+## Deployed happy-path regression
+
+The reference deployment has passed two consecutive real headless issue-to-merge happy-path runs with Core v0.3.17. The maintained deployment-specific regression client exercises real GitHub and runtime interactions, explicit Owner decisions, live event delivery, terminal archival and verified fixture restoration. It is Owner-operated outside Core's ordinary CI and is distinct from the local persistence and runtime qualification suites described below.
+
+This baseline does not establish comprehensive adverse-condition or live queue-mode coverage. Deterministic tests continue to verify the owning layers and critical seams; broader live recovery, concurrency and production hardening remain separate validation work.
 
 ## Integration-marked suites
 
@@ -44,7 +50,7 @@ Planned coverage layers include:
 There are two tiers of real-database persistence validation:
 
 - **Automatic isolated persistence CI** (issue #473): the CI workflow's **Persistence integration checks** job runs `./scripts/devserver.sh --testdb` unchanged on every PR, against a disposable Docker-free native local Supabase stack on a GitHub-hosted Linux runner, with the Supabase CLI version read from `supabase/cli-version`. Agents never run this command locally; they rely on the CI check for real-Postgres persistence validation.
-- **Owner-operated local validation**: the manual command below is Owner-only and remains the canonical local lifecycle for authoring/qualifying persistence changes and live E2E. Agents do not invoke it.
+- **Owner-operated local validation**: the manual command below is Owner-only and remains the canonical local lifecycle for authoring/qualifying persistence changes and explicitly configured local integration validation. Agents do not invoke it.
 
 The Owner-run command for these suites is the devserver's `--testdb` mode. It reuses the canonical disposable local-environment lifecycle: provision a Postgres-only native local Supabase environment (the real Supabase database baseline — Auth schema, roles/grants, Vault, required extensions — with every application service disabled), apply the committed migrations, run every persistence integration suite under `tests/integration` (or an explicitly supplied command) with `OPENORC_TEST_DATABASE_URL` pointing at the local stack's direct loopback database connection, and destroy the environment on exit:
 
