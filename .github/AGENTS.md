@@ -1,42 +1,11 @@
 # GitHub / CI Agent Context
 
-## Boundary
+Own repository CI, automation, dependency/release tooling and protection-coupled workflow names; not Cloud production deployment.
 
-This subtree owns repository CI, GitHub automation, issue/PR templates if adopted, dependency/release automation, workflow permissions, and repository workflow names coupled to protection rules.
+- Work through PRs to protected main. Actual repository settings govern merge/update policy; agents do not merge implementation PRs. Keep required workflow/job names stable; least-privilege Actions permissions and no secrets in tracked files.
+- All routine PR CI checks are required: Python checks, Frontend checks, Cline SDK bridge checks and Persistence integration checks. Preserve repository-wide quality gates; do not replace them with changed-files exceptions.
+- Persistence CI runs the canonical devserver.sh --testdb against a fresh invocation-owned Docker-free native local Supabase stack on a hosted Linux runner, no hosted project/secret. Read CLI pin from supabase/cli-version. Manual runs remain Owner-only. Required-check configuration and integration changes are Owner-operated; no parallel production migration/preview authority.
+- Dependabot configuration is .github/dependabot.yml. Security alerts/updates enabled by repository settings; security remediation stays individual and never auto-merges. Ordinary weekly updates group compatible patch/minor by ecosystem; majors separate. Dedicated ungrouped bridge npm entry surfaces every stable SDK release as compatibility signal, not upgrade authority.
+- Pin Actions by full commit SHA with adjacent version comment; weekly version updates refresh SHA pins. Do not treat SHA pinning as vulnerability-alert coverage. Follow root dependency and release policy; no auto-merge.
 
-It does not own OpenOrc Cloud production deployment.
-
-## Invariants
-
-- After bootstrap governance is enabled, normal implementation changes use branches and pull requests to protected `main`.
-- Keep workflow/job names stable once branch protection depends on them.
-- Use least-privilege GitHub Actions permissions.
-- Never embed real secrets in workflow files.
-- Prefer clean repository-wide quality gates over legacy changed-files-only exceptions.
-- Do not invent label or release taxonomies merely because another repository has them.
-
-## Persistence integration check (issue #473)
-
-- The CI workflow's fourth job, **Persistence integration checks** (`persistence-integration-checks`), runs the canonical `./scripts/devserver.sh --testdb` unchanged on every PR against a Docker-free ephemeral native local Supabase stack on a GitHub-hosted Linux runner. It requires no secrets and no hosted Supabase account; the Supabase CLI version is read from `supabase/cli-version` and is never duplicated in the workflow.
-- `main` is governed by the active ruleset `protect-main`, which currently requires the `Python checks` and `Frontend checks` contexts (GitHub Actions integration). Making the persistence check required is an Owner-operated cutover step, performed only after a real green hosted run.
-- The Supabase GitHub integration's `Supabase Preview` check is not a required check. Disconnecting that integration for Core (including automatic preview branches) and confirming that no obsolete Supabase-integration required checks remain is Owner-operated; this subtree owns none of it. Automatic production migration deployment was already disabled.
-
-## Merge/update policy
-
-The actual GitHub repository settings are authoritative. Until governance is configured and documented here, do not assume a merge method or branch-update strategy.
-
-Agents do not merge implementation PRs unless repository policy explicitly changes.
-
-## Cross-boundary checks
-
-CI/test tooling changes must also read `tests/AGENTS.md` and the guide for the subsystem being exercised.
-
-## Dependabot
-
-- `.github/dependabot.yml` is the maintained version-update configuration. It does not enable auto-merge; Dependabot PRs merge through normal review and branch protection.
-- Repository settings (Settings → Code security and analysis): Dependabot alerts and Dependabot security updates are enabled. Security remediation PRs open immediately, are never grouped, and are never auto-merged. The `cooldown` option does not apply to security updates.
-- Cadence: `uv` (`/`), npm (`/apps/app`), and GitHub Actions (`/`) are checked weekly on Monday. Compatible patch/minor updates are grouped per ecosystem; major updates always arrive as individual PRs. When `packages/cline-sdk-bridge` gains its D3 npm manifest, add a dedicated dependency-update entry for that package as specified by the Cline compatibility policy below.
-- GitHub Actions are pinned to full commit SHAs with a same-line `# vX` version comment. Dependabot version updates DO update `owner/action@<commit>` references, including that adjacent same-line comment. Dependabot vulnerability alerts and alert-driven security updates are NOT generated for actions pinned to SHA values (alerting requires semantic version references), so the weekly version-update entry is the automated refresh channel for them.
-- The Cline bridge pins the D1-selected `@cline/sdk` version once D3 introduces its manifest. Dependabot must surface newer stable `@cline/sdk` releases, including `0.0.x` increments, as individual compatibility-signal PRs on the dedicated Cline cadence; they never auto-authorize, auto-merge, or silently change OpenOrc's supported Cline baseline.
-- Dependabot PRs are a maintenance channel, not an authorization to float pins; dependency additions and changes still follow the root dependency policy (authoritative registry versions, pinned, lockfile-committed).
-
+Read tests/AGENTS.md and affected subsystem guides for CI changes.
