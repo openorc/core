@@ -162,9 +162,9 @@ OpenOrc's own Python control-plane code emits operational telemetry through Open
 - Every API response carries an `x-openorc-request-id` header — a safe opaque correlation ID for operator/frontend diagnostics that is observational only (never authority or idempotency). Ordinary Python `logging` participates in the configured pipeline and correlates with the active trace/span context.
 - Durable `WorkflowEvent` audit history remains in Postgres and is not operational logging; connected-runtime telemetry stays runtime-owned. See `src/openorc/AGENTS.md` for the canonical rules.
 
-## Local development (frontend)
+## Temporary legacy frontend scaffold
 
-`apps/app` is the product SPA (Vue 3 + Vite + TypeScript) and targets Node 24. Its toolchain contract mirrors the Python one:
+Core is a headless product; the first-party Vue SPA and its build/test tooling belong to Cloud. The unimplemented legacy scaffold still resides in `apps/app` pending relocation. The commands below describe the current checkout only; they are not Core product requirements. Its toolchain contract is:
 
 - `apps/app/package.json` — direct dependencies (exact-pinned), scripts, and toolchain declarations
 - `apps/app/package-lock.json` — the committed, resolved transitive dependency graph
@@ -213,7 +213,7 @@ The tooling refuses any target that cannot be reliably proven non-production; ap
 
 The `CI` GitHub Actions workflow (`.github/workflows/ci.yml`) runs the same canonical commands developers run locally. It triggers on pull requests to `main`, pushes to `main`, and manual dispatch. Baseline runs are deterministic: they require no secrets and no live Supabase, Valkey, Cline Hub, GitHub-integration, or other external infrastructure.
 
-The workflow has four jobs. Their display names are the stable names to configure as required status checks:
+The current workflow has four jobs. Python checks, Cline SDK bridge checks and Persistence integration checks remain Core-owned. The temporary Frontend checks job will move with the scaffold; required-check settings are Owner-operated. Display names are stable required status-check names until that coordinated change:
 
 - **Python checks** (`python-checks`) — `uv sync --locked` (verifies the committed `pyproject.toml`/`uv.lock` pair is consistent rather than re-resolving it), then pytest, `ruff check`, `ruff format --check`, and pyright. The Python version comes from the repository toolchain contract (uv provisions the interpreter from `.python-version`). The uv version is pinned explicitly in the workflow (`version: 0.13.7` on the setup-uv step) because `[tool.uv] required-version` expresses a minimum supported version, not an exact pin.
 - **Frontend checks** (`frontend-checks`) — bootstraps the exact npm version declared in `apps/app/package.json` (`devEngines`) before any app-local npm command, runs `npm ci` from the committed lockfile, then `typecheck`, Vitest, and the production build. Node resolves from `apps/app/.node-version`.
@@ -225,6 +225,8 @@ Third-party actions are pinned to the immutable commit SHA of their current stab
 The ordinary pytest baseline excludes tests marked `integration` by default; `pytest -m integration` overrides that explicitly (see [`tests/README.md`](tests/README.md)).
 
 ## Manual local E2E (devserver)
+
+The current devserver still launches the legacy Vue scaffold as described below. The scaffold relocation will make Core's local development path headless while retaining the native Supabase lifecycle, execution modes, SDK bridge and persistence testing. Until then, the commands and flags here describe actual current behavior.
 
 `scripts/devserver.sh` starts the local stack against a fresh disposable **native local Supabase environment** (issue #469) — a Docker-free, local-only Supabase stack managed by the pinned Supabase CLI's experimental stack backend — following the configured execution mode (issue #86): **regular mode (default)** starts the API and the Vue app only — no RQ worker and no queue backend — while **queue mode** (`OPENORC_EXECUTION_MODE=queue` from the environment or `.env`) additionally starts the RQ worker and the local Redis-compatible queue backend using the exact `VALKEY_URL` you supply (no default is selected; queue mode fails without it). It is a **human-run** tool for the Owner's manual E2E verification; agents do not run it during ordinary implementation work.
 

@@ -30,4 +30,4 @@ Core owns product schema, migrations and supported Auth/Vault integration, not c
 - Terminalization commitment and cleanup claim/settlement evidence are coherent set-once facts, not new primary statuses. Only Reviewer-settled REVIEW_RESOLUTION may use SETTLED; retain distinct Owner provenance.
 - Consult tracked migrations and constraint tests for exact CHECKs, FK keys, trigger definitions and migration compatibility. Do not copy their inventories into this guide.
 
-Read persistence/domain/services and API/frontend guides for affected boundaries. Real-Postgres behavior is verified in the required persistence CI job; preserve representative constraint, privilege and atomicity coverage.
+Read persistence/domain/services and API guides for affected boundaries. Browser application data goes through the OpenOrc API, not Supabase's Data API. Real-Postgres behavior is verified in the required persistence CI job; preserve representative constraint, privilege and atomicity coverage.
