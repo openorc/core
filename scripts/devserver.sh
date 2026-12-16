@@ -21,14 +21,13 @@
 # lifecycle and safety properties):
 #
 #   Regular execution mode (OPENORC_EXECUTION_MODE default):
-#     Browser -> Vue app (foreground) -> FastAPI API
-#                                     (operations execute through the
-#                                      bounded API-local executor; no RQ
-#                                      worker and no queue backend start)
-#                          API -> native local Supabase stack (ephemeral)
+#     API client -> FastAPI API (foreground)
+#                 (operations execute through the bounded API-local
+#                  executor; no RQ worker and no queue backend start)
+#                 API -> native local Supabase stack (ephemeral)
 #
 #   Queue execution mode (OPENORC_EXECUTION_MODE=queue):
-#     Browser -> Vue app (foreground) -> FastAPI API -> RQ worker
+#     API client -> FastAPI API (foreground) -> RQ worker
 #                                                   -> local Redis-compatible
 #                                                      queue backend at the
 #                                                      exact VALKEY_URL you

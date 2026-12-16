@@ -32,6 +32,7 @@ from openorc.devtools.devserver.logging import LOG_PREFIX, Logger, StreamLogger,
 from openorc.devtools.devserver.native import NativeSupabaseManager
 from openorc.devtools.devserver.processes import (
     STOP_TERM_TIMEOUT_SECONDS,
+    ChildProcess,
     CommandResolver,
     ProcessRunner,
     ProcessSupervisor,
@@ -43,7 +44,6 @@ from openorc.devtools.devserver.valkey import (
     default_queue_client_factory,
 )
 
-DEFAULT_APP_PORT = 8081
 DEFAULT_API_PORT = 3000
 # Execution-mode selection (issue #86): read from the merged environment
 # (already-exported variables win over .env); regular is the default and no
@@ -82,9 +82,10 @@ NGROK_LOG_PATH = Path("/tmp/openorc-ngrok.log")
 # the native Supabase stack themselves.
 #
 # Cleanup order (dependencies, not registration order):
-#   1. app/API/worker/ngrok children (reverse start order: the foreground
-#      service stops first and the worker is fully reaped — RQ teardown —
-#      while the queue backend is still alive);
+#   1. api/worker/ngrok children (reverse start order: the worker stops
+#      before the API and is fully reaped — RQ teardown — while the queue
+#      backend is still alive; the already-started API child is supervised
+#      by the run loop as the foreground surface);
 #   2. the devserver-owned queue server, then this invocation's temp dir;
 #   3. the ephemeral native Supabase stack (and the claim release), last.
 # ---------------------------------------------------------------------------
@@ -127,6 +128,7 @@ class Devserver:
         )
         self._supabase: NativeSupabaseManager | None = None
         self._valkey: ValkeyManager | None = None
+        self._api_child: ChildProcess | None = None
         self._execution_mode: str = DEFAULT_EXECUTION_MODE
         self._shutdown_signum: int | None = None
         self._cleanup_done = False
@@ -254,13 +256,11 @@ class Devserver:
         if self._execution_mode == EXECUTION_MODE_REGULAR and self._config.include_worker:
             self._log.log("Regular execution mode: no RQ worker or queue backend is started.")
         api_port = self._env_value("LOCAL_API_PORT", str(DEFAULT_API_PORT))
-        app_port = self._env_value("LOCAL_APP_PORT", str(DEFAULT_APP_PORT))
 
         self._prepare_supabase()
         self._prepare_valkey()
-        self._export_frontend_defaults(api_port)
         self._start_background_services(api_port)
-        return self._run_foreground(app_port, api_port)
+        return self._run_foreground()
 
     def _env_value(self, key: str, default: str) -> str:
         value = self._env.get(key)
@@ -270,8 +270,6 @@ class Devserver:
         config = self._config
         if config.auto_supabase and self._command_resolver("supabase") is None:
             raise DevserverError("Required command not found on PATH: supabase")
-        if config.include_app and self._command_resolver("npm") is None:
-            raise DevserverError("Required command not found on PATH: npm")
         if config.include_api or config.include_worker:
             python_path = self._root / ".venv" / "bin" / "python"
             if not (python_path.is_file() and os.access(python_path, os.X_OK)):
@@ -356,14 +354,6 @@ class Devserver:
         # Export the resolved URL for the whole child tree (API/worker).
         self._env["VALKEY_URL"] = valkey_url
 
-    def _export_frontend_defaults(self, api_port: str) -> None:
-        if not self._config.include_app:
-            return
-        if self._env.get("VITE_API_BASE_URL"):
-            return
-        self._env["VITE_API_BASE_URL"] = f"http://127.0.0.1:{api_port}"
-        self._log.log(f"Exported VITE_API_BASE_URL={self._env['VITE_API_BASE_URL']}")
-
     def _service_env(self, extra: Mapping[str, str] | None = None) -> dict[str, str]:
         merged = dict(self._env)
         merged.setdefault("OPENORC_ENV", "development")
@@ -376,17 +366,22 @@ class Devserver:
 
     def _start_background_services(self, api_port: str) -> None:
         config = self._config
-        if config.include_api and config.include_app:
-            self._log.log(f"Starting OpenOrc API in background (127.0.0.1:{api_port})...")
-            self._supervisor.start(
+        # Startup order: API first, then the queue-mode worker, then ngrok.
+        # The API child is spawned here and supervised by the run loop as the
+        # foreground surface; reverse start order then yields the required
+        # worker-before-API controlled shutdown order.
+        if config.include_api:
+            self._log.log(f"Starting OpenOrc API (127.0.0.1:{api_port})...")
+            self._api_child = self._supervisor.start(
                 "api",
                 [str(self._venv_python()), str(self._root / "apps" / "api" / "main.py")],
                 runner=self._runner,
                 env=self._service_env({"OPENORC_API_PORT": api_port}),
+                inherit_stdin=True,
             )
         worker_starts = (
             config.include_worker
-            and config.include_app
+            and config.include_api
             and self._execution_mode == EXECUTION_MODE_QUEUE
         )
         if worker_starts:
@@ -419,30 +414,17 @@ class Devserver:
             log_path=NGROK_LOG_PATH,
         )
 
-    def _run_foreground(self, app_port: str, api_port: str) -> int:
+    def _run_foreground(self) -> int:
         kind = self._config.foreground_kind
         if kind is None:
             raise DevserverError("Nothing selected to run.")
 
-        if kind == "app":
-            self._log.log(f"Starting OpenOrc app in foreground (127.0.0.1:{app_port})...")
-            child = self._supervisor.start(
-                "app",
-                ["npm", "run", "dev", "--", "--host", "0.0.0.0", "--port", app_port],
-                runner=self._runner,
-                cwd=self._root / "apps" / "app",
-                env=dict(self._env),
-                inherit_stdin=True,
-            )
-        elif kind == "api":
-            self._log.log(f"Running OpenOrc API in foreground (127.0.0.1:{api_port})...")
-            child = self._supervisor.start(
-                "api",
-                [str(self._venv_python()), str(self._root / "apps" / "api" / "main.py")],
-                runner=self._runner,
-                env=self._service_env({"OPENORC_API_PORT": api_port}),
-                inherit_stdin=True,
-            )
+        if kind == "api":
+            # Supervise the already-started API child as the foreground
+            # surface instead of spawning a second process.
+            child = self._api_child
+            if child is None:  # unreachable while include_api holds; fail closed
+                raise DevserverError("The API child process was not started.")
         else:
             self._log.log("Running OpenOrc worker in foreground...")
             child = self._supervisor.start(

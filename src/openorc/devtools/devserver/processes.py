@@ -76,8 +76,7 @@ class ProcessRunner(Protocol):
 
 # Resolves a command name to an executable path (or None). Real execution
 # uses shutil.which; deterministic tests inject a fake so the suite never
-# depends on host-installed developer tools (supabase, npm, redis-server,
-# ngrok).
+# depends on host-installed developer tools (supabase, redis-server, ngrok).
 CommandResolver = Callable[[str], str | None]
 
 
@@ -86,7 +85,7 @@ CommandResolver = Callable[[str], str | None]
 #
 # Children start in their own session (start_new_session=True), so the child
 # PID is the process-group ID and a group-wide signal reaches the whole child
-# tree (for example npm and its Vite child). Terminal Ctrl-C reaches only the
+# tree. Terminal Ctrl-C reaches only the
 # orchestrator, which then performs the single controlled cleanup.
 # ---------------------------------------------------------------------------
 

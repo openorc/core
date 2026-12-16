@@ -81,42 +81,6 @@ jobs:
       - name: Static type checks (pyright)
         run: .venv/bin/pyright
 
-  frontend-checks:
-    name: Frontend checks
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/app
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: apps/app/.node-version
-          cache: npm
-          cache-dependency-path: apps/app/package-lock.json
-
-      - name: Bootstrap pinned npm
-        # devEngines in apps/app/package.json requires the exact npm version
-        # declared there before install/ci/run commands; read it from the file
-        # rather than duplicating the pin in this workflow.
-        run: |
-          npm install -g npm@"$(node -p "require('./package.json').devEngines.packageManager.version")"
-
-      - name: Install locked frontend dependencies
-        run: npm ci
-
-      - name: Type check (vue-tsc)
-        run: npm run typecheck
-
-      - name: Test (Vitest)
-        run: npm test
-
-      - name: Production build (vue-tsc + vite)
-        run: npm run build
-
   bridge-checks:
     name: Cline SDK bridge checks
     runs-on: ubuntu-latest

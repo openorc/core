@@ -30,8 +30,8 @@ Responsibilities (issue #10 semantics):
 - local Redis-compatible queue backend ownership (start/stop only what this
   process owns, never ``brew services``) and guarded logical-DB reset
   (flush only the explicitly selected localhost-shaped development DB);
-- process supervision of the API, RQ worker, Vue dev server, and optional
-  ngrok tunnel with dependency-aware teardown;
+- process supervision of the API, RQ worker, and optional ngrok tunnel with
+  dependency-aware teardown;
 - signal handling: SIGINT/SIGTERM only request shutdown; exactly one
   idempotent cleanup path performs all teardown (signal/error/natural exit
   -> one cleanup sequence).

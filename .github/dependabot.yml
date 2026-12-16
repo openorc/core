@@ -33,20 +33,6 @@ updates:
           - minor
           - patch
 
-  # Frontend SPA (npm): apps/app/package.json + package-lock.json.
-  - package-ecosystem: npm
-    directory: "/apps/app"
-    schedule:
-      interval: weekly
-      day: monday
-    open-pull-requests-limit: 10
-    groups:
-      npm-minor-patch:
-        applies-to: version-updates
-        update-types:
-          - minor
-          - patch
-
   # Cline SDK bridge (npm): packages/cline-sdk-bridge/package.json +
   # package-lock.json. Dedicated, UNGROUPED entry per the Cline compatibility
   # policy (.github/AGENTS.md; openorc/cloud#45): every newer stable

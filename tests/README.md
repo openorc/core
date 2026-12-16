@@ -36,7 +36,7 @@ The test strategy covers these layers:
 - developer/infra tooling contracts (for example, the Supabase migration tooling exercised through a stub CLI, and the devserver orchestrator exercised through Python-level process-runner fakes);
 - explicit real headless integration/E2E validation, operated separately from ordinary CI.
 
-First-party frontend component/state and client API-integration tests belong to Cloud. The temporary legacy scaffold retains its existing Vitest/build checks until relocation. Core continues to own the API, protocol and SDK bridge contracts.
+First-party frontend component/state and client API-integration tests belong to Cloud. Core continues to own the API, protocol and SDK bridge contracts.
 
 ## Deployed happy-path regression
 
