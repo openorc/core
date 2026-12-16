@@ -32,6 +32,7 @@ from openorc.devtools.devserver.logging import LOG_PREFIX, Logger, StreamLogger,
 from openorc.devtools.devserver.native import NativeSupabaseManager
 from openorc.devtools.devserver.processes import (
     STOP_TERM_TIMEOUT_SECONDS,
+    ChildProcess,
     CommandResolver,
     ProcessRunner,
     ProcessSupervisor,
@@ -81,9 +82,10 @@ NGROK_LOG_PATH = Path("/tmp/openorc-ngrok.log")
 # the native Supabase stack themselves.
 #
 # Cleanup order (dependencies, not registration order):
-#   1. app/API/worker/ngrok children (reverse start order: the foreground
-#      service stops first and the worker is fully reaped — RQ teardown —
-#      while the queue backend is still alive);
+#   1. api/worker/ngrok children (reverse start order: the worker stops
+#      before the API and is fully reaped — RQ teardown — while the queue
+#      backend is still alive; the already-started API child is supervised
+#      by the run loop as the foreground surface);
 #   2. the devserver-owned queue server, then this invocation's temp dir;
 #   3. the ephemeral native Supabase stack (and the claim release), last.
 # ---------------------------------------------------------------------------
@@ -126,6 +128,7 @@ class Devserver:
         )
         self._supabase: NativeSupabaseManager | None = None
         self._valkey: ValkeyManager | None = None
+        self._api_child: ChildProcess | None = None
         self._execution_mode: str = DEFAULT_EXECUTION_MODE
         self._shutdown_signum: int | None = None
         self._cleanup_done = False
@@ -257,7 +260,7 @@ class Devserver:
         self._prepare_supabase()
         self._prepare_valkey()
         self._start_background_services(api_port)
-        return self._run_foreground(api_port)
+        return self._run_foreground()
 
     def _env_value(self, key: str, default: str) -> str:
         value = self._env.get(key)
@@ -363,8 +366,19 @@ class Devserver:
 
     def _start_background_services(self, api_port: str) -> None:
         config = self._config
-        # The API is the default foreground surface; queue mode additionally
-        # starts the RQ worker in the background.
+        # Startup order: API first, then the queue-mode worker, then ngrok.
+        # The API child is spawned here and supervised by the run loop as the
+        # foreground surface; reverse start order then yields the required
+        # worker-before-API controlled shutdown order.
+        if config.include_api:
+            self._log.log(f"Starting OpenOrc API (127.0.0.1:{api_port})...")
+            self._api_child = self._supervisor.start(
+                "api",
+                [str(self._venv_python()), str(self._root / "apps" / "api" / "main.py")],
+                runner=self._runner,
+                env=self._service_env({"OPENORC_API_PORT": api_port}),
+                inherit_stdin=True,
+            )
         worker_starts = (
             config.include_worker
             and config.include_api
@@ -400,20 +414,17 @@ class Devserver:
             log_path=NGROK_LOG_PATH,
         )
 
-    def _run_foreground(self, api_port: str) -> int:
+    def _run_foreground(self) -> int:
         kind = self._config.foreground_kind
         if kind is None:
             raise DevserverError("Nothing selected to run.")
 
         if kind == "api":
-            self._log.log(f"Running OpenOrc API in foreground (127.0.0.1:{api_port})...")
-            child = self._supervisor.start(
-                "api",
-                [str(self._venv_python()), str(self._root / "apps" / "api" / "main.py")],
-                runner=self._runner,
-                env=self._service_env({"OPENORC_API_PORT": api_port}),
-                inherit_stdin=True,
-            )
+            # Supervise the already-started API child as the foreground
+            # surface instead of spawning a second process.
+            child = self._api_child
+            if child is None:  # unreachable while include_api holds; fail closed
+                raise DevserverError("The API child process was not started.")
         else:
             self._log.log("Running OpenOrc worker in foreground...")
             child = self._supervisor.start(

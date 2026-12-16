@@ -1451,9 +1451,10 @@ def test_full_lifecycle_stop_order_and_supabase_deletion_last(tmp_path: Path) ->
     harness = make_harness(tmp_path)
     assert harness.devserver.run() == 0
 
-    # Children spawn in dependency order: owned queue backend, worker, then
-    # the foreground API.
-    assert harness.spawn_labels() == ["queue-backend", "worker", "api"]
+    # Children spawn in dependency order: owned queue backend, API, worker.
+    # The run loop then supervises the already-started API child as the
+    # foreground surface.
+    assert harness.spawn_labels() == ["queue-backend", "api", "worker"]
 
     api = next(call for call in harness.runner.spawn_calls if call.label == "api")
     assert api.env is not None and api.env["OPENORC_ENV"] == "development"
@@ -1462,8 +1463,9 @@ def test_full_lifecycle_stop_order_and_supabase_deletion_last(tmp_path: Path) ->
     assert worker.env is not None and worker.env["OPENORC_ENV"] == "development"
     assert worker.env["VALKEY_URL"] == QUEUE_MODE_VALKEY_URL
 
-    # Teardown: the foreground API already exited naturally (no signal), then
-    # the worker, then the owned queue backend last of the processes.
+    # Teardown: the supervised foreground API already exited naturally (no
+    # signal); the reverse-start-order cleanup then stops the worker, and the
+    # owned queue backend last of the processes.
     assert harness.signal_labels() == ["worker", "queue-backend"]
     assert all(event[2] == signal.SIGTERM for event in harness.events if event[0] == "signal")
 
@@ -1695,10 +1697,11 @@ def test_sigint_requests_shutdown_returns_130_and_cleans_up_once(tmp_path: Path)
     assert not thread.is_alive()
     assert results == [130]
 
-    # The single cleanup path stopped the still-running foreground API first,
-    # then the background worker, then the owned queue backend, and destroyed
-    # the stack exactly once as the final action.
-    assert harness.signal_labels() == ["api", "worker", "queue-backend"]
+    # The single cleanup path stops the still-running background worker
+    # first, then the supervised foreground API, then the owned queue
+    # backend, and destroys the stack exactly once as the final action
+    # (worker-before-API shutdown order preserved).
+    assert harness.signal_labels() == ["worker", "api", "queue-backend"]
     assert len(harness.runner.destroy_calls) == 1
     destroy_events = [event for event in harness.events if "stack destroy" in event[1]]
     assert harness.events.index(destroy_events[0]) == len(harness.events) - 1
@@ -1717,7 +1720,7 @@ def test_sigterm_requests_shutdown_returns_143(tmp_path: Path) -> None:
 
     assert not thread.is_alive()
     assert results == [143]
-    assert harness.signal_labels() == ["api", "worker", "queue-backend"]
+    assert harness.signal_labels() == ["worker", "api", "queue-backend"]
 
 
 # ---------------------------------------------------------------------------

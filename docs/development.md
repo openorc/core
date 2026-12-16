@@ -212,7 +212,7 @@ What a default (regular mode) run does:
 6. runs the API from the repository `.venv` (`uv sync`) in the foreground — the API executes operations through its bounded local executor; no worker, no Valkey access, and no Redis DB flush happen in this mode;
 7. on any exit (including Ctrl-C or failure) runs a single dependency-aware cleanup that stops the started processes and destroys only the native stack created by that run, then releases the claim file.
 
-In queue mode the run additionally ensures the local queue backend at the supplied `VALKEY_URL` and flushes the selected local DB before the worker starts, then starts the RQ worker in the background with the API in the foreground; cleanup stops the worker first, allows the worker to finish its RQ shutdown while the queue backend is still alive, and stops a devserver-started queue server only after that.
+In queue mode the run additionally ensures the local queue backend at the supplied `VALKEY_URL` and flushes the selected local DB before the worker starts, then starts the API and the RQ worker in that order, supervising the already-started API child as the foreground surface; cleanup stops the worker before the API, allows the worker to finish its RQ shutdown while the queue backend is still alive, and stops a devserver-started queue server only after that.
 
 Lifecycle and safety properties:
 
