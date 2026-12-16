@@ -47,13 +47,13 @@ def _job_blocks(text: str) -> dict[str, str]:
 
 
 def test_persistence_job_exists_with_distinct_stable_name() -> None:
-    """The fourth job exists, is distinctly named, and preserves the other three."""
+    """The job exists, is distinctly named, and preserves the established jobs."""
     blocks = _job_blocks(_workflow_text())
     assert PERSISTENCE_JOB_ID in blocks
     assert PERSISTENCE_JOB_NAME in blocks[PERSISTENCE_JOB_ID]
-    # The three established jobs and their names are unchanged.
+    # The established jobs and their names are unchanged. The former frontend
+    # checks job moved to Cloud with the relocated scaffold (openorc/cloud#161).
     assert "python-checks" in blocks and "name: Python checks" in blocks["python-checks"]
-    assert "frontend-checks" in blocks and "name: Frontend checks" in blocks["frontend-checks"]
     assert "bridge-checks" in blocks and "name: Cline SDK bridge checks" in blocks["bridge-checks"]
 
 

@@ -162,39 +162,6 @@ OpenOrc's own Python control-plane code emits operational telemetry through Open
 - Every API response carries an `x-openorc-request-id` header — a safe opaque correlation ID for operator/frontend diagnostics that is observational only (never authority or idempotency). Ordinary Python `logging` participates in the configured pipeline and correlates with the active trace/span context.
 - Durable `WorkflowEvent` audit history remains in Postgres and is not operational logging; connected-runtime telemetry stays runtime-owned. See `src/openorc/AGENTS.md` for the canonical rules.
 
-## Temporary legacy frontend scaffold
-
-Core is a headless product; the first-party Vue SPA and its build/test tooling belong to Cloud. The unimplemented legacy scaffold still resides in `apps/app` pending relocation. The commands below describe the current checkout only; they are not Core product requirements. Its toolchain contract is:
-
-- `apps/app/package.json` — direct dependencies (exact-pinned), scripts, and toolchain declarations
-- `apps/app/package-lock.json` — the committed, resolved transitive dependency graph
-- `apps/app/.node-version` — the exact Node 24 development/default patch
-- npm-native `devEngines` enforces the supported Node 24 line and the exact npm version before `install`, `ci`, and `run` commands; `"packageManager"` is ecosystem metadata only
-- `apps/app/.npmrc` pins `save-exact=true` so dependencies stay exact-pinned
-
-### One-time setup
-
-```bash
-# Use the Node 24 patch from apps/app/.node-version (for example via nvm).
-node --version   # must satisfy apps/app/package.json engines/devEngines
-cd apps/app
-npm ci           # installs exactly from package-lock.json
-```
-
-### Canonical commands
-
-```bash
-cd apps/app
-npm run dev        # development server
-npm run build      # type-check + production build (dist/)
-npm run typecheck  # vue-tsc strict type checks
-npm test           # Vitest
-```
-
-### API base configuration
-
-The SPA never assumes it is served by the API process or that API calls are same-origin. The API base URL is externalized through `VITE_API_BASE_URL` (see `apps/app/.env.example`); an unset or invalid value fails closed when the application needs the API base URL rather than silently falling back to same-origin behavior.
-
 ## Local development (Supabase migrations)
 
 `supabase/` owns the product Postgres schema. Repository migrations are the authoritative schema-evolution source (see `supabase/AGENTS.md`); the supported developer workflow is documented in [`docs/supabase-migrations.md`](docs/supabase-migrations.md).
@@ -213,10 +180,9 @@ The tooling refuses any target that cannot be reliably proven non-production; ap
 
 The `CI` GitHub Actions workflow (`.github/workflows/ci.yml`) runs the same canonical commands developers run locally. It triggers on pull requests to `main`, pushes to `main`, and manual dispatch. Baseline runs are deterministic: they require no secrets and no live Supabase, Valkey, Cline Hub, GitHub-integration, or other external infrastructure.
 
-The current workflow has four jobs. Python checks, Cline SDK bridge checks and Persistence integration checks remain Core-owned. The temporary Frontend checks job will move with the scaffold; required-check settings are Owner-operated. Display names are stable required status-check names until that coordinated change:
+The current workflow has three jobs. Display names are stable required status-check names:
 
 - **Python checks** (`python-checks`) — `uv sync --locked` (verifies the committed `pyproject.toml`/`uv.lock` pair is consistent rather than re-resolving it), then pytest, `ruff check`, `ruff format --check`, and pyright. The Python version comes from the repository toolchain contract (uv provisions the interpreter from `.python-version`). The uv version is pinned explicitly in the workflow (`version: 0.13.7` on the setup-uv step) because `[tool.uv] required-version` expresses a minimum supported version, not an exact pin.
-- **Frontend checks** (`frontend-checks`) — bootstraps the exact npm version declared in `apps/app/package.json` (`devEngines`) before any app-local npm command, runs `npm ci` from the committed lockfile, then `typecheck`, Vitest, and the production build. Node resolves from `apps/app/.node-version`.
 - **Cline SDK bridge checks** (`bridge-checks`) — `npm ci` from the committed lockfile, then `typecheck`, Vitest, and the production build for `packages/cline-sdk-bridge`.
 - **Persistence integration checks** (`persistence-integration-checks`) — runs on every PR (no path filtering): it installs the exact Supabase CLI version read from `supabase/cli-version` (the official versioned release binary; the value is never duplicated in the workflow), then runs the canonical Owner command `./scripts/devserver.sh --testdb` unchanged against a Docker-free ephemeral **native local Supabase** stack on a standard GitHub-hosted Linux runner. The devserver applies the committed migrations, executes every persistence integration suite under `tests/integration` against the real database baseline, and destroys the stack on exit. No hosted Supabase account, secrets, production Environment, or privileged workflow is involved, the job has a bounded `timeout-minutes`, and opt-in live suites skip cleanly while the persistence suites execute. This job is the automatic isolated persistence tier (issue #473); the Owner-run local `--testdb`/live E2E remains a separate, explicit validation tier.
 
@@ -226,14 +192,12 @@ The ordinary pytest baseline excludes tests marked `integration` by default; `py
 
 ## Manual local E2E (devserver)
 
-The current devserver still launches the legacy Vue scaffold as described below. The scaffold relocation will make Core's local development path headless while retaining the native Supabase lifecycle, execution modes, SDK bridge and persistence testing. Until then, the commands and flags here describe actual current behavior.
-
-`scripts/devserver.sh` starts the local stack against a fresh disposable **native local Supabase environment** (issue #469) — a Docker-free, local-only Supabase stack managed by the pinned Supabase CLI's experimental stack backend — following the configured execution mode (issue #86): **regular mode (default)** starts the API and the Vue app only — no RQ worker and no queue backend — while **queue mode** (`OPENORC_EXECUTION_MODE=queue` from the environment or `.env`) additionally starts the RQ worker and the local Redis-compatible queue backend using the exact `VALKEY_URL` you supply (no default is selected; queue mode fails without it). It is a **human-run** tool for the Owner's manual E2E verification; agents do not run it during ordinary implementation work.
+`scripts/devserver.sh` starts the local stack against a fresh disposable **native local Supabase environment** (issue #469) — a Docker-free, local-only Supabase stack managed by the pinned Supabase CLI's experimental stack backend — following the configured execution mode (issue #86): **regular mode (default)** starts only the API — no RQ worker and no queue backend — while **queue mode** (`OPENORC_EXECUTION_MODE=queue` from the environment or `.env`) additionally starts the RQ worker and the local Redis-compatible queue backend using the exact `VALKEY_URL` you supply (no default is selected; queue mode fails without it). It is a **human-run** tool for the Owner's manual E2E verification; agents do not run it during ordinary implementation work.
 
 The orchestration is implemented in Python (`src/openorc/devtools/devserver/`, a package of focused modules: CLI, environment, logging, subprocess mechanics, native Supabase stack lifecycle, queue-backend ownership, and the orchestrator); `scripts/devserver.sh` is a deliberately small stable wrapper that resolves the repository root, requires the repository `.venv` (`uv sync`), and execs the Python entrypoint with all arguments unchanged. Signals (Ctrl-C/SIGTERM) only request shutdown — exactly one dependency-aware cleanup path performs all teardown.
 
 ```bash
-bash scripts/devserver.sh                 # regular mode: local Supabase + API + app (foreground)
+bash scripts/devserver.sh                 # regular mode: local Supabase + API (foreground)
 OPENORC_EXECUTION_MODE=queue bash scripts/devserver.sh   # queue mode: + worker + queue backend at your VALKEY_URL
 bash scripts/devserver.sh --help          # component modes, --testdb, --no-* controls
 ```
@@ -245,15 +209,15 @@ What a default (regular mode) run does:
 3. probes bounded database readiness through the CLI's own local tooling;
 4. exports stack credentials (`SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `DATABASE_URL`) — and, for API-serving runs, a session-capable `OPENORC_DB_LISTENER_URL` (issue #453: the local stack's direct loopback database connection, replacing any inherited listener DSN so the listener cannot escape this run's environment) — to the stack process tree only, never to tracked files;
 5. applies current-checkout migrations with the CLI's supported local `db push` path (fails hard on error) and applies `supabase/seed.sql` when present;
-6. starts the API from the repository `.venv` (`uv sync`) — the API executes operations through its bounded local executor — and runs the Vue dev server in the foreground; no worker, no Valkey access, and no Redis DB flush happen in this mode;
+6. runs the API from the repository `.venv` (`uv sync`) in the foreground — the API executes operations through its bounded local executor; no worker, no Valkey access, and no Redis DB flush happen in this mode;
 7. on any exit (including Ctrl-C or failure) runs a single dependency-aware cleanup that stops the started processes and destroys only the native stack created by that run, then releases the claim file.
 
-In queue mode the run additionally ensures the local queue backend at the supplied `VALKEY_URL` and flushes the selected local DB before the worker starts, then starts the API and RQ worker with the Vue dev server in the foreground; cleanup stops the app/worker/API first, allows the worker to finish its RQ shutdown while the queue backend is still alive, and stops a devserver-started queue server only after that.
+In queue mode the run additionally ensures the local queue backend at the supplied `VALKEY_URL` and flushes the selected local DB before the worker starts, then starts the RQ worker in the background with the API in the foreground; cleanup stops the worker first, allows the worker to finish its RQ shutdown while the queue backend is still alive, and stops a devserver-started queue server only after that.
 
 Lifecycle and safety properties:
 
 - In queue mode, a queue server already responding at `VALKEY_URL` is reused and left running; the selected local DB is still flushed. A devserver-started queue server runs `redis-server` directly (never `brew services`) with persistence disabled and is stopped on exit. Non-local URLs are never flushed or managed.
-- One disposable devserver Supabase environment is supported at a time: a competing automatic-provisioning run is rejected before any provisioning, residual devserver-owned stacks are reported for manual cleanup instead of being adopted or destroyed, and existing or foreign stacks are never attached to, reset, or stopped. Bypassing runs (`--no-supabase`, `--app-only`) never touch the claim.
+- One disposable devserver Supabase environment is supported at a time: a competing automatic-provisioning run is rejected before any provisioning, residual devserver-owned stacks are reported for manual cleanup instead of being adopted or destroyed, and existing or foreign stacks are never attached to, reset, or stopped. Bypassing runs (`--no-supabase`) never touch the claim.
 - Automatic provisioning requires no Docker daemon, hosted Supabase login, project ref, management access token, linked project, or hosted DB credentials, and never issues hosted management/migration operations. The pinned CLI downloads its native service artifacts into its local cache on first use and reuses them.
 - `--keep-supabase` is rejected before provisioning: the local environment is disposable and data is never reused between runs.
 

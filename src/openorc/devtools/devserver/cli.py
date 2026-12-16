@@ -16,7 +16,6 @@ from openorc.devtools.devserver.errors import HelpRequested, UsageError
 class RunConfig:
     """Selected surfaces and automation toggles for one devserver run."""
 
-    include_app: bool = True
     include_api: bool = True
     include_worker: bool = True
     # True only when the operator explicitly requested the worker surface
@@ -33,9 +32,7 @@ class RunConfig:
 
     @property
     def foreground_kind(self) -> str | None:
-        """The single surface that runs in the foreground (app > api > worker)."""
-        if self.include_app:
-            return "app"
+        """The single surface that runs in the foreground (api > worker)."""
         if self.include_api:
             return "api"
         if self.include_worker:
@@ -50,16 +47,13 @@ Default:
   (OPENORC_EXECUTION_MODE from the environment or .env; default regular):
     - ephemeral native local Supabase environment (current-checkout
       migrations; no Docker daemon, no hosted Supabase account)
-    - regular mode (default): local API + local Vue app (foreground); no RQ
-      worker and no queue backend are started
-    - queue mode: local API + RQ worker + local Redis-compatible queue
-      backend using the exact VALKEY_URL you supply (no default is selected)
+    - regular mode (default): local API (foreground); no RQ worker and no
+      queue backend are started
+    - queue mode: local API (foreground) + RQ worker + local
+      Redis-compatible queue backend using the exact VALKEY_URL you supply
+      (no default is selected)
 
 Options:
-  --app-only
-      Start only the Vue app.
-      Supabase/API/worker/Valkey are not started automatically.
-
   --api-only
       Start only the API (foreground).
       Supabase is prepared unless --no-supabase is also supplied.
@@ -105,10 +99,10 @@ Options:
           .venv/bin/python -m pytest -o addopts=--strict-markers \
           -m integration tests/integration/test_task_agent_session_persistence.py
 
-      Nothing else starts in this mode: no app, API, worker, queue
-      backend, or ngrok. Surface-selection flags (--app-only,
-      --api-only, --worker-only, --no-worker, --no-valkey, --no-ngrok,
-      --no-supabase) cannot be combined with --testdb. The database URL is
+      Nothing else starts in this mode: no API, worker, queue backend, or
+      ngrok. Surface-selection flags (--api-only, --worker-only,
+      --no-worker, --no-valkey, --no-ngrok, --no-supabase) cannot be
+      combined with --testdb. The database URL is
       injected into the child environment only; it is never logged or
       written to files.
 
@@ -120,7 +114,7 @@ Notes:
     A claim file (.openorc-devserver-supabase.lock) at the repository root
     guards the whole lifecycle; a competing automatic-provisioning run is
     rejected before any provisioning. Runs that bypass automatic Supabase
-    provisioning (--no-supabase, --app-only) never touch the claim.
+    provisioning (--no-supabase) never touch the claim.
   - If a run crashes or cleanup fails, the claim file (and possibly a
     residual stack) remain: destroy the named stack with
     `supabase stack destroy --stack <name> --yes`, remove the claim file,
@@ -174,7 +168,6 @@ DEFAULT_TESTDB_COMMAND: tuple[str, ...] = (
 
 _TESTDB_INCOMPATIBLE_FLAGS = frozenset(
     {
-        "--app-only",
         "--api-only",
         "--worker-only",
         "--no-worker",
@@ -199,20 +192,11 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
         if arg == "--testdb":
             config.testdb_command = _parse_testdb_command(config, arguments[index:])
             return config
-        elif arg == "--app-only":
-            config.include_app = True
-            config.include_api = False
-            config.include_worker = False
-            config.auto_valkey = False
-            config.auto_ngrok = False
-            config.auto_supabase = False
         elif arg == "--api-only":
-            config.include_app = False
             config.include_api = True
             config.include_worker = False
             config.auto_valkey = False
         elif arg == "--worker-only":
-            config.include_app = False
             config.include_api = False
             config.include_worker = True
             config.worker_only = True

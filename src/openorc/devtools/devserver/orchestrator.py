@@ -43,7 +43,6 @@ from openorc.devtools.devserver.valkey import (
     default_queue_client_factory,
 )
 
-DEFAULT_APP_PORT = 8081
 DEFAULT_API_PORT = 3000
 # Execution-mode selection (issue #86): read from the merged environment
 # (already-exported variables win over .env); regular is the default and no
@@ -254,13 +253,11 @@ class Devserver:
         if self._execution_mode == EXECUTION_MODE_REGULAR and self._config.include_worker:
             self._log.log("Regular execution mode: no RQ worker or queue backend is started.")
         api_port = self._env_value("LOCAL_API_PORT", str(DEFAULT_API_PORT))
-        app_port = self._env_value("LOCAL_APP_PORT", str(DEFAULT_APP_PORT))
 
         self._prepare_supabase()
         self._prepare_valkey()
-        self._export_frontend_defaults(api_port)
         self._start_background_services(api_port)
-        return self._run_foreground(app_port, api_port)
+        return self._run_foreground(api_port)
 
     def _env_value(self, key: str, default: str) -> str:
         value = self._env.get(key)
@@ -270,8 +267,6 @@ class Devserver:
         config = self._config
         if config.auto_supabase and self._command_resolver("supabase") is None:
             raise DevserverError("Required command not found on PATH: supabase")
-        if config.include_app and self._command_resolver("npm") is None:
-            raise DevserverError("Required command not found on PATH: npm")
         if config.include_api or config.include_worker:
             python_path = self._root / ".venv" / "bin" / "python"
             if not (python_path.is_file() and os.access(python_path, os.X_OK)):
@@ -356,14 +351,6 @@ class Devserver:
         # Export the resolved URL for the whole child tree (API/worker).
         self._env["VALKEY_URL"] = valkey_url
 
-    def _export_frontend_defaults(self, api_port: str) -> None:
-        if not self._config.include_app:
-            return
-        if self._env.get("VITE_API_BASE_URL"):
-            return
-        self._env["VITE_API_BASE_URL"] = f"http://127.0.0.1:{api_port}"
-        self._log.log(f"Exported VITE_API_BASE_URL={self._env['VITE_API_BASE_URL']}")
-
     def _service_env(self, extra: Mapping[str, str] | None = None) -> dict[str, str]:
         merged = dict(self._env)
         merged.setdefault("OPENORC_ENV", "development")
@@ -376,17 +363,11 @@ class Devserver:
 
     def _start_background_services(self, api_port: str) -> None:
         config = self._config
-        if config.include_api and config.include_app:
-            self._log.log(f"Starting OpenOrc API in background (127.0.0.1:{api_port})...")
-            self._supervisor.start(
-                "api",
-                [str(self._venv_python()), str(self._root / "apps" / "api" / "main.py")],
-                runner=self._runner,
-                env=self._service_env({"OPENORC_API_PORT": api_port}),
-            )
+        # The API is the default foreground surface; queue mode additionally
+        # starts the RQ worker in the background.
         worker_starts = (
             config.include_worker
-            and config.include_app
+            and config.include_api
             and self._execution_mode == EXECUTION_MODE_QUEUE
         )
         if worker_starts:
@@ -419,22 +400,12 @@ class Devserver:
             log_path=NGROK_LOG_PATH,
         )
 
-    def _run_foreground(self, app_port: str, api_port: str) -> int:
+    def _run_foreground(self, api_port: str) -> int:
         kind = self._config.foreground_kind
         if kind is None:
             raise DevserverError("Nothing selected to run.")
 
-        if kind == "app":
-            self._log.log(f"Starting OpenOrc app in foreground (127.0.0.1:{app_port})...")
-            child = self._supervisor.start(
-                "app",
-                ["npm", "run", "dev", "--", "--host", "0.0.0.0", "--port", app_port],
-                runner=self._runner,
-                cwd=self._root / "apps" / "app",
-                env=dict(self._env),
-                inherit_stdin=True,
-            )
-        elif kind == "api":
+        if kind == "api":
             self._log.log(f"Running OpenOrc API in foreground (127.0.0.1:{api_port})...")
             child = self._supervisor.start(
                 "api",

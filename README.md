@@ -201,7 +201,7 @@ The [self-hosting guide](docs/self-hosting.md) covers release builds, runtime co
 
 ## Development
 
-Python 3.13 powers the control plane; Node 24 is required for the Cline SDK bridge. Core does not own the product Vue frontend. The legacy scaffold remains in this checkout temporarily pending relocation; the [developer guide](docs/development.md) distinguishes current local commands from the headless architecture.
+Python 3.13 powers the control plane; Node 24 is required for the Cline SDK bridge. Core does not own the product frontend; see the [developer guide](docs/development.md) for local commands and the headless architecture.
 
 A typical backend development setup starts with:
 

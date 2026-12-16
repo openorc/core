@@ -499,7 +499,7 @@ def make_harness(
 
 
 def _stripped_env() -> dict[str, str]:
-    prefixes = ("OPENORC_", "SUPABASE_", "VALKEY_", "VITE_", "NGROK_", "LOCAL_")
+    prefixes = ("OPENORC_", "SUPABASE_", "VALKEY_", "NGROK_", "LOCAL_")
     return {key: value for key, value in os.environ.items() if not key.startswith(prefixes)}
 
 
@@ -563,20 +563,19 @@ def test_wrapper_execs_repo_python_from_repo_root_with_all_arguments(tmp_path: P
 
 def test_default_config_is_full_stack() -> None:
     assert parse_args([]) == RunConfig()
-    assert parse_args([]).foreground_kind == "app"
+    assert parse_args([]).foreground_kind == "api"
 
 
-def test_app_only_disables_every_other_surface() -> None:
-    config = parse_args(["--app-only"])
-    assert (config.include_app, config.include_api, config.include_worker) == (True, False, False)
-    assert not config.auto_valkey
-    assert not config.auto_ngrok
-    assert not config.auto_supabase
+def test_removed_app_only_flag_is_rejected() -> None:
+    # The Vue scaffold relocated to Cloud (openorc/cloud#161); the app
+    # surface and its flag no longer exist.
+    with pytest.raises(UsageError, match="Unknown parameter: --app-only"):
+        parse_args(["--app-only"])
 
 
 def test_api_only_keeps_supabase_and_ngrok() -> None:
     config = parse_args(["--api-only"])
-    assert (config.include_app, config.include_api, config.include_worker) == (False, True, False)
+    assert (config.include_api, config.include_worker) == (True, False)
     assert not config.auto_valkey
     assert config.auto_ngrok
     assert config.auto_supabase
@@ -584,7 +583,7 @@ def test_api_only_keeps_supabase_and_ngrok() -> None:
 
 def test_worker_only_keeps_valkey_and_supabase() -> None:
     config = parse_args(["--worker-only"])
-    assert (config.include_app, config.include_api, config.include_worker) == (False, False, True)
+    assert (config.include_api, config.include_worker) == (False, True)
     assert not config.auto_ngrok
     assert config.auto_valkey
     assert config.auto_supabase
@@ -1452,13 +1451,10 @@ def test_full_lifecycle_stop_order_and_supabase_deletion_last(tmp_path: Path) ->
     harness = make_harness(tmp_path)
     assert harness.devserver.run() == 0
 
-    # Children spawn in dependency order: owned queue backend, API, worker,
-    # then the foreground app.
-    assert harness.spawn_labels() == ["queue-backend", "api", "worker", "app"]
+    # Children spawn in dependency order: owned queue backend, worker, then
+    # the foreground API.
+    assert harness.spawn_labels() == ["queue-backend", "worker", "api"]
 
-    app = next(call for call in harness.runner.spawn_calls if call.label == "app")
-    assert app.cwd == harness.root / "apps" / "app"
-    assert app.argv == ("npm", "run", "dev", "--", "--host", "0.0.0.0", "--port", "8081")
     api = next(call for call in harness.runner.spawn_calls if call.label == "api")
     assert api.env is not None and api.env["OPENORC_ENV"] == "development"
     assert api.env["OPENORC_API_PORT"] == "3000"
@@ -1466,9 +1462,9 @@ def test_full_lifecycle_stop_order_and_supabase_deletion_last(tmp_path: Path) ->
     assert worker.env is not None and worker.env["OPENORC_ENV"] == "development"
     assert worker.env["VALKEY_URL"] == QUEUE_MODE_VALKEY_URL
 
-    # Teardown: the foreground app already exited naturally (no signal), then
-    # worker, then API, then the owned queue backend last of the processes.
-    assert harness.signal_labels() == ["worker", "api", "queue-backend"]
+    # Teardown: the foreground API already exited naturally (no signal), then
+    # the worker, then the owned queue backend last of the processes.
+    assert harness.signal_labels() == ["worker", "queue-backend"]
     assert all(event[2] == signal.SIGTERM for event in harness.events if event[0] == "signal")
 
     # The worker is fully reaped (RQ teardown) before the queue backend is
@@ -1489,7 +1485,7 @@ def test_foreground_exit_code_propagates(tmp_path: Path) -> None:
     assert len(harness.runner.destroy_calls) == 1
 
 
-def test_worker_only_runs_worker_foreground_without_app_or_api(tmp_path: Path) -> None:
+def test_worker_only_runs_worker_foreground_without_api(tmp_path: Path) -> None:
     harness = make_harness(tmp_path, config=parse_args(["--worker-only"]))
     assert harness.devserver.run() == 0
     assert harness.spawn_labels() == ["queue-backend", "worker"]
@@ -1505,17 +1501,6 @@ def test_api_only_skips_valkey_and_runs_api_foreground(tmp_path: Path) -> None:
     api = harness.runner.spawn_calls[0]
     assert api.inherit_stdin is True
     assert api.env is not None and api.env["OPENORC_API_PORT"] == "3000"
-    assert harness.queue.flushes == 0
-
-
-def test_app_only_runs_npm_in_app_directory_only(tmp_path: Path) -> None:
-    harness = make_harness(tmp_path, config=parse_args(["--app-only"]))
-    assert harness.devserver.run() == 0
-    assert harness.spawn_labels() == ["app"]
-    app = harness.runner.spawn_calls[0]
-    assert app.cwd == harness.root / "apps" / "app"
-    assert app.argv == ("npm", "run", "dev", "--", "--host", "0.0.0.0", "--port", "8081")
-    assert not [call for call in harness.runner.run_calls if call.argv[:1] == ("supabase",)]
     assert harness.queue.flushes == 0
 
 
@@ -1540,24 +1525,6 @@ def test_ngrok_skipped_when_not_configured(tmp_path: Path) -> None:
     )
 
 
-def test_vite_api_base_url_defaulted_only_when_absent(tmp_path: Path) -> None:
-    harness = make_harness(tmp_path)
-    assert harness.devserver.run() == 0
-    app = next(call for call in harness.runner.spawn_calls if call.label == "app")
-    assert app.env is not None
-    assert app.env["VITE_API_BASE_URL"] == "http://127.0.0.1:3000"
-
-    harness2 = make_harness(
-        tmp_path,
-        root=tmp_path / "case2",
-        env={"VITE_API_BASE_URL": "https://api.example.test"},
-    )
-    assert harness2.devserver.run() == 0
-    app2 = next(call for call in harness2.runner.spawn_calls if call.label == "app")
-    assert app2.env is not None
-    assert app2.env["VITE_API_BASE_URL"] == "https://api.example.test"
-
-
 def test_missing_venv_python_fails_with_setup_hint(tmp_path: Path) -> None:
     harness = make_harness(tmp_path)
     (harness.root / ".venv" / "bin" / "python").unlink()
@@ -1568,9 +1535,7 @@ def test_missing_venv_python_fails_with_setup_hint(tmp_path: Path) -> None:
 
 
 def test_nothing_selected_to_run_is_rejected(tmp_path: Path) -> None:
-    config = RunConfig(
-        include_app=False, include_api=False, include_worker=False, auto_supabase=False
-    )
+    config = RunConfig(include_api=False, include_worker=False, auto_supabase=False)
     harness = make_harness(tmp_path, config=config)
     assert harness.devserver.run() == 1
     assert any("Nothing selected to run" in message for message in harness.log.messages_of("error"))
@@ -1705,13 +1670,13 @@ def test_worker_only_never_requires_listener_derivation(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def wait_for_app_spawn(harness: Harness) -> None:
+def wait_for_foreground_spawn(harness: Harness) -> None:
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
-        if any(call.label == "app" for call in harness.runner.spawn_calls):
+        if any(call.label == "api" for call in harness.runner.spawn_calls):
             return
         time.sleep(0.01)
-    pytest.fail("devserver did not reach the app foreground")
+    pytest.fail("devserver did not reach the api foreground")
 
 
 def test_sigint_requests_shutdown_returns_130_and_cleans_up_once(tmp_path: Path) -> None:
@@ -1720,7 +1685,7 @@ def test_sigint_requests_shutdown_returns_130_and_cleans_up_once(tmp_path: Path)
     thread = threading.Thread(target=lambda: results.append(harness.devserver.run()))
     thread.start()
     try:
-        wait_for_app_spawn(harness)
+        wait_for_foreground_spawn(harness)
         # A second request must not duplicate or override the first.
         harness.devserver.request_shutdown(signal.SIGINT)
         harness.devserver.request_shutdown(signal.SIGTERM)
@@ -1730,10 +1695,10 @@ def test_sigint_requests_shutdown_returns_130_and_cleans_up_once(tmp_path: Path)
     assert not thread.is_alive()
     assert results == [130]
 
-    # The single cleanup path stopped the still-running foreground app first,
-    # then worker and API, then the owned queue backend, and destroyed the
-    # stack exactly once as the final action.
-    assert harness.signal_labels() == ["app", "worker", "api", "queue-backend"]
+    # The single cleanup path stopped the still-running foreground API first,
+    # then the background worker, then the owned queue backend, and destroyed
+    # the stack exactly once as the final action.
+    assert harness.signal_labels() == ["api", "worker", "queue-backend"]
     assert len(harness.runner.destroy_calls) == 1
     destroy_events = [event for event in harness.events if "stack destroy" in event[1]]
     assert harness.events.index(destroy_events[0]) == len(harness.events) - 1
@@ -1745,14 +1710,14 @@ def test_sigterm_requests_shutdown_returns_143(tmp_path: Path) -> None:
     thread = threading.Thread(target=lambda: results.append(harness.devserver.run()))
     thread.start()
     try:
-        wait_for_app_spawn(harness)
+        wait_for_foreground_spawn(harness)
         harness.devserver.request_shutdown(signal.SIGTERM)
     finally:
         thread.join(timeout=15)
 
     assert not thread.is_alive()
     assert results == [143]
-    assert harness.signal_labels() == ["app", "worker", "api", "queue-backend"]
+    assert harness.signal_labels() == ["api", "worker", "queue-backend"]
 
 
 # ---------------------------------------------------------------------------
@@ -1872,7 +1837,6 @@ def test_cleanup_stage_failure_does_not_block_stack_destroy(tmp_path: Path) -> N
     )
 
     # Later cleanup stages still ran where safe.
-    assert ("signal", "api", signal.SIGTERM) in harness.events
     assert ("signal", "queue-backend", signal.SIGTERM) in harness.events
     assert not tmp_dir.exists()
 
@@ -1896,19 +1860,6 @@ def test_missing_supabase_cli_fails_closed(tmp_path: Path) -> None:
     assert harness.devserver.run() == 1
     assert any(
         "Required command not found on PATH: supabase" in message
-        for message in harness.log.messages_of("error")
-    )
-    assert harness.runner.start_calls == []
-
-
-def test_missing_npm_fails_closed_when_app_included(tmp_path: Path) -> None:
-    harness = make_harness(
-        tmp_path,
-        command_resolver=lambda name: None if name == "npm" else f"/fake/bin/{name}",
-    )
-    assert harness.devserver.run() == 1
-    assert any(
-        "Required command not found on PATH: npm" in message
         for message in harness.log.messages_of("error")
     )
     assert harness.runner.start_calls == []
@@ -1958,7 +1909,6 @@ def test_testdb_flags_after_separator_belong_to_the_command() -> None:
 @pytest.mark.parametrize(
     "flag",
     [
-        "--app-only",
         "--api-only",
         "--worker-only",
         "--no-worker",
@@ -1997,7 +1947,7 @@ def test_testdb_provisions_local_stack_runs_command_and_destroys_it(tmp_path: Pa
     )
     assert harness.devserver.run() == 0
 
-    # Only the testdb command runs: no app, API, worker, queue backend, or
+    # Only the testdb command runs: no API, worker, queue backend, or
     # ngrok; the queue client is never consulted.
     assert harness.spawn_labels() == ["testdb-command"]
     assert harness.queue.ping_count == 0
@@ -2026,7 +1976,6 @@ def test_testdb_provisions_local_stack_runs_command_and_destroys_it(tmp_path: Pa
     assert "DATABASE_URL" not in child.env
     assert "SUPABASE_URL" not in child.env
     assert "OPENORC_ENV" not in child.env
-    assert "VITE_API_BASE_URL" not in child.env
 
     # Ordering: provisioning+migrations -> child command -> stack destroy,
     # exactly once, last of all.
