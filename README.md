@@ -139,25 +139,23 @@ Neither an agent transcript nor a queue message determines whether an engineerin
 
 ## Headless architecture
 
-OpenOrc Core is the engineering control plane. No particular frontend defines the product boundary.
+OpenOrc Core is the complete source-available **headless** engineering control plane, not a web application. The product boundary is the control plane itself; self-hosted Core is independent of the proprietary first-party OpenOrc Cloud client and hosted extensions.
 
 Core exposes shared application services through a versioned HTTP/OpenAPI command-and-query surface. The same workflow rules, authorization checks, and durable state apply regardless of the client used to interact with it.
 
 ```text
-                  Client interfaces
-       Web UI · API integrations · CLI/SDK
-              MCP / conversational clients
-                          │
-                     OpenOrc API
-                          │
-                Shared workflow services
-                    │             │
-                 Postgres     Integrations
-              Workflow state    │      │
-                              GitHub  Cline
+Cloud web UI · API clients           External MCP clients
+           │                                 │
+  REST / OpenAPI                       MCP (planned)
+           └──────────────┬──────────────────┘
+                  Shared workflow services
+                      │             │
+                  Postgres      Integrations
+               Workflow state     │      │
+                                GitHub  Cline
 ```
 
-The web UI, public CLI/SDK, and MCP interfaces are planned clients of the same control plane, not separate workflow engines. The reference deployment already uses a maintained internal command-line regression client against the HTTP API.
+The planned MCP server is a Core interface over the same application services as REST, not a separate workflow engine. External agents and any future public CLI/SDK consume the control plane. The proprietary Cloud web UI is a first-party client, not part of Core. The reference deployment already uses a maintained internal command-line regression client against the HTTP API.
 
 Postgres remains the durable workflow authority across both supported backend execution modes:
 
@@ -183,7 +181,7 @@ The headless backend control plane is implemented, including:
 
 Production infrastructure and deployment-flow qualification have been completed. Core v0.3.17 also passed two consecutive real deployed issue-to-merge happy-path runs in regular execution mode, using independent agent planning and review, actual GitHub publication and merge, explicit human approvals, Task archival and verified fixture restoration without manual workflow intervention.
 
-This establishes the headless happy-path baseline, not comprehensive failure, recovery, concurrency or queue-mode live qualification. The graphical frontend, public CLI/SDK, and MCP clients remain planned product interfaces.
+This establishes the headless happy-path baseline, not comprehensive failure, recovery, concurrency or queue-mode live qualification. The proprietary Cloud graphical frontend, Core MCP server and external MCP client qualification, and any public CLI/SDK remain ahead.
 
 OpenOrc is not yet a complete end-to-end product ready for general onboarding.
 
@@ -197,13 +195,13 @@ The backend requires:
 - A GitHub App.
 - An externally managed Cline Hub.
 
-Regular execution mode does not require a separate queue service or worker.
+Regular execution mode does not require a separate queue service or worker. Use the versioned API with your own authorized client; configure GitHub sign-in through your own Supabase Auth project. When OAuth-based MCP support is available, self-hosters will also supply their own authentication and connection-consent frontend. No proprietary Cloud dependency is required.
 
 The [self-hosting guide](docs/self-hosting.md) covers release builds, runtime configuration, database migrations, authentication, integrations, and operational checks.
 
 ## Development
 
-Python 3.13 and Node 24 are the primary development toolchain runtimes.
+Python 3.13 powers the control plane; Node 24 is required for the Cline SDK bridge. Core does not own the product Vue frontend. The legacy scaffold remains in this checkout temporarily pending relocation; the [developer guide](docs/development.md) distinguishes current local commands from the headless architecture.
 
 A typical backend development setup starts with:
 

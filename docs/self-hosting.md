@@ -1,6 +1,6 @@
 # Self-hosting OpenOrc Core
 
-This guide deploys the standalone **headless backend** from a selected Core release. It does not install a finished product UI or manage a Cline runtime for you. No private repository, managed hosting subscription, or provider-specific deployment service is required.
+This guide deploys the standalone **headless Core** from a selected release. The operator supplies an authorized API client and any browser sign-in surface, using their own Supabase Auth project and GitHub integration, and independently manages their Cline runtime. The proprietary first-party UI is not part of Core. OAuth-based MCP is planned, not implemented; once available, self-hosters will also supply their own trusted authentication and connection-consent frontend. No private repository, managed hosting subscription, or provider-specific deployment service is required.
 
 ## Prerequisites
 
