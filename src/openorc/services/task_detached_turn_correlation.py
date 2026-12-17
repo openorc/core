@@ -140,7 +140,7 @@ from openorc.domain.operational_failures import (
 from openorc.domain.pending_interactions import PendingTaskRuntimeInteractionOperation
 from openorc.domain.send_claims import TaskRuntimeSendClaimStatus
 from openorc.domain.sessions import TaskSessionLifecycleStatus
-from openorc.domain.tasks import TaskPlanningBootstrapStage, TaskStatus
+from openorc.domain.tasks import Task, TaskPlanningBootstrapStage, TaskStatus
 from openorc.observability import annotate_span, application_span
 from openorc.persistence import blocks as block_records
 from openorc.persistence import detached_turns as turn_records
@@ -154,6 +154,7 @@ from openorc.persistence import sessions as session_records
 from openorc.persistence import tasks as task_records
 from openorc.persistence.ownership import get_workspace
 from openorc.persistence.pool import DatabasePool
+from openorc.persistence.pull_requests import get_task_pull_request_for_task
 from openorc.persistence.sessions import get_task_agent_session
 from openorc.protocol.errors import ProtocolError
 from openorc.protocol.models import (
@@ -1365,7 +1366,7 @@ def _install_retained_interruption_block(
         )
     if not _retained_subject_still_current(
         transaction_pool,
-        task_id=task_id,
+        task=locked,
         receipt=receipt,
         original_operation=original_operation,
         original_attempt_kind=original_attempt_kind,
@@ -1417,13 +1418,14 @@ def _install_retained_interruption_block(
 def _retained_subject_still_current(
     transaction_pool: DatabasePool,
     *,
-    task_id: UUID,
+    task: Task,
     receipt: TaskDetachedTurnReceipt,
     original_operation: PendingTaskRuntimeInteractionOperation,
     original_attempt_kind: OriginalAttemptKind,
     original_attempt_id: UUID,
 ) -> bool:
-    """Whether the interrupted operation's exact subject is still current work.
+    """Whether the interrupted operation's exact subject is still current
+    work under its current authorized subject.
 
     The subject-currentness re-proof the family-specific failure triage
     previously supplied (issue #537): each attempt kind is checked against
@@ -1431,18 +1433,55 @@ def _retained_subject_still_current(
     exact session, a conservatively claimed dispatch carrying its exact
     family kind and session, an unfinalized ReviewIteration, or the
     outstanding bootstrap claim stage (the claimed-and-unsettled form and
-    the durably dispatched ``prepare_dispatched`` marker alike). Any other
-    shape is moved-on or superseded work and never receives a block.
+    the durably dispatched ``prepare_dispatched`` marker alike) — AND the
+    attempt's authorized subject must still be current: the existing
+    exact-subject authority guards (the canonical PR's reconciled head for
+    PR-review and remediation subjects, the current plan revision for
+    planning subjects, the claim-supersession rules) decide; a moved-on
+    GitHub authority is never resumable work. Any other shape is moved-on
+    or superseded work and never receives a block.
     """
+    # Deferred import: the shared exact-subject authority guards live in the
+    # cancellation module, which transitively re-imports this seam through
+    # the terminal-finalization chain — the established deferred-import
+    # pattern keeps the graph acyclic.
+    from openorc.services.task_cancellation import (  # noqa: PLC0415
+        _review_iteration_addresses_current_subject,
+        _send_claim_subject_superseded,
+    )
+
     if original_attempt_kind is OriginalAttemptKind.EXECUTION:
         execution = execution_records.get_execution(
             transaction_pool, execution_id=original_attempt_id
         )
+        if (
+            execution is None
+            or execution.task_id != task.id
+            or execution.producer_session_id != receipt.task_agent_session_id
+            or execution.status is not ExecutionStatus.RUNNING
+        ):
+            return False
+        if execution.review_iteration_id is None:
+            return True
+        remediation_iteration = review_iteration_records.get_review_iteration(
+            transaction_pool, review_iteration_id=execution.review_iteration_id
+        )
+        remediation_loop = (
+            review_iteration_records.get_review_loop(
+                transaction_pool, review_loop_id=remediation_iteration.review_loop_id
+            )
+            if remediation_iteration is not None
+            else None
+        )
         return (
-            execution is not None
-            and execution.task_id == task_id
-            and execution.producer_session_id == receipt.task_agent_session_id
-            and execution.status is ExecutionStatus.RUNNING
+            remediation_iteration is not None
+            and remediation_loop is not None
+            and _review_iteration_addresses_current_subject(
+                task,
+                loop=remediation_loop,
+                iteration=remediation_iteration,
+                pull_request=get_task_pull_request_for_task(transaction_pool, task_id=task.id),
+            )
         )
     if original_attempt_kind is OriginalAttemptKind.RUNTIME_SEND_CLAIM:
         claim = send_claim_records.get_task_runtime_send_claim(
@@ -1450,19 +1489,35 @@ def _retained_subject_still_current(
         )
         return (
             claim is not None
-            and claim.task_id == task_id
+            and claim.task_id == task.id
             and claim.status is TaskRuntimeSendClaimStatus.CLAIMED
             and claim.kind.value == original_operation.value
             and claim.task_agent_session_id == receipt.task_agent_session_id
+            and not _send_claim_subject_superseded(
+                transaction_pool,
+                task=task,
+                claim=claim,
+                pull_request=get_task_pull_request_for_task(transaction_pool, task_id=task.id),
+            )
         )
     if original_attempt_kind is OriginalAttemptKind.REVIEW_ITERATION:
         iteration = review_iteration_records.get_review_iteration(
             transaction_pool, review_iteration_id=original_attempt_id
         )
-        return iteration is not None and iteration.task_id == task_id and iteration.outcome is None
+        if iteration is None or iteration.task_id != task.id or iteration.outcome is not None:
+            return False
+        loop = review_iteration_records.get_review_loop(
+            transaction_pool, review_loop_id=iteration.review_loop_id
+        )
+        return loop is not None and _review_iteration_addresses_current_subject(
+            task,
+            loop=loop,
+            iteration=iteration,
+            pull_request=get_task_pull_request_for_task(transaction_pool, task_id=task.id),
+        )
     if original_attempt_kind is OriginalAttemptKind.PLANNING_BOOTSTRAP_CLAIM:
         evidence = task_records.get_task_planning_bootstrap_evidence(
-            transaction_pool, task_id=task_id
+            transaction_pool, task_id=task.id
         )
         return (
             evidence is not None

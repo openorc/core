@@ -162,6 +162,7 @@ from openorc.persistence.intents import (
     supersede_task_resume_intent,
 )
 from openorc.persistence.pool import DatabasePool
+from openorc.persistence.pull_requests import get_task_pull_request_for_task
 from openorc.persistence.tasks import get_task_planning_bootstrap_evidence
 from openorc.protocol.models import (
     IMPLEMENTATION_RESULT_FAMILY,
@@ -186,6 +187,10 @@ from openorc.services.errors import (
 from openorc.services.event_coordination import owner_actor
 from openorc.services.operation_attempt_evidence import InvocationAttemptEvidence
 from openorc.services.profile_lifecycle_guard import require_account_operational
+from openorc.services.task_cancellation import (
+    _review_iteration_addresses_current_subject,
+    _send_claim_subject_superseded,
+)
 from openorc.services.task_completion_handoff import DetachedTurnCompletionHandoff
 from openorc.services.task_implementation_authorization import (
     require_resolution_applied,
@@ -578,8 +583,13 @@ def _derive_producer_candidates(
     a positively interrupted PREPARE turn carries that exact stage) — and a
     conservatively claimed F2 planning dispatch are the planning-phase
     candidates; they are mutually exclusive by the workflow's own stage
-    sequencing.
+    sequencing. Every candidate must still address the Task's CURRENT
+    authorized subject (issue #537): a remediation Execution whose PR-review
+    iteration no longer addresses the canonical PR's reconciled head, and a
+    claimed planning dispatch whose subject moved on, are superseded
+    authority and never resumable.
     """
+    pull_request = get_task_pull_request_for_task(transaction_pool, task_id=task.id)
     candidates: list[_ResumeRouting] = []
     for execution in execution_records.list_task_executions(transaction_pool, task_id=task.id):
         if execution.producer_session_id != session.id:
@@ -608,6 +618,30 @@ def _derive_producer_candidates(
                 )
             )
         else:
+            remediation_iteration = review_records.get_review_iteration(
+                transaction_pool, review_iteration_id=execution.review_iteration_id
+            )
+            remediation_loop = (
+                review_records.get_review_loop(
+                    transaction_pool, review_loop_id=remediation_iteration.review_loop_id
+                )
+                if remediation_iteration is not None
+                else None
+            )
+            if (
+                remediation_iteration is None
+                or remediation_loop is None
+                or not _review_iteration_addresses_current_subject(
+                    task,
+                    loop=remediation_loop,
+                    iteration=remediation_iteration,
+                    pull_request=pull_request,
+                )
+            ):
+                # The remediation's authorized PR/head subject moved on
+                # (issue #537): superseded GitHub authority, never a
+                # resumable candidate.
+                continue
             candidates.append(
                 _ResumeRouting(
                     session=session,
@@ -637,6 +671,12 @@ def _derive_producer_candidates(
         transaction_pool, task_id=task.id
     ):
         if claim.status is not TaskRuntimeSendClaimStatus.CLAIMED:
+            continue
+        if _send_claim_subject_superseded(
+            transaction_pool, task=task, claim=claim, pull_request=pull_request
+        ):
+            # The claimed dispatch's subject truthfully moved on (issue
+            # #537): superseded history, never a resumable candidate.
             continue
         if claim.kind is TaskRuntimeSendClaimKind.INITIAL_PLAN_DISPATCH:
             candidates.append(
@@ -675,7 +715,14 @@ def _derive_reviewer_candidates(
     dispatched review turn still in flight — the planning loop's iteration
     is the E3b planning review and the PR loop's is the E9a PR review, each
     resuming with its own expected review-result family and restore status.
+    The iteration must still address the Task's CURRENT authorized subject
+    (issue #537): a PR-review iteration whose reviewed head no longer
+    matches the canonical PR's reconciled head, or a planning iteration
+    superseded by a newer plan revision, is stale GitHub authority and is
+    never resumable — the fixed menu still offers Resume and the service
+    refuses truthfully.
     """
+    pull_request = get_task_pull_request_for_task(transaction_pool, task_id=task.id)
     candidates: list[_ResumeRouting] = []
     loops = review_records.list_task_review_loops(
         transaction_pool, task_id=task.id, status=ReviewLoopStatus.OPEN
@@ -686,6 +733,10 @@ def _derive_reviewer_candidates(
         )
         for iteration in iterations:
             if iteration.outcome is not None:
+                continue
+            if not _review_iteration_addresses_current_subject(
+                task, loop=loop, iteration=iteration, pull_request=pull_request
+            ):
                 continue
             restore_status = (
                 TaskStatus.PLANNING

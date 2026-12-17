@@ -269,6 +269,11 @@ def _wire_authorization(monkeypatch: pytest.MonkeyPatch, calls: _RecordingCalls)
     )
     monkeypatch.setattr(
         resume_module,
+        "get_task_pull_request_for_task",
+        lambda pool, *, task_id: None,
+    )
+    monkeypatch.setattr(
+        resume_module,
         "list_task_interrupt_intents",
         lambda pool, *, task_id: [_settled_intent()],
     )
@@ -434,6 +439,14 @@ def test_a_block_resolution_resume_authorizes_a_non_execution_family(
     _wire_authorization(monkeypatch, calls)
     session_id = uuid.uuid4()
     iteration_id = uuid.uuid4()
+    iteration_revision_id = uuid.uuid4()
+    planning_task = _task()
+    object.__setattr__(planning_task, "current_plan_revision_id", iteration_revision_id)
+    monkeypatch.setattr(
+        resume_module,
+        "require_current_task",
+        lambda pool, *, workspace_id, task_id, expected_state_token: planning_task,
+    )
     reviewer_session = _session()
     object.__setattr__(reviewer_session, "role", WorkflowRole.REVIEWER)
     object.__setattr__(reviewer_session, "id", session_id)
@@ -494,7 +507,7 @@ def test_a_block_resolution_resume_authorizes_a_non_execution_family(
         task_id=_TASK_ID,
         review_loop_id=loop.id,
         iteration_number=1,
-        plan_revision_id=uuid.uuid4(),
+        plan_revision_id=iteration_revision_id,
         task_pull_request_id=None,
         reviewed_head_sha=None,
         outcome=None,
@@ -529,6 +542,119 @@ def test_a_block_resolution_resume_authorizes_a_non_execution_family(
     assert routing["operation"] == "reviewer_review"
     assert routing["expected_response_family"] == "review_result"
     assert uuid.UUID(routing["subject_id"]) == iteration_id
+
+
+def test_a_block_resolution_resume_refuses_a_stale_pr_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The GitHub-authority mismatch refusal (issue #537): an interrupted PR
+    review for head A after the canonical PR's reconciliation has advanced
+    to head B is superseded authority — the retained iteration's
+    interruption evidence may be perfectly coherent, and the Resume is
+    still refused without resolving the gate, committing a record, or
+    dispatching any continuation."""
+    calls = _RecordingCalls()
+    _wire_authorization(monkeypatch, calls)
+    session_id = uuid.uuid4()
+    iteration_id = uuid.uuid4()
+    pr_id = uuid.uuid4()
+    stale_head = "a" * 40
+    current_head = "b" * 40
+    reviewer_session = _session()
+    object.__setattr__(reviewer_session, "role", WorkflowRole.REVIEWER)
+    object.__setattr__(reviewer_session, "id", session_id)
+    monkeypatch.setattr(
+        resume_module,
+        "require_current_owner_gate",
+        lambda pool, *, task, owner_gate_id: _block_resolution_gate(),
+    )
+    monkeypatch.setattr(
+        resume_module,
+        "require_owner_gate_unresolved_block_subject",
+        lambda pool, *, task, gate: _interruption_block(
+            session_id=session_id,
+            operation_family="reviewer_review",
+            original_attempt_kind="review_iteration",
+            original_attempt_id=iteration_id,
+            expected_family="review_result",
+        ),
+    )
+    monkeypatch.setattr(
+        resume_module.session_records,
+        "get_task_agent_session",
+        lambda pool, *, task_id, role: reviewer_session,
+    )
+    monkeypatch.setattr(
+        resume_module.turn_records,
+        "get_task_detached_turn_receipt",
+        lambda pool, *, receipt_id: (
+            _settled_interruption_receipt(
+                session_id=session_id,
+                operation=PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
+                original_attempt_kind=OriginalAttemptKind.REVIEW_ITERATION,
+                original_attempt_id=iteration_id,
+                expected_family="review_result",
+            )
+            if receipt_id == _INTERRUPTION_RECEIPT_ID
+            else None
+        ),
+    )
+    monkeypatch.setattr(
+        resume_module,
+        "get_task_pull_request_for_task",
+        lambda pool, *, task_id: SimpleNamespace(id=pr_id, head_sha=current_head),
+    )
+    monkeypatch.setattr(
+        resume_module.execution_records,
+        "list_task_executions",
+        lambda pool, *, task_id: [],
+    )
+    loop = ReviewLoop(
+        id=uuid.uuid4(),
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        purpose=ReviewLoopPurpose.PR_REVIEW,
+        iteration_limit=3,
+        status=ReviewLoopStatus.OPEN,
+        closed_at=None,
+        created_at=_NOW,
+    )
+    iteration = ReviewIteration(
+        id=iteration_id,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        review_loop_id=loop.id,
+        iteration_number=1,
+        plan_revision_id=None,
+        task_pull_request_id=pr_id,
+        reviewed_head_sha=stale_head,
+        outcome=None,
+        summary=None,
+        findings=None,
+        decided_at=None,
+        created_at=_NOW,
+    )
+    monkeypatch.setattr(
+        resume_module.review_records,
+        "list_task_review_loops",
+        lambda pool, *, task_id, status: [loop],
+    )
+    monkeypatch.setattr(
+        resume_module.review_records,
+        "list_review_loop_iterations",
+        lambda pool, *, review_loop_id: [iteration],
+    )
+    with pytest.raises(ConflictError, match="no durably identifiable"):
+        resume_task_after_abort(
+            _POOL,
+            profile_id=_OWNER_PROFILE_ID,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            owner_gate_id=_GATE_ID,
+            expected_state_token=_STATE_TOKEN,
+        )
+    assert calls.resolve is None
+    assert calls.created is None
 
 
 def test_a_block_resolution_resume_refuses_a_congruent_evidence_mismatch(

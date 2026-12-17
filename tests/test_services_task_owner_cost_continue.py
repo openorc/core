@@ -253,6 +253,11 @@ def _wire_authorization(monkeypatch: pytest.MonkeyPatch, calls: _RecordingCalls)
     )
     monkeypatch.setattr(
         resume_module,
+        "get_task_pull_request_for_task",
+        lambda pool, *, task_id: None,
+    )
+    monkeypatch.setattr(
+        resume_module,
         "list_task_interrupt_intents",
         lambda pool, *, task_id: [_settled_intent()],
     )
