@@ -104,6 +104,21 @@ def _owner_abort(**overrides: Any) -> dict[str, Any]:
     return evidence
 
 
+def _unexpected_turn_interruption(**overrides: Any) -> dict[str, Any]:
+    evidence: dict[str, Any] = {
+        "control": "unexpected_turn_interruption",
+        "target_roles": ["producer"],
+        "task_agent_session_ids": [_PR_ID],
+        "operation_family": "implementation_execution",
+        "original_attempt_kind": "execution",
+        "original_attempt_id": _GATE_ID,
+        "expected_formal_family": "implementation_result",
+        "interrupted_turn_receipt_id": _PR_ID,
+    }
+    evidence.update(overrides)
+    return evidence
+
+
 def test_the_catalog_maps_each_condition_to_its_settled_gate_case() -> None:
     # F8e (issue #290): the two proven GitHub authority-mismatch
     # conditions deliberately map to the Type B diagnostic fallback; no
@@ -116,6 +131,9 @@ def test_the_catalog_maps_each_condition_to_its_settled_gate_case() -> None:
         Level3BlockingCondition.MERGE_HEAD_AUTHORITY_MISMATCH: (OwnerGateType.BLOCK_RESOLUTION),
         Level3BlockingCondition.TASK_COST_LIMIT_REACHED: OwnerGateType.COST_LIMIT,
         Level3BlockingCondition.OWNER_ABORT_ISSUED: OwnerGateType.OWNER_ABORT,
+        # Issue #537: the proven unexpected-turn-interruption condition
+        # classifies to the Type B diagnostic fallback gate.
+        Level3BlockingCondition.UNEXPECTED_TURN_INTERRUPTION: (OwnerGateType.BLOCK_RESOLUTION),
     }
 
 
@@ -133,6 +151,12 @@ def test_each_condition_is_evidenced_only_through_its_reason_family() -> None:
         Level3BlockingCondition.TASK_COST_LIMIT_REACHED: frozenset({TaskBlockReason.COST_LIMIT}),
         Level3BlockingCondition.OWNER_ABORT_ISSUED: frozenset(
             {TaskBlockReason.OWNER_ACTION_REQUIRED}
+        ),
+        # Issue #537: the positively established interruption is a runtime
+        # failure of the interrupted turn, never an uncertain external
+        # effect or an Owner action request.
+        Level3BlockingCondition.UNEXPECTED_TURN_INTERRUPTION: frozenset(
+            {TaskBlockReason.RUNTIME_FAILURE}
         ),
     }
 
@@ -219,6 +243,27 @@ def test_representative_supported_paths_classify_to_their_designated_cases() -> 
             TaskBlockReason.OWNER_ACTION_REQUIRED,
         )
         is OwnerGateType.OWNER_ABORT
+    )
+    # Issue #537: the positively established unexpected turn interruption
+    # routes to the Type B diagnostic gate through its runtime_failure
+    # reason family.
+    assert (
+        classify_blocking_case(
+            Level3BlockingCondition.UNEXPECTED_TURN_INTERRUPTION,
+            _unexpected_turn_interruption(),
+            TaskBlockReason.RUNTIME_FAILURE,
+        )
+        is OwnerGateType.BLOCK_RESOLUTION
+    )
+    # An out-of-family reason never carries the condition: the interruption
+    # is positively established, never an uncertain external effect.
+    assert (
+        classify_blocking_case(
+            Level3BlockingCondition.UNEXPECTED_TURN_INTERRUPTION,
+            _unexpected_turn_interruption(),
+            TaskBlockReason.EXTERNAL_OPERATION_UNCERTAIN,
+        )
+        is OwnerGateType.BLOCK_RESOLUTION
     )
 
 

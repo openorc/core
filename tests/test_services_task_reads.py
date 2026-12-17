@@ -378,7 +378,7 @@ def test_exceptional_gate_menus_come_from_the_domain_vocabulary(
         gate=_gate(OwnerGateType.BLOCK_RESOLUTION),
         sessions=[],
         account_operational=True,
-    ) == ("cancel_task",)
+    ) == ("resume", "cancel_task")
     assert task_reads._gate_menu(
         _RecordingPool(),
         task=task,
@@ -873,6 +873,39 @@ def test_summary_offers_resume_when_the_guarded_continuation_holds(
 
     assert summary.current_gate is not None
     assert summary.current_gate.actions == ("resume", "cancel_task")
+
+
+def test_summary_offers_block_resolution_resume_unconditionally(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fixed BLOCK_RESOLUTION menu (issue #537): the Type B gate offers
+    ``resume`` for every current actionable gate — never filtered by the
+    guarded continuation derivation or whether the recovery is expected to
+    succeed; only the command service decides on invocation. The eligible
+    cancel survives and the Task-level projection never duplicates it."""
+    task = _task(status="blocked", source_requirements_fingerprint="a" * 64)
+    gate = _gate(OwnerGateType.BLOCK_RESOLUTION)
+
+    monkeypatch.setattr(
+        task_reads,
+        "blocked_continuation_durably_offered",
+        lambda pool, *, task, gate: False,
+    )
+    monkeypatch.setattr(task_reads, "cancellation_durably_offered", lambda pool, *, task: True)
+    monkeypatch.setattr(task_reads, "abort_durably_offered", lambda pool, *, task: False)
+
+    summary = task_reads._compose_summary(
+        _RecordingPool(),
+        task=task,
+        observation=_observation(task, current_gate=gate),
+        issue=None,
+        pull_request=None,
+        account_operational=True,
+    )
+
+    assert summary.current_gate is not None
+    assert summary.current_gate.actions == ("resume", "cancel_task")
+    assert summary.actions == ()
 
 
 def test_gate_menus_respect_the_account_and_terminalization_barriers(

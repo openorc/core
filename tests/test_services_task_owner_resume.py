@@ -28,6 +28,7 @@ from openorc.adapters.agent_runtime.instructions import RESUMPTION_INSTRUCTION
 from openorc.domain.blocks import TaskBlock, TaskBlockReason
 from openorc.domain.connections import WorkflowRole
 from openorc.domain.detached_turns import (
+    SETTLEMENT_INTERRUPTED_TURN,
     SETTLEMENT_OUTCOME_LABEL_KEY,
     SETTLEMENT_OUTCOME_SEQUENCE_KEY,
     SETTLEMENT_VALIDATED_RESULT,
@@ -44,8 +45,14 @@ from openorc.domain.intents import (
 )
 from openorc.domain.operational_failures import OriginalAttemptKind
 from openorc.domain.pending_interactions import PendingTaskRuntimeInteractionOperation
+from openorc.domain.reviews import (
+    ReviewIteration,
+    ReviewLoop,
+    ReviewLoopPurpose,
+    ReviewLoopStatus,
+)
 from openorc.domain.sessions import TaskAgentSession, TaskSessionLifecycleStatus
-from openorc.domain.tasks import Task, TaskStatus
+from openorc.domain.tasks import Task, TaskPlanningBootstrapStage, TaskStatus
 from openorc.persistence.gates import OwnerGateResolution, OwnerGateResolutionOutcome
 from openorc.persistence.pool import DatabasePool
 from openorc.services import task_owner_resume as resume_module
@@ -262,6 +269,11 @@ def _wire_authorization(monkeypatch: pytest.MonkeyPatch, calls: _RecordingCalls)
     )
     monkeypatch.setattr(
         resume_module,
+        "get_task_pull_request_for_task",
+        lambda pool, *, task_id: None,
+    )
+    monkeypatch.setattr(
+        resume_module,
         "list_task_interrupt_intents",
         lambda pool, *, task_id: [_settled_intent()],
     )
@@ -332,6 +344,426 @@ def _wire_authorization(monkeypatch: pytest.MonkeyPatch, calls: _RecordingCalls)
         return record
 
     monkeypatch.setattr(resume_module, "create_task_resume_intent", _create)
+
+
+def test_a_block_resolution_interruption_resume_authorizes_the_retained_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The #537 Resume at a current BLOCK_RESOLUTION gate: the block's own
+    positive exact-turn interruption evidence — no Owner Interrupt intent —
+    authorizes the same guarded continuation of the retained RUNNING
+    Execution through the shared prologue and composition."""
+    calls = _RecordingCalls()
+    _wire_block_resolution_authorization(monkeypatch, calls)
+    outcome = resume_task_after_abort(
+        _POOL,
+        profile_id=_OWNER_PROFILE_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        owner_gate_id=_GATE_ID,
+        expected_state_token=_STATE_TOKEN,
+    )
+    assert outcome.task.status is TaskStatus.IMPLEMENTING
+    assert outcome.resolved_owner_gate.id == _GATE_ID
+    assert outcome.resolved_task_block.id == _BLOCK_ID
+    assert calls.resolve is not None
+    assert calls.resolve["outcome"] is OwnerGateStatus.APPROVED
+    assert calls.restored is not None
+    assert calls.restored["restored_status"] is TaskStatus.IMPLEMENTING
+    assert calls.created is not None
+    assert calls.created["task_agent_session_id"] == _SESSION_ID
+    routing = calls.created["routing"]
+    assert routing["operation"] == "implementation_execution"
+    assert routing["subject_kind"] == "execution"
+    assert uuid.UUID(routing["subject_id"]) == _EXECUTION_ID
+
+
+def test_a_block_resolution_resume_refuses_without_positive_interruption_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A displayed Resume is an opportunity to ask, never continuation
+    authority: a block whose evidence cannot positively prove the exact
+    admitted turn's settled interruption refuses the whole action — nothing
+    is applied, the gate stays pending, and the Task stays blocked."""
+    calls = _RecordingCalls()
+    _wire_block_resolution_authorization(monkeypatch, calls)
+    monkeypatch.setattr(
+        resume_module.turn_records,
+        "get_task_detached_turn_receipt",
+        lambda pool, *, receipt_id: None,
+    )
+    with pytest.raises(ConflictError, match="does not positively prove"):
+        resume_task_after_abort(
+            _POOL,
+            profile_id=_OWNER_PROFILE_ID,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            owner_gate_id=_GATE_ID,
+            expected_state_token=_STATE_TOKEN,
+        )
+    assert calls.resolve is None
+    assert calls.created is None
+
+
+def test_a_block_resolution_resume_refuses_a_foreign_interruption_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The interruption evidence is session-exact: a settled interrupted_turn
+    receipt for another session never authorizes this block's continuation."""
+    calls = _RecordingCalls()
+    _wire_block_resolution_authorization(monkeypatch, calls)
+    monkeypatch.setattr(
+        resume_module.turn_records,
+        "get_task_detached_turn_receipt",
+        lambda pool, *, receipt_id: _settled_interruption_receipt(session_id=uuid.uuid4()),
+    )
+    with pytest.raises(ConflictError, match="does not positively prove"):
+        resume_task_after_abort(
+            _POOL,
+            profile_id=_OWNER_PROFILE_ID,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            owner_gate_id=_GATE_ID,
+            expected_state_token=_STATE_TOKEN,
+        )
+    assert calls.resolve is None
+
+
+def test_a_block_resolution_resume_authorizes_a_non_execution_family(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A representative non-Execution formal family: an interrupted Reviewer
+    review turn's retained unfinalized iteration resumes with the review
+    result family and the guarded pre-block PLANNING status."""
+    calls = _RecordingCalls()
+    _wire_authorization(monkeypatch, calls)
+    session_id = uuid.uuid4()
+    iteration_id = uuid.uuid4()
+    iteration_revision_id = uuid.uuid4()
+    planning_task = _task()
+    object.__setattr__(planning_task, "current_plan_revision_id", iteration_revision_id)
+    monkeypatch.setattr(
+        resume_module,
+        "require_current_task",
+        lambda pool, *, workspace_id, task_id, expected_state_token: planning_task,
+    )
+    reviewer_session = _session()
+    object.__setattr__(reviewer_session, "role", WorkflowRole.REVIEWER)
+    object.__setattr__(reviewer_session, "id", session_id)
+    monkeypatch.setattr(
+        resume_module,
+        "require_current_owner_gate",
+        lambda pool, *, task, owner_gate_id: _block_resolution_gate(),
+    )
+    monkeypatch.setattr(
+        resume_module,
+        "require_owner_gate_unresolved_block_subject",
+        lambda pool, *, task, gate: _interruption_block(
+            session_id=session_id,
+            operation_family="reviewer_review",
+            original_attempt_kind="review_iteration",
+            original_attempt_id=iteration_id,
+            expected_family="review_result",
+        ),
+    )
+    monkeypatch.setattr(
+        resume_module.session_records,
+        "get_task_agent_session",
+        lambda pool, *, task_id, role: reviewer_session,
+    )
+    monkeypatch.setattr(
+        resume_module.turn_records,
+        "get_task_detached_turn_receipt",
+        lambda pool, *, receipt_id: (
+            _settled_interruption_receipt(
+                session_id=session_id,
+                operation=PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
+                original_attempt_kind=OriginalAttemptKind.REVIEW_ITERATION,
+                original_attempt_id=iteration_id,
+                expected_family="review_result",
+            )
+            if receipt_id == _INTERRUPTION_RECEIPT_ID
+            else None
+        ),
+    )
+    monkeypatch.setattr(
+        resume_module.execution_records,
+        "list_task_executions",
+        lambda pool, *, task_id: [],
+    )
+    loop = ReviewLoop(
+        id=uuid.uuid4(),
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        purpose=ReviewLoopPurpose.PLANNING,
+        iteration_limit=3,
+        status=ReviewLoopStatus.OPEN,
+        closed_at=None,
+        created_at=_NOW,
+    )
+    iteration = ReviewIteration(
+        id=iteration_id,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        review_loop_id=loop.id,
+        iteration_number=1,
+        plan_revision_id=iteration_revision_id,
+        task_pull_request_id=None,
+        reviewed_head_sha=None,
+        outcome=None,
+        summary=None,
+        findings=None,
+        decided_at=None,
+        created_at=_NOW,
+    )
+    monkeypatch.setattr(
+        resume_module.review_records,
+        "list_task_review_loops",
+        lambda pool, *, task_id, status: [loop],
+    )
+    monkeypatch.setattr(
+        resume_module.review_records,
+        "list_review_loop_iterations",
+        lambda pool, *, review_loop_id: [iteration],
+    )
+    outcome = resume_task_after_abort(
+        _POOL,
+        profile_id=_OWNER_PROFILE_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        owner_gate_id=_GATE_ID,
+        expected_state_token=_STATE_TOKEN,
+    )
+    assert outcome.task.status is TaskStatus.PLANNING
+    assert calls.restored is not None
+    assert calls.restored["restored_status"] is TaskStatus.PLANNING
+    assert calls.created is not None
+    routing = calls.created["routing"]
+    assert routing["operation"] == "reviewer_review"
+    assert routing["expected_response_family"] == "review_result"
+    assert uuid.UUID(routing["subject_id"]) == iteration_id
+
+
+def test_a_block_resolution_resume_refuses_a_stale_pr_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The GitHub-authority mismatch refusal (issue #537): an interrupted PR
+    review for head A after the canonical PR's reconciliation has advanced
+    to head B is superseded authority — the retained iteration's
+    interruption evidence may be perfectly coherent, and the Resume is
+    still refused without resolving the gate, committing a record, or
+    dispatching any continuation."""
+    calls = _RecordingCalls()
+    _wire_authorization(monkeypatch, calls)
+    session_id = uuid.uuid4()
+    iteration_id = uuid.uuid4()
+    pr_id = uuid.uuid4()
+    stale_head = "a" * 40
+    current_head = "b" * 40
+    reviewer_session = _session()
+    object.__setattr__(reviewer_session, "role", WorkflowRole.REVIEWER)
+    object.__setattr__(reviewer_session, "id", session_id)
+    monkeypatch.setattr(
+        resume_module,
+        "require_current_owner_gate",
+        lambda pool, *, task, owner_gate_id: _block_resolution_gate(),
+    )
+    monkeypatch.setattr(
+        resume_module,
+        "require_owner_gate_unresolved_block_subject",
+        lambda pool, *, task, gate: _interruption_block(
+            session_id=session_id,
+            operation_family="reviewer_review",
+            original_attempt_kind="review_iteration",
+            original_attempt_id=iteration_id,
+            expected_family="review_result",
+        ),
+    )
+    monkeypatch.setattr(
+        resume_module.session_records,
+        "get_task_agent_session",
+        lambda pool, *, task_id, role: reviewer_session,
+    )
+    monkeypatch.setattr(
+        resume_module.turn_records,
+        "get_task_detached_turn_receipt",
+        lambda pool, *, receipt_id: (
+            _settled_interruption_receipt(
+                session_id=session_id,
+                operation=PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
+                original_attempt_kind=OriginalAttemptKind.REVIEW_ITERATION,
+                original_attempt_id=iteration_id,
+                expected_family="review_result",
+            )
+            if receipt_id == _INTERRUPTION_RECEIPT_ID
+            else None
+        ),
+    )
+    monkeypatch.setattr(
+        resume_module,
+        "get_task_pull_request_for_task",
+        lambda pool, *, task_id: SimpleNamespace(id=pr_id, head_sha=current_head),
+    )
+    monkeypatch.setattr(
+        resume_module.execution_records,
+        "list_task_executions",
+        lambda pool, *, task_id: [],
+    )
+    loop = ReviewLoop(
+        id=uuid.uuid4(),
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        purpose=ReviewLoopPurpose.PR_REVIEW,
+        iteration_limit=3,
+        status=ReviewLoopStatus.OPEN,
+        closed_at=None,
+        created_at=_NOW,
+    )
+    iteration = ReviewIteration(
+        id=iteration_id,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        review_loop_id=loop.id,
+        iteration_number=1,
+        plan_revision_id=None,
+        task_pull_request_id=pr_id,
+        reviewed_head_sha=stale_head,
+        outcome=None,
+        summary=None,
+        findings=None,
+        decided_at=None,
+        created_at=_NOW,
+    )
+    monkeypatch.setattr(
+        resume_module.review_records,
+        "list_task_review_loops",
+        lambda pool, *, task_id, status: [loop],
+    )
+    monkeypatch.setattr(
+        resume_module.review_records,
+        "list_review_loop_iterations",
+        lambda pool, *, review_loop_id: [iteration],
+    )
+    with pytest.raises(ConflictError, match="no durably identifiable"):
+        resume_task_after_abort(
+            _POOL,
+            profile_id=_OWNER_PROFILE_ID,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            owner_gate_id=_GATE_ID,
+            expected_state_token=_STATE_TOKEN,
+        )
+    assert calls.resolve is None
+    assert calls.created is None
+
+
+def test_a_block_resolution_resume_refuses_a_congruent_evidence_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The evidence is subject-exact in both directions: a settled
+    interrupted_turn receipt whose original operation facts do not name the
+    block context's subject (here an implementation receipt against a
+    review-iteration block) never authorizes the continuation — nothing is
+    applied, dispatched, or resolved."""
+    calls = _RecordingCalls()
+    _wire_block_resolution_authorization(monkeypatch, calls)
+    monkeypatch.setattr(
+        resume_module,
+        "require_owner_gate_unresolved_block_subject",
+        lambda pool, *, task, gate: _interruption_block(
+            operation_family="reviewer_review",
+            original_attempt_kind="review_iteration",
+            original_attempt_id=uuid.uuid4(),
+            expected_family="review_result",
+        ),
+    )
+    monkeypatch.setattr(
+        resume_module.turn_records,
+        "get_task_detached_turn_receipt",
+        lambda pool, *, receipt_id: _settled_interruption_receipt(),
+    )
+    with pytest.raises(ConflictError, match="does not congruently name"):
+        resume_task_after_abort(
+            _POOL,
+            profile_id=_OWNER_PROFILE_ID,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            owner_gate_id=_GATE_ID,
+            expected_state_token=_STATE_TOKEN,
+        )
+    assert calls.resolve is None
+    assert calls.created is None
+
+
+def test_a_block_resolution_resume_authorizes_the_dispatched_bootstrap_prepare(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real durable PREPARE dispatch stage (issue #537): the detached
+    dispatch commits ``prepare_dispatched`` before recording and admitting
+    the turn, so a positively interrupted PREPARE turn carries that exact
+    stage — the continuation derives its existing bootstrap-prepare route
+    from it without resetting the stage or replaying PREPARE."""
+    calls = _RecordingCalls()
+    _wire_authorization(monkeypatch, calls)
+    monkeypatch.setattr(
+        resume_module,
+        "require_current_owner_gate",
+        lambda pool, *, task, owner_gate_id: _block_resolution_gate(),
+    )
+    monkeypatch.setattr(
+        resume_module,
+        "require_owner_gate_unresolved_block_subject",
+        lambda pool, *, task, gate: _interruption_block(
+            operation_family="planning_bootstrap_prepare",
+            original_attempt_kind="planning_bootstrap_claim",
+            original_attempt_id=_BOOTSTRAP_CLAIM_TOKEN,
+            expected_family="workspace_result",
+        ),
+    )
+    monkeypatch.setattr(
+        resume_module.turn_records,
+        "get_task_detached_turn_receipt",
+        lambda pool, *, receipt_id: (
+            _settled_interruption_receipt(
+                operation=PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE,
+                original_attempt_kind=OriginalAttemptKind.PLANNING_BOOTSTRAP_CLAIM,
+                original_attempt_id=_BOOTSTRAP_CLAIM_TOKEN,
+                expected_family="workspace_result",
+            )
+            if receipt_id == _INTERRUPTION_RECEIPT_ID
+            else None
+        ),
+    )
+    monkeypatch.setattr(
+        resume_module.execution_records,
+        "list_task_executions",
+        lambda pool, *, task_id: [],
+    )
+    monkeypatch.setattr(
+        resume_module,
+        "get_task_planning_bootstrap_evidence",
+        lambda pool, *, task_id: SimpleNamespace(
+            claim_token=_BOOTSTRAP_CLAIM_TOKEN,
+            stage=TaskPlanningBootstrapStage.PREPARE_DISPATCHED,
+        ),
+    )
+    outcome = resume_task_after_abort(
+        _POOL,
+        profile_id=_OWNER_PROFILE_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        owner_gate_id=_GATE_ID,
+        expected_state_token=_STATE_TOKEN,
+    )
+    assert outcome.task.status is TaskStatus.PLANNING
+    assert calls.restored is not None
+    assert calls.restored["restored_status"] is TaskStatus.PLANNING
+    assert calls.created is not None
+    routing = calls.created["routing"]
+    assert routing["operation"] == "planning_bootstrap_prepare"
+    assert routing["expected_response_family"] == "workspace_result"
+    assert routing["subject_kind"] == "planning_bootstrap_claim"
+    assert uuid.UUID(routing["subject_id"]) == _BOOTSTRAP_CLAIM_TOKEN
 
 
 def test_the_authorization_resolves_the_episode_and_commits_the_record(
@@ -482,6 +914,100 @@ def test_a_stale_token_refuses_the_resume_action(monkeypatch: pytest.MonkeyPatch
             expected_state_token=_STATE_TOKEN,
         )
     assert calls.resolve is None
+
+
+# --- the BLOCK_RESOLUTION gate's Resume after an unexpected interruption (#537) --
+
+_INTERRUPTION_RECEIPT_ID = uuid.uuid4()
+_BOOTSTRAP_CLAIM_TOKEN = uuid.uuid4()
+
+
+def _block_resolution_gate() -> OwnerGate:
+    gate = _gate()
+    object.__setattr__(gate, "gate_type", OwnerGateType.BLOCK_RESOLUTION)
+    return gate
+
+
+def _interruption_block(
+    *,
+    session_id: Any = _SESSION_ID,
+    operation_family: str = "implementation_execution",
+    original_attempt_kind: str = "execution",
+    original_attempt_id: Any = _EXECUTION_ID,
+    expected_family: str = "implementation_result",
+) -> TaskBlock:
+    return TaskBlock(
+        id=_BLOCK_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        reason=TaskBlockReason.RUNTIME_FAILURE,
+        context={
+            "control": "unexpected_turn_interruption",
+            "target_roles": [WorkflowRole.PRODUCER.value],
+            "task_agent_session_ids": [str(session_id)],
+            "operation_family": operation_family,
+            "original_attempt_kind": original_attempt_kind,
+            "original_attempt_id": str(original_attempt_id),
+            "expected_formal_family": expected_family,
+            "interrupted_turn_receipt_id": str(_INTERRUPTION_RECEIPT_ID),
+        },
+        resolved_at=None,
+        created_at=_NOW,
+    )
+
+
+def _settled_interruption_receipt(
+    *,
+    session_id: Any = _SESSION_ID,
+    status: TaskDetachedTurnReceiptStatus = TaskDetachedTurnReceiptStatus.SETTLED,
+    operation: PendingTaskRuntimeInteractionOperation = (
+        PendingTaskRuntimeInteractionOperation.IMPLEMENTATION_EXECUTION
+    ),
+    original_attempt_kind: OriginalAttemptKind = OriginalAttemptKind.EXECUTION,
+    original_attempt_id: Any = _EXECUTION_ID,
+    expected_family: str = "implementation_result",
+) -> TaskDetachedTurnReceipt:
+    return TaskDetachedTurnReceipt(
+        id=_INTERRUPTION_RECEIPT_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        task_agent_session_id=session_id,
+        operation=operation,
+        original_attempt_kind=original_attempt_kind,
+        original_attempt_id=original_attempt_id,
+        expected_formal_family=expected_family,
+        admitted_turn_reference="turn-1",
+        status=status,
+        outcome={SETTLEMENT_OUTCOME_LABEL_KEY: SETTLEMENT_INTERRUPTED_TURN},
+        contradicted_at=None,
+        claimed_at=_NOW,
+        admitted_at=_NOW,
+        settled_at=_NOW,
+        updated_at=_NOW,
+    )
+
+
+def _wire_block_resolution_authorization(
+    monkeypatch: pytest.MonkeyPatch, calls: _RecordingCalls
+) -> None:
+    _wire_authorization(monkeypatch, calls)
+    monkeypatch.setattr(
+        resume_module,
+        "require_current_owner_gate",
+        lambda pool, *, task, owner_gate_id: _block_resolution_gate(),
+    )
+    monkeypatch.setattr(
+        resume_module,
+        "require_owner_gate_unresolved_block_subject",
+        lambda pool, *, task, gate: _interruption_block(),
+    )
+    monkeypatch.setattr(
+        resume_module.turn_records,
+        "get_task_detached_turn_receipt",
+        lambda pool, *, receipt_id: (
+            _settled_interruption_receipt() if receipt_id == _INTERRUPTION_RECEIPT_ID else None
+        ),
+    )
 
 
 class _FakeAdapter:
@@ -1577,7 +2103,7 @@ def test_a_refused_resume_submission_settles_the_record_and_escalates_for_cancel
         created_at=_NOW,
     )
     sessions = task_cancellation._resume_episode_lineage_sessions(
-        _POOL, current_block=block, intents=[_settled_intent()]
+        _POOL, task=_task(), current_block=block, intents=[_settled_intent()]
     )
     assert sessions == {_SESSION_ID}
 

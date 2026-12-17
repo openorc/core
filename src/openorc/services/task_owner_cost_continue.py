@@ -40,6 +40,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Final
 from uuid import UUID
 
@@ -153,8 +154,11 @@ def continue_task_after_cost_limit(
                 task_id=task_id,
                 owner_gate_id=owner_gate_id,
                 expected_state_token=expected_state_token,
-                gate_type=OwnerGateType.COST_LIMIT,
-                blocking_condition=Level3BlockingCondition.TASK_COST_LIMIT_REACHED,
+                allowed_gate_conditions=(
+                    MappingProxyType(
+                        {OwnerGateType.COST_LIMIT: Level3BlockingCondition.TASK_COST_LIMIT_REACHED}
+                    )
+                ),
                 action="continue",
             )
             budget = subject.task.authorized_task_budget_usd

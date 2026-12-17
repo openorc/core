@@ -19,7 +19,9 @@ OwnerGate case, or into the Type B ``BLOCK_RESOLUTION`` diagnostic fallback.
   ``BLOCK_RESOLUTION`` diagnostic gate: the Try Again flow is retired, no
   supported case selects the legacy ``GITHUB_STATE_MISMATCH`` type any
   more, and the typed origin, exact authorized PR/head context, and
-  durable reason still ride the block unchanged.
+  durable reason still ride the block unchanged. Since issue #537 the
+  proven unexpected-turn-interruption condition classifies to that same
+  Type B diagnostic gate with its ``runtime_failure`` reason family.
 - Each condition carries its reason family: a declared condition whose
   durable TaskBlock reason is outside its family is not positively
   evidenced and classifies as the Type B fallback. A bare reason alone —
@@ -73,6 +75,7 @@ LEVEL3_GATE_CASES: Mapping[Level3BlockingCondition, OwnerGateType] = MappingProx
         Level3BlockingCondition.MERGE_HEAD_AUTHORITY_MISMATCH: (OwnerGateType.BLOCK_RESOLUTION),
         Level3BlockingCondition.TASK_COST_LIMIT_REACHED: OwnerGateType.COST_LIMIT,
         Level3BlockingCondition.OWNER_ABORT_ISSUED: OwnerGateType.OWNER_ABORT,
+        Level3BlockingCondition.UNEXPECTED_TURN_INTERRUPTION: (OwnerGateType.BLOCK_RESOLUTION),
     }
 )
 
@@ -96,6 +99,9 @@ LEVEL3_REASON_FAMILIES: Mapping[Level3BlockingCondition, frozenset[TaskBlockReas
             ),
             Level3BlockingCondition.OWNER_ABORT_ISSUED: frozenset(
                 {TaskBlockReason.OWNER_ACTION_REQUIRED}
+            ),
+            Level3BlockingCondition.UNEXPECTED_TURN_INTERRUPTION: frozenset(
+                {TaskBlockReason.RUNTIME_FAILURE}
             ),
         }
     )

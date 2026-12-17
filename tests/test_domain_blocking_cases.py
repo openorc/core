@@ -1,14 +1,14 @@
-"""Domain tests for the Level 3 blocking-case vocabulary (issue #286).
+"""Domain tests for the Level 3 blocking-case vocabulary (issues #286, #537).
 
 Ordinary deterministic tests: no database, no network. These prove the
 typed condition vocabulary and the minimum-evidence coherence the
-classification policy consumes: the exact five-condition vocabulary, each
+classification policy consumes: the exact six-condition vocabulary, each
 condition's positively-evidenced minimum facts, the publication-mismatch
 variant acceptance (preflight anchor-only form; canonical PR identity with
 that outcome's observed facts; the E8 head-ref, base-retarget, and
 head-SHA drift variants of issue #280), the distinct E10a merge-head
-contract, and closed evidence keys — no manufactured identities, no
-arbitrary diagnostic bags.
+contract, the #537 unexpected-turn-interruption evidence, and closed
+evidence keys — no manufactured identities, no arbitrary diagnostic bags.
 """
 
 from __future__ import annotations
@@ -90,13 +90,29 @@ def _owner_abort(**overrides: Any) -> dict[str, Any]:
     return evidence
 
 
-def test_the_condition_vocabulary_is_exactly_the_five_supported_cases() -> None:
+def _unexpected_turn_interruption(**overrides: Any) -> dict[str, Any]:
+    evidence: dict[str, Any] = {
+        "control": "unexpected_turn_interruption",
+        "target_roles": ["producer"],
+        "task_agent_session_ids": [_PR_ID],
+        "operation_family": "implementation_execution",
+        "original_attempt_kind": "execution",
+        "original_attempt_id": _GATE_ID,
+        "expected_formal_family": "implementation_result",
+        "interrupted_turn_receipt_id": _PR_ID,
+    }
+    evidence.update(overrides)
+    return evidence
+
+
+def test_the_condition_vocabulary_is_exactly_the_six_supported_cases() -> None:
     assert {member.value for member in Level3BlockingCondition} == {
         "github_issue_requirements_change",
         "pr_publication_authority_mismatch",
         "merge_head_authority_mismatch",
         "task_cost_limit_reached",
         "owner_abort_issued",
+        "unexpected_turn_interruption",
     }
 
 
@@ -323,6 +339,49 @@ def test_owner_abort_evidence_carries_the_exact_session_context() -> None:
         validate_blocking_case_evidence(
             Level3BlockingCondition.OWNER_ABORT_ISSUED,
             _owner_abort(target_roles=["producer", ""]),
+        )
+
+
+def test_unexpected_turn_interruption_evidence_proves_the_exact_interruption() -> None:
+    # The #537 evidence: the exact interrupted session bindings, the one
+    # identifiable original workflow operation, and the settled receipt whose
+    # own terminal evidence proves the interruption.
+    validate_blocking_case_evidence(
+        Level3BlockingCondition.UNEXPECTED_TURN_INTERRUPTION,
+        _unexpected_turn_interruption(),
+    )
+    # Closed evidence keys: no escalation/diagnostic bag, no missing fact.
+    with pytest.raises(BlockingCaseDomainError):
+        validate_blocking_case_evidence(
+            Level3BlockingCondition.UNEXPECTED_TURN_INTERRUPTION,
+            _unexpected_turn_interruption(error_code="external_operation_failed"),
+        )
+    with pytest.raises(BlockingCaseDomainError):
+        validate_blocking_case_evidence(
+            Level3BlockingCondition.UNEXPECTED_TURN_INTERRUPTION,
+            _unexpected_turn_interruption(interrupted_turn_receipt_id=None),
+        )
+    with pytest.raises(BlockingCaseDomainError):
+        validate_blocking_case_evidence(
+            Level3BlockingCondition.UNEXPECTED_TURN_INTERRUPTION,
+            _unexpected_turn_interruption(original_attempt_id="not-a-uuid"),
+        )
+    with pytest.raises(BlockingCaseDomainError):
+        validate_blocking_case_evidence(
+            Level3BlockingCondition.UNEXPECTED_TURN_INTERRUPTION,
+            _unexpected_turn_interruption(task_agent_session_ids=[]),
+        )
+    with pytest.raises(BlockingCaseDomainError):
+        validate_blocking_case_evidence(
+            Level3BlockingCondition.UNEXPECTED_TURN_INTERRUPTION,
+            _unexpected_turn_interruption(control="owner_abort"),
+        )
+    # The condition is never a stop episode's evidence: an Owner Abort
+    # context does not validate as an unexpected interruption.
+    with pytest.raises(BlockingCaseDomainError):
+        validate_blocking_case_evidence(
+            Level3BlockingCondition.UNEXPECTED_TURN_INTERRUPTION,
+            _owner_abort(),
         )
 
 
