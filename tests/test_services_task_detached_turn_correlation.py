@@ -1559,6 +1559,7 @@ def test_an_unexpected_interrupted_execution_is_retained_and_blocks_with_resume(
     _script_execution_read(conn, _execution_row())
     _script_settle(conn, _settled_row(SETTLEMENT_INTERRUPTED_TURN))
     _script_session_by_id(conn, _session_row())
+    _script_execution_read(conn, _execution_row())  # the subject-currentness reproof
     _script_task_lock(conn)
     _script_interruption_block_install(conn)
     outcome = settle_observed_turn_completion(
@@ -1617,6 +1618,7 @@ def test_a_historical_settled_intent_from_an_earlier_episode_never_governs(
     _script_execution_read(conn, _execution_row())
     _script_settle(conn, _settled_row(SETTLEMENT_INTERRUPTED_TURN))
     _script_session_by_id(conn, _session_row())
+    _script_execution_read(conn, _execution_row())  # the subject-currentness reproof
     _script_task_lock(conn)
     _script_interruption_block_install(conn)
     outcome = settle_observed_turn_completion(
@@ -1698,6 +1700,7 @@ def test_an_unexpected_interrupted_resumed_turn_is_retained_and_returns_to_a_fre
     )
     _script_settle(conn, _resume_settled_row(SETTLEMENT_INTERRUPTED_TURN))
     _script_session_by_id(conn, _session_row())
+    _script_execution_read(conn, _execution_row())  # the subject-currentness reproof
     _script_task_lock(conn)
     _script_interruption_block_install(conn)
     outcome = settle_observed_turn_completion(

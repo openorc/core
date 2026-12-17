@@ -124,7 +124,7 @@ from openorc.domain.detached_turns import (
     TurnTerminalOutcome,
 )
 from openorc.domain.events import WorkflowEventActor
-from openorc.domain.gates import OwnerGateType
+from openorc.domain.executions import ExecutionStatus
 from openorc.domain.intents import (
     TaskInterruptIntent,
     TaskResumeIntent,
@@ -192,6 +192,7 @@ from openorc.services.task_authorized_retry_submission import (
     arrange_authorized_retry,
 )
 from openorc.services.task_exceptional_blocking import install_exceptional_block_gate
+from openorc.services.task_level3_blocking_catalog import classify_blocking_case
 from openorc.services.task_operational_failure_triage import (
     DispositionKind,
     OperationalFailureDisposition,
@@ -261,6 +262,10 @@ _FAMILY_EXPECTED_TASK_STATUS: Final[Mapping[PendingTaskRuntimeInteractionOperati
     PendingTaskRuntimeInteractionOperation.PLANNING_REVISE_DISPATCH: TaskStatus.PLANNING,
     PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW: TaskStatus.PLANNING,
     PendingTaskRuntimeInteractionOperation.PR_COMPOSE_DISPATCH: TaskStatus.WAITING_FOR_OWNER,
+    # The bootstrap PREPARE family's expected phase (issue #537): the
+    # detached workspace-preparation control runs on the coarse-planning
+    # Task (the owning failure path's own expectation).
+    PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE: TaskStatus.PLANNING,
     # The session-resume family's flat fallback (issue #343): the expected
     # status resolves from the record's immutable restored_status; this
     # entry only covers a record that is already gone, where the Level 2
@@ -1284,7 +1289,22 @@ def _install_retained_interruption_block(
     original_attempt_kind: OriginalAttemptKind,
     original_attempt_id: UUID,
 ) -> TurnSettlementOutcome:
-    """Install the #537 resumable-interruption blocking episode atomically."""
+    """Install the #537 resumable-interruption blocking episode atomically.
+
+    The centralized Level 3 classification selects the exceptional gate
+    case for the declared ``unexpected_turn_interruption`` condition with
+    its ``runtime_failure`` reason family (issue #537) — the settlement
+    never chooses the gate type itself. Before installing, the interrupted
+    operation's ownership of the Task's current workflow phase and exact
+    subject is re-proved from durable state: the Task's current status must
+    still be the family's expected phase, and the exact subject must still
+    be current work (a RUNNING Execution, a conservatively claimed dispatch
+    on its family and session, an unfinalized ReviewIteration, or the
+    outstanding bootstrap stage — including the durably dispatched
+    PREPARE_DISPATCHED marker). Historical or superseded work keeps the
+    truthful receipt settlement without installing a new block; the
+    current authority owns that disposition.
+    """
     session = session_records.get_task_agent_session_by_id(
         transaction_pool, task_agent_session_id=receipt.task_agent_session_id
     )
@@ -1331,6 +1351,42 @@ def _install_retained_interruption_block(
             "the unexpected-interruption blocking evidence is incoherent; "
             "the observation is left unresolved"
         ) from error
+    if locked.status is not _expected_failure_status(transaction_pool, receipt):
+        # The interrupted operation no longer owns the Task's current
+        # workflow phase: a newer authority owns the disposition. The
+        # truthful receipt settlement stands; no new block is installed.
+        logger.warning(
+            "the unexpectedly interrupted turn's Task no longer sits in the "
+            "operation's expected phase; retaining the interrupted_turn "
+            "settlement without a resumable blocking episode"
+        )
+        return TurnSettlementOutcome(
+            kind=TurnSettlementKind.SETTLED_INTERRUPTED_TURN, receipt=settled
+        )
+    if not _retained_subject_still_current(
+        transaction_pool,
+        task_id=task_id,
+        receipt=receipt,
+        original_operation=original_operation,
+        original_attempt_kind=original_attempt_kind,
+        original_attempt_id=original_attempt_id,
+    ):
+        # The interrupted subject moved on (resolved, finalized, or
+        # superseded by newer authority): never a block over superseded
+        # work. The truthful receipt settlement stands.
+        logger.warning(
+            "the unexpectedly interrupted turn's original subject is no "
+            "longer current work; retaining the interrupted_turn settlement "
+            "without a resumable blocking episode"
+        )
+        return TurnSettlementOutcome(
+            kind=TurnSettlementKind.SETTLED_INTERRUPTED_TURN, receipt=settled
+        )
+    gate_type = classify_blocking_case(
+        Level3BlockingCondition.UNEXPECTED_TURN_INTERRUPTION,
+        context,
+        TaskBlockReason.RUNTIME_FAILURE,
+    )
     try:
         install_exceptional_block_gate(
             transaction_pool,
@@ -1339,7 +1395,7 @@ def _install_retained_interruption_block(
             expected_state_token=locked.state_token,
             expected_status=locked.status,
             expected_current_owner_gate_id=locked.current_owner_gate_id,
-            gate_type=OwnerGateType.BLOCK_RESOLUTION,
+            gate_type=gate_type,
             block_reason=TaskBlockReason.RUNTIME_FAILURE,
             block_context=context,
             actor=_OPENORC_ACTOR,
@@ -1356,6 +1412,64 @@ def _install_retained_interruption_block(
             "without a resumable blocking episode"
         )
     return TurnSettlementOutcome(kind=TurnSettlementKind.SETTLED_INTERRUPTED_TURN, receipt=settled)
+
+
+def _retained_subject_still_current(
+    transaction_pool: DatabasePool,
+    *,
+    task_id: UUID,
+    receipt: TaskDetachedTurnReceipt,
+    original_operation: PendingTaskRuntimeInteractionOperation,
+    original_attempt_kind: OriginalAttemptKind,
+    original_attempt_id: UUID,
+) -> bool:
+    """Whether the interrupted operation's exact subject is still current work.
+
+    The subject-currentness re-proof the family-specific failure triage
+    previously supplied (issue #537): each attempt kind is checked against
+    its own durable currentness facts — a RUNNING Execution anchored to the
+    exact session, a conservatively claimed dispatch carrying its exact
+    family kind and session, an unfinalized ReviewIteration, or the
+    outstanding bootstrap claim stage (the claimed-and-unsettled form and
+    the durably dispatched ``prepare_dispatched`` marker alike). Any other
+    shape is moved-on or superseded work and never receives a block.
+    """
+    if original_attempt_kind is OriginalAttemptKind.EXECUTION:
+        execution = execution_records.get_execution(
+            transaction_pool, execution_id=original_attempt_id
+        )
+        return (
+            execution is not None
+            and execution.task_id == task_id
+            and execution.producer_session_id == receipt.task_agent_session_id
+            and execution.status is ExecutionStatus.RUNNING
+        )
+    if original_attempt_kind is OriginalAttemptKind.RUNTIME_SEND_CLAIM:
+        claim = send_claim_records.get_task_runtime_send_claim(
+            transaction_pool, claim_id=original_attempt_id
+        )
+        return (
+            claim is not None
+            and claim.task_id == task_id
+            and claim.status is TaskRuntimeSendClaimStatus.CLAIMED
+            and claim.kind.value == original_operation.value
+            and claim.task_agent_session_id == receipt.task_agent_session_id
+        )
+    if original_attempt_kind is OriginalAttemptKind.REVIEW_ITERATION:
+        iteration = review_iteration_records.get_review_iteration(
+            transaction_pool, review_iteration_id=original_attempt_id
+        )
+        return iteration is not None and iteration.task_id == task_id and iteration.outcome is None
+    if original_attempt_kind is OriginalAttemptKind.PLANNING_BOOTSTRAP_CLAIM:
+        evidence = task_records.get_task_planning_bootstrap_evidence(
+            transaction_pool, task_id=task_id
+        )
+        return (
+            evidence is not None
+            and evidence.claim_token == original_attempt_id
+            and evidence.stage in (None, TaskPlanningBootstrapStage.PREPARE_DISPATCHED)
+        )
+    return False
 
 
 def _route_plan_terminal(

@@ -128,7 +128,7 @@ from openorc.domain.pending_interactions import PendingTaskRuntimeInteractionOpe
 from openorc.domain.reviews import ReviewLoopPurpose, ReviewLoopStatus
 from openorc.domain.send_claims import TaskRuntimeSendClaimKind, TaskRuntimeSendClaimStatus
 from openorc.domain.sessions import TaskAgentSession, TaskSessionLifecycleStatus
-from openorc.domain.tasks import Task, TaskStatus
+from openorc.domain.tasks import Task, TaskPlanningBootstrapStage, TaskStatus
 from openorc.observability import annotate_span, application_span
 from openorc.persistence import (
     blocks as block_records,
@@ -402,18 +402,25 @@ def _require_retained_interruption_evidence(
     *,
     task: Task,
     block: TaskBlock,
+    routing: _ResumeRouting,
 ) -> None:
-    """Require the block's positive exact-turn interruption evidence (#537).
+    """Require the block's positive, congruent exact-turn interruption
+    evidence (#537).
 
     The ``BLOCK_RESOLUTION`` continuation's reauthorization precondition,
     replacing the settled-Interrupt-intent requirement of the Owner-stop
     episodes: the block's ``unexpected_turn_interruption`` evidence must
     name the exact settled detached-turn receipt whose own terminal
-    ``interrupted_turn`` outcome positively proves the interruption, and
-    that receipt must belong to exactly the session bindings the block's
-    target facts name. Any other shape — a foreign or unsettled receipt, a
-    differently settled outcome, a session mismatch — keeps the whole
-    action refused and the Task blocked.
+    ``interrupted_turn`` outcome positively proves the interruption, that
+    receipt must belong to exactly the session bindings the block's target
+    facts name, the receipt's original-operation facts must be congruent
+    with the block context — for a ``session_resume`` receipt by following
+    the referenced resume intent's immutable original routing — and the
+    derived Resume routing must name exactly the same original operation,
+    subject, and formal family. Any other shape — a foreign or unsettled
+    receipt, a differently settled outcome, a session, operation, attempt,
+    or family mismatch — keeps the whole action refused and the Task
+    blocked.
     """
     context = block.context
     if not isinstance(context, Mapping):
@@ -449,6 +456,57 @@ def _require_retained_interruption_evidence(
             "the block's unexpected-interruption evidence does not positively "
             "prove the exact admitted turn's settled interruption; the guarded "
             "continuation action is refused"
+        )
+    if receipt.operation is PendingTaskRuntimeInteractionOperation.SESSION_RESUME:
+        # A re-interrupted resumed turn's receipt roots at the resume record,
+        # not the original operation: the immutable original routing of the
+        # referenced intent is the congruence source.
+        record = get_task_resume_intent(
+            transaction_pool, task_resume_intent_id=receipt.original_attempt_id
+        )
+        if record is None or record.task_id != task.id or record.workspace_id != task.workspace_id:
+            raise ConflictError(
+                "the block's unexpected-interruption evidence does not positively "
+                "prove the exact admitted turn's settled interruption; the guarded "
+                "continuation action is refused"
+            )
+        routing_value = record.routing
+        receipt_operation = routing_value.get("operation")
+        receipt_attempt_kind = routing_value.get("subject_kind")
+        receipt_attempt_id = routing_value.get("subject_id")
+        receipt_family = routing_value.get("expected_response_family")
+        if not all(
+            isinstance(value, str) and value.strip()
+            for value in (
+                receipt_operation,
+                receipt_attempt_kind,
+                receipt_attempt_id,
+                receipt_family,
+            )
+        ):
+            raise ConflictError(
+                "the block's unexpected-interruption evidence is incoherent; "
+                "the guarded continuation action is refused"
+            )
+    else:
+        receipt_operation = receipt.operation.value
+        receipt_attempt_kind = receipt.original_attempt_kind.value
+        receipt_attempt_id = str(receipt.original_attempt_id)
+        receipt_family = receipt.expected_formal_family
+    if (
+        context.get("operation_family") != receipt_operation
+        or context.get("original_attempt_kind") != receipt_attempt_kind
+        or context.get("original_attempt_id") != receipt_attempt_id
+        or context.get("expected_formal_family") != receipt_family
+        or routing.operation.value != receipt_operation
+        or routing.subject_kind != receipt_attempt_kind
+        or str(routing.subject_id) != receipt_attempt_id
+        or routing.expected_family != receipt_family
+    ):
+        raise ConflictError(
+            "the block's interruption evidence does not congruently name the "
+            "derived resumable operation; the guarded continuation action is "
+            "refused"
         )
 
 
@@ -514,9 +572,13 @@ def _derive_producer_candidates(
     but only a genuinely RUNNING interrupted attempt: a queued or
     paused/paused-for-approval Execution is awaiting its own correlation,
     not an interrupted turn, and fails closed. The bootstrap's outstanding
-    PREPARE control (claimed, stage still unset) and a conservatively
-    claimed F2 planning dispatch are the planning-phase candidates; they
-    are mutually exclusive by the workflow's own stage sequencing.
+    PREPARE control — the claimed-and-unsettled stage and the durably
+    dispatched ``prepare_dispatched`` marker alike (issue #537: the detached
+    dispatch commits the stage before recording and admitting the turn, so
+    a positively interrupted PREPARE turn carries that exact stage) — and a
+    conservatively claimed F2 planning dispatch are the planning-phase
+    candidates; they are mutually exclusive by the workflow's own stage
+    sequencing.
     """
     candidates: list[_ResumeRouting] = []
     for execution in execution_records.list_task_executions(transaction_pool, task_id=task.id):
@@ -557,7 +619,10 @@ def _derive_producer_candidates(
                 )
             )
     evidence = get_task_planning_bootstrap_evidence(transaction_pool, task_id=task.id)
-    if evidence is not None and evidence.stage is None:
+    if evidence is not None and evidence.stage in (
+        None,
+        TaskPlanningBootstrapStage.PREPARE_DISPATCHED,
+    ):
         candidates.append(
             _ResumeRouting(
                 session=session,
@@ -677,7 +742,11 @@ def _require_no_independent_outstanding_work(
                 "the guarded continuation action is refused"
             )
     evidence = get_task_planning_bootstrap_evidence(transaction_pool, task_id=task.id)
-    if evidence is not None and evidence.stage is None and not subject_bootstrap:
+    if (
+        evidence is not None
+        and evidence.stage in (None, TaskPlanningBootstrapStage.PREPARE_DISPATCHED)
+        and not subject_bootstrap
+    ):
         raise ConflictError(
             "the task's planning bootstrap is independently outstanding; "
             "the guarded continuation action is refused"
@@ -795,15 +864,18 @@ def _authorize_blocked_task_continuation(
             f"the {blocking_condition.value} block carries incoherent episode evidence"
         ) from error
     targets = _resolve_resume_targets(transaction_pool, task=task, context=block)
+    routing = _derive_resume_routing(transaction_pool, task=task, targets=targets)
     if gate.gate_type is OwnerGateType.BLOCK_RESOLUTION:
         # The #537 reauthorization precondition: the block's own positive
-        # exact-turn interruption evidence, never an Owner Interrupt intent.
-        _require_retained_interruption_evidence(transaction_pool, task=task, block=block)
+        # exact-turn interruption evidence, congruent with the derived
+        # routing — never an Owner Interrupt intent.
+        _require_retained_interruption_evidence(
+            transaction_pool, task=task, block=block, routing=routing
+        )
     else:
         _require_episode_interruptions_settled(
             transaction_pool, task=task, block=block, targets=targets
         )
-    routing = _derive_resume_routing(transaction_pool, task=task, targets=targets)
     _require_no_independent_outstanding_work(transaction_pool, task=task, routing=routing)
     return _BlockedContinuationSubject(
         task=task, gate=gate, block=block, targets=targets, routing=routing

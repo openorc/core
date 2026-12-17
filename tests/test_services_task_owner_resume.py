@@ -52,7 +52,7 @@ from openorc.domain.reviews import (
     ReviewLoopStatus,
 )
 from openorc.domain.sessions import TaskAgentSession, TaskSessionLifecycleStatus
-from openorc.domain.tasks import Task, TaskStatus
+from openorc.domain.tasks import Task, TaskPlanningBootstrapStage, TaskStatus
 from openorc.persistence.gates import OwnerGateResolution, OwnerGateResolutionOutcome
 from openorc.persistence.pool import DatabasePool
 from openorc.services import task_owner_resume as resume_module
@@ -461,7 +461,17 @@ def test_a_block_resolution_resume_authorizes_a_non_execution_family(
     monkeypatch.setattr(
         resume_module.turn_records,
         "get_task_detached_turn_receipt",
-        lambda pool, *, receipt_id: _settled_interruption_receipt(session_id=session_id),
+        lambda pool, *, receipt_id: (
+            _settled_interruption_receipt(
+                session_id=session_id,
+                operation=PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
+                original_attempt_kind=OriginalAttemptKind.REVIEW_ITERATION,
+                original_attempt_id=iteration_id,
+                expected_family="review_result",
+            )
+            if receipt_id == _INTERRUPTION_RECEIPT_ID
+            else None
+        ),
     )
     monkeypatch.setattr(
         resume_module.execution_records,
@@ -519,6 +529,115 @@ def test_a_block_resolution_resume_authorizes_a_non_execution_family(
     assert routing["operation"] == "reviewer_review"
     assert routing["expected_response_family"] == "review_result"
     assert uuid.UUID(routing["subject_id"]) == iteration_id
+
+
+def test_a_block_resolution_resume_refuses_a_congruent_evidence_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The evidence is subject-exact in both directions: a settled
+    interrupted_turn receipt whose original operation facts do not name the
+    block context's subject (here an implementation receipt against a
+    review-iteration block) never authorizes the continuation — nothing is
+    applied, dispatched, or resolved."""
+    calls = _RecordingCalls()
+    _wire_block_resolution_authorization(monkeypatch, calls)
+    monkeypatch.setattr(
+        resume_module,
+        "require_owner_gate_unresolved_block_subject",
+        lambda pool, *, task, gate: _interruption_block(
+            operation_family="reviewer_review",
+            original_attempt_kind="review_iteration",
+            original_attempt_id=uuid.uuid4(),
+            expected_family="review_result",
+        ),
+    )
+    monkeypatch.setattr(
+        resume_module.turn_records,
+        "get_task_detached_turn_receipt",
+        lambda pool, *, receipt_id: _settled_interruption_receipt(),
+    )
+    with pytest.raises(ConflictError, match="does not congruently name"):
+        resume_task_after_abort(
+            _POOL,
+            profile_id=_OWNER_PROFILE_ID,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            owner_gate_id=_GATE_ID,
+            expected_state_token=_STATE_TOKEN,
+        )
+    assert calls.resolve is None
+    assert calls.created is None
+
+
+def test_a_block_resolution_resume_authorizes_the_dispatched_bootstrap_prepare(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real durable PREPARE dispatch stage (issue #537): the detached
+    dispatch commits ``prepare_dispatched`` before recording and admitting
+    the turn, so a positively interrupted PREPARE turn carries that exact
+    stage — the continuation derives its existing bootstrap-prepare route
+    from it without resetting the stage or replaying PREPARE."""
+    calls = _RecordingCalls()
+    _wire_authorization(monkeypatch, calls)
+    monkeypatch.setattr(
+        resume_module,
+        "require_current_owner_gate",
+        lambda pool, *, task, owner_gate_id: _block_resolution_gate(),
+    )
+    monkeypatch.setattr(
+        resume_module,
+        "require_owner_gate_unresolved_block_subject",
+        lambda pool, *, task, gate: _interruption_block(
+            operation_family="planning_bootstrap_prepare",
+            original_attempt_kind="planning_bootstrap_claim",
+            original_attempt_id=_BOOTSTRAP_CLAIM_TOKEN,
+            expected_family="workspace_result",
+        ),
+    )
+    monkeypatch.setattr(
+        resume_module.turn_records,
+        "get_task_detached_turn_receipt",
+        lambda pool, *, receipt_id: (
+            _settled_interruption_receipt(
+                operation=PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE,
+                original_attempt_kind=OriginalAttemptKind.PLANNING_BOOTSTRAP_CLAIM,
+                original_attempt_id=_BOOTSTRAP_CLAIM_TOKEN,
+                expected_family="workspace_result",
+            )
+            if receipt_id == _INTERRUPTION_RECEIPT_ID
+            else None
+        ),
+    )
+    monkeypatch.setattr(
+        resume_module.execution_records,
+        "list_task_executions",
+        lambda pool, *, task_id: [],
+    )
+    monkeypatch.setattr(
+        resume_module,
+        "get_task_planning_bootstrap_evidence",
+        lambda pool, *, task_id: SimpleNamespace(
+            claim_token=_BOOTSTRAP_CLAIM_TOKEN,
+            stage=TaskPlanningBootstrapStage.PREPARE_DISPATCHED,
+        ),
+    )
+    outcome = resume_task_after_abort(
+        _POOL,
+        profile_id=_OWNER_PROFILE_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        owner_gate_id=_GATE_ID,
+        expected_state_token=_STATE_TOKEN,
+    )
+    assert outcome.task.status is TaskStatus.PLANNING
+    assert calls.restored is not None
+    assert calls.restored["restored_status"] is TaskStatus.PLANNING
+    assert calls.created is not None
+    routing = calls.created["routing"]
+    assert routing["operation"] == "planning_bootstrap_prepare"
+    assert routing["expected_response_family"] == "workspace_result"
+    assert routing["subject_kind"] == "planning_bootstrap_claim"
+    assert uuid.UUID(routing["subject_id"]) == _BOOTSTRAP_CLAIM_TOKEN
 
 
 def test_the_authorization_resolves_the_episode_and_commits_the_record(
@@ -674,6 +793,7 @@ def test_a_stale_token_refuses_the_resume_action(monkeypatch: pytest.MonkeyPatch
 # --- the BLOCK_RESOLUTION gate's Resume after an unexpected interruption (#537) --
 
 _INTERRUPTION_RECEIPT_ID = uuid.uuid4()
+_BOOTSTRAP_CLAIM_TOKEN = uuid.uuid4()
 
 
 def _block_resolution_gate() -> OwnerGate:
@@ -714,16 +834,22 @@ def _settled_interruption_receipt(
     *,
     session_id: Any = _SESSION_ID,
     status: TaskDetachedTurnReceiptStatus = TaskDetachedTurnReceiptStatus.SETTLED,
+    operation: PendingTaskRuntimeInteractionOperation = (
+        PendingTaskRuntimeInteractionOperation.IMPLEMENTATION_EXECUTION
+    ),
+    original_attempt_kind: OriginalAttemptKind = OriginalAttemptKind.EXECUTION,
+    original_attempt_id: Any = _EXECUTION_ID,
+    expected_family: str = "implementation_result",
 ) -> TaskDetachedTurnReceipt:
     return TaskDetachedTurnReceipt(
         id=_INTERRUPTION_RECEIPT_ID,
         workspace_id=_WORKSPACE_ID,
         task_id=_TASK_ID,
         task_agent_session_id=session_id,
-        operation=PendingTaskRuntimeInteractionOperation.IMPLEMENTATION_EXECUTION,
-        original_attempt_kind=OriginalAttemptKind.EXECUTION,
-        original_attempt_id=_EXECUTION_ID,
-        expected_formal_family="implementation_result",
+        operation=operation,
+        original_attempt_kind=original_attempt_kind,
+        original_attempt_id=original_attempt_id,
+        expected_formal_family=expected_family,
         admitted_turn_reference="turn-1",
         status=status,
         outcome={SETTLEMENT_OUTCOME_LABEL_KEY: SETTLEMENT_INTERRUPTED_TURN},

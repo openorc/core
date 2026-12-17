@@ -825,6 +825,51 @@ def _unexpected_interruption_block_evidence(
     return receipt
 
 
+def _interruption_receipt_subject_facts(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    receipt: TaskDetachedTurnReceipt,
+) -> tuple[str, str, str, str] | None:
+    """The receipt's original-operation facts: (operation family, attempt
+    kind, attempt id, expected formal family).
+
+    A direct receipt names them itself. A ``session_resume`` receipt roots
+    at the resume record instead — the referenced intent's immutable
+    original routing is the congruence source (issue #537). Any other shape
+    is not congruent subject evidence.
+    """
+    if receipt.operation is PendingTaskRuntimeInteractionOperation.SESSION_RESUME:
+        record = intent_records.get_task_resume_intent(
+            transaction_pool, task_resume_intent_id=receipt.original_attempt_id
+        )
+        if record is None or record.task_id != task.id or record.workspace_id != task.workspace_id:
+            return None
+        routing = record.routing
+        operation = routing.get("operation")
+        attempt_kind = routing.get("subject_kind")
+        attempt_id = routing.get("subject_id")
+        family = routing.get("expected_response_family")
+        if not (
+            isinstance(operation, str)
+            and operation.strip()
+            and isinstance(attempt_kind, str)
+            and attempt_kind.strip()
+            and isinstance(attempt_id, str)
+            and attempt_id.strip()
+            and isinstance(family, str)
+            and family.strip()
+        ):
+            return None
+        return operation, attempt_kind, attempt_id, family
+    return (
+        receipt.operation.value,
+        receipt.original_attempt_kind.value,
+        str(receipt.original_attempt_id),
+        receipt.expected_formal_family,
+    )
+
+
 def _unexpected_interruption_block_accounts_subject(
     transaction_pool: DatabasePool,
     *,
@@ -837,24 +882,31 @@ def _unexpected_interruption_block_accounts_subject(
 ) -> bool:
     """Whether the #537 episode positively accounts one exact subject.
 
-    The #537 lineage origin (issue #537): the current block's own
-    unexpected-turn-interruption evidence names exactly this subject — the
-    same operation family, durable attempt kind and identity, and session
-    binding — through its settled ``interrupted_turn`` receipt. The
-    positively correlated interruption evidence replaces the settled
-    Owner-Interrupt-intent lineage the stop episodes carry; every other
-    shape keeps the subject's veto.
+    The #537 lineage origin (issue #537): the current block's
+    unexpected-turn-interruption evidence is congruent three ways — the
+    settled ``interrupted_turn`` receipt's original-operation facts (for a
+    session-resume receipt, the referenced intent's immutable routing) must
+    match the block context, and the context must name exactly this
+    subject's operation family, durable attempt kind and identity, and
+    session binding. Every other shape keeps the subject's veto.
     """
     receipt = _unexpected_interruption_block_evidence(
         transaction_pool, task=task, current_block=current_block
     )
     if receipt is None or receipt.task_agent_session_id != session_id:
         return False
+    facts = _interruption_receipt_subject_facts(transaction_pool, task=task, receipt=receipt)
+    if facts is None:
+        return False
     context = current_block.context
     return (
-        context.get("operation_family") == operation_family.value
-        and context.get("original_attempt_kind") == original_attempt_kind.value
-        and context.get("original_attempt_id") == str(original_attempt_id)
+        context.get("operation_family") == facts[0]
+        and context.get("original_attempt_kind") == facts[1]
+        and context.get("original_attempt_id") == facts[2]
+        and context.get("expected_formal_family") == facts[3]
+        and facts[0] == operation_family.value
+        and facts[1] == original_attempt_kind.value
+        and facts[2] == str(original_attempt_id)
     )
 
 
@@ -867,28 +919,34 @@ def _unexpected_interruption_block_accounts_execution(
 ) -> bool:
     """Whether the #537 episode positively accounts one retained Execution.
 
-    The Execution-subject form of the #537 lineage origin: the block's
-    evidence names exactly this Execution's durable identity (either
-    execution family — the interrupted turn's own family decides the
-    resume routing, not the accounting), attempt kind, and the Execution's
-    The exact Producer session. Any other shape keeps the open-Execution veto.
+    The Execution-subject form of the #537 lineage origin: the referenced
+    receipt's congruent original-operation facts name exactly this
+    Execution's durable identity — either execution family, the EXECUTION
+    attempt kind, and the Execution's exact Producer session — and the
+    block context carries exactly those facts. Any other shape keeps the
+    open-Execution veto.
     """
+    receipt = _unexpected_interruption_block_evidence(
+        transaction_pool, task=task, current_block=current_block
+    )
+    if receipt is None or receipt.task_agent_session_id != execution.producer_session_id:
+        return False
+    facts = _interruption_receipt_subject_facts(transaction_pool, task=task, receipt=receipt)
+    if facts is None:
+        return False
     context = current_block.context
-    if not isinstance(context, Mapping):
-        return False
-    if context.get("operation_family") not in (
-        PendingTaskRuntimeInteractionOperation.IMPLEMENTATION_EXECUTION.value,
-        PendingTaskRuntimeInteractionOperation.PR_REMEDIATION_EXECUTION.value,
-    ):
-        return False
-    return _unexpected_interruption_block_accounts_subject(
-        transaction_pool,
-        task=task,
-        current_block=current_block,
-        operation_family=PendingTaskRuntimeInteractionOperation(context["operation_family"]),
-        original_attempt_kind=OriginalAttemptKind.EXECUTION,
-        original_attempt_id=execution.id,
-        session_id=execution.producer_session_id,
+    return (
+        facts[1] == OriginalAttemptKind.EXECUTION.value
+        and facts[2] == str(execution.id)
+        and facts[0]
+        in (
+            PendingTaskRuntimeInteractionOperation.IMPLEMENTATION_EXECUTION.value,
+            PendingTaskRuntimeInteractionOperation.PR_REMEDIATION_EXECUTION.value,
+        )
+        and context.get("operation_family") == facts[0]
+        and context.get("original_attempt_kind") == facts[1]
+        and context.get("original_attempt_id") == facts[2]
+        and context.get("expected_formal_family") == facts[3]
     )
 
 
@@ -2734,6 +2792,17 @@ def _resume_lineage_subject_accounted(
             expected_evidence: str = FailureEffectEvidence.PRE_EFFECT_NOT_APPLIED.value
         elif record.status is TaskResumeIntentStatus.FAILED:
             expected_evidence = FailureEffectEvidence.KNOWN_FAILED.value
+        elif record.status in (
+            TaskResumeIntentStatus.INTERRUPTED,
+            TaskResumeIntentStatus.SUPERSEDED,
+        ):
+            # The record's own turn was interrupted or superseded (issues
+            # #343/#537): it is not dispositive for a later, newer failure
+            # lineage of the same subject — the continued work was retained
+            # and a newer record may carry the definitively accounted
+            # outcome. Keep scanning newer records; the independent
+            # uncertainty vetoes still cover any potentially active record.
+            continue
         else:
             return False
         episode = failure_records.get_operational_failure_episode_by_original_attempt(
