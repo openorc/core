@@ -6,10 +6,11 @@ condition requires. Originating services and Level 2 triage supply these
 typed conditions with sanitized, already-proven evidence; the policy —
 never the caller — selects the exceptional OwnerGate case.
 
-- The v1 condition vocabulary is exactly the five supported cases:
+- The v1 condition vocabulary is exactly the six supported cases:
   GITHUB_ISSUE_REQUIREMENTS_CHANGE, PR_PUBLICATION_AUTHORITY_MISMATCH,
-  MERGE_HEAD_AUTHORITY_MISMATCH, TASK_COST_LIMIT_REACHED, and
-  OWNER_ABORT_ISSUED. Anything else — a Level 2 escalation, an operational
+  MERGE_HEAD_AUTHORITY_MISMATCH, TASK_COST_LIMIT_REACHED,
+  OWNER_ABORT_ISSUED, and UNEXPECTED_TURN_INTERRUPTION (issue #537).
+  Anything else — a Level 2 escalation, an operational
   failure, an uncertain outcome, a session loss — is not a supported case
   and is presented to the policy as no condition (the Type B diagnostic
   fallback).
@@ -74,6 +75,7 @@ class Level3BlockingCondition(StrEnum):
     MERGE_HEAD_AUTHORITY_MISMATCH = "merge_head_authority_mismatch"
     TASK_COST_LIMIT_REACHED = "task_cost_limit_reached"
     OWNER_ABORT_ISSUED = "owner_abort_issued"
+    UNEXPECTED_TURN_INTERRUPTION = "unexpected_turn_interruption"
 
 
 # The publication-mismatch evidence keys (issue #280): the authorization
@@ -123,6 +125,25 @@ _COST_LIMIT_KEYS = (
 )
 
 _OWNER_ABORT_KEYS = ("control", "target_roles", "task_agent_session_ids")
+
+# The unexpected-turn-interruption evidence keys (issue #537): the
+# positively established interruption of one admitted detached turn with no
+# governing stop episode. The context names the exact interrupted session
+# bindings (the same target facts the OWNER_ABORT evidence carries, so the
+# guarded continuation's session re-derivation reuses them), the one
+# durably identifiable original workflow operation the interrupted turn was
+# working on, and the exact settled receipt whose own terminal evidence
+# positively proves the interruption.
+_UNEXPECTED_TURN_INTERRUPTION_KEYS = (
+    "control",
+    "target_roles",
+    "task_agent_session_ids",
+    "operation_family",
+    "original_attempt_kind",
+    "original_attempt_id",
+    "expected_formal_family",
+    "interrupted_turn_receipt_id",
+)
 
 
 def _require_non_empty_str(evidence: Mapping[str, object], key: str) -> str:
@@ -300,6 +321,25 @@ def _validate_owner_abort_evidence(evidence: Mapping[str, object]) -> None:
     _require_str_list(evidence, "task_agent_session_ids")
 
 
+def _validate_unexpected_turn_interruption_evidence(evidence: Mapping[str, object]) -> None:
+    _require_exact_keys(evidence, _UNEXPECTED_TURN_INTERRUPTION_KEYS)
+    _require_fixed_value(evidence, "control", "unexpected_turn_interruption")
+    # The exact interrupted session bindings: the same target facts the
+    # OWNER_ABORT evidence carries, required non-empty here — an
+    # interruption is always of some admitted turn's session.
+    _require_str_list(evidence, "target_roles")
+    _require_str_list(evidence, "task_agent_session_ids")
+    # The one durably identifiable original workflow operation the
+    # interrupted turn was working on, plus its expected formal family.
+    _require_non_empty_str(evidence, "operation_family")
+    _require_non_empty_str(evidence, "original_attempt_kind")
+    _require_uuid_str(evidence, "original_attempt_id")
+    _require_non_empty_str(evidence, "expected_formal_family")
+    # The exact settled detached-turn receipt whose own positive
+    # ``interrupted_turn`` terminal evidence proves the interruption.
+    _require_uuid_str(evidence, "interrupted_turn_receipt_id")
+
+
 def validate_blocking_case_evidence(
     condition: Level3BlockingCondition,
     evidence: Mapping[str, object],
@@ -325,5 +365,7 @@ def validate_blocking_case_evidence(
         _validate_merge_mismatch_evidence(evidence)
     elif condition is Level3BlockingCondition.TASK_COST_LIMIT_REACHED:
         _validate_cost_limit_evidence(evidence)
+    elif condition is Level3BlockingCondition.UNEXPECTED_TURN_INTERRUPTION:
+        _validate_unexpected_turn_interruption_evidence(evidence)
     else:  # OWNER_ABORT_ISSUED
         _validate_owner_abort_evidence(evidence)

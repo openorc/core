@@ -183,6 +183,7 @@ from openorc.persistence import sessions as session_records
 from openorc.persistence import tasks as task_records
 from openorc.persistence.detached_turns import (
     get_latest_session_initialization_receipt,
+    get_task_detached_turn_receipt,
     list_outstanding_session_initialization_receipts,
     list_task_detached_turn_receipts_for_original_attempt,
 )
@@ -547,10 +548,25 @@ def _require_runtime_work_accounted(
             # other shape exempts nothing (fail closed).
             episode_sessions |= _resume_episode_lineage_sessions(
                 transaction_pool,
+                task=task,
                 current_block=current_block,
                 intents=intents,
             )
         for execution in open_executions:
+            if current_block is not None and (
+                # The #537 lineage origin: the current block's own
+                # unexpected-turn-interruption evidence names exactly this
+                # retained Execution — the positively correlated
+                # interruption without any Owner Interrupt intent.
+                _unexpected_interruption_block_accounts_execution(
+                    transaction_pool,
+                    task=task,
+                    current_block=current_block,
+                    execution=execution,
+                )
+            ):
+                accounted.append(execution)
+                continue
             if current_block is None or execution.producer_session_id not in episode_sessions:
                 raise ConflictError(
                     "the task has an open execution; its runtime work is unaccounted"
@@ -760,6 +776,122 @@ def _settled_interrupted_turn_receipt_exists(
     return None
 
 
+# The #537 unexpected-turn-interruption blocking episode's context control
+# token: the positively established ungoverned interruption of one admitted
+# detached turn whose original logical attempt the settlement retained.
+_UNEXPECTED_INTERRUPTION_CONTROL: Final[str] = "unexpected_turn_interruption"
+
+
+def _unexpected_interruption_block_evidence(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    current_block: TaskBlock,
+) -> TaskDetachedTurnReceipt | None:
+    """The #537 block's positively evidenced settled interruption receipt.
+
+    The current blocking episode's own ``unexpected_turn_interruption``
+    evidence (issue #537): the context names the exact settled detached-turn
+    receipt whose terminal ``interrupted_turn`` outcome positively proves
+    the ungoverned interruption, plus the exact interrupted session
+    bindings. Only a coherent, Task-scoped, settled receipt with the exact
+    interrupted-turn evidence qualifies; any other shape is not this
+    episode's evidence and accounts nothing.
+    """
+    context = current_block.context
+    if not isinstance(context, Mapping):
+        return None
+    if context.get("control") != _UNEXPECTED_INTERRUPTION_CONTROL:
+        return None
+    receipt_id_value = context.get("interrupted_turn_receipt_id")
+    session_ids_value = context.get("task_agent_session_ids")
+    if not isinstance(receipt_id_value, str) or not isinstance(session_ids_value, list):
+        return None
+    try:
+        receipt_id = UUID(receipt_id_value)
+        session_ids = {UUID(item) for item in session_ids_value if isinstance(item, str)}
+    except ValueError:
+        return None
+    receipt = get_task_detached_turn_receipt(transaction_pool, receipt_id=receipt_id)
+    if (
+        receipt is None
+        or receipt.task_id != task.id
+        or receipt.workspace_id != task.workspace_id
+        or receipt.status is not TaskDetachedTurnReceiptStatus.SETTLED
+        or receipt.outcome.get(SETTLEMENT_OUTCOME_LABEL_KEY) != SETTLEMENT_INTERRUPTED_TURN
+        or receipt.task_agent_session_id not in session_ids
+    ):
+        return None
+    return receipt
+
+
+def _unexpected_interruption_block_accounts_subject(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    current_block: TaskBlock,
+    operation_family: PendingTaskRuntimeInteractionOperation,
+    original_attempt_kind: OriginalAttemptKind,
+    original_attempt_id: UUID,
+    session_id: UUID,
+) -> bool:
+    """Whether the #537 episode positively accounts one exact subject.
+
+    The #537 lineage origin (issue #537): the current block's own
+    unexpected-turn-interruption evidence names exactly this subject — the
+    same operation family, durable attempt kind and identity, and session
+    binding — through its settled ``interrupted_turn`` receipt. The
+    positively correlated interruption evidence replaces the settled
+    Owner-Interrupt-intent lineage the stop episodes carry; every other
+    shape keeps the subject's veto.
+    """
+    receipt = _unexpected_interruption_block_evidence(
+        transaction_pool, task=task, current_block=current_block
+    )
+    if receipt is None or receipt.task_agent_session_id != session_id:
+        return False
+    context = current_block.context
+    return (
+        context.get("operation_family") == operation_family.value
+        and context.get("original_attempt_kind") == original_attempt_kind.value
+        and context.get("original_attempt_id") == str(original_attempt_id)
+    )
+
+
+def _unexpected_interruption_block_accounts_execution(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    current_block: TaskBlock,
+    execution: Execution,
+) -> bool:
+    """Whether the #537 episode positively accounts one retained Execution.
+
+    The Execution-subject form of the #537 lineage origin: the block's
+    evidence names exactly this Execution's durable identity (either
+    execution family — the interrupted turn's own family decides the
+    resume routing, not the accounting), attempt kind, and the Execution's
+    The exact Producer session. Any other shape keeps the open-Execution veto.
+    """
+    context = current_block.context
+    if not isinstance(context, Mapping):
+        return False
+    if context.get("operation_family") not in (
+        PendingTaskRuntimeInteractionOperation.IMPLEMENTATION_EXECUTION.value,
+        PendingTaskRuntimeInteractionOperation.PR_REMEDIATION_EXECUTION.value,
+    ):
+        return False
+    return _unexpected_interruption_block_accounts_subject(
+        transaction_pool,
+        task=task,
+        current_block=current_block,
+        operation_family=PendingTaskRuntimeInteractionOperation(context["operation_family"]),
+        original_attempt_kind=OriginalAttemptKind.EXECUTION,
+        original_attempt_id=execution.id,
+        session_id=execution.producer_session_id,
+    )
+
+
 def _send_claim_stop_lineage_accounted(
     transaction_pool: DatabasePool,
     *,
@@ -788,6 +920,23 @@ def _send_claim_stop_lineage_accounted(
     ):
         return True
     current_blocks = block_records.list_current_task_blocks(transaction_pool, task_id=task.id)
+    if (
+        len(current_blocks) == 1
+        and isinstance(current_blocks[0].context, Mapping)
+        and current_blocks[0].context.get("control") == _UNEXPECTED_INTERRUPTION_CONTROL
+        and _unexpected_interruption_block_accounts_subject(
+            transaction_pool,
+            task=task,
+            current_block=current_blocks[0],
+            operation_family=PendingTaskRuntimeInteractionOperation(claim.kind.value),
+            original_attempt_kind=OriginalAttemptKind.RUNTIME_SEND_CLAIM,
+            original_attempt_id=claim.id,
+            session_id=claim.task_agent_session_id,
+        )
+    ):
+        # The #537 lineage origin: the current block's own unexpected-
+        # interruption evidence names exactly this claimed dispatch.
+        return True
     if len(current_blocks) != 1:
         return False
     current_block = current_blocks[0]
@@ -1159,6 +1308,22 @@ def _bootstrap_stop_lineage_accounted(
     ):
         return True
     current_blocks = block_records.list_current_task_blocks(transaction_pool, task_id=task.id)
+    if len(current_blocks) == 1:
+        interruption_receipt = _unexpected_interruption_block_evidence(
+            transaction_pool, task=task, current_block=current_blocks[0]
+        )
+        if interruption_receipt is not None and _unexpected_interruption_block_accounts_subject(
+            transaction_pool,
+            task=task,
+            current_block=current_blocks[0],
+            operation_family=PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE,
+            original_attempt_kind=OriginalAttemptKind.PLANNING_BOOTSTRAP_CLAIM,
+            original_attempt_id=evidence.claim_token,
+            session_id=interruption_receipt.task_agent_session_id,
+        ):
+            # The #537 lineage origin: the current block's own unexpected-
+            # interruption evidence names exactly this bootstrap claim.
+            return True
     if len(current_blocks) != 1:
         return False
     receipt = _settled_interrupted_turn_receipt_exists(
@@ -1485,6 +1650,22 @@ def _review_iteration_stop_lineage_accounted(
     ):
         return True
     current_blocks = block_records.list_current_task_blocks(transaction_pool, task_id=task.id)
+    if len(current_blocks) == 1:
+        interruption_receipt = _unexpected_interruption_block_evidence(
+            transaction_pool, task=task, current_block=current_blocks[0]
+        )
+        if interruption_receipt is not None and _unexpected_interruption_block_accounts_subject(
+            transaction_pool,
+            task=task,
+            current_block=current_blocks[0],
+            operation_family=PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
+            original_attempt_kind=OriginalAttemptKind.REVIEW_ITERATION,
+            original_attempt_id=iteration.id,
+            session_id=interruption_receipt.task_agent_session_id,
+        ):
+            # The #537 lineage origin: the current block's own unexpected-
+            # interruption evidence names exactly this reserved review attempt.
+            return True
     if len(current_blocks) != 1:
         return False
     receipt = _settled_interrupted_turn_receipt_exists(
@@ -2448,6 +2629,7 @@ def cancel_task_for_confirmed_pr_closure(
 def _resume_episode_lineage_sessions(
     transaction_pool: DatabasePool,
     *,
+    task: Task,
     current_block: TaskBlock,
     intents: Sequence[TaskInterruptIntent],
 ) -> set[UUID]:
@@ -2487,12 +2669,37 @@ def _resume_episode_lineage_sessions(
         TaskResumeIntentStatus.FAILED,
     ):
         return set()
-    return {
+    settled_sessions = {
         intent.task_agent_session_id
         for intent in intents
         if intent.status is TaskInterruptIntentStatus.SETTLED
         and intent.task_block_id == record.task_block_id
     }
+    if settled_sessions:
+        return settled_sessions
+    # The #537 lineage origin: the record's own authorization episode was an
+    # unexpected-turn-interruption block — no Owner Interrupt intent exists
+    # for it — so the record's own session is the positively correlated
+    # interruption lineage when that block's evidence proves it (issue
+    # #537).
+    original_block = block_records.get_task_block(
+        transaction_pool, task_block_id=record.task_block_id
+    )
+    if (
+        original_block is None
+        or original_block.task_id != current_block.task_id
+        or original_block.workspace_id != current_block.workspace_id
+    ):
+        return set()
+    original_receipt = _unexpected_interruption_block_evidence(
+        transaction_pool, task=task, current_block=original_block
+    )
+    if (
+        original_receipt is not None
+        and original_receipt.task_agent_session_id == record.task_agent_session_id
+    ):
+        return {record.task_agent_session_id}
+    return set()
 
 
 def _resume_lineage_subject_accounted(
@@ -2564,7 +2771,30 @@ def _resume_lineage_subject_accounted(
             and intent.task_agent_session_id == record.task_agent_session_id
             for intent in intents
         )
-        return settled
+        if settled:
+            return True
+        # The #537 lineage origin: the record's own authorization episode was
+        # an unexpected-turn-interruption block — no Owner Interrupt intent
+        # exists for it — so the original episode's positive evidence for the
+        # record's own session accounts it instead (issue #537). A record
+        # whose original episode block cannot positively prove the exact
+        # session's settled interruption stays vetoed.
+        original_block = block_records.get_task_block(
+            transaction_pool, task_block_id=record.task_block_id
+        )
+        if (
+            original_block is None
+            or original_block.workspace_id != task.workspace_id
+            or original_block.task_id != task.id
+        ):
+            return False
+        original_receipt = _unexpected_interruption_block_evidence(
+            transaction_pool, task=task, current_block=original_block
+        )
+        return (
+            original_receipt is not None
+            and original_receipt.task_agent_session_id == record.task_agent_session_id
+        )
     return False
 
 

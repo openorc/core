@@ -1,5 +1,14 @@
 """F8g: the Owner Resume action for the resolved OWNER_ABORT episode (issue #292).
 
+Since issue #537 the same guarded continuation also serves the current
+pending ``BLOCK_RESOLUTION`` gate whose block positively evidences an
+unexpected runtime interruption of a safely continuable workflow operation
+(the #537 settlement's retained-attempt disposition): the authorization
+prologue is shared and varies only the interruption-evidence requirement —
+settled Owner Interrupt intents for the Owner-stop episodes, the block's
+own positive exact-turn interruption evidence for the unexpected
+interruption.
+
 ``resume_task_after_abort`` is the ONE Owner-authorized Resume command for a
 Task blocked by an exactly-evidenced Owner Abort: it reauthorizes the
 original Task's suspended work by atomically resolving the exact current
@@ -99,7 +108,12 @@ from openorc.domain.blocking_cases import (
     validate_blocking_case_evidence,
 )
 from openorc.domain.connections import WorkflowRole
-from openorc.domain.detached_turns import TaskDetachedTurnReceipt
+from openorc.domain.detached_turns import (
+    SETTLEMENT_INTERRUPTED_TURN,
+    SETTLEMENT_OUTCOME_LABEL_KEY,
+    TaskDetachedTurnReceipt,
+    TaskDetachedTurnReceiptStatus,
+)
 from openorc.domain.executions import ExecutionStatus
 from openorc.domain.gates import OwnerGate, OwnerGateStatus, OwnerGateType
 from openorc.domain.intents import (
@@ -118,6 +132,9 @@ from openorc.domain.tasks import Task, TaskStatus
 from openorc.observability import annotate_span, application_span
 from openorc.persistence import (
     blocks as block_records,
+)
+from openorc.persistence import (
+    detached_turns as turn_records,
 )
 from openorc.persistence import (
     executions as execution_records,
@@ -378,6 +395,61 @@ def _require_episode_interruptions_settled(
                 "the addressed session's activity interruption is not positively "
                 "settled for this blocking episode; the guarded continuation action is refused"
             )
+
+
+def _require_retained_interruption_evidence(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    block: TaskBlock,
+) -> None:
+    """Require the block's positive exact-turn interruption evidence (#537).
+
+    The ``BLOCK_RESOLUTION`` continuation's reauthorization precondition,
+    replacing the settled-Interrupt-intent requirement of the Owner-stop
+    episodes: the block's ``unexpected_turn_interruption`` evidence must
+    name the exact settled detached-turn receipt whose own terminal
+    ``interrupted_turn`` outcome positively proves the interruption, and
+    that receipt must belong to exactly the session bindings the block's
+    target facts name. Any other shape — a foreign or unsettled receipt, a
+    differently settled outcome, a session mismatch — keeps the whole
+    action refused and the Task blocked.
+    """
+    context = block.context
+    if not isinstance(context, Mapping):
+        raise ConflictError(
+            "the block's unexpected-interruption evidence is incoherent; "
+            "the guarded continuation action is refused"
+        )
+    receipt_id_value = context.get("interrupted_turn_receipt_id")
+    session_ids_value = context.get("task_agent_session_ids")
+    if not isinstance(receipt_id_value, str) or not isinstance(session_ids_value, list):
+        raise ConflictError(
+            "the block's unexpected-interruption evidence is incoherent; "
+            "the guarded continuation action is refused"
+        )
+    try:
+        receipt_id = UUID(receipt_id_value)
+        session_ids = {UUID(item) for item in session_ids_value if isinstance(item, str)}
+    except ValueError as error:
+        raise ConflictError(
+            "the block's unexpected-interruption evidence is incoherent; "
+            "the guarded continuation action is refused"
+        ) from error
+    receipt = turn_records.get_task_detached_turn_receipt(transaction_pool, receipt_id=receipt_id)
+    if (
+        receipt is None
+        or receipt.task_id != task.id
+        or receipt.workspace_id != task.workspace_id
+        or receipt.status is not TaskDetachedTurnReceiptStatus.SETTLED
+        or receipt.outcome.get(SETTLEMENT_OUTCOME_LABEL_KEY) != SETTLEMENT_INTERRUPTED_TURN
+        or receipt.task_agent_session_id not in session_ids
+    ):
+        raise ConflictError(
+            "the block's unexpected-interruption evidence does not positively "
+            "prove the exact admitted turn's settled interruption; the guarded "
+            "continuation action is refused"
+        )
 
 
 def _derive_resume_routing(
@@ -662,26 +734,29 @@ def _authorize_blocked_task_continuation(
     task_id: UUID,
     owner_gate_id: UUID,
     expected_state_token: UUID,
-    gate_type: OwnerGateType,
-    blocking_condition: Level3BlockingCondition,
+    allowed_gate_conditions: Mapping[OwnerGateType, Level3BlockingCondition],
     action: str,
 ) -> _BlockedContinuationSubject:
     """The shared guarded authorization prologue of the blocked-Task Owner
-    continuations (issue #292 Resume; issue #291 COST_LIMIT Continue).
+    continuations (issue #292 Resume; issue #291 COST_LIMIT Continue;
+    issue #537 the BLOCK_RESOLUTION gate's Resume).
 
     Called INSIDE an open composed transaction. One guard sequence proves
     the account-operational barrier, the exact Workspace/Task Owner scope,
     the locked non-archived ``blocked`` Task under the caller's token, the
-    exact current pending gate of the addressed type, its sole unresolved
-    TaskBlock with coherent episode evidence for the addressed blocking
-    condition, the exact interrupted session identities re-derived from the
-    block context against the durable READY bindings, every Interrupt intent
-    bound to that block positively SETTLED, no independently outstanding or
-    uncertain runtime work beyond the derived subject, and the result-routing
-    derivation — the one durably identifiable interrupted workflow operation
-    with its expected formal response family and existing result owner.
-    Ambiguous, stale, or unsafe state refuses the whole action: nothing is
-    applied and the Task stays ``blocked``.
+    exact current pending gate of one supported continuation type, its sole
+    unresolved TaskBlock with coherent episode evidence for the addressed
+    blocking condition, the exact interrupted session identities re-derived
+    from the block context against the durable READY bindings, the
+    gate-specific interruption-evidence requirement — every Interrupt
+    intent bound to an Owner-stop episode positively SETTLED, or (issue
+    #537) the block's own positive exact-turn interruption evidence for the
+    unexpected-interruption episode — no independently outstanding or
+    uncertain runtime work beyond the derived subject, and the result-
+    routing derivation — the one durably identifiable interrupted workflow
+    operation with its expected formal response family and existing result
+    owner. Ambiguous, stale, or unsafe state refuses the whole action:
+    nothing is applied and the Task stays ``blocked``.
     """
     require_account_operational(transaction_pool, profile_id=profile_id)
     require_workspace_task(
@@ -704,8 +779,14 @@ def _authorize_blocked_task_continuation(
             f"the addressed task is not blocked; the {action} action is not available"
         )
     gate = require_current_owner_gate(transaction_pool, task=task, owner_gate_id=owner_gate_id)
-    if gate.gate_type is not gate_type:
-        raise ConflictError(f"only the current {gate_type.value} gate continues through this seam")
+    blocking_condition = allowed_gate_conditions.get(gate.gate_type)
+    if blocking_condition is None:
+        supported = " or ".join(
+            sorted(condition_type.value for condition_type in allowed_gate_conditions)
+        )
+        raise ConflictError(
+            f"only the current {supported} gate continues through this {action} seam"
+        )
     block = require_owner_gate_unresolved_block_subject(transaction_pool, task=task, gate=gate)
     try:
         validate_blocking_case_evidence(blocking_condition, block.context)
@@ -714,9 +795,14 @@ def _authorize_blocked_task_continuation(
             f"the {blocking_condition.value} block carries incoherent episode evidence"
         ) from error
     targets = _resolve_resume_targets(transaction_pool, task=task, context=block)
-    _require_episode_interruptions_settled(
-        transaction_pool, task=task, block=block, targets=targets
-    )
+    if gate.gate_type is OwnerGateType.BLOCK_RESOLUTION:
+        # The #537 reauthorization precondition: the block's own positive
+        # exact-turn interruption evidence, never an Owner Interrupt intent.
+        _require_retained_interruption_evidence(transaction_pool, task=task, block=block)
+    else:
+        _require_episode_interruptions_settled(
+            transaction_pool, task=task, block=block, targets=targets
+        )
     routing = _derive_resume_routing(transaction_pool, task=task, targets=targets)
     _require_no_independent_outstanding_work(transaction_pool, task=task, routing=routing)
     return _BlockedContinuationSubject(
@@ -759,7 +845,10 @@ def blocked_continuation_durably_offered(
     and never a second policy engine; a refused, stale, or unclassifiable
     shape is simply not offered. The command still revalidates the exact
     currentness and targets freshly at execution under its own locks —
-    offering is neither permission nor a promise.
+    offering is neither permission nor a promise. The BLOCK_RESOLUTION
+    gate's ``resume`` (issue #537) is deliberately NOT predicate-gated
+    here: the fixed menu offers it for every current actionable Type B
+    gate, and only the command service decides safety on invocation.
     """
     condition = _BLOCKED_CONTINUATION_GATE_CONDITIONS.get(gate.gate_type)
     if condition is None:
@@ -787,6 +876,20 @@ def blocked_continuation_durably_offered(
     return True
 
 
+# The blocked-Task continuation gates the shared guarded derivation serves
+# for the Owner Resume action (issues #292, #537): the OWNER_ABORT gate's
+# Resume and the BLOCK_RESOLUTION gate's Resume after an unexpected
+# runtime interruption, each addressing its own Level 3 blocking condition
+# (issue #286, #537). The COST_LIMIT gate's Continue is the separate
+# cost-continue action's own caller.
+_RESUME_GATE_CONDITIONS: Final[Mapping[OwnerGateType, Level3BlockingCondition]] = MappingProxyType(
+    {
+        OwnerGateType.OWNER_ABORT: Level3BlockingCondition.OWNER_ABORT_ISSUED,
+        OwnerGateType.BLOCK_RESOLUTION: (Level3BlockingCondition.UNEXPECTED_TURN_INTERRUPTION),
+    }
+)
+
+
 def resume_task_after_abort(
     pool: DatabasePool,
     *,
@@ -796,20 +899,25 @@ def resume_task_after_abort(
     owner_gate_id: UUID,
     expected_state_token: UUID,
 ) -> AuthorizedTaskResume:
-    """Reauthorize the original Task's suspended work after an Owner Abort.
+    """Reauthorize the original Task's suspended work after an Owner Abort
+    or an unexpected runtime interruption.
 
     The ONE Owner-authorized Resume command for the current pending
-    ``OWNER_ABORT`` gate (issue #292): one short composed transaction proves
-    the account/Owner/currentness/episode guards, derives the one durably
-    identifiable interrupted workflow operation with its result routing,
-    and atomically resolves the gate APPROVED with truthful OWNER
-    provenance, resolves its sole unresolved TaskBlock, restores the guarded
-    pre-abort Task status under the rotated token, records the truthful
-    OWNER audit, and commits the one-shot session-resume record. Nothing is
-    dispatched here: the authorized continuation is submitted through the
-    executing process's operation-invocation seam after this composition
-    commits. Unsafe, stale, or unclassifiable state refuses the whole
-    action and the Task stays ``blocked``.
+    ``OWNER_ABORT`` gate (issue #292) and the current pending
+    ``BLOCK_RESOLUTION`` gate whose block positively evidences an
+    unexpected runtime interruption (issue #537): one short composed
+    transaction proves the account/Owner/currentness/episode guards,
+    derives the one durably identifiable interrupted workflow operation
+    with its result routing, and atomically resolves the gate APPROVED
+    with truthful OWNER provenance, resolves its sole unresolved TaskBlock,
+    restores the guarded pre-block Task status under the rotated token,
+    records the truthful OWNER audit, and commits the one-shot
+    session-resume record. Nothing is dispatched here: the authorized
+    continuation is submitted through the executing process's
+    operation-invocation seam after this composition commits. Unsafe,
+    stale, or unclassifiable state refuses the whole action and the Task
+    stays ``blocked`` — a displayed Resume is an opportunity to ask the
+    service, never continuation authority.
     """
     _require_uuid_command(profile_id, "profile_id")
     _require_uuid_command(workspace_id, "workspace_id")
@@ -831,8 +939,7 @@ def resume_task_after_abort(
                 task_id=task_id,
                 owner_gate_id=owner_gate_id,
                 expected_state_token=expected_state_token,
-                gate_type=OwnerGateType.OWNER_ABORT,
-                blocking_condition=Level3BlockingCondition.OWNER_ABORT_ISSUED,
+                allowed_gate_conditions=_RESUME_GATE_CONDITIONS,
                 action="resume",
             )
             resolution = resolve_gate_records(

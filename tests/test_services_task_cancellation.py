@@ -359,6 +359,7 @@ def _wire(
     role_bindings: dict[str, Any] | None = None,
     latest_initialization_receipts: dict[str, Any] | None = None,
     turn_receipts: list[Any] | None = None,
+    receipt_by_id: Any = None,
 ) -> None:
     if reconcile is not None:
         monkeypatch.setattr(task_cancellation, "reconcile_task_pull_request", reconcile)
@@ -451,6 +452,11 @@ def _wire(
         task_cancellation,
         "list_task_detached_turn_receipts_for_original_attempt",
         _turn_receipts_for_attempt,
+    )
+    monkeypatch.setattr(
+        task_cancellation,
+        "get_task_detached_turn_receipt",
+        lambda pool, *, receipt_id: receipt_by_id,
     )
     monkeypatch.setattr(
         review_records,
@@ -2563,6 +2569,186 @@ def test_a_settled_cost_limit_interruption_follows_the_same_cancel_accounting(
     assert outcome.owner_gate is not None
     assert transitions == [(execution.id, ExecutionStatus.RUNNING, ExecutionStatus.CANCELLED)]
     assert _event_types(conn) == ["owner_gate_resolved", "execution_cancelled"]
+
+
+def test_an_unexpected_interruption_block_accounts_the_retained_execution_for_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The #537 lineage origin (issue #537): the current block's own
+    unexpected-turn-interruption evidence — its settled ``interrupted_turn``
+    receipt naming exactly the retained Execution's identity and session —
+    positively accounts the interrupted work without any Owner Interrupt
+    intent, and the one-shot Cancel decision finalizes the retained attempt."""
+    session_id = uuid4()
+    execution = _open_producer_execution(session_id=session_id)
+    receipt_id = uuid4()
+    interruption_block = SimpleNamespace(
+        id=_BLOCK_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        reason="runtime_failure",
+        resolved_at=None,
+        context={
+            "control": "unexpected_turn_interruption",
+            "target_roles": ["producer"],
+            "task_agent_session_ids": [str(session_id)],
+            "operation_family": "implementation_execution",
+            "original_attempt_kind": "execution",
+            "original_attempt_id": str(execution.id),
+            "expected_formal_family": "implementation_result",
+            "interrupted_turn_receipt_id": str(receipt_id),
+        },
+    )
+    receipt = _turn_receipt(
+        operation=PendingTaskRuntimeInteractionOperation.IMPLEMENTATION_EXECUTION,
+        original_attempt_kind=OriginalAttemptKind.EXECUTION,
+        original_attempt_id=execution.id,
+        outcome={SETTLEMENT_OUTCOME_LABEL_KEY: SETTLEMENT_INTERRUPTED_TURN},
+        session_id=session_id,
+    )
+    receipt.id = receipt_id
+    transitions: list[tuple[Any, Any, Any]] = []
+
+    def _update_execution(
+        pool: Any, *, execution_id: Any, expected_status: Any, next_status: Any
+    ) -> Any:
+        transitions.append((execution_id, expected_status, next_status))
+        return SimpleNamespace(id=execution_id, status=next_status)
+
+    monkeypatch.setattr(execution_records, "update_execution_status", _update_execution)
+    _wire(
+        monkeypatch,
+        interrupt_intents=[],
+        executions=[execution],
+        current_blocks=[interruption_block],
+        block=interruption_block,
+        veto_gate=_bound_veto_gate(),
+        receipt_by_id=receipt,
+    )
+    conn = ScriptedConnection()
+    blocked = _task_values(status="blocked", current_gate_id=_GATE_ID)
+    _script_authorization(conn, row=blocked)
+    _script_authorization(conn, row=blocked)
+    _script_exceptional_gate_resolution(conn, row=blocked, gate_type="block_resolution")
+    conn.on(_COMMIT_WRITE, _committed_cancelled_row())
+    conn.on(_EVENT_INSERT, _event_returned_row("owner_gate_resolved"))
+    conn.on(_EVENT_INSERT, _event_returned_row("execution_cancelled"))
+
+    outcome = _cancel_call(_pool(conn), _CloseGithub())
+
+    assert outcome.kind is TaskCancellationOutcomeKind.CANCELLED
+    assert transitions == [(execution.id, ExecutionStatus.RUNNING, ExecutionStatus.CANCELLED)]
+    assert _event_types(conn) == ["owner_gate_resolved", "execution_cancelled"]
+
+
+def test_a_failed_resume_from_an_interruption_origin_accounts_its_subject_for_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Resume authorized at a #537 BLOCK_RESOLUTION gate whose continued
+    turn definitively failed — the record's terminal ``failed`` outcome with
+    its Level 2 escalation — accounts the original claimed dispatch through
+    the Resume lineage even though the record's OWN authorization episode
+    was an unexpected interruption with no Owner Interrupt intent (issue
+    #537); the one-shot Cancel decision applies."""
+    claim = _send_claim(TaskRuntimeSendClaimKind.INITIAL_PLAN_DISPATCH)
+    session_id = uuid4()
+    record_id = uuid4()
+    original_block_id = uuid4()
+    escalated_block_id = uuid4()
+    record = SimpleNamespace(
+        id=record_id,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        task_agent_session_id=session_id,
+        task_block_id=original_block_id,
+        status=TaskResumeIntentStatus.FAILED,
+        routing={
+            "control": "owner_resume",
+            "operation": "initial_plan_dispatch",
+            "expected_response_family": "plan_result",
+            "subject_kind": "runtime_send_claim",
+            "subject_id": str(claim.id),
+            "restored_status": "planning",
+            "authorized_state_token": str(_STATE_TOKEN),
+        },
+    )
+    episode = SimpleNamespace(
+        id=_EPISODE_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        operation_family=PendingTaskRuntimeInteractionOperation.SESSION_RESUME,
+        original_attempt_kind=OriginalAttemptKind.OWNER_CONTROL_INTENT,
+        original_attempt_id=record_id,
+        escalated_task_block_id=escalated_block_id,
+    )
+    escalated_block = SimpleNamespace(
+        id=escalated_block_id,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        reason="runtime_failure",
+        resolved_at=None,
+        context={
+            "failure_episode_id": str(_EPISODE_ID),
+            "effect_evidence": "known_failed",
+            "original_attempt_id": str(record_id),
+        },
+    )
+    interruption_block = SimpleNamespace(
+        id=original_block_id,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        reason="runtime_failure",
+        resolved_at=None,
+        context={
+            "control": "unexpected_turn_interruption",
+            "target_roles": ["producer"],
+            "task_agent_session_ids": [str(session_id)],
+            "operation_family": "initial_plan_dispatch",
+            "original_attempt_kind": "runtime_send_claim",
+            "original_attempt_id": str(claim.id),
+            "expected_formal_family": "plan_result",
+            "interrupted_turn_receipt_id": str(uuid4()),
+        },
+    )
+    interruption_receipt = _turn_receipt(
+        operation=PendingTaskRuntimeInteractionOperation.INITIAL_PLAN_DISPATCH,
+        original_attempt_kind=OriginalAttemptKind.RUNTIME_SEND_CLAIM,
+        original_attempt_id=claim.id,
+        outcome={SETTLEMENT_OUTCOME_LABEL_KEY: SETTLEMENT_INTERRUPTED_TURN},
+        session_id=session_id,
+    )
+
+    def _get_block(pool: Any, *, task_block_id: Any) -> Any:
+        if task_block_id == escalated_block_id:
+            return escalated_block
+        if task_block_id == original_block_id:
+            return interruption_block
+        return None
+
+    _wire(
+        monkeypatch,
+        send_claims=[claim],
+        interrupt_intents=[],
+        resume_records=[record],
+        episode=episode,
+        current_blocks=[escalated_block],
+        block=escalated_block,
+        veto_gate=_bound_veto_gate(),
+        receipt_by_id=interruption_receipt,
+    )
+    monkeypatch.setattr(block_records, "get_task_block", _get_block)
+    conn = ScriptedConnection()
+    blocked = _task_values(status="blocked", current_gate_id=_GATE_ID)
+    _script_authorization(conn, row=blocked)
+    _script_authorization(conn, row=blocked)
+    _script_exceptional_gate_resolution(conn, row=blocked, gate_type="block_resolution")
+    conn.on(_COMMIT_WRITE, _committed_cancelled_row())
+    conn.on(_EVENT_INSERT, _event_returned_row("owner_gate_resolved"))
+
+    outcome = _cancel_call(_pool(conn), _CloseGithub())
+
+    assert outcome.kind is TaskCancellationOutcomeKind.CANCELLED
+    assert _event_types(conn) == ["owner_gate_resolved"]
 
 
 def test_a_concurrently_finalized_accounted_execution_is_a_truthful_no_op(

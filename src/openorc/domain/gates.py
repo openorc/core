@@ -40,15 +40,20 @@ exact Owner decision bound to the exact subject it governs.
   NULL. Each type carries a fixed decision menu — a fixed domain
   vocabulary, never a per-Workspace or database-configured registry and
   never an action engine: BLOCK_RESOLUTION (the Type B diagnostic
-  fallback) offers Cancel Task only, its safe diagnostics being the bound
-  TaskBlock's own sanitized content; GITHUB_ISSUE_CHANGE offers Ignore or
+  fallback, issue #537) offers Resume or Cancel Task — Resume is the
+  opportunity to ask the guarded continuation service, which independently
+  refuses unsafe state, never a promise of continuation — its safe
+  diagnostics being the bound TaskBlock's own sanitized content;
+  GITHUB_ISSUE_CHANGE offers Ignore or
   Cancel Task; GITHUB_STATE_MISMATCH — legacy since F8e (issue #290):
   never newly selected, retained for schema compatibility — offers Cancel
   Task only; COST_LIMIT offers Continue or Cancel Task; OWNER_ABORT
   offers Resume or Cancel Task. There is no exceptional Discuss and no
   universal Retry. Cancel is executable through the single shared
-  cancellation service (issue #278) and Ignore through the Owner Ignore
-  service (issue #289); the remaining actions are declared menu decisions
+  cancellation service (issue #278), Ignore through the Owner Ignore
+  service (issue #289), and the gate-scoped Resume through the shared
+  blocked-Task continuation service (issues #292, #537); the remaining
+  actions are declared menu decisions
   whose action services arrive with the remaining F8 leaves
   (issues #291, #292), and until then any other non-Cancel decision must
   fail closed rather than falsely resolve or unblock. This module does
@@ -165,17 +170,20 @@ _EXCEPTIONAL_GATE_TYPES: frozenset[OwnerGateType] = frozenset(
 class ExceptionalOwnerGateAction(StrEnum):
     """The fixed possible Owner actions for the exceptional gate types.
 
-    Fixed in the domain (issues #49 §14.1, #288): never a per-Workspace or
-    database-configured action registry, and never an action-execution
+    Fixed in the domain (issues #49 §14.1, #288, #537): never a per-Workspace
+    or database-configured action registry, and never an action-execution
     engine. The settled v1 menus are a decision surface only: Cancel Task
-    is the one executable decision today (the single shared cancellation
-    service, issue #278), while the other actions are declared menu
-    entries whose action services arrive with the remaining F8 leaves
-    (issues #289, #291, #292) and must fail closed until then. The retired
+    is executable through the single shared cancellation service
+    (issue #278), Ignore through the Owner Ignore service (issue #289),
+    Resume through the shared blocked-Task continuation service
+    (issues #292, #537), and Continue through the cost-continue service
+    (issue #291); any remaining declared menu entries stay inert until
+    their leaves deliver them and must fail closed until then. The retired
     Try Again action (F8e, issue #290) is deliberately absent: no active
-    v1 gate advertises or executes a retry. The action services
-    independently enforce identity, currentness, claims, and effect
-    safety (issue #254).
+    v1 gate advertises or executes a retry. Offering a decision is never a
+    promise: each action service independently enforces identity,
+    currentness, claims, and effect safety (issue #254), and a displayed
+    Resume or Continue may truthfully refuse unsafe state.
     """
 
     CANCEL_TASK = "cancel_task"
@@ -184,11 +192,14 @@ class ExceptionalOwnerGateAction(StrEnum):
     RESUME = "resume"
 
 
-# The fixed Level 3 decision menus (issues #288, #290): one small,
+# The fixed Level 3 decision menus (issues #288, #290, #537): one small,
 # authoritative menu per exceptional gate type, never configured and never
 # extended by callers. BLOCK_RESOLUTION is the Type B diagnostic fallback —
-# its safe diagnostics live on the bound TaskBlock itself, so its menu is
-# Cancel Task only. GITHUB_STATE_MISMATCH is legacy vocabulary retained
+# its safe diagnostics live on the bound TaskBlock itself, and since
+# issue #537 its menu is Resume or Cancel Task: the Resume decision asks
+# the shared guarded continuation service, which independently refuses
+# unsafe state, while Cancel stays executable through the shared
+# cancellation service. GITHUB_STATE_MISMATCH is legacy vocabulary retained
 # for schema compatibility (issue #290): the Level 3 catalog never newly
 # selects it and its menu is Cancel Task only, so no gate advertises the
 # retired Try Again decision. Every menu ends in Cancel Task; Cancel is
@@ -198,7 +209,10 @@ class ExceptionalOwnerGateAction(StrEnum):
 _EXCEPTIONAL_GATE_ACTIONS: Mapping[OwnerGateType, tuple[ExceptionalOwnerGateAction, ...]] = (
     MappingProxyType(
         {
-            OwnerGateType.BLOCK_RESOLUTION: (ExceptionalOwnerGateAction.CANCEL_TASK,),
+            OwnerGateType.BLOCK_RESOLUTION: (
+                ExceptionalOwnerGateAction.RESUME,
+                ExceptionalOwnerGateAction.CANCEL_TASK,
+            ),
             OwnerGateType.GITHUB_ISSUE_CHANGE: (
                 ExceptionalOwnerGateAction.IGNORE,
                 ExceptionalOwnerGateAction.CANCEL_TASK,

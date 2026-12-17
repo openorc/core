@@ -346,9 +346,10 @@ def test_exceptional_gates_reject_mixed_or_empty_subjects() -> None:
 
 
 def test_exceptional_gate_actions_are_a_fixed_domain_vocabulary() -> None:
-    # The fixed per-type action mapping (issues #49 §14.1, #288): not a
-    # dynamic registry and not an action-execution engine.
+    # The fixed per-type action mapping (issues #49 §14.1, #288, #537): not
+    # a dynamic registry and not an action-execution engine.
     assert exceptional_owner_gate_actions(OwnerGateType.BLOCK_RESOLUTION) == (
+        ExceptionalOwnerGateAction.RESUME,
         ExceptionalOwnerGateAction.CANCEL_TASK,
     )
     assert exceptional_owner_gate_actions(OwnerGateType.GITHUB_ISSUE_CHANGE) == (
@@ -432,20 +433,30 @@ def test_exceptional_gate_menu_eligibility() -> None:
         assert isinstance(menu, tuple)
         assert menu[-1] is ExceptionalOwnerGateAction.CANCEL_TASK
         assert menu.count(ExceptionalOwnerGateAction.CANCEL_TASK) == 1
-    # Each non-Cancel decision is eligible in exactly one menu (issues
-    # #288, #290): no universal Retry exists any more and no exceptional
-    # Discuss ever does.
-    exclusive: tuple[tuple[ExceptionalOwnerGateAction, OwnerGateType], ...] = (
-        (ExceptionalOwnerGateAction.IGNORE, OwnerGateType.GITHUB_ISSUE_CHANGE),
-        (ExceptionalOwnerGateAction.CONTINUE, OwnerGateType.COST_LIMIT),
-        (ExceptionalOwnerGateAction.RESUME, OwnerGateType.OWNER_ABORT),
+    # Each non-Cancel decision's eligibility (issues #288, #290, #537): no
+    # universal Retry exists any more and no exceptional Discuss ever does.
+    # Resume belongs to the OWNER_ABORT and BLOCK_RESOLUTION menus since
+    # issue #537; Ignore and Continue stay exclusive to their own menus.
+    exclusive: tuple[tuple[ExceptionalOwnerGateAction, tuple[OwnerGateType, ...]], ...] = (
+        (ExceptionalOwnerGateAction.IGNORE, (OwnerGateType.GITHUB_ISSUE_CHANGE,)),
+        (ExceptionalOwnerGateAction.CONTINUE, (OwnerGateType.COST_LIMIT,)),
+        (
+            ExceptionalOwnerGateAction.RESUME,
+            (OwnerGateType.OWNER_ABORT, OwnerGateType.BLOCK_RESOLUTION),
+        ),
     )
-    for action, expected_type in exclusive:
-        holders = [gate_type for gate_type, menu in menus.items() if action in menu]
-        assert holders == [expected_type]
-    # The Type B diagnostic fallback offers Cancel Task only: its safe
-    # diagnostics live on the bound TaskBlock itself, never in the menu.
-    assert menus[OwnerGateType.BLOCK_RESOLUTION] == (ExceptionalOwnerGateAction.CANCEL_TASK,)
+    for action, expected_types in exclusive:
+        holders = tuple(gate_type for gate_type, menu in menus.items() if action in menu)
+        assert set(holders) == set(expected_types)
+        assert len(holders) == len(expected_types)
+    # The Type B diagnostic fallback offers Resume or Cancel Task
+    # (issue #537): its safe diagnostics live on the bound TaskBlock
+    # itself, and Resume is the guarded continuation service's decision,
+    # never a menu-level promise.
+    assert menus[OwnerGateType.BLOCK_RESOLUTION] == (
+        ExceptionalOwnerGateAction.RESUME,
+        ExceptionalOwnerGateAction.CANCEL_TASK,
+    )
 
 
 def test_gate_requires_uuid_identity_fields() -> None:

@@ -1148,15 +1148,20 @@ def resume_task_after_abort(
     request: Request,
     profile: AuthenticatedProfile,
 ) -> OwnerGateResumeRead:
-    """Reauthorize the aborted work on its original session (the ``resume`` action).
+    """Reauthorize the blocked work on its original session (the ``resume`` action).
 
     One synchronous Owner-accountable command for the exact current pending
-    ``OWNER_ABORT`` gate: the exact current gate resolves APPROVED with
-    truthful OWNER provenance, its sole unresolved block resolves, and the
-    guarded pre-abort status restores under a rotated token — with the
-    service independently proving the exact interrupted session identities,
-    the positively settled Interrupts, the unique original operation/session
-    routing, and no independently outstanding or uncertain runtime work.
+    ``OWNER_ABORT`` gate or the exact current pending ``BLOCK_RESOLUTION``
+    gate whose block positively evidences an unexpectedly interrupted turn:
+    the exact current gate resolves APPROVED with truthful OWNER provenance,
+    its sole unresolved block resolves, and the guarded pre-block status
+    restores under a rotated token — with the service independently proving
+    the exact interrupted session identities, the positive interruption
+    evidence, the unique original operation/session routing, and no
+    independently outstanding or uncertain runtime work. A blocked task
+    whose block cannot prove a safe interrupted operation refuses the
+    action without changing any workflow state; a displayed resume is an
+    opportunity to ask, never a promise of continuation.
     The committed authorization then arranges the separately-typed one-shot
     original-session continuation submission: ``continuation_outcome`` is
     delivery evidence only — a refused or uncertain submission never fails
