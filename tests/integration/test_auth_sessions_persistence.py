@@ -90,7 +90,9 @@ def _install_schema_fixture(conn: Connection[Any], monkeypatch: pytest.MonkeyPat
     """Install the test-only schema fixture and point the lookup's seam at it."""
     from openorc.persistence import auth_sessions as auth_sessions_module
 
-    conn.execute(psycopg_sql.SQL(_SCHEMA_FIXTURE_SQL).format(psycopg_sql.Identifier(_TEST_SCHEMA)))
+    conn.execute(
+        psycopg_sql.SQL(_SCHEMA_FIXTURE_SQL).format(schema=psycopg_sql.Identifier(_TEST_SCHEMA))
+    )
     monkeypatch.setattr(auth_sessions_module, "AUTH_SCHEMA", _TEST_SCHEMA)
 
 
