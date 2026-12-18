@@ -110,7 +110,9 @@ def _insert_oauth_client(
 ) -> uuid.UUID:
     client_id = uuid.uuid4()
     conn.execute(
-        "insert into auth.oauth_clients (id, deleted_at) values (%s, %s)",
+        psycopg_sql.SQL(
+            "insert into {schema}.oauth_clients (id, deleted_at) values (%s, %s)"
+        ).format(schema=psycopg_sql.Identifier(_TEST_SCHEMA)),
         (client_id, datetime.now(UTC) if deleted else None),
     )
     return client_id
@@ -125,8 +127,10 @@ def _insert_oauth_session(
 ) -> uuid.UUID:
     session_id = uuid.uuid4()
     conn.execute(
-        "insert into auth.sessions (id, user_id, created_at, updated_at, "
-        " not_after, oauth_client_id) values (%s, %s, now(), now(), %s, %s)",
+        psycopg_sql.SQL(
+            "insert into {schema}.sessions (id, user_id, created_at, updated_at, "
+            " not_after, oauth_client_id) values (%s, %s, now(), now(), %s, %s)"
+        ).format(schema=psycopg_sql.Identifier(_TEST_SCHEMA)),
         (session_id, user_id, not_after, oauth_client_id),
     )
     return session_id
@@ -170,7 +174,12 @@ def test_a_signed_out_session_is_confirmed_absent(
     user_id = _insert_session_user(conn)
     client_id = _insert_oauth_client(conn)
     session_id = _insert_oauth_session(conn, user_id=user_id, oauth_client_id=client_id)
-    conn.execute("delete from auth.sessions where id = %s", (session_id,))
+    conn.execute(
+        psycopg_sql.SQL("delete from {schema}.sessions where id = %s").format(
+            schema=psycopg_sql.Identifier(_TEST_SCHEMA)
+        ),
+        (session_id,),
+    )
 
     assert (
         _lookup(conn, session_id=session_id, user_id=user_id, oauth_client_id=client_id)
