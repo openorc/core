@@ -53,7 +53,7 @@ class SessionAuthorityFake:
     ) -> None:
         self._outcome = outcome
         self._error = error
-        self.calls: list[tuple[UUID, UUID, str]] = []
+        self.calls: list[tuple[UUID, UUID, UUID]] = []
 
     def __call__(self, pool: Any, *, session_id: UUID, user_id: UUID, oauth_client_id: UUID):
         self.calls.append((session_id, user_id, oauth_client_id))

@@ -250,7 +250,7 @@ def _require_live_session(
     *,
     session_id: UUID,
     user_id: UUID,
-    oauth_client_id: str,
+    oauth_client_id: UUID,
 ) -> None:
     """Require the positive live-session observation from Supabase Auth.
 
