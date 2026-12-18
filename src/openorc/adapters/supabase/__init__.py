@@ -25,6 +25,7 @@ from openorc.adapters.supabase.auth import (
     SupabaseAccessTokenVerifier,
     SupabaseJwksOutcomeUnknownError,
     SupabaseJwksUnavailableError,
+    VerifiedSupabaseAccessToken,
 )
 
 __all__ = [
@@ -44,4 +45,5 @@ __all__ = [
     "SupabaseAccessTokenVerifier",
     "SupabaseJwksOutcomeUnknownError",
     "SupabaseJwksUnavailableError",
+    "VerifiedSupabaseAccessToken",
 ]

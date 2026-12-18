@@ -129,7 +129,15 @@ def _testclient_transport(client: TestClient) -> Any:
 
     def transport(request: urllib.request.Request, timeout: float) -> tuple[int, bytes]:
         path = urllib.parse.urlparse(request.full_url).path
-        response = client.post(path, content=request.data, headers=dict(request.headers.items()))
+        # Narrow urllib's ReadableBuffer-bearing data type to httpx's body
+        # vocabulary (the qualified MCP SDK dependency resolution surface
+        # makes the distinction load-bearing for static checks).
+        data = request.data
+        response = client.post(
+            path,
+            content=data if isinstance(data, bytes) else None,
+            headers=dict(request.headers.items()),
+        )
         return response.status_code, response.content
 
     return transport

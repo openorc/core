@@ -29,6 +29,12 @@ dependencies = [
     "opentelemetry-api==1.45.3",
     "opentelemetry-sdk==1.45.3",
     "opentelemetry-exporter-otlp-proto-http==1.45.3",
+    # Official Model Context Protocol Python SDK (issue #525): the qualified
+    # exact SDK version for the MCP transport and OAuth resource-server
+    # foundation. Latest stable release verified on PyPI (2026-12-18); its
+    # exact companion package ``mcp-types==2.3.0`` is captured in the
+    # lockfile. Python 3.13-compatible.
+    "mcp==2.3.0",
 ]
 
 [project.urls]

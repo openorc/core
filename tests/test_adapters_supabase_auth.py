@@ -810,3 +810,63 @@ def test_supabase_adapter_never_imports_services() -> None:
             stripped = line.strip()
             if stripped.startswith(("import ", "from ")):
                 assert "openorc.services" not in stripped, stripped
+
+
+# --- Verified-claims boundary (issue #525) -----------------------------------
+
+
+def test_verify_with_claims_default_arguments_reproduce_verify_exactly() -> None:
+    private_key = _ec_private_key()
+    claims = _base_claims()
+    verifier = _verifier([_jwk_entry(private_key, "key-1", "ES256")])
+
+    verified = verifier.verify_with_claims(_sign(private_key, claims))
+
+    assert verified.principal == verifier.verify(_sign(private_key, claims))
+    assert verified.claims["sub"] == claims["sub"]
+    assert verified.claims["aud"] == AUDIENCE
+
+
+def test_verify_with_claims_can_enforce_a_caller_supplied_audience() -> None:
+    private_key = _ec_private_key()
+    claims = _base_claims()
+    verifier = _verifier([_jwk_entry(private_key, "key-1", "ES256")])
+
+    with pytest.raises(SupabaseAccessTokenRejectedError, match="audience"):
+        verifier.verify_with_claims(_sign(private_key, claims), audience="other-audience")
+
+    claims["aud"] = "other-audience"
+    verified = verifier.verify_with_claims(_sign(private_key, claims), audience="other-audience")
+
+    assert verified.claims["aud"] == "other-audience"
+
+
+def test_verify_with_claims_can_defer_audience_policy_to_the_caller() -> None:
+    private_key = _ec_private_key()
+    claims = _base_claims()
+    claims["aud"] = "https://resource.example/mcp"
+    claims["client_id"] = "client-1"
+    claims["session_id"] = str(uuid4())
+    verifier = _verifier([_jwk_entry(private_key, "key-1", "ES256")])
+
+    verified = verifier.verify_with_claims(_sign(private_key, claims), require_audience=False)
+
+    assert verified.claims["aud"] == "https://resource.example/mcp"
+    assert verified.claims["client_id"] == "client-1"
+    assert verified.claims["session_id"] == claims["session_id"]
+
+
+def test_deferred_audience_still_verifies_signature_issuer_expiry_and_role() -> None:
+    private_key = _ec_private_key()
+    claims = _base_claims()
+    claims["aud"] = "anything"
+    verifier = _verifier([_jwk_entry(private_key, "key-1", "ES256")])
+
+    claims["role"] = "anon"
+    with pytest.raises(SupabaseAccessTokenRejectedError, match="role"):
+        verifier.verify_with_claims(_sign(private_key, claims), require_audience=False)
+
+    claims["role"] = "authenticated"
+    claims["iss"] = "https://evil.example.com/auth/v1"
+    with pytest.raises(SupabaseAccessTokenRejectedError, match="issuer"):
+        verifier.verify_with_claims(_sign(private_key, claims), require_audience=False)

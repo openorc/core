@@ -51,6 +51,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Protocol
 from urllib.parse import urlparse
@@ -73,6 +74,7 @@ __all__ = [
     "SupabaseAccessTokenVerifier",
     "SupabaseJwksOutcomeUnknownError",
     "SupabaseJwksUnavailableError",
+    "VerifiedSupabaseAccessToken",
 ]
 
 logger = logging.getLogger(__name__)
@@ -426,6 +428,25 @@ def _require_project_url(project_url: str) -> None:
         raise ConfigurationError("the Supabase project URL must be an http(s) URL with a host")
 
 
+@dataclass(frozen=True, slots=True)
+class VerifiedSupabaseAccessToken:
+    """One verified access token: its principal plus the full verified claims.
+
+    The ordinary :meth:`SupabaseAccessTokenVerifier.verify` boundary resolves
+    only the authenticated principal. Callers that must apply an additional,
+    caller-owned claim policy over the SAME single verification pass — such
+    as the MCP resource-server admission (issue #525), which reads the
+    ``aud``/``client_id``/``session_id`` claims after cryptographic
+    verification — use :meth:`verify_with_claims` and receive the verified
+    claim mapping beside the principal. The claims are ordinary verified JWT
+    payload values, never credential material, but they are never logged,
+    persisted, or returned to callers of a transport.
+    """
+
+    principal: AuthenticatedPrincipal
+    claims: dict[str, object]
+
+
 class SupabaseAccessTokenVerifier:
     """Verify Supabase Auth access tokens into authenticated principals.
 
@@ -465,6 +486,28 @@ class SupabaseAccessTokenVerifier:
         caller's credential is not implicated. Messages never contain token or
         key contents.
         """
+        return self.verify_with_claims(token).principal
+
+    def verify_with_claims(
+        self,
+        token: str,
+        *,
+        audience: str | None = None,
+        require_audience: bool = True,
+    ) -> VerifiedSupabaseAccessToken:
+        """Verify a raw bearer token and return its principal plus verified claims.
+
+        This is the same single verification pass as :meth:`verify`; it only
+        also returns the verified claim mapping for a caller-owned claim policy
+        applied AFTER cryptographic verification (issue #525). The default
+        arguments reproduce :meth:`verify` exactly: the configured expected
+        audience is enforced by the decode. A caller supplying ``audience``
+        replaces that expected audience for the decode-level membership check;
+        a caller supplying ``require_audience=False`` takes over audience
+        enforcement entirely and reads the verified ``aud`` claim itself —
+        the adapter still verifies everything else (signature, issuer, expiry,
+        role, anonymity, account origin) on the same pass.
+        """
         if not isinstance(token, str) or not token:
             raise SupabaseAccessTokenRejectedError(
                 "authentication failed: the access token is missing or empty"
@@ -496,20 +539,53 @@ class SupabaseAccessTokenVerifier:
         except SupabaseAccessTokenRejectedError:
             raise
 
-        claims = self._decode_claims(token, signing_key, algorithm)
-        return self._resolve_principal(claims)
+        claims = self._decode_claims(
+            token,
+            signing_key,
+            algorithm,
+            audience=audience,
+            require_audience=require_audience,
+        )
+        principal = self._resolve_principal(claims)
+        return VerifiedSupabaseAccessToken(principal=principal, claims=claims)
 
-    def _decode_claims(self, token: str, signing_key: PyJWK, algorithm: str) -> dict[str, object]:
-        """Decode and standard-validate the verified token claims."""
+    def _decode_claims(
+        self,
+        token: str,
+        signing_key: PyJWK,
+        algorithm: str,
+        *,
+        audience: str | None,
+        require_audience: bool,
+    ) -> dict[str, object]:
+        """Decode and standard-validate the verified token claims.
+
+        When ``require_audience`` is false, the audience claim is neither
+        required nor membership-checked at the decode: the caller owns the
+        audience policy over the returned verified claims (issue #525). The
+        issuer, expiry and signature checks are unconditional.
+        """
+        effective_audience = audience if audience is not None else self._audience
         try:
-            claims: dict[str, object] = jwt.decode(
-                token,
-                key=signing_key.key,
-                algorithms=[algorithm],
-                audience=self._audience,
-                issuer=self._issuer,
-                options={"require": ["exp", "sub", "aud"]},
-            )
+            claims: dict[str, object]
+            if require_audience:
+                claims = jwt.decode(
+                    token,
+                    key=signing_key.key,
+                    algorithms=[algorithm],
+                    audience=effective_audience,
+                    issuer=self._issuer,
+                    options={"require": ["exp", "sub", "aud"]},
+                )
+            else:
+                claims = jwt.decode(
+                    token,
+                    key=signing_key.key,
+                    algorithms=[algorithm],
+                    audience=effective_audience,
+                    issuer=self._issuer,
+                    options={"require": ["exp", "sub"], "verify_aud": False},
+                )
         except jwt.ExpiredSignatureError as exc:
             raise SupabaseAccessTokenRejectedError(
                 "authentication failed: the access token has expired"

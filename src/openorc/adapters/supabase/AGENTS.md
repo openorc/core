@@ -14,6 +14,11 @@ This adapter owns Supabase Auth JWT verification mechanics: JWKS fetching/cachin
 - This adapter uses only the public JWKS source. The Supabase secret/service key belongs to the administrative lifecycle boundary, never here.
 - Raw tokens never appear in errors, logs, returned objects, or persistence.
 
+## Verified-claims boundary
+
+- :meth:`SupabaseAccessTokenVerifier.verify_with_claims` returns the verified claims beside the principal for a caller-owned claim policy applied AFTER the single verification pass (for example the MCP resource-server admission's audience/kind policy, issue #525). The adapter can enforce a caller-supplied audience or defer audience enforcement entirely; signature, issuer, expiry, role, anonymity and account-origin checks are unconditional on that pass.
+- The verified claims are identity/claim material, never credential material: they are never logged, persisted, or reflected to callers. The adapter adds no MCP-specific semantics of its own.
+
 ## Auth Admin boundary
 
 - The Auth Admin client owns the transport mechanics of the supported server-side Admin operations — permanent user deletion, the read surface used to reconcile uncertain deletion outcomes, and the multiplicity-preserving GitHub provider-identity read the same-human binding proof needs — and nothing else. Workflow meaning, reconciliation policy, authorization binding, and typed error translation belong to the account-lifecycle and GitHub-user-authorization services; this adapter never imports `openorc.services`.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from uuid import uuid4
 
 import pytest
 
@@ -37,6 +38,8 @@ from openorc.config import (
     LOCAL_EXECUTOR_PENDING_VAR,
     LOCAL_EXECUTOR_WORKERS_VAR,
     LOG_LEVEL_VAR,
+    MCP_RESOURCE_URL_VAR,
+    MCP_SUPABASE_COMPAT_PROFILE_ID_VAR,
     OTLP_ENDPOINT_VAR,
     QUEUE_OBSERVER_REGISTRATION_SECRET_VAR,
     QUEUE_OBSERVER_REGISTRATION_URL_VAR,
@@ -1009,3 +1012,80 @@ def test_configuration_authority_restrictions_accept_explicit_false(var: str, at
 def test_malformed_configuration_authority_restrictions_are_rejected(var: str, raw: str) -> None:
     with pytest.raises(ConfigurationError, match=var):
         Settings.from_env({var: raw})
+
+
+# --- MCP transport configuration (issue #525) --------------------------------
+
+
+def test_mcp_is_disabled_by_default() -> None:
+    settings = Settings.from_env({})
+
+    assert settings.mcp_resource_url is None
+    assert settings.mcp_supabase_compat_profile_id is None
+
+
+def test_mcp_resource_url_accepts_a_canonical_https_resource() -> None:
+    settings = Settings.from_env({MCP_RESOURCE_URL_VAR: "https://mcp.example.com/mcp"})
+
+    assert settings.mcp_resource_url == "https://mcp.example.com/mcp"
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["http://127.0.0.1:3000/mcp", "http://localhost/mcp", "http://[::1]/mcp"],
+)
+def test_mcp_resource_url_accepts_explicit_loopback_http(url: str) -> None:
+    settings = Settings.from_env({MCP_RESOURCE_URL_VAR: url})
+
+    assert settings.mcp_resource_url == url
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "https://mcp.example.com/api/mcp",  # not the exact /mcp path
+        "https://mcp.example.com/mcp/",  # trailing slash
+        "https://mcp.example.com/mcp?x=1",  # query
+        "https://mcp.example.com/mcp#frag",  # fragment
+        "ftp://mcp.example.com/mcp",  # non-http scheme
+        "https://user:pw@mcp.example.com/mcp",  # userinfo
+        "https://mcp.example.com",  # no path
+        "/mcp",  # relative
+        "not-a-url",  # malformed
+    ],
+)
+def test_mcp_resource_url_rejects_ambiguous_or_malformed_values(raw: str) -> None:
+    with pytest.raises(ConfigurationError, match=MCP_RESOURCE_URL_VAR):
+        Settings.from_env({MCP_RESOURCE_URL_VAR: raw})
+
+
+def test_mcp_resource_url_requires_https_off_loopback() -> None:
+    with pytest.raises(ConfigurationError, match="HTTPS"):
+        Settings.from_env({MCP_RESOURCE_URL_VAR: "http://mcp.example.com/mcp"})
+
+
+def test_mcp_compatibility_profile_requires_a_well_formed_uuid() -> None:
+    with pytest.raises(ConfigurationError, match="UUID"):
+        Settings.from_env(
+            {
+                MCP_RESOURCE_URL_VAR: "https://mcp.example.com/mcp",
+                MCP_SUPABASE_COMPAT_PROFILE_ID_VAR: "not-a-uuid",
+            }
+        )
+
+
+def test_mcp_compatibility_profile_is_valid_only_with_mcp_enabled() -> None:
+    with pytest.raises(ConfigurationError, match="valid only when"):
+        Settings.from_env({MCP_SUPABASE_COMPAT_PROFILE_ID_VAR: str(uuid4())})
+
+
+def test_mcp_compatibility_profile_is_parsed_with_mcp_enabled() -> None:
+    profile_id = uuid4()
+    settings = Settings.from_env(
+        {
+            MCP_RESOURCE_URL_VAR: "https://mcp.example.com/mcp",
+            MCP_SUPABASE_COMPAT_PROFILE_ID_VAR: str(profile_id),
+        }
+    )
+
+    assert settings.mcp_supabase_compat_profile_id == profile_id
