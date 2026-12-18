@@ -78,9 +78,9 @@ _MCP_ADMIT_SPAN_NAME = "mcp_admission.admit_mcp_access_token"
 class McpAdmission:
     """One successful MCP admission: the verified identity seam.
 
-    ``oauth_client_id`` and ``session_id`` are the verified OAuth client and
-    session identifiers the admission positively observed live in Supabase
-    Auth; ``profile`` is the canonical OpenOrc Profile;
+    ``oauth_client_id`` and ``session_id`` are the verified OAuth client UUID
+    and session identifiers the admission positively observed live in
+    Supabase Auth; ``profile`` is the canonical OpenOrc Profile;
     ``resource_bound`` records whether the verified audience identified the
     exact configured MCP resource — the only basis on which the transport
     may populate the SDK token's RFC 8707 ``resource`` field. Non-secret by
@@ -89,7 +89,7 @@ class McpAdmission:
 
     principal: AuthenticatedPrincipal
     profile: Profile
-    oauth_client_id: str
+    oauth_client_id: UUID
     session_id: UUID
     resource_bound: bool
 
@@ -219,28 +219,30 @@ def _audience_is_ordinary(claims: dict[str, object], ordinary_audience: str) -> 
 
 def _require_oauth_client_identity(
     claims: dict[str, object],
-) -> tuple[str, UUID]:
+) -> tuple[UUID, UUID]:
     """Require the well-formed OAuth client identity of a genuine client token.
 
-    A genuine OAuth client access token carries a signed OAuth client ID and
-    session ID. An ID token, a browser session token, a static key, or a
-    token with malformed client-identity claims is never an MCP credential.
+    A genuine OAuth client access token carries a signed OAuth client UUID
+    and session UUID. Supabase Auth binds the token's ``client_id`` claim to
+    the OAuth client's primary UUID identity. An ID token, a browser session
+    token, a static key, or a token with malformed client-identity claims is
+    never an MCP credential.
     """
-    client_id = claims.get("client_id")
-    if not isinstance(client_id, str) or not client_id:
-        raise AuthenticationError(
-            "authentication failed: the access token is not an OAuth client "
-            "credential for this MCP resource"
-        )
-    raw_session_id = claims.get("session_id")
     try:
-        session_id = UUID(str(raw_session_id))
+        oauth_client_id = UUID(str(claims.get("client_id")))
     except (TypeError, ValueError) as exc:
         raise AuthenticationError(
             "authentication failed: the access token is not an OAuth client "
             "credential for this MCP resource"
         ) from exc
-    return client_id, session_id
+    try:
+        session_id = UUID(str(claims.get("session_id")))
+    except (TypeError, ValueError) as exc:
+        raise AuthenticationError(
+            "authentication failed: the access token is not an OAuth client "
+            "credential for this MCP resource"
+        ) from exc
+    return oauth_client_id, session_id
 
 
 def _require_live_session(

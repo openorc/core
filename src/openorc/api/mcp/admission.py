@@ -105,7 +105,7 @@ class CoreMcpTokenVerifier:
             return None
         return AccessToken(
             token=token,
-            client_id=admission.oauth_client_id,
+            client_id=str(admission.oauth_client_id),
             scopes=[],
             expires_at=int(admission.principal.expires_at.timestamp()),
             resource=self._resource_url if admission.resource_bound else None,

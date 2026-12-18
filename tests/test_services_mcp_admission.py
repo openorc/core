@@ -35,6 +35,8 @@ from tests.test_adapters_supabase_auth import (
 
 RESOURCE = "https://mcp.example.com/mcp"
 CLIENT_ID = "8f2f2a52-6d63-4f88-a0f4-4a08e2f88e07"
+# Supabase Auth binds the signed client_id claim to the client table's primary UUID identity.
+CLIENT_UUID = UUID(CLIENT_ID)
 
 
 class _FakePool:
@@ -53,7 +55,7 @@ class SessionAuthorityFake:
         self._error = error
         self.calls: list[tuple[UUID, UUID, str]] = []
 
-    def __call__(self, pool: Any, *, session_id: UUID, user_id: UUID, oauth_client_id: str):
+    def __call__(self, pool: Any, *, session_id: UUID, user_id: UUID, oauth_client_id: UUID):
         self.calls.append((session_id, user_id, oauth_client_id))
         if self._error is not None:
             raise self._error
@@ -129,12 +131,12 @@ def test_strict_resource_bound_token_is_admitted(monkeypatch: pytest.MonkeyPatch
 
     admission, authority, bootstrap = _admit(verifier, token, monkeypatch=monkeypatch)
 
-    assert admission.oauth_client_id == CLIENT_ID
+    assert admission.oauth_client_id == CLIENT_UUID
     assert admission.resource_bound is True
     assert admission.profile.id == admission.principal.user_id
     assert len(authority.calls) == 1
     assert authority.calls[0][1] == admission.principal.user_id
-    assert authority.calls[0][2] == CLIENT_ID
+    assert authority.calls[0][2] == CLIENT_UUID
     assert bootstrap.calls == [admission.principal.user_id]
 
 

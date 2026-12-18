@@ -12,10 +12,12 @@ correlates the token's verified claims against the documented Auth schema:
 
 - ``auth.sessions.id`` is the access token's ``session_id`` claim;
 - ``auth.sessions.user_id`` is the verified subject;
-- ``auth.sessions.oauth_client_id`` references the OAuth client the session
-  was opened for, joined against the public ``auth.oauth_clients.client_id``
-  the token names — browser sessions carry no OAuth client at all, so they
-  can never satisfy an OAuth-client admission;
+- ``auth.sessions.oauth_client_id`` is the OAuth client the session was
+  opened for. Supabase Auth uses the client table's primary UUID ``id`` as
+  the public client identifier (upstream removed the separate text column),
+  so the token's signed ``client_id`` claim correlates directly with that
+  UUID — browser sessions carry no OAuth client at all, so they can never
+  satisfy an OAuth-client admission;
 - ``auth.sessions.not_after`` is the session's authoritative not-after bound
   when present (sessions are not proactively removed when a configured
   time-box or inactivity limit is reached, so the presence of a row alone
@@ -23,7 +25,9 @@ correlates the token's verified claims against the documented Auth schema:
 
 Sign-out removes the session row entirely, so a removed/revoked grant and a
 never-existent one are the same confirmed-absent outcome here; distinguishing
-them would require Supabase-owned history that does not exist.
+them would require Supabase-owned history that does not exist. A soft-deleted
+client (`auth.oauth_clients.deleted_at` set) breaks the session admission
+upstream of the join.
 
 The outcome classification is the boundary: a live session is a positive
 observation, and confirmed absence is a definitive end state the caller
@@ -53,7 +57,7 @@ _LOOKUP_SQL: Final[str] = """
     join auth.oauth_clients as c on c.id = s.oauth_client_id
     where s.id = %s
       and s.user_id = %s
-      and c.client_id = %s
+      and c.id = %s
       and c.deleted_at is null
       and (s.not_after is null or s.not_after > clock_timestamp())
     limit 1
@@ -72,11 +76,13 @@ def lookup_live_oauth_session(
     *,
     session_id: UUID,
     user_id: UUID,
-    oauth_client_id: str,
+    oauth_client_id: UUID,
 ) -> SupabaseOAuthSessionLookup:
     """Look up the current Supabase Auth OAuth session for one verified token.
 
-    Returns :attr:`SupabaseOAuthSessionLookup.LIVE` only when the exact named
+    ``oauth_client_id`` is the signed ``client_id`` claim, which Supabase
+    Auth binds to the OAuth client's primary UUID identity. Returns
+    :attr:`SupabaseOAuthSessionLookup.LIVE` only when the exact named
     session exists, belongs to the exact verified user and OAuth client, and
     has not passed its authoritative ``not_after`` bound. Every other shape —
     signed out, revoked, superseded, expired, mismatched user or client, or a

@@ -39,6 +39,9 @@ PROJECT_URL = "https://issuer.example.com"
 ISSUER = PROJECT_URL + "/auth/v1"
 RESOURCE = "https://mcp.example.com/mcp"
 MODERN_PROTOCOL_VERSION = "2026-07-28"
+# Supabase Auth binds the signed client_id claim to the client table's primary
+# UUID identity (upstream removed the separate text column).
+CLIENT_ID = "8f2f2a52-6d63-4f88-a0f4-4a08e2f88e07"
 LEGACY_PROTOCOL_VERSION = "2025-06-18"
 
 
@@ -66,7 +69,7 @@ class FakeSessionAuthority:
     def __call__(self, pool: Any, *, session_id: UUID, user_id: UUID, oauth_client_id: str):
         from openorc.persistence.auth_sessions import SupabaseOAuthSessionLookup
 
-        self.calls.append((str(session_id), str(user_id), oauth_client_id))
+        self.calls.append((str(session_id), str(user_id), str(oauth_client_id)))
         return (
             SupabaseOAuthSessionLookup.LIVE if self._live else SupabaseOAuthSessionLookup.NOT_LIVE
         )
@@ -116,7 +119,7 @@ def _client_token(
         "app_metadata": {"provider": "github", "providers": ["github"]},
     }
     if with_client_id:
-        claims["client_id"] = "client-1"
+        claims["client_id"] = CLIENT_ID
     return _sign(key, claims)
 
 
@@ -257,7 +260,7 @@ def test_modern_protocol_request_admits_a_resource_bound_token(
     assert result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "openorc"
     assert response.headers["content-type"].startswith("application/json")
     assert len(authority.calls) == 1
-    assert authority.calls[0][2] == "client-1"
+    assert authority.calls[0][2] == CLIENT_ID
     assert bootstrap.calls == [subject]
 
 
