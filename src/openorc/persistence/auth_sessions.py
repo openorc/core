@@ -43,25 +43,37 @@ from enum import StrEnum
 from typing import Final
 from uuid import UUID
 
+from psycopg import sql
+
 from openorc.persistence.pool import DatabasePool
 from openorc.persistence.transactions import transaction
 
 __all__ = ["SupabaseOAuthSessionLookup", "lookup_live_oauth_session"]
 
 
-# The SQL is a parameterized read-only projection over the Supabase-owned
-# auth schema; no Supabase-owned row is ever written from here.
-_LOOKUP_SQL: Final[str] = """
-    select 1
-    from auth.sessions as s
-    join auth.oauth_clients as c on c.id = s.oauth_client_id
-    where s.id = %s
-      and s.user_id = %s
-      and c.id = %s
-      and c.deleted_at is null
-      and (s.not_after is null or s.not_after > clock_timestamp())
-    limit 1
-"""
+# The Supabase-owned schema the lookup reads. A module constant read at
+# query-composition time (never caller-supplied): the narrowly scoped
+# integration fixture points the IDENTICAL corrected query at its own test
+# schema, because the integration role cannot install fixture DDL on the
+# Supabase-owned namespace (issue #525).
+AUTH_SCHEMA: Final[str] = "auth"
+
+
+def _lookup_query() -> sql.Composed:
+    """Compose the parameterized lookup query.
+
+    Identifier composition uses ``psycopg.sql`` exclusively (never string
+    interpolation); the value parameters remain bound placeholders.
+    """
+    schema = sql.Identifier(AUTH_SCHEMA)
+    return sql.SQL(
+        "select 1 from {0}.sessions as s "
+        "join {0}.oauth_clients as c on c.id = s.oauth_client_id "
+        "where s.id = %s and s.user_id = %s and c.id = %s "
+        "and c.deleted_at is null "
+        "and (s.not_after is null or s.not_after > clock_timestamp()) "
+        "limit 1"
+    ).format(schema)
 
 
 class SupabaseOAuthSessionLookup(StrEnum):
@@ -91,7 +103,7 @@ def lookup_live_oauth_session(
     """
     with transaction(pool) as conn:
         row = conn.execute(
-            _LOOKUP_SQL,
+            _lookup_query(),
             (session_id, user_id, oauth_client_id),
         ).fetchone()
     if row is None:
