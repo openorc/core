@@ -46,4 +46,8 @@ Own durable representation, database invariants and focused data access. Service
 
 Only committed SQL triggers publish identifier hints, not service/repository calls. Private qualified functions, no SECURITY DEFINER/dynamic SQL, PUBLIC revoked. Preserve invariant triggers, cost invalidation and OLD identity on deletion; no notification ledger or additional deletion graph. See notifications guide and migration coverage map.
 
+## Supabase-owned schema reads
+
+Core reads the Supabase-owned Auth schema read-only where an authoritative current fact must be consulted directly — the MCP admission's live-session lookup (issue #525) reads `auth.sessions`/`auth.oauth_clients` through `auth_sessions.py`: exact parameterized correlation (session ID, user ID, OAuth client ID, authoritative `not_after`), no mutation of Supabase-owned rows, no parallel grant store, and no caching of positive revocation authority. Translating an infrastructure failure of such a lookup into the unavailable vocabulary — never into a revoked-credential claim — is the service layer's concern.
+
 Read supabase, domain and service guides. Exact columns, queries and constraints belong to migrations, repositories and focused tests.

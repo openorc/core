@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Final
 from urllib.parse import urlparse
+from uuid import UUID
 
 ENVIRONMENT_VAR = "OPENORC_ENV"
 API_HOST_VAR = "OPENORC_API_HOST"
@@ -171,6 +172,28 @@ API_MAX_SSE_SUBSCRIPTIONS_PER_PROCESS_VAR = "OPENORC_API_MAX_SSE_SUBSCRIPTIONS_P
 RESTRICT_OWNER_CONNECTION_CREATION_VAR = "OPENORC_RESTRICT_OWNER_CONNECTION_CREATION"
 RESTRICT_OWNER_ROLE_REROUTING_VAR = "OPENORC_RESTRICT_OWNER_ROLE_REROUTING"
 
+# The MCP transport (issue #525): the canonical absolute MCP resource URL.
+# Deliberately OPTIONAL on this shared surface: when unset, MCP is disabled
+# and every existing behavior is unchanged. The URL is operator-supplied
+# deployment configuration — never derived from an untrusted Host or
+# forwarded header, and never defaulted to any hosted domain. It must be an
+# absolute URL whose path is exactly ``/mcp``; HTTPS is required except for
+# explicit loopback hosts, where plain HTTP is accepted for local
+# development. Misconfiguration fails startup like every other
+# configuration error.
+MCP_RESOURCE_URL_VAR = "OPENORC_MCP_RESOURCE_URL"
+# The temporary Supabase audience-compatibility opt-in (issue #525): the
+# single existing Profile every MCP admission is restricted to when the
+# operator's Supabase Auth project cannot yet bind tokens to the MCP
+# resource (its access-token audience stays the generic ``authenticated``).
+# Valid only when the MCP resource URL is configured; its explicit
+# configuration IS the opt-in to the intentional non-conformance. The value
+# must be a well-formed UUID identifying an existing Profile; the subject
+# of every accepted token must match it before any business action. No
+# hosting discriminator and no default value: an unset variable means the
+# strict resource-bound contract applies.
+MCP_SUPABASE_COMPAT_PROFILE_ID_VAR = "OPENORC_MCP_SUPABASE_COMPAT_PROFILE_ID"
+
 DEFAULT_ENVIRONMENT = "development"
 PRODUCTION_ENVIRONMENT = "production"
 DEFAULT_API_HOST = "127.0.0.1"
@@ -259,6 +282,21 @@ _OTLP_URL_SCHEMES = frozenset({"http", "https"})
 # Schemes accepted for each browser-CORS origin entry (issue #369): absolute
 # http(s) origins only.
 _CORS_ORIGIN_SCHEMES = frozenset({"http", "https"})
+
+# Schemes accepted for the MCP resource URL (issue #525): absolute http(s)
+# URLs only, with the HTTPS-vs-loopback rule enforced by the parser below.
+_MCP_RESOURCE_URL_SCHEMES = frozenset({"http", "https"})
+
+# The hosts where a plain-HTTP MCP resource URL is accepted (issue #525):
+# explicit local loopback only. Every other host requires HTTPS. Compared
+# against the URL's parsed hostname (lowercased, brackets stripped).
+_LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "::1", "localhost"})
+
+# The exact resource path of the MCP endpoint (issue #525): the canonical
+# MCP resource URL's path is exactly this value — no prefix, no suffix, no
+# trailing slash — so the transport endpoint and its RFC 9728 metadata path
+# are unambiguous.
+_MCP_RESOURCE_PATH: Final[str] = "/mcp"
 
 
 class ConfigurationError(Exception):
@@ -444,6 +482,73 @@ def _parse_cors_allowed_origins(raw: str | None) -> tuple[str, ...]:
     return tuple(origins)
 
 
+def _parse_mcp_resource_url(raw: str | None) -> str | None:
+    """Parse the optional MCP resource URL (issue #525).
+
+    Unset/blank means MCP is disabled. A supplied value must be a canonical,
+    absolute MCP resource URL: an http(s) URL with a host, no userinfo, no
+    query or fragment, and a path of exactly ``/mcp`` (no prefix, suffix or
+    trailing slash). HTTPS is required for every non-loopback host; explicit
+    loopback hosts may use plain HTTP for local development. Ambiguous or
+    malformed values fail configuration so misconfiguration never surfaces at
+    runtime, and the value is preserved verbatim: it is the resource identity
+    tokens are validated against, never normalized silently.
+    """
+    if raw is None:
+        return None
+    parsed = urlparse(raw)
+    if (
+        parsed.scheme.lower() not in _MCP_RESOURCE_URL_SCHEMES
+        or not parsed.netloc
+        or parsed.query
+        or parsed.fragment
+        or "@" in parsed.netloc
+    ):
+        raise ConfigurationError(
+            f"{MCP_RESOURCE_URL_VAR} must be an absolute http(s) URL, got {raw!r}"
+        )
+    if parsed.path != _MCP_RESOURCE_PATH:
+        raise ConfigurationError(
+            f"{MCP_RESOURCE_URL_VAR} must end in exactly {_MCP_RESOURCE_PATH!r} "
+            f"with no other path, got {raw!r}"
+        )
+    hostname = parsed.hostname
+    if hostname is None:
+        raise ConfigurationError(f"{MCP_RESOURCE_URL_VAR} must carry a host, got {raw!r}")
+    if parsed.scheme.lower() != "https" and hostname.lower() not in _LOOPBACK_HOSTS:
+        raise ConfigurationError(
+            f"{MCP_RESOURCE_URL_VAR} must use HTTPS except on an explicit local "
+            f"loopback host, got {raw!r}"
+        )
+    return raw
+
+
+def _parse_mcp_compat_profile_id(raw: str | None, *, mcp_enabled: bool) -> UUID | None:
+    """Parse the optional MCP Supabase audience-compatibility Profile (issue #525).
+
+    Unset keeps the strict resource-bound contract. A supplied value must be
+    a well-formed UUID, and MCP must be enabled: the compatibility Profile is
+    valid only as part of an enabled MCP surface, so a half-configured
+    deployment fails at startup instead of silently disabling the compat
+    opt-in or enabling MCP without its resource.
+    """
+    if raw is None:
+        return None
+    try:
+        profile_id = UUID(raw.strip())
+    except ValueError as exc:
+        raise ConfigurationError(
+            f"{MCP_SUPABASE_COMPAT_PROFILE_ID_VAR} must be a well-formed UUID, got {raw!r}"
+        ) from exc
+    if not mcp_enabled:
+        raise ConfigurationError(
+            f"{MCP_SUPABASE_COMPAT_PROFILE_ID_VAR} is valid only when "
+            f"{MCP_RESOURCE_URL_VAR} is configured: the Supabase audience-"
+            "compatibility opt-in cannot enable MCP by itself"
+        )
+    return profile_id
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Process configuration resolved from the environment boundary."""
@@ -530,6 +635,15 @@ class Settings:
     # variable declarations above for the exact restriction semantics.
     restrict_owner_connection_creation: bool = False
     restrict_owner_role_rerouting: bool = False
+    # The MCP transport (issue #525): the optional canonical resource URL.
+    # None keeps MCP disabled and existing behavior unchanged. Validated in
+    # from_env, never at request time; never derived from request headers.
+    mcp_resource_url: str | None = None
+    # The temporary Supabase audience-compatibility opt-in (issue #525):
+    # None unless explicitly configured together with the resource URL. The
+    # single Profile every MCP admission is restricted to when the operator
+    # opts into the issuer's generic-audience exception.
+    mcp_supabase_compat_profile_id: UUID | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -824,6 +938,16 @@ class Settings:
             source, RESTRICT_OWNER_ROLE_REROUTING_VAR, default=False
         )
 
+        # The MCP transport (issue #525): the optional resource URL plus the
+        # optional compatibility opt-in that is valid only alongside it. Both
+        # are parsed and validated here so misconfiguration fails startup
+        # like every other configuration error.
+        mcp_resource_url = _parse_mcp_resource_url(_read(source, MCP_RESOURCE_URL_VAR))
+        mcp_supabase_compat_profile_id = _parse_mcp_compat_profile_id(
+            _read(source, MCP_SUPABASE_COMPAT_PROFILE_ID_VAR),
+            mcp_enabled=mcp_resource_url is not None,
+        )
+
         return cls(
             environment=environment,
             api_host=_read(source, API_HOST_VAR) or DEFAULT_API_HOST,
@@ -857,4 +981,6 @@ class Settings:
             api_max_sse_subscriptions_per_process=api_max_sse_subscriptions_per_process,
             restrict_owner_connection_creation=restrict_owner_connection_creation,
             restrict_owner_role_rerouting=restrict_owner_role_rerouting,
+            mcp_resource_url=mcp_resource_url,
+            mcp_supabase_compat_profile_id=mcp_supabase_compat_profile_id,
         )

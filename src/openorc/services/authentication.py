@@ -77,7 +77,7 @@ def authenticate(
     with application_span(_AUTHENTICATION_TRACER_SCOPE, _AUTHENTICATE_SPAN_NAME) as span:
         annotate_span(span, operation=_AUTHENTICATE_SPAN_NAME)
         try:
-            principal = verifier.verify(token)
+            verified = verifier.verify_with_claims(token)
         except SupabaseAccessTokenRejectedError as exc:
             raise AuthenticationError(
                 "authentication failed: the access token is not valid"
@@ -96,6 +96,21 @@ def authenticate(
                 "authentication is temporarily unavailable: the identity provider "
                 "signing-key source rejected the lookup"
             ) from exc
+
+        # Separate REST and MCP credential classes (issue #525): a verified
+        # OAuth-client access token — the credential class the MCP resource
+        # boundary admits through its own OAuth/session admission — is never
+        # an ordinary REST/browser credential, however well it verifies.
+        # Rejecting it here (including malformed client-identity claims)
+        # keeps such tokens from bypassing the MCP admission and revocation
+        # boundary through the REST surface. Ordinary eligible browser tokens
+        # carry no OAuth client identity and are unaffected.
+        if "client_id" in verified.claims:
+            raise AuthenticationError(
+                "authentication failed: OAuth client credentials are not valid for this API surface"
+            )
+
+        principal = verified.principal
 
         try:
             profile = ensure_profile(pool, profile_id=principal.user_id)

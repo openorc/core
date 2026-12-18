@@ -29,6 +29,7 @@ from openorc.adapters.supabase import (
     SupabaseAccessTokenVerifier,
     SupabaseJwksOutcomeUnknownError,
     SupabaseJwksUnavailableError,
+    VerifiedSupabaseAccessToken,
 )
 from openorc.domain.identity import AuthenticatedPrincipal
 from openorc.observability import OPERATION, injected_tracer_source
@@ -48,15 +49,31 @@ _EXPIRES_AT = datetime(2026, 9, 16, 12, 0, 0, tzinfo=UTC)
 
 
 class FakeVerifier:
-    """Deterministic verifier double returning a fixed principal."""
+    """Deterministic verifier double returning a fixed verified result.
 
-    def __init__(self, principal: AuthenticatedPrincipal) -> None:
+    Mirrors the real verifier's ``verify_with_claims`` boundary: the claims
+    mapping is returned beside the principal (issue #525), defaulting to the
+    ordinary claims shape of an eligible browser token.
+    """
+
+    def __init__(
+        self,
+        principal: AuthenticatedPrincipal,
+        claims: dict[str, Any] | None = None,
+    ) -> None:
         self._principal = principal
+        self._claims = claims if claims is not None else {}
         self.verified_tokens: list[str] = []
 
-    def verify(self, token: str) -> AuthenticatedPrincipal:
+    def verify_with_claims(
+        self,
+        token: str,
+        *,
+        audience: str | None = None,
+        require_audience: bool = True,
+    ) -> Any:
         self.verified_tokens.append(token)
-        return self._principal
+        return VerifiedSupabaseAccessToken(principal=self._principal, claims=dict(self._claims))
 
 
 class RejectingVerifier(FakeVerifier):
@@ -66,7 +83,13 @@ class RejectingVerifier(FakeVerifier):
         super().__init__(AuthenticatedPrincipal(user_id=uuid4(), expires_at=_EXPIRES_AT))
         self._error = error
 
-    def verify(self, token: str) -> AuthenticatedPrincipal:
+    def verify_with_claims(
+        self,
+        token: str,
+        *,
+        audience: str | None = None,
+        require_audience: bool = True,
+    ) -> Any:
         self.verified_tokens.append(token)
         raise self._error
 
@@ -326,3 +349,29 @@ def test_deleted_account_path_keeps_the_typed_error_with_telemetry() -> None:
     (exported,) = exporter.get_finished_spans()
     assert exported.status.status_code is StatusCode.ERROR
     assert exported.status.description == "AuthenticationError"
+
+
+def test_verified_oauth_client_token_is_rejected_on_the_rest_surface() -> None:
+    # Separate REST and MCP credential classes (issue #525): a verified
+    # OAuth-client access token is never an ordinary REST/browser credential,
+    # however well it verifies. It is rejected before any Profile resolution,
+    # so it cannot bypass the MCP admission/revocation boundary through REST.
+    verifier = FakeVerifier(_principal(), claims={"client_id": "client-uuid-value"})
+    conn = ScriptedConnection([])
+    pool = cast(DatabasePool, FakePool(conn))
+
+    with pytest.raises(AuthenticationError, match="OAuth client credentials"):
+        authenticate(pool, cast(SupabaseAccessTokenVerifier, verifier), token=TOKEN)
+
+    assert conn.executed == []  # rejected before any bootstrap work
+
+
+def test_malformed_client_identity_claim_is_rejected_on_the_rest_surface() -> None:
+    verifier = FakeVerifier(_principal(), claims={"client_id": 12345})
+    conn = ScriptedConnection([])
+    pool = cast(DatabasePool, FakePool(conn))
+
+    with pytest.raises(AuthenticationError, match="OAuth client credentials"):
+        authenticate(pool, cast(SupabaseAccessTokenVerifier, verifier), token=TOKEN)
+
+    assert conn.executed == []

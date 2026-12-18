@@ -53,13 +53,25 @@ class _SingleConnectionPool:
 
 
 class _StaticVerifier:
-    """Minimal verifier double: always returns the fixed principal."""
+    """Minimal verifier double: always returns the fixed verified result.
+
+    Mirrors the verifier's ``verify_with_claims`` boundary (issue #525) with
+    the ordinary claims shape of an eligible browser token.
+    """
 
     def __init__(self, principal: AuthenticatedPrincipal) -> None:
         self._principal = principal
 
-    def verify(self, token: str) -> AuthenticatedPrincipal:
-        return self._principal
+    def verify_with_claims(
+        self,
+        token: str,
+        *,
+        audience: str | None = None,
+        require_audience: bool = True,
+    ) -> Any:
+        from openorc.adapters.supabase import VerifiedSupabaseAccessToken
+
+        return VerifiedSupabaseAccessToken(principal=self._principal, claims={})
 
 
 def test_ensure_profile_bootstraps_once_and_is_idempotent(conn: Connection[Any]) -> None:

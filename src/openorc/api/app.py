@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,6 +17,7 @@ from openorc.adapters.cline import (
 )
 from openorc.adapters.cline.hub_observation import ClineHubTurnObservationSource
 from openorc.api.dependencies.application_errors import application_error_response
+from openorc.api.mcp import McpSurface, build_mcp_surface
 from openorc.api.rate_limiting import ProfileRequestRateLimiter
 from openorc.api.request_body_limit import RequestBodyLimitMiddleware
 from openorc.api.request_correlation import (
@@ -339,12 +340,20 @@ def _build_notification_listener(settings: Settings) -> PostgresNotificationList
 
 def _serving_lifespan(
     settings: Settings,
+    mcp_surface: McpSurface | None = None,
 ) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
     """Build the serving-process lifespan: observability and executor ownership.
 
     Initialization happens inside the process that actually serves the
     application: uvicorn runs the lifespan once per serving process,
     including each reload subprocess, and never in a launcher parent.
+
+    When the MCP transport is enabled (issue #525), the qualified SDK
+    session manager's lifecycle is entered inside this same serving lifespan
+    — started beside the other process-owned infrastructure and stopped on
+    teardown before the notification listener, so the manager's task group
+    never outlives the serving process's own resources and never runs at
+    import, in ``create_app()``, or per request.
 
     In regular execution mode the lifespan starts and owns exactly one
     bounded local executor per serving process (issue #86) and exactly one
@@ -388,10 +397,30 @@ def _serving_lifespan(
         # resolved from settings.
         listener = _build_notification_listener(settings)
         listener.start()
+        # The MCP session manager's lifecycle (issue #525), entered through
+        # an exit stack so a startup failure after it started — or a raising
+        # teardown step below — still reaches its clean stop before the
+        # listener's own (last) stop.
+        exits = AsyncExitStack()
         # The listener's entire started lifetime is protected by this cleanup
         # boundary (issue #397): a startup failure after start() or a raising
         # teardown step still reaches the clean stop below, which runs last.
         try:
+            if mcp_surface is not None:
+                if mcp_surface.compat_profile_id is not None:
+                    # Safe startup diagnostics (issue #525): the operator's
+                    # explicit compatibility opt-in is an intentional,
+                    # documented non-conformance with a single-Profile
+                    # restriction. The message names the mode, never the
+                    # configured Profile identity or deployment values.
+                    logger.warning(
+                        "MCP transport is running in the temporary Supabase "
+                        "audience-compatibility mode: MCP admission is "
+                        "restricted to the single operator-configured "
+                        "Profile and the strict resource-bound audience "
+                        "contract is intentionally relaxed"
+                    )
+                await exits.enter_async_context(mcp_surface.session_manager_run())
             dependencies = build_default_operation_dependencies(settings)
             if settings.execution_mode is ExecutionMode.REGULAR:
                 # The process-owned detached-turn observation host (issue #323):
@@ -488,6 +517,9 @@ def _serving_lifespan(
             # drained and the observer was disposed in the happy path —
             # and still on any startup or teardown failure, because the
             # entire started lifetime is enclosed by this cleanup boundary.
+            # The MCP session manager's own lifecycle (issue #525) stops
+            # first, inside the exit stack, before the listener does.
+            await exits.aclose()
             listener.stop()
 
     return lifespan
@@ -507,12 +539,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     state (issue #108) or executor ownership (issue #86).
     """
     resolved = settings if settings is not None else Settings.from_env()
+    # The MCP transport surface (issue #525): composed only when the operator
+    # explicitly configured the MCP resource URL; ``None`` leaves the
+    # application exactly as it was before the transport existed.
+    mcp_surface = build_mcp_surface(resolved)
     app = FastAPI(
         title=API_TITLE,
         description=API_DESCRIPTION,
         version=__version__,
         openapi_tags=OPENAPI_TAG_METADATA,
-        lifespan=_serving_lifespan(resolved),
+        lifespan=_serving_lifespan(resolved, mcp_surface),
         # The correlation module owns the application's registered Exception
         # handler so the framework's outermost server-error layer keeps its
         # semantics while the final response carries the request ID (issue
@@ -597,6 +633,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         per_profile_limit=resolved.api_max_sse_subscriptions_per_profile,
         process_limit=resolved.api_max_sse_subscriptions_per_process,
     )
+    if mcp_surface is not None:
+        # The MCP endpoint and its RFC 9728 metadata route (issue #525):
+        # plain Starlette routes appended at exactly their own paths — never
+        # a root catch-all mount — so ordinary REST, health, OpenAPI, webhook,
+        # browser-SSE, private, and any route an embedding application
+        # registers after this factory returns remain reachable and unchanged.
+        app.router.routes.extend(mcp_surface.routes)
     return app
 
 

@@ -39,4 +39,10 @@ Bound raw webhook reads before full buffering, verify exact bytes and provider h
 - Atomically acquire per-Profile and per-process SSE capacity before registration/telemetry; release through the existing single idempotent resource owner on every exit, including before iteration. Keep 429/503 distinctions.
 - Limits are process-local transport admission, never workflow failure. Preserve request correlation and CORS exposure of Retry-After. Defaults/configuration and exact middleware ordering live in settings and composition code.
 
+## MCP transport boundary
+
+- The optional MCP surface (issue #525) mounts as plain Starlette routes at exactly `/mcp` and the RFC 9728 metadata path — never a catch-all mount; ordinary REST, health, OpenAPI, webhook, browser-SSE, private, and embedding-application routes stay untouched. Enablement is the operator's resource URL setting only; disabled means no MCP composition at all.
+- The SDK's bearer authentication, required-auth challenge, the shared rate-limit charge, and the SDK transport run INSIDE the route, in that order, so authentication precedes the Bearer 401 challenge and no other route's behavior changes. Host/origin protections are scoped to the MCP route and never broaden REST CORS.
+- MCP admission projects the shared authentication/admission services through the SDK's external `TokenVerifier` path; this layer never runs an authorization server, never fabricates token claims, and never adds workflow, approval, or event authority. Blocking admission work stays off the event loop.
+
 Public OpenAPI prose describes consumer-visible resources, semantics and constraints, not issue numbers, stage history or internal implementation details. Preserve client-independent contracts and compatibility with independently released clients; do not encode UI state or interaction policy in the API. Read service/domain and relevant persistence/notification guides.
