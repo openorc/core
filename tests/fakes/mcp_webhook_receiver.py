@@ -90,7 +90,14 @@ class McpWebhookReceiver:
         self._server.socket = context.wrap_socket(self._server.socket, server_side=True)
         _Handler.behavior = None
         _Handler.requests = []
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        # A short poll interval keeps shutdown() deterministic: the default
+        # 0.5-second poll would otherwise add up to 0.5s of pure teardown
+        # latency to every fixture that stops the receiver.
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self._thread.start()
 
     def certificate_pem(self) -> bytes:
