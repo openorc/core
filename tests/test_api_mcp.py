@@ -33,6 +33,7 @@ from openorc.api import app as app_module
 from openorc.api.app import create_app
 from openorc.config import Settings
 from openorc.domain.ownership import Profile
+from tests.conftest import install_startup_recovery_dependencies
 from tests.test_adapters_supabase_auth import FakeJwksClient, _jwk_entry
 
 PROJECT_URL = "https://issuer.example.com"
@@ -126,6 +127,7 @@ def _client_token(
 def _install_seams(
     monkeypatch: pytest.MonkeyPatch,
     *,
+    settings: Settings,
     verifier: SupabaseAccessTokenVerifier,
     live_session: bool = True,
 ) -> tuple[FakeSessionAuthority, FakeProfileBootstrap]:
@@ -141,6 +143,10 @@ def _install_seams(
     monkeypatch.setattr(admission, "ensure_profile", bootstrap)
     listener = FakeNotificationListener()
     monkeypatch.setattr(app_module, "_build_notification_listener", lambda settings: listener)
+    # The lifespan's startup dependencies (issue #257/#316 recovery passes)
+    # are bound deterministically: without this the startup recovery would
+    # acquire a real pool connection against unavailable infrastructure.
+    install_startup_recovery_dependencies(monkeypatch, settings)
     return authority, bootstrap
 
 
@@ -153,11 +159,13 @@ def _mcp_client(
 ) -> tuple[TestClient, ec.EllipticCurvePrivateKey, FakeSessionAuthority, FakeProfileBootstrap]:
     """Build the enabled-MCP application with deterministic edges, ready to serve."""
     key, verifier = _fixture_key_and_verifier()
-    authority, bootstrap = _install_seams(monkeypatch, verifier=verifier, live_session=live_session)
     settings = settings_factory(
         supabase_url=PROJECT_URL,
         mcp_resource_url=RESOURCE,
         **settings_overrides,
+    )
+    authority, bootstrap = _install_seams(
+        monkeypatch, settings=settings, verifier=verifier, live_session=live_session
     )
     app = create_app(settings)
     client = TestClient(app, base_url="https://mcp.example.com")
@@ -207,8 +215,14 @@ def _legacy_initialize() -> dict[str, Any]:
 
 def test_mcp_disabled_by_default_leaves_the_application_unchanged(
     settings_factory: Callable[..., Settings],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    app = create_app(settings_factory())
+    settings = settings_factory()
+    # The lifespan's F11/F12 startup-recovery passes are bound deterministically
+    # (no-candidates scripted pool); the disabled-transport route surface is
+    # the subject here.
+    install_startup_recovery_dependencies(monkeypatch, settings)
+    app = create_app(settings)
     paths = {getattr(route, "path", "") for route in app.routes}
     assert "/mcp" not in paths
     assert "/.well-known/oauth-protected-resource/mcp" not in paths

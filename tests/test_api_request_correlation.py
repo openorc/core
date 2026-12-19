@@ -41,6 +41,7 @@ from openorc.observability.logs import (
     stderr_baseline_handler,
     uninstall,
 )
+from tests.conftest import install_startup_recovery_dependencies
 
 _SECRET = "super-secret-token-value"
 
@@ -55,9 +56,11 @@ class _CaptureHandler(logging.Handler):
 
 
 def test_request_id_header_is_returned_and_fresh_per_request(
-    settings_factory: Callable[..., Settings],
+    settings_factory: Callable[..., Settings], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app = create_app(settings_factory())
+    settings = settings_factory()
+    install_startup_recovery_dependencies(monkeypatch, settings)
+    app = create_app(settings)
     with TestClient(app) as client:
         first = client.get("/healthz")
         second = client.get("/healthz")
@@ -71,12 +74,14 @@ def test_request_id_header_is_returned_and_fresh_per_request(
 
 
 def test_request_produces_exactly_one_entry_span_carrying_the_request_id(
-    settings_factory: Callable[..., Settings],
+    settings_factory: Callable[..., Settings], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     span_exporter = InMemorySpanExporter()
     provider = SdkTracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(span_exporter))
-    app = create_app(settings_factory())
+    settings = settings_factory()
+    install_startup_recovery_dependencies(monkeypatch, settings)
+    app = create_app(settings)
     with injected_tracer_source(lambda name: provider.get_tracer(name)), TestClient(app) as client:
         response = client.get("/healthz")
 
@@ -93,7 +98,7 @@ def test_request_produces_exactly_one_entry_span_carrying_the_request_id(
 
 
 def test_request_id_is_enriched_onto_correlated_log_records(
-    settings_factory: Callable[..., Settings],
+    settings_factory: Callable[..., Settings], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     span_exporter = InMemorySpanExporter()
     provider = SdkTracerProvider()
@@ -111,7 +116,9 @@ def test_request_id_is_enriched_onto_correlated_log_records(
     root.addHandler(otel_handler)
     root.setLevel(logging.DEBUG)
     try:
-        app = create_app(settings_factory())
+        settings = settings_factory()
+        install_startup_recovery_dependencies(monkeypatch, settings)
+        app = create_app(settings)
 
         @app.get("/_observability-test/log")
         def _log_once() -> dict[str, str]:
@@ -151,14 +158,16 @@ def test_request_id_is_enriched_onto_correlated_log_records(
 
 
 def test_request_id_enrichment_resets_outside_the_request(
-    settings_factory: Callable[..., Settings],
+    settings_factory: Callable[..., Settings], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     capture = _CaptureHandler()
     capture.addFilter(request_log_enrichment_filter())
     root = logging.getLogger()
     root.addHandler(capture)
     try:
-        app = create_app(settings_factory())
+        settings = settings_factory()
+        install_startup_recovery_dependencies(monkeypatch, settings)
+        app = create_app(settings)
         with TestClient(app) as client:
             response = client.get("/healthz")
         assert REQUEST_ID_HEADER in response.headers
@@ -172,7 +181,7 @@ def test_request_id_enrichment_resets_outside_the_request(
 
 
 def test_unhandled_exception_keeps_framework_semantics_and_safe_telemetry(
-    settings_factory: Callable[..., Settings],
+    settings_factory: Callable[..., Settings], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     span_exporter = InMemorySpanExporter()
     provider = SdkTracerProvider()
@@ -180,7 +189,9 @@ def test_unhandled_exception_keeps_framework_semantics_and_safe_telemetry(
     log_exporter = InMemoryLogRecordExporter()
     local_logger_provider = SdkLoggerProvider()
     local_logger_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
-    app = create_app(settings_factory())
+    settings = settings_factory()
+    install_startup_recovery_dependencies(monkeypatch, settings)
+    app = create_app(settings)
 
     @app.get("/_observability-test/raise")
     def _raise_unhandled() -> None:
