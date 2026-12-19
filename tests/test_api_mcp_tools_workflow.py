@@ -52,6 +52,9 @@ from openorc.api.mcp.tools import workflow_governance
 from openorc.api.mcp.tools.catalog import CATALOG_TOOLS
 from openorc.api.mcp.tools.catalog_runtime import RUNTIME_CATALOG_TOOLS
 from openorc.api.mcp.tools.catalog_workflow import WORKFLOW_CATALOG_TOOLS
+from openorc.domain.connections import WorkflowRole
+from openorc.domain.detached_turns import TaskDetachedTurnReceiptStatus
+from openorc.domain.executions import Execution, ExecutionStatus
 from openorc.domain.gates import OwnerGate, OwnerGateStatus, OwnerGateType
 from openorc.domain.github_issues import (
     GitHubIssueIdentity,
@@ -59,8 +62,23 @@ from openorc.domain.github_issues import (
     GitHubIssueState,
 )
 from openorc.domain.planning import PlanRevision
-from openorc.domain.tasks import Task, TaskStatus
+from openorc.domain.pull_requests import TaskPullRequest, TaskPullRequestState
+from openorc.domain.reviews import (
+    ReviewIteration,
+    ReviewLoop,
+    ReviewLoopPurpose,
+    ReviewLoopStatus,
+    ReviewOutcome,
+)
+from openorc.domain.sessions import TaskAgentSession, TaskSessionLifecycleStatus
+from openorc.domain.tasks import (
+    Task,
+    TaskStatus,
+    TaskTerminalizationOrigin,
+)
 from openorc.services.errors import ConflictError, NotFoundError
+from openorc.services.event_reads import PublicWorkflowEvent
+from openorc.services.task_pr_authorization import PrAuthorizationGateOpened
 from openorc.workers.invocation import SubmissionOutcome
 from openorc.workers.task_cleanup_operations import F1TerminalFinalizationSubmission
 from openorc.workers.task_queue_operations import F1TaskQueueWakeSubmission
@@ -544,20 +562,134 @@ def test_list_tasks_rejects_scope_mismatches_with_zero_service_calls(
 # --- canonical Task reads ----------------------------------------------------------
 
 
+def _session(workspace_id: UUID, task_id: UUID) -> TaskAgentSession:
+    return TaskAgentSession(
+        id=uuid4(),
+        workspace_id=workspace_id,
+        task_id=task_id,
+        role=WorkflowRole.PRODUCER,
+        connection_id=uuid4(),
+        # A READY session is initialized: the external identity and the
+        # effective configuration snapshot are established facts.
+        external_session_id="cline:session-42",
+        lifecycle_status=TaskSessionLifecycleStatus.READY,
+        effective_config_snapshot={"cline": {"provider": "openrouter"}},
+        reported_provider=None,
+        reported_model=None,
+        reported_runtime_version=None,
+        retained_cost_usd=Decimal("1.25"),
+        cost_observed_at=NOW,
+        initialized_at=NOW,
+        ended_at=None,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+
+
+def _review_loop_facts(workspace_id: UUID, task_id: UUID) -> SimpleNamespace:
+    """One open PR-review loop with its latest finalized iteration whose
+    findings are the canonical typed finding objects."""
+    loop = ReviewLoop(
+        id=uuid4(),
+        workspace_id=workspace_id,
+        task_id=task_id,
+        purpose=ReviewLoopPurpose.PR_REVIEW,
+        iteration_limit=5,
+        status=ReviewLoopStatus.OPEN,
+        closed_at=None,
+        created_at=NOW,
+    )
+    iteration = ReviewIteration(
+        id=uuid4(),
+        workspace_id=workspace_id,
+        task_id=task_id,
+        review_loop_id=loop.id,
+        iteration_number=1,
+        plan_revision_id=None,
+        # A PR-review iteration binds the exact TaskPullRequest plus the
+        # reviewed head (domain invariant).
+        task_pull_request_id=uuid4(),
+        reviewed_head_sha="def456",
+        outcome=ReviewOutcome.CHANGES_REQUESTED,
+        summary="Please fix the imports.",
+        findings=[{"code": "style", "file": "app.py", "line": 12}],
+        decided_at=NOW,
+        created_at=NOW,
+    )
+    return SimpleNamespace(
+        loop=loop,
+        presented_iterations=(SimpleNamespace(iteration=iteration),),
+        iteration_total=1,
+        iterations_bounded=True,
+    )
+
+
+def _execution(workspace_id: UUID, task_id: UUID) -> Execution:
+    return Execution(
+        id=uuid4(),
+        workspace_id=workspace_id,
+        task_id=task_id,
+        producer_session_id=uuid4(),
+        execution_number=1,
+        status=ExecutionStatus.SUCCEEDED,
+        created_at=NOW,
+        updated_at=NOW,
+        implementation_result={
+            "status": "COMPLETED",
+            "branch": "feat/task",
+            "summary": "Implemented.",
+            "changes": ["a", "b"],
+            "validation": ["checks passed"],
+            "notes": None,
+        },
+    )
+
+
 def _detail(task: Task) -> SimpleNamespace:
-    """One composed TaskDetail: the gate detail carries its offered menu."""
+    """One composed populated TaskDetail: the actual domain shapes the
+    projections must carry — gate with its offered menu, a populated session,
+    an execution with its canonical result, a review loop whose iteration
+    findings are typed objects, a pending interaction with its honestly
+    absent session identity and start instant, a receipt, an intent, and the
+    Task's committed terminalization (detail cleanup evidence included)."""
     gate = _pending_gate(task.workspace_id, task.id)
     summary = _summary_item(task, actions=("start", "cancel_task"))
-    summary.current_gate = SimpleNamespace(gate=gate, actions=("approve", "cancel_task"))
+    summary.current_gate = SimpleNamespace(gate=gate, actions=("approve", "cancel_task", "discuss"))
     return SimpleNamespace(
         summary=summary,
         current_plan=None,
-        sessions=[],
-        executions=[],
-        executions_total=0,
+        sessions=[
+            SimpleNamespace(
+                session=_session(task.workspace_id, task.id),
+                configured_provider="openrouter",
+                configured_model="anthropic/claude-sonnet-4.5",
+            )
+        ],
+        executions=[
+            SimpleNamespace(
+                execution=_execution(task.workspace_id, task.id),
+                result={  # the E6 validated canonical implementation result
+                    "status": "COMPLETED",
+                    "branch": "feat/task",
+                    "summary": "Implemented.",
+                    "changes": ["a", "b"],
+                    "validation": ["checks passed"],
+                    "notes": None,
+                },
+            )
+        ],
+        executions_total=1,
         planning_bootstrap_stage=None,
-        review_loops=[],
-        pending_runtime_interactions=[],
+        review_loops=[_review_loop_facts(task.workspace_id, task.id)],
+        pending_runtime_interactions=[
+            SimpleNamespace(
+                operation="planning_bootstrap",
+                role="producer",
+                task_agent_session_id=None,  # honestly absent pre-establishment
+                subject={"kind": "prepare", "stage": "prepare"},  # the typed object
+                started_at=None,  # residue claimed before instant evidence
+            )
+        ],
         pending_runtime_requests=[],
         pending_runtime_requests_total=0,
         outstanding_receipts=[],
@@ -601,12 +733,78 @@ def test_get_task_projects_the_canonical_detail_with_gate_and_state_token(
     assert structured["id"] == str(task.id)
     assert structured["status"] == "waiting_for_owner"
     assert structured["state_token"] == str(task.state_token)
-    assert structured["current_owner_gate"]["actions"] == ["approve", "cancel_task"]
+    assert structured["current_owner_gate"]["actions"] == [
+        "approve",
+        "cancel_task",
+        "discuss",
+    ]
     assert structured["current_owner_gate"]["gate_type"] == "implementation_authorization"
     assert structured["current_owner_gate"]["status"] == "pending"
     assert structured["cost"]["retained_cost_usd"] == "1.25"
     assert structured["actions"] == ["start", "cancel_task"]
+    # The populated composition: the session's captured configuration, the
+    # execution's canonical result, and the review iteration's typed finding
+    # objects.
+    session = structured["sessions"][0]
+    assert session["role"] == "producer"
+    assert session["configured_provider"] == "openrouter"
+    assert session["retained_cost_usd"] == "1.25"
+    execution = structured["executions"][0]
+    assert execution["result"]["status"] == "COMPLETED"
+    assert execution["result"]["changes"] == ["a", "b"]
+    review_loop = structured["review_loops"][0]
+    iteration = review_loop["iterations"][0]
+    assert iteration["outcome"] == "changes_requested"
+    assert iteration["findings"] == [{"code": "style", "file": "app.py", "line": 12}]
+    assert review_loop["iteration_total"] == 1
+    # The pending interaction carries its honestly absent session identity
+    # and start instant (never the string 'None') and its typed subject.
+    interaction = structured["pending_runtime_interactions"][0]
+    assert interaction["task_agent_session_id"] is None
+    assert interaction["started_at"] is None
+    assert interaction["subject"] == {"kind": "prepare", "stage": "prepare"}
     assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
+    _assert_tool_conforms(result, "get_task")
+
+
+def test_get_task_projects_the_terminalization_detail_cleanup_evidence(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The detail's terminalization carries the bounded cleanup-send
+    evidence the summary shape omits, exactly like the REST detail."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(
+        workspace_id,
+        status=TaskStatus.CANCELLED,
+        archived_at=NOW,
+        terminalization_outcome=TaskStatus.CANCELLED,
+        terminalization_origin=TaskTerminalizationOrigin.OWNER_CANCELLED,
+        terminalization_established_at=NOW,
+        cleanup_send_claimed_at=NOW,
+        cleanup_send_settled_at=NOW,
+    )
+    detail = _detail(task)
+    monkeypatch.setattr(
+        "openorc.services.task_reads.get_task_for_owner", lambda *args, **kwargs: detail
+    )
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "get_task",
+                {"workspace_id": str(workspace_id), "task_id": str(task.id)},
+            )
+        )
+    terminalization = result["structuredContent"]["openorc"]["terminalization"]
+    assert terminalization["outcome"] == "cancelled"
+    assert terminalization["origin"] == "owner_cancelled"
+    assert terminalization["cleanup_send_claimed_at"] == NOW.isoformat()
+    assert terminalization["cleanup_send_settled_at"] == NOW.isoformat()
     _assert_tool_conforms(result, "get_task")
 
 
@@ -683,25 +881,27 @@ def test_list_workflow_events_exposes_the_complete_audit_vocabulary(
 ) -> None:
     """Regression: the audit read exposes the complete existing event
     vocabulary — an event outside the ten selected C5 notification types is
-    projected like any other, proving no MCP-specific filtering exists."""
+    projected like any other, proving no MCP-specific filtering exists. The
+    fixtures are real PublicWorkflowEvent records, including one with a
+    non-null subject UUID."""
     client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
     token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
     _install_pool_seam(monkeypatch)
     workspace_id = uuid4()
     events = [
-        SimpleNamespace(
+        PublicWorkflowEvent(
             id=uuid4(),
             workspace_id=workspace_id,
             task_id=None,
             event_type="workspace_configuration_changed",  # outside the C5 ten
             actor_type="openorc",
             actor_id=None,
-            subject_type=None,
-            subject_id=None,
+            subject_type="workspace",
+            subject_id=workspace_id,  # a real subject UUID
             context={},
             created_at=NOW,
         ),
-        SimpleNamespace(
+        PublicWorkflowEvent(
             id=uuid4(),
             workspace_id=workspace_id,
             task_id=uuid4(),
@@ -709,14 +909,14 @@ def test_list_workflow_events_exposes_the_complete_audit_vocabulary(
             actor_type="owner",
             actor_id=str(PROFILE_ID),
             subject_type="task",
-            subject_id=None,
+            subject_id=uuid4(),
             context={"github_issue_number": 543},
             created_at=NOW,
         ),
     ]
     calls: list[dict[str, Any]] = []
 
-    def fake_workspace_events(*args: Any, **kwargs: Any) -> tuple[list[SimpleNamespace], str]:
+    def fake_workspace_events(*args: Any, **kwargs: Any) -> tuple[list[PublicWorkflowEvent], str]:
         calls.append(kwargs)
         return events, "event-page-2"
 
@@ -740,6 +940,11 @@ def test_list_workflow_events_exposes_the_complete_audit_vocabulary(
     assert "workspace_configuration_changed" in types  # complete vocabulary
     assert "task_created" in types
     assert structured["items"][1]["actor_id"] == str(PROFILE_ID)
+    # Subject UUIDs serialize as their canonical string form, never null
+    # coerced and never dropped.
+    assert structured["items"][0]["subject_id"] == str(workspace_id)
+    assert isinstance(structured["items"][1]["subject_id"], str)
+    assert json.loads(result["content"][0]["text"]) == structured
     _assert_tool_conforms(result, "list_workflow_events")
 
 
@@ -1458,3 +1663,224 @@ def test_send_discussion_message_uncertainty_keeps_the_receipt_claimed(
     assert released == []  # never claimed released on uncertainty
     assert result["isError"] is True
     assert "unknown" in result["content"][0]["text"]
+
+
+def test_get_owner_gate_discussion_status_projects_the_receipt_lifecycle(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    task_id = uuid4()
+    owner_gate_id = uuid4()
+    receipt_id = uuid4()
+    status = SimpleNamespace(
+        receipt_id=receipt_id,
+        status=TaskDetachedTurnReceiptStatus.ADMITTED,
+        claimed_at=NOW,
+        admission_attempted_at=NOW,
+        admitted_at=NOW,
+        settled_at=None,
+        outcome_label=None,
+    )
+    calls: list[dict[str, Any]] = []
+
+    def fake_status(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        calls.append(kwargs)
+        return status
+
+    monkeypatch.setattr(
+        "openorc.services.task_owner_reviewer_discussion.get_owner_gate_discussion_status",
+        fake_status,
+    )
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "get_owner_gate_discussion_status",
+                {
+                    "workspace_id": str(workspace_id),
+                    "task_id": str(task_id),
+                    "owner_gate_id": str(owner_gate_id),
+                },
+            )
+        )
+    assert calls[0]["owner_gate_id"] == owner_gate_id
+    assert calls[0]["profile_id"] == PROFILE_ID
+    structured = result["structuredContent"]
+    assert structured["receipt_id"] == str(receipt_id)
+    assert structured["status"] == "admitted"
+    assert structured["admitted_at"] == NOW.isoformat()
+    assert structured["settled_at"] is None
+    assert structured["outcome_label"] is None
+    assert json.loads(result["content"][0]["text"]) == structured
+    _assert_tool_conforms(result, "get_owner_gate_discussion_status")
+
+
+def test_cancel_task_commits_terminalization_through_the_f10_finalization_seam(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The shared Cancel command resolves the exact current gate and commits
+    its guarded terminalization with the F10 finalization seam composed from
+    this serving process's submitter; the closed loops, the reconciled PR
+    facts (nullable presentation fields honestly null) and the recorded
+    PR-close obligation project verbatim."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    _install_github_client_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(
+        workspace_id,
+        status=TaskStatus.CANCELLED,
+        archived_at=NOW,
+        terminalization_outcome=TaskStatus.CANCELLED,
+        terminalization_origin=TaskTerminalizationOrigin.OWNER_CANCELLED,
+        terminalization_established_at=NOW,
+    )
+    gate = _pending_gate(workspace_id, task.id)
+    loop = ReviewLoop(
+        id=uuid4(),
+        workspace_id=workspace_id,
+        task_id=task.id,
+        purpose=ReviewLoopPurpose.PR_REVIEW,
+        iteration_limit=5,
+        status=ReviewLoopStatus.CLOSED,
+        closed_at=NOW,
+        created_at=NOW,
+    )
+    pull_request = TaskPullRequest(
+        id=uuid4(),
+        workspace_id=workspace_id,
+        task_id=task.id,
+        repository_id=task.repository_id,
+        github_pr_id=424242,
+        github_pr_number=17,
+        head_ref="openorc/task",
+        base_ref="main",
+        head_sha="def456",
+        state=TaskPullRequestState.OPEN,
+        merged_at=None,
+        created_at=NOW,
+        updated_at=NOW,
+        # The presentation facts are honestly unobserved before reconciliation.
+    )
+    outcome = SimpleNamespace(
+        kind=_enum("cancelled"),
+        task=task,
+        owner_gate=gate,
+        closed_loops=(loop,),
+        pull_request=pull_request,
+        close_intent=SimpleNamespace(
+            id=uuid4(),
+            github_pr_id=424242,
+            github_pr_number=17,
+            status=_enum("recorded"),
+        ),
+    )
+    captured: dict[str, Any] = {}
+
+    def fake_cancel(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        captured.update(kwargs)
+        return outcome
+
+    monkeypatch.setattr("openorc.services.task_cancellation.cancel_task", fake_cancel)
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "cancel_task",
+                {
+                    "workspace_id": str(workspace_id),
+                    "task_id": str(task.id),
+                    "state_token": str(task.state_token),
+                },
+            )
+        )
+    # The F10 terminal-finalization seam composes this serving process's
+    # submitter, exactly like the REST router.
+    assert isinstance(
+        captured["terminal_finalization_submission"], F1TerminalFinalizationSubmission
+    )
+    assert captured["expected_state_token"] == task.state_token
+    assert captured["profile_id"] == PROFILE_ID
+    structured = result["structuredContent"]
+    assert structured["kind"] == "cancelled"
+    assert structured["task"]["status"] == "cancelled"
+    assert structured["task"]["archived_at"] == NOW.isoformat()
+    assert structured["terminalization"]["outcome"] == "cancelled"
+    assert structured["owner_gate"]["id"] == str(gate.id)
+    assert structured["closed_loops"][0]["status"] == "closed"
+    # The reconciled PR's nullable presentation facts stay honestly null.
+    assert structured["pull_request"]["title"] is None
+    assert structured["pull_request"]["draft"] is None
+    assert structured["pull_request"]["id"] == 424242
+    assert structured["close_intent"]["status"] == "recorded"
+    assert json.loads(result["content"][0]["text"]) == structured
+    _assert_tool_conforms(result, "cancel_task")
+
+
+def test_ignore_github_source_change_represents_the_re_approval_boundary(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Ignore command acknowledges the exact observed change and the
+    interrupted PR-authorization approval boundary re-presents its existing
+    gate in the same commit: no continuation is submitted — the re-presented
+    gate is the committed handoff the Owner addresses next."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    _install_github_client_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(workspace_id, status=TaskStatus.BLOCKED)
+    gate = _pending_gate(workspace_id, task.id)
+    block = SimpleNamespace(id=uuid4(), reason=_enum("github_source_changed"), created_at=NOW)
+    presented = PrAuthorizationGateOpened(
+        task=task,
+        owner_gate=gate,
+        canonical_branch="openorc/task-543",
+        verified_head_sha="abc123",
+    )
+    outcome = SimpleNamespace(
+        task=task,
+        resolved_owner_gate=gate,
+        resolved_task_block=block,
+        boundary=_enum("pr_authorization"),
+        acknowledged_fingerprint="a" * 64,
+        presented=presented,
+    )
+    monkeypatch.setattr(
+        "openorc.services.task_source_change_ignore.ignore_github_source_change",
+        lambda *args, **kwargs: outcome,
+    )
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "ignore_github_source_change",
+                {
+                    "workspace_id": str(workspace_id),
+                    "task_id": str(task.id),
+                    "owner_gate_id": str(gate.id),
+                    "state_token": str(task.state_token),
+                },
+            )
+        )
+    structured = result["structuredContent"]
+    assert structured["boundary"] == "pr_authorization"
+    assert structured["acknowledged_fingerprint"] == "a" * 64
+    assert structured["task_block"]["reason"] == "github_source_changed"
+    presented_wire = structured["presented"]
+    assert presented_wire["owner_gate"]["id"] == str(gate.id)
+    assert presented_wire["plan_revision_id"] is None
+    assert presented_wire["canonical_branch"] == "openorc/task-543"
+    assert presented_wire["verified_head_sha"] == "abc123"
+    assert json.loads(result["content"][0]["text"]) == structured
+    _assert_tool_conforms(result, "ignore_github_source_change")

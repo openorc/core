@@ -51,9 +51,12 @@ MCP_SERVER_INSTRUCTIONS = (
     "the binding afterwards. Governed engineering work runs on Tasks: find "
     "issues with list_issues or get_issue, intake one with create_task, and "
     "read the canonical Task state — current plan, gate, block, actions and "
-    "state_token — through get_task; the offered actions there name the exact "
-    "command tool to use, every consequential command needs the exact current "
-    "state_token, and commands never replace a get_task re-query."
+    "state_token — through get_task. The actions there are backend tokens "
+    "that map to specific command tools (an 'approve' means a different tool "
+    "per gate type — get_task's description carries the exact mapping) and "
+    "never grant authority. Most consequential commands need the exact "
+    "current state_token from get_task; create_task intake and the gate "
+    "discussion send do not. Commands never replace a get_task re-query."
 )
 
 

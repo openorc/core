@@ -732,12 +732,15 @@ def _terminalization_detail(
 
 
 def _pending_interaction(interaction: Any) -> dict[str, object]:
+    """Map one pending-interaction fact: the session identity and committed
+    start instant are honestly absent until established (never ``'None'``),
+    and the safe subject is the service's typed object projection."""
     return {
         "operation": interaction.operation,
         "role": interaction.role,
-        "task_agent_session_id": str(interaction.task_agent_session_id),
-        "subject": interaction.subject,
-        "started_at": iso(interaction.started_at),
+        "task_agent_session_id": optional_uuid(interaction.task_agent_session_id),
+        "subject": dict(interaction.subject),
+        "started_at": optional_iso(interaction.started_at),
     }
 
 
@@ -807,6 +810,9 @@ def _task_detail_block(detail: task_reads.TaskDetail) -> dict[str, object]:
             _outstanding_intent(intent) for intent in detail.outstanding_intents
         ],
         "outstanding_intents_total": detail.outstanding_intents_total,
+        # The detail's terminalization carries the cleanup-send evidence the
+        # summary shape omits.
+        "terminalization": _terminalization_detail(task_reads.terminalization_facts(task)),
     }
 
 
@@ -1016,7 +1022,7 @@ def _workflow_event(event: event_reads.PublicWorkflowEvent) -> dict[str, object]
         "actor_type": event.actor_type,
         "actor_id": event.actor_id,
         "subject_type": event.subject_type,
-        "subject_id": event.subject_id,
+        "subject_id": optional_uuid(event.subject_id),
         "context": dict(event.context),
         "created_at": iso(event.created_at),
     }
@@ -1521,115 +1527,145 @@ async def _cancel_task(call: Any, arguments: dict[str, object]) -> dict[str, obj
 
 
 async def _resume_task(call: Any, arguments: dict[str, object]) -> dict[str, object]:
+    """The guarded authorization and its required post-commit continuation
+    submission run inside ONE off-event-loop callable, exactly like the
+    synchronous REST handler: a client request cancellation while awaiting
+    must never leave the committed authorization without its continuation."""
     workspace_id = uuid_argument(arguments, "workspace_id")
     task_id = uuid_argument(arguments, "task_id")
     owner_gate_id = uuid_argument(arguments, "owner_gate_id")
-    outcome = await asyncio.to_thread(
-        task_owner_resume.resume_task_after_abort,
-        call.pool,
-        profile_id=call.profile_id,
-        workspace_id=workspace_id,
-        task_id=task_id,
-        owner_gate_id=owner_gate_id,
-        expected_state_token=uuid_argument(arguments, "state_token"),
-    )
-    submission = await asyncio.to_thread(
-        submit_task_session_resume_after_authorization,
-        outcome,
-        dependencies=_continuation_dependencies(call.settings, call.request),
-    )
-    return {
-        "task": _decision_snapshot(outcome.task),
-        "owner_gate": _gate_resolution(outcome.resolved_owner_gate),
-        "task_block": _block_summary_wire(outcome.resolved_task_block),
-        "continuation_outcome": submission.outcome.value,
-    }
+    expected_state_token = uuid_argument(arguments, "state_token")
+    profile_id = call.profile_id
+    pool = call.pool
+    dependencies = _continuation_dependencies(call.settings, call.request)
+
+    def authorize_and_submit() -> dict[str, object]:
+        outcome = task_owner_resume.resume_task_after_abort(
+            pool,
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            owner_gate_id=owner_gate_id,
+            expected_state_token=expected_state_token,
+        )
+        submission = submit_task_session_resume_after_authorization(
+            outcome,
+            dependencies=dependencies,
+        )
+        return {
+            "task": _decision_snapshot(outcome.task),
+            "owner_gate": _gate_resolution(outcome.resolved_owner_gate),
+            "task_block": _block_summary_wire(outcome.resolved_task_block),
+            "continuation_outcome": submission.outcome.value,
+        }
+
+    return await asyncio.to_thread(authorize_and_submit)
 
 
 async def _continue_task_after_cost_limit(
     call: Any, arguments: dict[str, object]
 ) -> dict[str, object]:
+    """The guarded authorization and its required post-commit continuation
+    submission run inside ONE off-event-loop callable (see resume_task)."""
     workspace_id = uuid_argument(arguments, "workspace_id")
     task_id = uuid_argument(arguments, "task_id")
     owner_gate_id = uuid_argument(arguments, "owner_gate_id")
-    outcome = await asyncio.to_thread(
-        task_owner_cost_continue.continue_task_after_cost_limit,
-        call.pool,
-        profile_id=call.profile_id,
-        workspace_id=workspace_id,
-        task_id=task_id,
-        owner_gate_id=owner_gate_id,
-        expected_state_token=uuid_argument(arguments, "state_token"),
-    )
-    submission = await asyncio.to_thread(
-        submit_task_session_resume_after_authorization,
-        outcome,
-        dependencies=_continuation_dependencies(call.settings, call.request),
-    )
-    return {
-        "task": _decision_snapshot(outcome.task),
-        "owner_gate": _gate_resolution(outcome.resolved_owner_gate),
-        "task_block": _block_summary_wire(outcome.resolved_task_block),
-        "effective_cost_threshold_usd": format(outcome.effective_cost_threshold_usd, "f"),
-        "continuation_outcome": submission.outcome.value,
-    }
+    expected_state_token = uuid_argument(arguments, "state_token")
+    profile_id = call.profile_id
+    pool = call.pool
+    dependencies = _continuation_dependencies(call.settings, call.request)
+
+    def authorize_and_submit() -> dict[str, object]:
+        outcome = task_owner_cost_continue.continue_task_after_cost_limit(
+            pool,
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            owner_gate_id=owner_gate_id,
+            expected_state_token=expected_state_token,
+        )
+        submission = submit_task_session_resume_after_authorization(
+            outcome,
+            dependencies=dependencies,
+        )
+        return {
+            "task": _decision_snapshot(outcome.task),
+            "owner_gate": _gate_resolution(outcome.resolved_owner_gate),
+            "task_block": _block_summary_wire(outcome.resolved_task_block),
+            "effective_cost_threshold_usd": format(outcome.effective_cost_threshold_usd, "f"),
+            "continuation_outcome": submission.outcome.value,
+        }
+
+    return await asyncio.to_thread(authorize_and_submit)
 
 
 async def _authorize_implementation(call: Any, arguments: dict[str, object]) -> dict[str, object]:
+    """The committed approval and its already-owned E5→E6 F1 continuation
+    submission run inside ONE off-event-loop callable (see resume_task): the
+    delivery evidence is separately typed and never reverses the approval."""
     workspace_id = uuid_argument(arguments, "workspace_id")
     task_id = uuid_argument(arguments, "task_id")
     owner_gate_id = uuid_argument(arguments, "owner_gate_id")
-    authorization = await asyncio.to_thread(
-        task_implementation_authorization.approve_implementation_authorization,
-        call.pool,
-        profile_id=call.profile_id,
-        workspace_id=workspace_id,
-        task_id=task_id,
-        owner_gate_id=owner_gate_id,
-        expected_state_token=uuid_argument(arguments, "state_token"),
-    )
-    # The committed approval arranges the already-owned E5→E6 F1 continuation
-    # post-commit through this serving process's submission seam; the
-    # delivery evidence is separately typed and never reverses the approval.
-    submission = await asyncio.to_thread(
-        submit_authorized_implementation_after_approval,
-        authorization,
-        profile_id=call.profile_id,
-        dependencies=_continuation_dependencies(call.settings, call.request),
-    )
-    return {
-        "task": _decision_snapshot(authorization.task),
-        "owner_gate": _gate_resolution(authorization.owner_gate),
-        "continuation_outcome": submission.outcome.value,
-    }
+    expected_state_token = uuid_argument(arguments, "state_token")
+    profile_id = call.profile_id
+    pool = call.pool
+    dependencies = _continuation_dependencies(call.settings, call.request)
+
+    def approve_and_submit() -> dict[str, object]:
+        authorization = task_implementation_authorization.approve_implementation_authorization(
+            pool,
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            owner_gate_id=owner_gate_id,
+            expected_state_token=expected_state_token,
+        )
+        submission = submit_authorized_implementation_after_approval(
+            authorization,
+            profile_id=profile_id,
+            dependencies=dependencies,
+        )
+        return {
+            "task": _decision_snapshot(authorization.task),
+            "owner_gate": _gate_resolution(authorization.owner_gate),
+            "continuation_outcome": submission.outcome.value,
+        }
+
+    return await asyncio.to_thread(approve_and_submit)
 
 
 async def _authorize_pr_publication(call: Any, arguments: dict[str, object]) -> dict[str, object]:
+    """The committed approval and its already-owned E7→E8 F1 continuation
+    submission run inside ONE off-event-loop callable (see resume_task)."""
     workspace_id = uuid_argument(arguments, "workspace_id")
     task_id = uuid_argument(arguments, "task_id")
     owner_gate_id = uuid_argument(arguments, "owner_gate_id")
-    authorization = await asyncio.to_thread(
-        task_pr_authorization.approve_pr_authorization,
-        call.pool,
-        profile_id=call.profile_id,
-        workspace_id=workspace_id,
-        task_id=task_id,
-        owner_gate_id=owner_gate_id,
-        expected_state_token=uuid_argument(arguments, "state_token"),
-    )
-    # The committed approval arranges the already-owned E7→E8 F1 continuation
-    # post-commit through this serving process's submission seam.
-    submission = await asyncio.to_thread(
-        submit_pr_composition_after_approval,
-        authorization,
-        profile_id=call.profile_id,
-        dependencies=_continuation_dependencies(call.settings, call.request),
-    )
-    return {
-        "task": _decision_snapshot(authorization.task),
-        "owner_gate": _gate_resolution(authorization.owner_gate),
-        "continuation_outcome": submission.outcome.value,
-    }
+    expected_state_token = uuid_argument(arguments, "state_token")
+    profile_id = call.profile_id
+    pool = call.pool
+    dependencies = _continuation_dependencies(call.settings, call.request)
+
+    def approve_and_submit() -> dict[str, object]:
+        authorization = task_pr_authorization.approve_pr_authorization(
+            pool,
+            profile_id=profile_id,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            owner_gate_id=owner_gate_id,
+            expected_state_token=expected_state_token,
+        )
+        submission = submit_pr_composition_after_approval(
+            authorization,
+            profile_id=profile_id,
+            dependencies=dependencies,
+        )
+        return {
+            "task": _decision_snapshot(authorization.task),
+            "owner_gate": _gate_resolution(authorization.owner_gate),
+            "continuation_outcome": submission.outcome.value,
+        }
+
+    return await asyncio.to_thread(approve_and_submit)
 
 
 async def _approve_and_merge_pr(call: Any, arguments: dict[str, object]) -> dict[str, object]:

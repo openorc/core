@@ -282,16 +282,26 @@ def test_tools_list_advertises_exactly_the_approved_catalog(
     assert by_name["request_github_refresh"]["annotations"]["openWorldHint"] is True
     assert by_name["start_github_authorization"]["annotations"]["openWorldHint"] is True
     # The C4 commands are conservative, one-shot consequential operations;
-    # the real external GitHub effect is the merge.
+    # the real external GitHub/runtime boundaries are the merge, the issue
+    # intake/eligibility reads, the Start re-proof, the Abort interrupt
+    # dispatch, the Cancel PR-fact establishment, the Ignore re-proof, and
+    # the transient conversation/telemetry runtime reads.
     for name in (
         "get_task_reviewer_conversation",
         "get_task_telemetry",
         "approve_and_merge_pr",
+        "create_task",
+        "start_task",
+        "abort_task",
+        "cancel_task",
+        "ignore_github_source_change",
     ):
         assert by_name[name]["annotations"]["openWorldHint"] is True
     assert by_name["create_task"]["annotations"]["destructiveHint"] is False
     assert by_name["start_task"]["annotations"]["destructiveHint"] is False
     assert by_name["set_workspace_guidance"]["annotations"]["idempotentHint"] is True
+    # The canonical issue read is an explicitly repeatable projection.
+    assert by_name["get_issue"]["annotations"]["idempotentHint"] is True
     # The full-record role-binding replacement is a same-value no-op in the
     # shared service, so it is advertised as idempotent.
     assert by_name["replace_role_binding"]["annotations"]["idempotentHint"] is True

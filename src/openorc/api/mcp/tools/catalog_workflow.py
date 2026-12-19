@@ -232,17 +232,37 @@ _TERMINALIZATION_SCHEMA: dict[str, object] = object_schema(
     {"outcome": TEXT_FIELD, "origin": TEXT_FIELD, "established_at": DATE_TIME_FIELD},
     ["outcome", "origin", "established_at"],
 )
+# The detail shape adds the optional bounded cleanup-send evidence the
+# summary shape omits.
+_TERMINALIZATION_DETAIL_SCHEMA: dict[str, object] = object_schema(
+    {
+        "outcome": TEXT_FIELD,
+        "origin": TEXT_FIELD,
+        "established_at": DATE_TIME_FIELD,
+        "cleanup_send_claimed_at": _NULLABLE_DATE_TIME,
+        "cleanup_send_settled_at": _NULLABLE_DATE_TIME,
+    },
+    [
+        "outcome",
+        "origin",
+        "established_at",
+        "cleanup_send_claimed_at",
+        "cleanup_send_settled_at",
+    ],
+)
 # The exact canonical PR's reconciled GitHub facts (the #376 read shape).
 _PR_SCHEMA: dict[str, object] = object_schema(
     {
         "id": INT_FIELD,
         "number": INT_FIELD,
-        "title": TEXT_FIELD,
+        # The reconciled PR's title and draft are honestly unobserved until
+        # the authoritative reconciliation projects them.
+        "title": _NULLABLE_TEXT,
         "body": _NULLABLE_TEXT,
         "html_url": _NULLABLE_TEXT,
         "user": _nullable_object(_GITHUB_ISSUE_USER_SCHEMA),
         "state": TEXT_FIELD,
-        "draft": {"type": "boolean"},
+        "draft": {"type": ["boolean", "null"]},
         "created_at": _NULLABLE_DATE_TIME,
         "updated_at": _NULLABLE_DATE_TIME,
         "closed_at": _NULLABLE_DATE_TIME,
@@ -498,6 +518,12 @@ _EXECUTION_SCHEMA: dict[str, object] = object_schema(
         "result",
     ],
 )
+# The Reviewer's canonical typed findings: typed finding objects, honestly
+# null when the iteration carries none.
+_FINDINGS_FIELD: dict[str, object] = {
+    "type": ["array", "null"],
+    "items": {"type": "object"},
+}
 _REVIEW_ITERATION_SCHEMA: dict[str, object] = object_schema(
     {
         "id": UUID_FIELD,
@@ -508,7 +534,7 @@ _REVIEW_ITERATION_SCHEMA: dict[str, object] = object_schema(
         "reviewed_head_sha": _NULLABLE_TEXT,
         "outcome": _NULLABLE_TEXT,
         "summary": _NULLABLE_TEXT,
-        "findings": _nullable_array(TEXT_FIELD),
+        "findings": _FINDINGS_FIELD,
         "decided_at": _NULLABLE_DATE_TIME,
         "created_at": DATE_TIME_FIELD,
     },
@@ -554,9 +580,9 @@ _PENDING_INTERACTION_SCHEMA: dict[str, object] = object_schema(
     {
         "operation": TEXT_FIELD,
         "role": TEXT_FIELD,
-        "task_agent_session_id": UUID_FIELD,
-        "subject": _NULLABLE_TEXT,
-        "started_at": DATE_TIME_FIELD,
+        "task_agent_session_id": _NULLABLE_UUID,
+        "subject": {"type": "object"},
+        "started_at": _NULLABLE_DATE_TIME,
     },
     ["operation", "role", "task_agent_session_id", "subject", "started_at"],
 )
@@ -668,6 +694,9 @@ _TASK_LIST_ITEM_SCHEMA: dict[str, object] = object_schema(
 _TASK_DETAIL_SCHEMA: dict[str, object] = object_schema(
     {
         **_TASK_SUMMARY_PROPERTIES,
+        # The detail's terminalization carries the cleanup-send evidence the
+        # summary shape omits.
+        "terminalization": _nullable_object(_TERMINALIZATION_DETAIL_SCHEMA),
         "current_owner_gate": _nullable_object(_GATE_DETAIL_SCHEMA),
         "current_block": _nullable_object(_BLOCK_DETAIL_SCHEMA),
         "canonical_feature_branch": _NULLABLE_TEXT,
@@ -741,7 +770,7 @@ _HISTORY_REVIEW_ITERATION_SCHEMA: dict[str, object] = object_schema(
         "reviewed_head_sha": _NULLABLE_TEXT,
         "outcome": _NULLABLE_TEXT,
         "summary": _NULLABLE_TEXT,
-        "findings": _nullable_array(TEXT_FIELD),
+        "findings": _FINDINGS_FIELD,
         "decided_at": _NULLABLE_DATE_TIME,
         "created_at": DATE_TIME_FIELD,
     },
@@ -921,7 +950,7 @@ _EVENT_SCHEMA: dict[str, object] = object_schema(
         "actor_type": TEXT_FIELD,
         "actor_id": _NULLABLE_TEXT,
         "subject_type": _NULLABLE_TEXT,
-        "subject_id": _NULLABLE_TEXT,
+        "subject_id": _NULLABLE_UUID,
         "context": {"type": "object"},
         "created_at": DATE_TIME_FIELD,
     },
@@ -1344,7 +1373,8 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
         ),
         input_schema=_GET_ISSUE_INPUT_SCHEMA,
         output_schema=_ISSUE_DETAIL_SCHEMA,
-        annotations=tool_annotations(read_only=True),
+        # The canonical read is a same-address repeatable projection.
+        annotations=tool_annotations(read_only=True, idempotent=True),
     ),
     Tool(
         name="list_tasks",
@@ -1415,17 +1445,25 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
             "and its backend-generated actions, the exact subjects, the "
             "current state_token, the session/execution/review composition, "
             "the outstanding runtime interactions, receipts and intents, and "
-            "the durable queue context. The offered actions guide navigation "
-            "to the precise command tools — create_task intake, start_task, "
-            "abort_task, cancel_task, resume_task, "
-            "authorize_implementation, authorize_pr_publication, "
-            "approve_and_merge_pr, ignore_github_source_change, "
-            "continue_task_after_cost_limit, "
-            "send_owner_gate_discussion_message — and never grant authority: "
-            "every consequential command re-proves eligibility and requires "
-            "this exact current state_token. Re-query get_task after any "
-            "command instead of reconstructing state from its result, and "
-            "never infer eligibility from status alone."
+            "the durable queue context. The offered actions are backend "
+            "tokens that map to the precise command tools — they never grant "
+            "authority and the service re-proves every command. Task-level "
+            "tokens: 'start' → start_task, 'abort' → abort_task, "
+            "'cancel_task' → cancel_task; the 'purge' token is deliberately "
+            "not exposed through MCP. Gate-scoped tokens, keyed by the "
+            "current gate's gate_type: 'approve' on an "
+            "implementation_authorization gate → authorize_implementation, "
+            "on a pr_authorization gate → authorize_pr_publication, and on "
+            "a merge_decision gate → approve_and_merge_pr; 'discuss' → "
+            "send_owner_gate_discussion_message; 'ignore' → "
+            "ignore_github_source_change; 'continue' → "
+            "continue_task_after_cost_limit; 'resume' → resume_task; and "
+            "'cancel_task' → the shared cancel_task (no gate identifier "
+            "needed). Every command except create_task intake and the "
+            "discussion send requires this exact current state_token. "
+            "Re-query get_task after any command instead of reconstructing "
+            "state from its result, and never infer eligibility from status "
+            "alone."
         ),
         input_schema=object_schema(
             {"workspace_id": UUID_FIELD, "task_id": UUID_FIELD},
@@ -1688,7 +1726,7 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
             additional_properties=True,
         ),
         output_schema=_CREATE_TASK_RESULT_SCHEMA,
-        annotations=tool_annotations(),
+        annotations=tool_annotations(open_world=True),
     ),
     Tool(
         name="start_task",
@@ -1717,7 +1755,7 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
             additional_properties=True,
         ),
         output_schema=_START_TASK_RESULT_SCHEMA,
-        annotations=tool_annotations(),
+        annotations=tool_annotations(open_world=True),
     ),
     Tool(
         name="abort_task",
@@ -1746,7 +1784,7 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
             additional_properties=True,
         ),
         output_schema=_ABORT_OUTCOME_SCHEMA,
-        annotations=tool_annotations(destructive=True),
+        annotations=tool_annotations(destructive=True, open_world=True),
     ),
     Tool(
         name="resume_task",
@@ -1811,7 +1849,7 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
             additional_properties=True,
         ),
         output_schema=_CANCEL_OUTCOME_SCHEMA,
-        annotations=tool_annotations(destructive=True),
+        annotations=tool_annotations(destructive=True, open_world=True),
     ),
     Tool(
         name="authorize_implementation",
@@ -1939,7 +1977,7 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
             additional_properties=True,
         ),
         output_schema=_IGNORE_OUTCOME_SCHEMA,
-        annotations=tool_annotations(destructive=True),
+        annotations=tool_annotations(destructive=True, open_world=True),
     ),
     Tool(
         name="continue_task_after_cost_limit",
