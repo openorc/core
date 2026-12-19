@@ -44,6 +44,7 @@ from openorc.persistence.github_issues import (
     GitHubIssuePageState,
     find_github_issue,
     find_github_issue_by_id,
+    find_github_issue_by_number,
     list_repository_github_issues_page,
 )
 from openorc.persistence.ownership import find_repository_by_github_identity
@@ -62,6 +63,7 @@ __all__ = [
     "decode_issue_page_cursor",
     "encode_issue_page_cursor",
     "get_repository_issue_for_owner",
+    "get_repository_issue_for_owner_by_number",
     "list_repository_issues_for_owner",
 ]
 
@@ -76,6 +78,7 @@ RELATION_PRESENTATION_BOUND = 50
 _READS_TRACER_SCOPE = "openorc.services.github_issue_reads"
 _LIST_SPAN_NAME = "github_issue_reads.list_repository_issues_for_owner"
 _DETAIL_SPAN_NAME = "github_issue_reads.get_repository_issue_for_owner"
+_DETAIL_BY_NUMBER_SPAN_NAME = "github_issue_reads.get_repository_issue_for_owner_by_number"
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,6 +305,52 @@ def get_repository_issue_for_owner(
         )
         projection = find_github_issue_by_id(
             pool, workspace_id=workspace_id, repository_id=repository_id, issue_id=issue_id
+        )
+        if projection is None:
+            raise NotFoundError("the requested github issue is not available in this repository")
+        return RepositoryIssueDetail(
+            item=_compose_item(
+                pool,
+                workspace_id=workspace_id,
+                repository_id=repository_id,
+                projection=projection,
+            )
+        )
+
+
+def get_repository_issue_for_owner_by_number(
+    pool: DatabasePool,
+    *,
+    profile_id: UUID,
+    workspace_id: UUID,
+    repository_id: UUID,
+    issue_number: int,
+) -> RepositoryIssueDetail:
+    """Return one authorized issue's composed detail by its repository-local number.
+
+    The issue number is an alternate scoped read address for the same durable
+    projection the internal UUID addresses — never a substitute for the stable
+    GitHub identity: authorization is proven first (uniform anti-probing
+    not-found), then the number resolves only within that proven Repository's
+    durable projection through the existing repository-local unique lookup.
+    The composition is the identical detail read model (relations, current
+    Task, and offered actions). Database-only and side-effect free.
+    """
+    if not isinstance(profile_id, UUID):
+        raise InvalidCommandError("profile_id must be a UUID")
+    if not isinstance(workspace_id, UUID):
+        raise InvalidCommandError("workspace_id must be a UUID")
+    if not isinstance(repository_id, UUID):
+        raise InvalidCommandError("repository_id must be a UUID")
+    if isinstance(issue_number, bool) or not isinstance(issue_number, int) or issue_number <= 0:
+        raise InvalidCommandError("issue_number must be a positive integer")
+    with application_span(_READS_TRACER_SCOPE, _DETAIL_BY_NUMBER_SPAN_NAME) as span:
+        annotate_span(span, operation=_DETAIL_BY_NUMBER_SPAN_NAME)
+        require_workspace_repository(
+            pool, profile_id=profile_id, workspace_id=workspace_id, repository_id=repository_id
+        )
+        projection = find_github_issue_by_number(
+            pool, repository_id=repository_id, issue_number=issue_number
         )
         if projection is None:
             raise NotFoundError("the requested github issue is not available in this repository")
