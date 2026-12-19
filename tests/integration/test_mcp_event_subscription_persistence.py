@@ -50,6 +50,7 @@ from openorc.services import mcp_event_subscriptions as subscriptions
 from openorc.services.errors import ExternalOperationUncertainError
 from openorc.services.mcp_event_subscriptions import (
     SECRET_ROTATION_OVERLAP,
+    SUBSCRIPTION_VERIFICATION_EVIDENCE_MAX_AGE,
     CallbackEndpointVerificationError,
     McpEventPrincipal,
     SubscriptionForbiddenError,
@@ -548,6 +549,9 @@ class TestAuthorizationAndBounds:
             # the same key commits concurrently.
             delete_subscription(pool, subscription_id=subscription_id)
 
+        # The refresh happens past the bounded verification-evidence window,
+        # so the challenge phase definitely runs and the removal lands in
+        # the pre-check -> final-lock window.
         with pytest.raises(SubscriptionKeyNotFoundError):
             subscribe_mcp_event_webhook(
                 pool,
@@ -557,7 +561,7 @@ class TestAuthorizationAndBounds:
                 destination=parse_webhook_destination_url(_CALLBACK_URL),
                 signing_secret="whsec_" + base64.b64encode(bytes(range(24))).decode(),
                 ttl_suggestion_ms=None,
-                now=_NOW + timedelta(minutes=1),
+                now=_NOW + SUBSCRIPTION_VERIFICATION_EVIDENCE_MAX_AGE + timedelta(hours=1),
                 verify_callback=removing_verifier,
             )
         assert _row_count(conn, "id = %s", (subscription_id,)) == 0
