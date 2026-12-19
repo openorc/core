@@ -404,6 +404,25 @@ class TestSubscribe:
             assert payload["error"]["code"] == -32603
             assert "revoked" not in payload["error"]["message"]
 
+    @pytest.mark.parametrize("malformed", ["60000", True])
+    def test_a_malformed_ttl_wire_type_is_invalid_params_before_any_effect(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+        malformed: Any,
+    ) -> None:
+        """The pinned wire type admits a JSON integer (or null) and nothing
+        else: a numeric string or a boolean is rejected at the transport
+        boundary — the subscription service is never invoked and no callback
+        effect can occur."""
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            payload = _post(client, token, "events/subscribe", _subscribe_params(ttlMs=malformed))
+            assert payload["error"]["code"] == -32602
+        assert recorded_subscribe.subscribe_calls == []
+
     def test_the_ttl_suggestion_reaches_the_service(
         self,
         settings_factory: Callable[..., Any],

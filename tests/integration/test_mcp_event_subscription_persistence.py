@@ -522,6 +522,46 @@ class TestAuthorizationAndBounds:
             )
         assert _row_count(conn, "profile_id = %s", (profile_id,)) == 0
 
+    def test_a_subscription_removed_during_the_challenge_is_never_recreated(
+        self, conn: Connection[Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The stale-refresh currentness contract: a refresh whose pre-check
+        observed the key finds it gone under the final lock (an explicit
+        unsubscription won the race during the challenge) — the stale
+        refresh recreates nothing and retains the uniform not-found
+        outcome, while a first-time creation stays idempotent."""
+        from openorc.persistence.mcp_event_subscriptions import delete_subscription
+
+        _install_auth_fixture(conn, monkeypatch)
+        profile_id = _insert_profile(conn)
+        workspace_id = _insert_workspace(conn, profile_id)
+        pool = cast(DatabasePool, _SingleConnectionPool(conn))
+        principal = _seeded_principal(conn, profile_id=profile_id)
+        arguments = {"workspace_id": str(workspace_id)}
+        grant = _subscribe(pool, conn, principal=principal, arguments=arguments)
+        subscription_id = uuid.UUID(grant.subscription_id)
+
+        def removing_verifier(
+            destination: WebhookDestination, secrets: Any, verifier_subscription_id: str
+        ) -> None:
+            # The endpoint "verifies" while an explicit unsubscription of
+            # the same key commits concurrently.
+            delete_subscription(pool, subscription_id=subscription_id)
+
+        with pytest.raises(SubscriptionKeyNotFoundError):
+            subscribe_mcp_event_webhook(
+                pool,
+                principal=principal,
+                event_name="task_created",
+                arguments=arguments,
+                destination=parse_webhook_destination_url(_CALLBACK_URL),
+                signing_secret="whsec_" + base64.b64encode(bytes(range(24))).decode(),
+                ttl_suggestion_ms=None,
+                now=_NOW + timedelta(minutes=1),
+                verify_callback=removing_verifier,
+            )
+        assert _row_count(conn, "id = %s", (subscription_id,)) == 0
+
     def test_an_unavailable_session_authority_is_never_a_revoked_grant(
         self,
         conn: Connection[Any],

@@ -51,14 +51,22 @@ class EventsListParams(PaginatedRequestParams):
 
 
 class SubscribeEventsParams(RequestParams):
-    """The pinned ``SubscribeEventsRequestParams`` shape."""
+    """The pinned ``SubscribeEventsRequestParams`` shape.
+
+    The numeric fields are **strictly typed integers** at this transport
+    boundary: the pinned wire type admits a JSON integer (or null) and
+    nothing else, so a numeric string or a boolean is rejected as
+    InvalidParams before any service invocation or callback effect — the
+    lax coercion the SDK's default model config would otherwise apply is
+    never allowed to manufacture a value the client did not send.
+    """
 
     name: str
     delivery: WebhookDeliveryParams
     arguments: dict[str, Any] | None = None
-    ttl_ms: int | None = Field(default=None, alias="ttlMs", ge=1)
+    ttl_ms: int | None = Field(default=None, alias="ttlMs", ge=1, strict=True)
     cursor: str | None = None
-    max_age_ms: int | None = Field(default=None, alias="maxAgeMs", ge=0)
+    max_age_ms: int | None = Field(default=None, alias="maxAgeMs", ge=0, strict=True)
 
 
 class UnsubscribeDeliveryParams(BaseModel):

@@ -504,8 +504,12 @@ def subscribe_mcp_event_webhook(
 
     # Pre-check (short transactions, no lock held across network I/O): the
     # existing key row and the bounded reusable verification evidence for
-    # this exact (grant-bound principal, URL) pair.
+    # this exact (grant-bound principal, URL) pair. Whether the key already
+    # existed is remembered: a refresh that observes an existing row must
+    # find it again under the final lock — a subscription removed during
+    # the challenge is never silently recreated.
     existing = get_subscription(pool, subscription_id=subscription_id)
+    observed_existing = existing is not None
     reused = newest_verification_evidence(
         pool,
         principal=(
@@ -547,6 +551,12 @@ def subscribe_mcp_event_webhook(
             )
 
         current = get_subscription_for_update(transaction_pool, subscription_id=subscription_id)
+        if current is None and observed_existing:
+            # Stale refresh: the pre-check observed this exact key and it is
+            # gone under the final lock — an explicit unsubscription (or
+            # equivalent removal) won the race. The stale refresh recreates
+            # nothing; the uniform not-found outcome applies with no effect.
+            raise SubscriptionKeyNotFoundError("no subscription matches this key")
         # A fresh key — or an expired key's reactivation — consumes a live
         # slot: the quota counts every live row except the row being
         # reactivated (its expired self no longer counts and must not mask
