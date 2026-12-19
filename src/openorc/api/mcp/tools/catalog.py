@@ -48,7 +48,12 @@ MCP_SERVER_INSTRUCTIONS = (
     "Connections and per-role runtime bindings are Workspace-scoped too: "
     "discover Connections with list_connections and read the current role "
     "binding with get_role_binding before replace_role_binding, re-querying "
-    "the binding afterwards."
+    "the binding afterwards. Governed engineering work runs on Tasks: find "
+    "issues with list_issues or get_issue, intake one with create_task, and "
+    "read the canonical Task state — current plan, gate, block, actions and "
+    "state_token — through get_task; the offered actions there name the exact "
+    "command tool to use, every consequential command needs the exact current "
+    "state_token, and commands never replace a get_task re-query."
 )
 
 

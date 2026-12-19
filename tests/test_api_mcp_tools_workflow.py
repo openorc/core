@@ -1,0 +1,1460 @@
+"""Deterministic tests for the C4 governed-engineering-workflow MCP tool
+transport (issue #543).
+
+The tests drive the ACTUAL composed application (``create_app`` with the MCP
+surface built from the qualified SDK) over real HTTP via the test client,
+reusing the #525/#541/#542 harness: the Supabase Auth verifier is bound to an
+in-memory JWKS serving locally generated ES256 keys, the session-authority
+lookup and Profile bootstrap are recorded fakes, and the C4 leaf's own seams
+— the database pool, the delegated application services, and the serving
+process's operation submitter — are recorded fakes at the transport's import
+boundary, so each test proves the projection, the schema contract, and the
+error mapping without live infrastructure. Composed service results are
+SimpleNamespace doubles where the transport only reads attributes; the
+history and ignore-source-change projections dispatch on real domain types,
+so those records are real domain objects.
+
+Coverage is proportional to the leaf: the composed 44-tool catalog carries
+the C4 tools exactly once with truthful annotations; the ``get_issue``
+selector matrix dispatches exclusively on ``lookup_by`` with identical
+canonical detail and zero service calls for invalid selectors; the scoped
+list reads preserve their filters, cursors and per-scope archival defaults;
+``list_workflow_events`` exposes the complete existing audit vocabulary (an
+event outside the ten selected C5 notification types is projected, proving
+no MCP-specific filtering); and the consequential commands preserve the
+complete serving-process composition — post-commit F1 continuations, the
+F10/F12 merge and finalization seams, the F11 queue wake, and the
+discussion prepare→submit sequence with the one-shot prepared-receipt
+release on a positively proven refusal — with committed outcomes and
+delivery evidence kept separate.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import UTC, datetime
+from decimal import Decimal
+from types import SimpleNamespace
+from typing import Any, cast
+from uuid import UUID, uuid4
+
+import pytest
+from jsonschema import Draft202012Validator
+from mcp_types import (
+    CLIENT_CAPABILITIES_META_KEY,
+    INVALID_PARAMS,
+    PROTOCOL_VERSION_META_KEY,
+)
+
+from openorc.api.mcp.tools import workflow_governance
+from openorc.api.mcp.tools.catalog import CATALOG_TOOLS
+from openorc.api.mcp.tools.catalog_runtime import RUNTIME_CATALOG_TOOLS
+from openorc.api.mcp.tools.catalog_workflow import WORKFLOW_CATALOG_TOOLS
+from openorc.domain.gates import OwnerGate, OwnerGateStatus, OwnerGateType
+from openorc.domain.github_issues import (
+    GitHubIssueIdentity,
+    GitHubIssueProjection,
+    GitHubIssueState,
+)
+from openorc.domain.planning import PlanRevision
+from openorc.domain.tasks import Task, TaskStatus
+from openorc.services.errors import ConflictError, NotFoundError
+from openorc.workers.invocation import SubmissionOutcome
+from openorc.workers.task_cleanup_operations import F1TerminalFinalizationSubmission
+from openorc.workers.task_queue_operations import F1TaskQueueWakeSubmission
+from tests.test_api_mcp import (
+    MODERN_PROTOCOL_VERSION,
+    RESOURCE,
+    _client_token,
+    _mcp_client,
+)
+
+PROFILE_ID = uuid4()
+NOW = datetime(2026, 12, 19, tzinfo=UTC)
+C4_TOOL_NAMES = [tool.name for tool in WORKFLOW_CATALOG_TOOLS]
+ALL_TOOL_NAMES = [
+    tool.name for tool in (*CATALOG_TOOLS, *RUNTIME_CATALOG_TOOLS, *WORKFLOW_CATALOG_TOOLS)
+]
+
+# --- request helpers -----------------------------------------------------------
+
+
+def _modern_meta() -> dict[str, Any]:
+    return {
+        "_meta": {
+            PROTOCOL_VERSION_META_KEY: MODERN_PROTOCOL_VERSION,
+            CLIENT_CAPABILITIES_META_KEY: {},
+        }
+    }
+
+
+def _headers(token: str, method: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "MCP-Protocol-Version": MODERN_PROTOCOL_VERSION,
+        "MCP-Method": method,
+    }
+
+
+def _call_tool(
+    client: Any,
+    token: str,
+    name: str,
+    arguments: dict[str, Any] | None = None,
+    request_id: int = 2,
+) -> Any:
+    # tools/call is name-bearing on the modern wire: the Mcp-Name header
+    # mirrors the body's tool name (the SDK's own inbound routing header).
+    return client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "tools/call",
+            "params": {**_modern_meta(), "name": name, "arguments": arguments or {}},
+        },
+        headers={**_headers(token, "tools/call"), "Mcp-Name": name},
+    )
+
+
+def _list_tools(client: Any, token: str) -> Any:
+    return client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": _modern_meta()},
+        headers=_headers(token, "tools/list"),
+    )
+
+
+def _result(response: Any) -> dict[str, Any]:
+    assert response.status_code == 200
+    return response.json()["result"]
+
+
+def _assert_tool_conforms(result: dict[str, Any], tool_name: str) -> None:
+    """The structured content conforms to the tool's advertised output schema."""
+    tool = next(tool for tool in WORKFLOW_CATALOG_TOOLS if tool.name == tool_name)
+    output_schema = tool.output_schema
+    assert output_schema is not None
+    Draft202012Validator(output_schema).validate(result["structuredContent"])
+
+
+def _install_pool_seam(monkeypatch: pytest.MonkeyPatch) -> object:
+    pool = object()
+    monkeypatch.setattr(workflow_governance, "get_database_pool", lambda settings: pool)
+    return pool
+
+
+def _install_github_client_seam(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(workflow_governance, "resolve_github_app_client", lambda settings: object())
+    monkeypatch.setattr(
+        workflow_governance,
+        "resolve_profile_user_token_resolver",
+        lambda settings: object(),
+    )
+
+
+def _patch_submitter(monkeypatch: pytest.MonkeyPatch, client: Any, submitter: Any) -> None:
+    """Replace the serving process's submitter for one deterministic session."""
+    monkeypatch.setattr(cast(Any, client.app).state, "operation_submitter", submitter)
+
+
+def _enum(value: str) -> SimpleNamespace:
+    """A stand-in enum value: the transport only reads ``.value``."""
+    return SimpleNamespace(value=value)
+
+
+# --- representative domain records -----------------------------------------------
+
+
+def _task(workspace_id: UUID, **overrides: Any) -> Task:
+    status = overrides.get("status", TaskStatus.READY_TO_PLAN)
+    defaults: dict[str, Any] = {
+        "id": uuid4(),
+        "workspace_id": workspace_id,
+        "repository_id": uuid4(),
+        "github_issue_id": 987654,
+        "github_issue_number": 543,
+        "status": status,
+        "archived_at": None,
+        "queued_at": NOW if status is TaskStatus.QUEUED else None,
+        "canonical_feature_branch": None,
+        "state_token": uuid4(),
+        "current_plan_revision_id": None,
+        "current_owner_gate_id": None,
+        # A started Task carries its frozen fingerprint (domain invariant).
+        "source_requirements_fingerprint": (
+            None if status is TaskStatus.READY_TO_PLAN else "a" * 64
+        ),
+        "created_at": NOW,
+        "updated_at": NOW,
+    }
+    defaults.update(overrides)
+    return Task(**defaults)
+
+
+def _pending_gate(workspace_id: UUID, task_id: UUID) -> OwnerGate:
+    return OwnerGate(
+        id=uuid4(),
+        workspace_id=workspace_id,
+        task_id=task_id,
+        gate_type=OwnerGateType.IMPLEMENTATION_AUTHORIZATION,
+        status=OwnerGateStatus.PENDING,
+        # The implementation-authorization gate binds exactly the
+        # review-cleared PlanRevision subject (domain invariant).
+        plan_revision_id=uuid4(),
+        subject_head_sha=None,
+        task_pull_request_id=None,
+        task_block_id=None,
+        decided_at=None,
+        created_at=NOW,
+    )
+
+
+def _issue_projection(workspace_id: UUID) -> GitHubIssueProjection:
+    return GitHubIssueProjection(
+        id=uuid4(),
+        workspace_id=workspace_id,
+        repository_id=uuid4(),
+        identity=GitHubIssueIdentity(github_issue_id=987654),
+        issue_number=543,
+        title="Phase 3.5C4 — AX: Governed engineering workflow",
+        body="Full nullable requirements body.",
+        state=GitHubIssueState.OPEN,
+        requirements_fingerprint="a" * 64,
+        provider_updated_at=NOW,
+        created_at=NOW,
+        updated_at=NOW,
+        hierarchy_observed_at=NOW,
+        dependencies_observed_at=NOW,
+    )
+
+
+def _issue_item(workspace_id: UUID) -> SimpleNamespace:
+    """One composed RepositoryIssueListItem with its presentation facts."""
+    return SimpleNamespace(
+        projection=_issue_projection(workspace_id),
+        parent=None,
+        sub_issues=(),
+        blocked_by=(),
+        resolved_related={},
+        current_task=None,
+        create_task_action=True,
+    )
+
+
+def _summary_item(task: Task, *, actions: tuple[str, ...] = ("start",)) -> SimpleNamespace:
+    """One composed TaskSummaryItem with its ownership-separated facts."""
+    return SimpleNamespace(
+        task=task,
+        github_issue=None,
+        pull_request=None,
+        cost=SimpleNamespace(
+            retained_cost_usd=Decimal("1.25"),
+            authorized_task_budget_usd=None,
+            effective_cost_threshold_usd=None,
+            is_partial=False,
+        ),
+        current_gate=None,
+        current_block=None,
+        actions=actions,
+        queue_position=None,
+    )
+
+
+class _RecordingSubmitter:
+    """The serving process's operation submitter, recorded for assertions."""
+
+    def __init__(self, outcome: SubmissionOutcome) -> None:
+        self.outcome = outcome
+        self.invocations: list[Any] = []
+
+    def submit(self, invocation: Any) -> Any:
+        self.invocations.append(invocation)
+        return SimpleNamespace(outcome=self.outcome)
+
+
+# --- catalog discovery ---------------------------------------------------------
+
+
+def test_tools_list_advertises_the_c4_catalog_inside_the_composed_catalog(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE)
+    with client:
+        response = _list_tools(client, token)
+    result = _result(response)
+    names = [tool["name"] for tool in result["tools"]]
+    # The composed catalog carries every approved tool exactly once.
+    assert names == ALL_TOOL_NAMES
+    by_name = {tool["name"]: tool for tool in result["tools"]}
+    for name in C4_TOOL_NAMES:
+        tool = by_name[name]
+        assert tool["title"]
+        assert tool["description"]
+        assert tool["inputSchema"]["type"] == "object"
+        assert tool["outputSchema"]["type"] == "object"
+    # Truthful annotations: the reads are read-only; the intake and Start
+    # commands are additive, not destructive; the consequential gate
+    # commands and interruption/cancellation are destructive.
+    for name in (
+        "list_issues",
+        "get_issue",
+        "list_tasks",
+        "get_task",
+        "get_task_history",
+        "list_workflow_events",
+        "get_owner_gate_discussion_status",
+    ):
+        assert by_name[name]["annotations"]["readOnlyHint"] is True
+    assert by_name["create_task"]["annotations"]["readOnlyHint"] is False
+    assert by_name["create_task"]["annotations"]["destructiveHint"] is False
+    assert by_name["start_task"]["annotations"]["destructiveHint"] is False
+    for name in (
+        "abort_task",
+        "cancel_task",
+        "authorize_implementation",
+        "approve_and_merge_pr",
+    ):
+        assert by_name[name]["annotations"]["destructiveHint"] is True
+    # The only real external system effect is the merge.
+    assert by_name["approve_and_merge_pr"]["annotations"]["openWorldHint"] is True
+    assert by_name["authorize_implementation"]["annotations"]["openWorldHint"] is False
+
+
+# --- the get_issue selector matrix -----------------------------------------------
+
+
+def test_get_issue_dispatches_both_selectors_to_the_identical_canonical_detail(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    repository_id = uuid4()
+    issue_id = uuid4()
+    projection = replace(_issue_projection(workspace_id), id=issue_id)
+    item = SimpleNamespace(
+        projection=projection,
+        parent=None,
+        sub_issues=(),
+        blocked_by=(),
+        resolved_related={},
+        current_task=None,
+        create_task_action=True,
+    )
+    by_id_calls: list[dict[str, Any]] = []
+    by_number_calls: list[dict[str, Any]] = []
+
+    def fake_by_id(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        by_id_calls.append(kwargs)
+        return SimpleNamespace(item=item)
+
+    def fake_by_number(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        by_number_calls.append(kwargs)
+        return SimpleNamespace(item=item)
+
+    monkeypatch.setattr(
+        "openorc.services.github_issue_reads.get_repository_issue_for_owner", fake_by_id
+    )
+    monkeypatch.setattr(
+        "openorc.services.github_issue_reads.get_repository_issue_for_owner_by_number",
+        fake_by_number,
+    )
+    with client:
+        by_uuid = _result(
+            _call_tool(
+                client,
+                token,
+                "get_issue",
+                {
+                    "workspace_id": str(workspace_id),
+                    "repository_id": str(repository_id),
+                    "lookup_by": "issue_id",
+                    "issue_id": str(issue_id),
+                },
+            )
+        )
+        by_number = _result(
+            _call_tool(
+                client,
+                token,
+                "get_issue",
+                {
+                    "workspace_id": str(workspace_id),
+                    "repository_id": str(repository_id),
+                    "lookup_by": "issue_number",
+                    "issue_number": 543,
+                },
+            )
+        )
+    # Each selector dispatches to exactly its owning shared service with the
+    # exact admitted scope; the other address is never consulted.
+    assert len(by_id_calls) == 1
+    assert len(by_number_calls) == 1
+    assert by_id_calls[0]["issue_id"] == issue_id
+    assert by_id_calls[0]["profile_id"] == PROFILE_ID
+    assert by_number_calls[0]["issue_number"] == 543
+    # The identical canonical read model: the full nullable body, the stable
+    # GitHub identity, the repository-local number, and the internal
+    # projection UUID every subsequent command addresses.
+    assert by_uuid == by_number
+    structured = by_uuid["structuredContent"]
+    assert structured["github"]["id"] == 987654
+    assert structured["github"]["number"] == 543
+    assert structured["github"]["body"] == "Full nullable requirements body."
+    assert structured["openorc"]["id"] == str(issue_id)
+    assert structured["openorc"]["actions"] == ["create_task"]
+    assert json.loads(by_uuid["content"][0]["text"]) == structured
+    _assert_tool_conforms(by_uuid, "get_issue")
+    _assert_tool_conforms(by_number, "get_issue")
+
+
+def test_list_issues_delegates_the_exact_scope_and_preserves_the_cursor(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    repository_id = uuid4()
+    calls: list[dict[str, Any]] = []
+
+    def fake_list(*args: Any, **kwargs: Any) -> tuple[list[SimpleNamespace], str]:
+        calls.append(kwargs)
+        return [_issue_item(workspace_id)], "issue-544"
+
+    monkeypatch.setattr(
+        "openorc.services.github_issue_reads.list_repository_issues_for_owner", fake_list
+    )
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "list_issues",
+                {"workspace_id": str(workspace_id), "repository_id": str(repository_id)},
+            )
+        )
+    assert calls[0]["workspace_id"] == workspace_id
+    assert calls[0]["repository_id"] == repository_id
+    assert calls[0]["profile_id"] == PROFILE_ID
+    assert calls[0]["state"] == "open"  # the documented default
+    assert calls[0]["cursor"] is None
+    structured = result["structuredContent"]
+    assert structured["next_cursor"] == "issue-544"
+    _assert_tool_conforms(result, "list_issues")
+
+
+def test_list_tasks_scope_conditionals_and_per_scope_archival_defaults(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The explicit scope is never widened, and the documented archival
+    defaults differ by scope: issue attempt history includes archived
+    attempts (all), Workspace/Repository lists default to current."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    repository_id = uuid4()
+    issue_id = uuid4()
+    task = _task(workspace_id, status=TaskStatus.READY_TO_PLAN)
+    calls: list[dict[str, Any]] = []
+
+    def fake_issue_list(*args: Any, **kwargs: Any) -> tuple[list[SimpleNamespace], None]:
+        calls.append(kwargs)
+        return [_summary_item(task)], None
+
+    monkeypatch.setattr("openorc.services.task_reads.list_issue_tasks_for_owner", fake_issue_list)
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "list_tasks",
+                {
+                    "workspace_id": str(workspace_id),
+                    "scope": "issue",
+                    "repository_id": str(repository_id),
+                    "issue_id": str(issue_id),
+                },
+            )
+        )
+    assert calls[0]["archival"] == "all"  # the issue-attempt-history default
+    assert calls[0]["issue_id"] == issue_id
+    assert calls[0]["profile_id"] == PROFILE_ID
+    assert result["structuredContent"]["items"][0]["openorc"]["id"] == str(task.id)
+    _assert_tool_conforms(result, "list_tasks")
+
+
+def test_list_tasks_rejects_scope_mismatches_with_zero_service_calls(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    repository_id = uuid4()
+    called: list[int] = []
+
+    def refuse(*args: Any, **kwargs: Any) -> tuple[list[Any], None]:
+        called.append(1)
+        return [], None
+
+    for name in (
+        "list_workspace_tasks_for_owner",
+        "list_repository_tasks_for_owner",
+        "list_issue_tasks_for_owner",
+    ):
+        monkeypatch.setattr(f"openorc.services.task_reads.{name}", refuse)
+    with client:
+        missing_issue_id = _call_tool(
+            client,
+            token,
+            "list_tasks",
+            {
+                "workspace_id": str(workspace_id),
+                "scope": "issue",
+                "repository_id": str(repository_id),
+            },
+        )
+        widened_scope = _call_tool(
+            client,
+            token,
+            "list_tasks",
+            {
+                "workspace_id": str(workspace_id),
+                "scope": "workspace",
+                "repository_id": str(repository_id),
+            },
+        )
+    assert missing_issue_id.json()["error"]["code"] == INVALID_PARAMS
+    assert widened_scope.json()["error"]["code"] == INVALID_PARAMS
+    assert called == []
+
+
+# --- canonical Task reads ----------------------------------------------------------
+
+
+def _detail(task: Task) -> SimpleNamespace:
+    """One composed TaskDetail: the gate detail carries its offered menu."""
+    gate = _pending_gate(task.workspace_id, task.id)
+    summary = _summary_item(task, actions=("start", "cancel_task"))
+    summary.current_gate = SimpleNamespace(gate=gate, actions=("approve", "cancel_task"))
+    return SimpleNamespace(
+        summary=summary,
+        current_plan=None,
+        sessions=[],
+        executions=[],
+        executions_total=0,
+        planning_bootstrap_stage=None,
+        review_loops=[],
+        pending_runtime_interactions=[],
+        pending_runtime_requests=[],
+        pending_runtime_requests_total=0,
+        outstanding_receipts=[],
+        outstanding_receipts_total=0,
+        outstanding_intents=[],
+        outstanding_intents_total=0,
+    )
+
+
+def test_get_task_projects_the_canonical_detail_with_gate_and_state_token(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(workspace_id, status=TaskStatus.WAITING_FOR_OWNER)
+    detail = _detail(task)
+    calls: list[dict[str, Any]] = []
+
+    def fake_get(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        calls.append(kwargs)
+        return detail
+
+    monkeypatch.setattr("openorc.services.task_reads.get_task_for_owner", fake_get)
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "get_task",
+                {"workspace_id": str(workspace_id), "task_id": str(task.id)},
+            )
+        )
+    assert calls[0]["task_id"] == task.id
+    assert calls[0]["profile_id"] == PROFILE_ID
+    structured = result["structuredContent"]["openorc"]
+    # The canonical read: the exact current gate and its backend-generated
+    # actions, the exact state_token, and the durable cost facts.
+    assert structured["id"] == str(task.id)
+    assert structured["status"] == "waiting_for_owner"
+    assert structured["state_token"] == str(task.state_token)
+    assert structured["current_owner_gate"]["actions"] == ["approve", "cancel_task"]
+    assert structured["current_owner_gate"]["gate_type"] == "implementation_authorization"
+    assert structured["current_owner_gate"]["status"] == "pending"
+    assert structured["cost"]["retained_cost_usd"] == "1.25"
+    assert structured["actions"] == ["start", "cancel_task"]
+    assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
+    _assert_tool_conforms(result, "get_task")
+
+
+def test_get_task_history_projects_historical_gates_without_actionable_menus(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Historical domain records, not reconstructed audit events: a
+    historical OwnerGate carries its decision record only, and the
+    projection dispatch covers the real domain vocabulary."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(workspace_id)
+    plan = PlanRevision(
+        id=uuid4(),
+        workspace_id=workspace_id,
+        task_id=task.id,
+        revision_number=1,
+        content="The plan.",
+        repository_base_sha="abc123",
+        created_at=NOW,
+    )
+    gate = OwnerGate(
+        id=uuid4(),
+        workspace_id=workspace_id,
+        task_id=task.id,
+        gate_type=OwnerGateType.MERGE_DECISION,
+        status=OwnerGateStatus.APPROVED,
+        plan_revision_id=None,
+        subject_head_sha="def456",
+        task_pull_request_id=uuid4(),
+        task_block_id=None,
+        decided_at=NOW,
+        created_at=NOW,
+    )
+    history = SimpleNamespace(
+        task_id=task.id,
+        collections=[
+            SimpleNamespace(name="plan_revisions", items=[plan], next_cursor="next-page", total=1),
+            SimpleNamespace(name="owner_gates", items=[gate], next_cursor=None, total=1),
+        ],
+    )
+    calls: list[dict[str, Any]] = []
+
+    def fake_history(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        calls.append(kwargs)
+        return history
+
+    monkeypatch.setattr("openorc.services.task_history.list_task_history_for_owner", fake_history)
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "get_task_history",
+                {"workspace_id": str(workspace_id), "task_id": str(task.id)},
+            )
+        )
+    assert calls[0]["task_id"] == task.id
+    assert calls[0]["collections"] is None
+    collections = result["structuredContent"]["collections"]
+    assert "actions" not in collections[1]["items"][0]  # never actionable
+    assert collections[1]["items"][0]["status"] == "approved"
+    assert collections[0]["items"][0]["content"] == "The plan."
+    assert collections[0]["next_cursor"] == "next-page"
+    _assert_tool_conforms(result, "get_task_history")
+
+
+def test_list_workflow_events_exposes_the_complete_audit_vocabulary(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: the audit read exposes the complete existing event
+    vocabulary — an event outside the ten selected C5 notification types is
+    projected like any other, proving no MCP-specific filtering exists."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    events = [
+        SimpleNamespace(
+            id=uuid4(),
+            workspace_id=workspace_id,
+            task_id=None,
+            event_type="workspace_configuration_changed",  # outside the C5 ten
+            actor_type="openorc",
+            actor_id=None,
+            subject_type=None,
+            subject_id=None,
+            context={},
+            created_at=NOW,
+        ),
+        SimpleNamespace(
+            id=uuid4(),
+            workspace_id=workspace_id,
+            task_id=uuid4(),
+            event_type="task_created",
+            actor_type="owner",
+            actor_id=str(PROFILE_ID),
+            subject_type="task",
+            subject_id=None,
+            context={"github_issue_number": 543},
+            created_at=NOW,
+        ),
+    ]
+    calls: list[dict[str, Any]] = []
+
+    def fake_workspace_events(*args: Any, **kwargs: Any) -> tuple[list[SimpleNamespace], str]:
+        calls.append(kwargs)
+        return events, "event-page-2"
+
+    monkeypatch.setattr(
+        "openorc.services.event_reads.list_workspace_events_for_owner", fake_workspace_events
+    )
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "list_workflow_events",
+                {"workspace_id": str(workspace_id), "scope": "workspace"},
+            )
+        )
+    assert calls[0]["workspace_id"] == workspace_id
+    assert calls[0]["profile_id"] == PROFILE_ID
+    structured = result["structuredContent"]
+    assert structured["next_cursor"] == "event-page-2"
+    types = [item["event_type"] for item in structured["items"]]
+    assert "workspace_configuration_changed" in types  # complete vocabulary
+    assert "task_created" in types
+    assert structured["items"][1]["actor_id"] == str(PROFILE_ID)
+    _assert_tool_conforms(result, "list_workflow_events")
+
+
+def test_list_workflow_events_task_scope_requires_the_exact_task(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    called: list[int] = []
+
+    def refuse(*args: Any, **kwargs: Any) -> tuple[list[Any], None]:
+        called.append(1)
+        return [], None
+
+    monkeypatch.setattr("openorc.services.event_reads.list_task_events_for_owner", refuse)
+    with client:
+        missing_task = _call_tool(
+            client,
+            token,
+            "list_workflow_events",
+            {"workspace_id": str(workspace_id), "scope": "task"},
+        )
+    assert missing_task.json()["error"]["code"] == INVALID_PARAMS
+    assert called == []
+
+
+# --- transient runtime reads --------------------------------------------------------
+
+
+def test_get_task_telemetry_reports_honestly_unknown_facts(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session that cannot be read reports every fact unknown, never
+    guessed; nothing is recorded durably by the read-and-discard snapshot."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(workspace_id)
+    session_id = uuid4()
+    projection = SimpleNamespace(
+        task_id=task.id,
+        sessions=[
+            SimpleNamespace(
+                task_agent_session_id=session_id,
+                role=_enum("producer"),
+                lifecycle_status=_enum("running"),
+                snapshot=None,
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        workflow_governance,
+        "build_cline_telemetry_factory",
+        lambda pool, *, workspace_id, task_id: object(),
+    )
+    monkeypatch.setattr(
+        workflow_governance,
+        "project_task_telemetry_snapshot",
+        lambda *args, **kwargs: projection,
+    )
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "get_task_telemetry",
+                {"workspace_id": str(workspace_id), "task_id": str(task.id)},
+            )
+        )
+    entry = result["structuredContent"]["sessions"][0]
+    assert entry["task_agent_session_id"] == str(session_id)
+    assert entry["connectivity"]["availability"] == "unknown"
+    assert entry["connectivity"]["value"] is None
+    assert entry["root_usage"]["value"] is None
+    _assert_tool_conforms(result, "get_task_telemetry")
+
+
+def test_get_task_reviewer_conversation_projects_the_transient_read(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(workspace_id)
+    session_id = uuid4()
+    projection = SimpleNamespace(
+        task_id=task.id,
+        reviewer_session_id=session_id,
+        messages=(
+            SimpleNamespace(index=0, kind="user", text="Hello"),
+            SimpleNamespace(index=1, kind="assistant", text=None),
+        ),
+    )
+    monkeypatch.setattr(
+        workflow_governance,
+        "build_cline_reviewer_conversation_factory",
+        lambda pool, *, workspace_id, task_id: object(),
+    )
+    monkeypatch.setattr(
+        workflow_governance,
+        "project_task_reviewer_conversation",
+        lambda *args, **kwargs: projection,
+    )
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "get_task_reviewer_conversation",
+                {"workspace_id": str(workspace_id), "task_id": str(task.id)},
+            )
+        )
+    structured = result["structuredContent"]
+    assert structured["reviewer_session_id"] == str(session_id)
+    assert structured["messages"] == [
+        {"index": 0, "kind": "user", "text": "Hello"},
+        {"index": 1, "kind": "assistant", "text": None},
+    ]
+    _assert_tool_conforms(result, "get_task_reviewer_conversation")
+
+
+def test_get_owner_gate_discussion_status_without_exchange_is_not_available(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    task_id = uuid4()
+    owner_gate_id = uuid4()
+    monkeypatch.setattr(
+        "openorc.services.task_owner_reviewer_discussion.get_owner_gate_discussion_status",
+        lambda *args, **kwargs: None,
+    )
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "get_owner_gate_discussion_status",
+                {
+                    "workspace_id": str(workspace_id),
+                    "task_id": str(task_id),
+                    "owner_gate_id": str(owner_gate_id),
+                },
+            )
+        )
+    assert result["isError"] is True
+    assert "structuredContent" not in result
+
+
+# --- consequential commands: complete composition -----------------------------------
+
+
+def test_create_task_re_proves_eligibility_through_the_service(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The offered action is navigation, never authorization: the intake
+    eligibility is freshly re-proved by the shared service, and the command
+    snapshot carries the exact post-write facts including the state_token."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    pool = _install_pool_seam(monkeypatch)
+    _install_github_client_seam(monkeypatch)
+    workspace_id = uuid4()
+    repository_id = uuid4()
+    issue_id = uuid4()
+    task = _task(workspace_id)
+    calls: list[dict[str, Any]] = []
+
+    def fake_intake(pool_arg, github_client, **kwargs: Any) -> SimpleNamespace:
+        calls.append({"pool": pool_arg, "github_client": github_client, **kwargs})
+        return SimpleNamespace(task=task, created=True)
+
+    monkeypatch.setattr(
+        "openorc.services.task_intake.intake_repository_task_for_issue_projection_for_owner",
+        fake_intake,
+    )
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "create_task",
+                {
+                    "workspace_id": str(workspace_id),
+                    "repository_id": str(repository_id),
+                    "issue_id": str(issue_id),
+                },
+            )
+        )
+    assert calls[0]["pool"] is pool
+    assert calls[0]["profile_id"] == PROFILE_ID
+    assert calls[0]["workspace_id"] == workspace_id
+    assert calls[0]["issue_id"] == issue_id
+    structured = result["structuredContent"]
+    assert structured["created"] is True
+    assert structured["task"]["task_id"] == str(task.id)
+    assert structured["task"]["status"] == "ready_to_plan"
+    assert structured["task"]["state_token"]
+    _assert_tool_conforms(result, "create_task")
+
+
+def test_start_task_composes_the_f11_queue_wake_submission_seam(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The queue-first Start submits its post-commit F11 wake through the
+    serving process's own operation seam, exactly like the REST router; the
+    wake outcome is separately-typed delivery evidence."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    _install_github_client_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(workspace_id, status=TaskStatus.QUEUED, queued_at=NOW)
+    captured: dict[str, Any] = {}
+
+    def fake_start(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        captured.update(kwargs)
+        return SimpleNamespace(
+            task=task, queue_wake_outcome=SubmissionOutcome.ACCEPTED_FOR_DELIVERY
+        )
+
+    monkeypatch.setattr("openorc.services.task_start.start_task_for_owner", fake_start)
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "start_task",
+                {
+                    "workspace_id": str(workspace_id),
+                    "task_id": str(task.id),
+                    "state_token": str(task.state_token),
+                },
+            )
+        )
+    assert isinstance(captured["queue_wake"], F1TaskQueueWakeSubmission)
+    assert captured["expected_state_token"] == task.state_token
+    structured = result["structuredContent"]
+    assert structured["task"]["status"] == "queued"
+    assert structured["task"]["queued_at"] == NOW.isoformat()
+    assert structured["queue_wake_outcome"] == "accepted_for_delivery"
+    _assert_tool_conforms(result, "start_task")
+
+
+def test_authorize_implementation_submits_the_f1_continuation_through_the_serving_process(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The committed approval arranges its already-owned E5→E6 F1
+    continuation post-commit, resolved from the serving process's own
+    submission seam; a committed outcome and its delivery evidence stay
+    separate facts."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    pool = _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(workspace_id, status=TaskStatus.IMPLEMENTING)
+    gate = _pending_gate(workspace_id, task.id)
+    authorization = SimpleNamespace(task=task, owner_gate=gate)
+    submissions: list[dict[str, Any]] = []
+
+    def fake_submit(authorization_arg, **kwargs: Any) -> SimpleNamespace:
+        submissions.append({"authorization": authorization_arg, **kwargs})
+        return SimpleNamespace(outcome=SubmissionOutcome.ACCEPTED_FOR_DELIVERY)
+
+    monkeypatch.setattr(
+        "openorc.services.task_implementation_authorization.approve_implementation_authorization",
+        lambda *args, **kwargs: authorization,
+    )
+    monkeypatch.setattr(
+        workflow_governance, "submit_authorized_implementation_after_approval", fake_submit
+    )
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "authorize_implementation",
+                {
+                    "workspace_id": str(workspace_id),
+                    "task_id": str(task.id),
+                    "owner_gate_id": str(gate.id),
+                    "state_token": str(task.state_token),
+                },
+            )
+        )
+    assert len(submissions) == 1
+    assert submissions[0]["authorization"] is authorization
+    assert submissions[0]["profile_id"] == PROFILE_ID
+    dependencies = submissions[0]["dependencies"]
+    # The continuation submits through the serving process's own seam — the
+    # same operation submitter and pool seam the REST router resolves.
+    assert (
+        dependencies.continuation_submitter_provider(None)
+        is cast(Any, client.app).state.operation_submitter
+    )
+    assert dependencies.database_pool_provider(None) is pool
+    structured = result["structuredContent"]
+    assert structured["task"]["status"] == "implementing"
+    assert structured["owner_gate"]["id"] == str(gate.id)
+    assert structured["continuation_outcome"] == "accepted_for_delivery"
+    _assert_tool_conforms(result, "authorize_implementation")
+
+
+def test_authorize_pr_publication_projects_committed_approval_and_delivery_evidence(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(workspace_id, status=TaskStatus.WAITING_FOR_OWNER)
+    gate = _pending_gate(workspace_id, task.id)
+    authorization = SimpleNamespace(task=task, owner_gate=gate)
+    submissions: list[dict[str, Any]] = []
+
+    def fake_submit(authorization_arg, **kwargs: Any) -> SimpleNamespace:
+        submissions.append({"authorization": authorization_arg, **kwargs})
+        return SimpleNamespace(outcome=SubmissionOutcome.UNCERTAIN)
+
+    monkeypatch.setattr(
+        "openorc.services.task_pr_authorization.approve_pr_authorization",
+        lambda *args, **kwargs: authorization,
+    )
+    monkeypatch.setattr(workflow_governance, "submit_pr_composition_after_approval", fake_submit)
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "authorize_pr_publication",
+                {
+                    "workspace_id": str(workspace_id),
+                    "task_id": str(task.id),
+                    "owner_gate_id": str(gate.id),
+                    "state_token": str(task.state_token),
+                },
+            )
+        )
+    assert len(submissions) == 1
+    # An uncertain continuation never fails or reverses the committed
+    # approval: the structured result carries both facts, distinctly.
+    structured = result["structuredContent"]
+    assert structured["task"]["status"] == "waiting_for_owner"
+    assert structured["continuation_outcome"] == "uncertain"
+    _assert_tool_conforms(result, "authorize_pr_publication")
+
+
+def test_resume_and_cost_continue_submit_the_original_session_continuation(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both blocked-Task continuation authorizations arrange the one-shot
+    original-session submission post-commit with separately-typed evidence."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(workspace_id, status=TaskStatus.REVIEWING)
+    gate = _pending_gate(workspace_id, task.id)
+    block = SimpleNamespace(id=uuid4(), reason=_enum("owner_abort"), created_at=NOW)
+    outcome = SimpleNamespace(task=task, resolved_owner_gate=gate, resolved_task_block=block)
+    submissions: list[dict[str, Any]] = []
+
+    def fake_submit(authorized, **kwargs: Any) -> SimpleNamespace:
+        submissions.append({"authorized": authorized, **kwargs})
+        return SimpleNamespace(outcome=SubmissionOutcome.ACCEPTED_FOR_DELIVERY)
+
+    monkeypatch.setattr(
+        workflow_governance, "submit_task_session_resume_after_authorization", fake_submit
+    )
+    gate_arguments = {
+        "workspace_id": str(workspace_id),
+        "task_id": str(task.id),
+        "owner_gate_id": str(gate.id),
+        "state_token": str(task.state_token),
+    }
+    monkeypatch.setattr(
+        "openorc.services.task_owner_resume.resume_task_after_abort",
+        lambda *args, **kwargs: outcome,
+    )
+    continue_outcome = SimpleNamespace(
+        task=task,
+        resolved_owner_gate=gate,
+        resolved_task_block=block,
+        effective_cost_threshold_usd=Decimal("17.50"),
+    )
+    monkeypatch.setattr(
+        "openorc.services.task_owner_cost_continue.continue_task_after_cost_limit",
+        lambda *args, **kwargs: continue_outcome,
+    )
+    with client:
+        resume_result = _result(_call_tool(client, token, "resume_task", gate_arguments))
+        continue_result = _result(
+            _call_tool(client, token, "continue_task_after_cost_limit", gate_arguments)
+        )
+    assert submissions[0]["authorized"] is outcome
+    assert submissions[1]["authorized"] is continue_outcome
+    assert len(submissions) == 2
+    resume_structured = resume_result["structuredContent"]
+    assert resume_structured["owner_gate"]["id"] == str(gate.id)
+    assert resume_structured["task_block"]["id"] == str(block.id)
+    assert resume_structured["continuation_outcome"] == "accepted_for_delivery"
+    _assert_tool_conforms(resume_result, "resume_task")
+    continue_structured = continue_result["structuredContent"]
+    # The refreshed spending threshold is exact decimal text.
+    assert continue_structured["effective_cost_threshold_usd"] == "17.50"
+    assert continue_structured["continuation_outcome"] == "accepted_for_delivery"
+    _assert_tool_conforms(continue_result, "continue_task_after_cost_limit")
+
+
+def test_approve_and_merge_pr_composes_the_f10_f12_seams_and_projects_the_outcome(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The merge command runs the real Owner merge through the shared
+    service with the F10/F12 submission seams composed, and the response
+    maps the service's classified outcome kinds verbatim — never blanket
+    success."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    _install_github_client_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(workspace_id, status=TaskStatus.REVIEWING)
+    gate = _pending_gate(workspace_id, task.id)
+    retry_gate = _pending_gate(workspace_id, task.id)
+    outcome = SimpleNamespace(
+        kind=_enum("retry_gate_installed"),
+        task=task,
+        pull_request=None,
+        retry_gate=retry_gate,
+        task_block=None,
+        merge_commit_sha=None,
+        retry_attempt=None,
+    )
+    captured: dict[str, Any] = {}
+
+    def fake_merge(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        captured.update(kwargs)
+        return outcome
+
+    monkeypatch.setattr("openorc.services.task_merge_lifecycle.request_task_merge", fake_merge)
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "approve_and_merge_pr",
+                {
+                    "workspace_id": str(workspace_id),
+                    "task_id": str(task.id),
+                    "owner_gate_id": str(gate.id),
+                    "state_token": str(task.state_token),
+                },
+            )
+        )
+    # The F10/F12 submission seams compose this serving process's submitter.
+    assert isinstance(
+        captured["terminal_finalization_submission"], F1TerminalFinalizationSubmission
+    )
+    assert captured["expected_state_token"] == task.state_token
+    assert captured["profile_id"] == PROFILE_ID
+    structured = result["structuredContent"]
+    # The classified kind is projected verbatim: a newly installed retry
+    # gate is the truthful disposition, not a merge confirmation.
+    assert structured["kind"] == "retry_gate_installed"
+    assert structured["merge_commit_sha"] is None
+    assert structured["retry_gate"]["id"] == str(retry_gate.id)
+    _assert_tool_conforms(result, "approve_and_merge_pr")
+
+
+def test_abort_task_projects_the_committed_block_and_dispatch_facts(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The interruption targets are derived by the service from durable
+    admitted-operation evidence; an acknowledged Interrupt is never
+    settlement."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(workspace_id, status=TaskStatus.IMPLEMENTING)
+    block = SimpleNamespace(id=uuid4(), reason=_enum("owner_action_required"), created_at=NOW)
+    outcome = SimpleNamespace(
+        kind=_enum("interrupted"),
+        task=task,
+        task_block=block,
+        interrupt_outcomes=(
+            SimpleNamespace(
+                task_interrupt_intent_id=uuid4(),
+                workflow_role=_enum("producer"),
+                status=_enum("dispatched"),
+                detail=None,
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        "openorc.services.task_abort.abort_task_activity_for_owner",
+        lambda *args, **kwargs: outcome,
+    )
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "abort_task",
+                {
+                    "workspace_id": str(workspace_id),
+                    "task_id": str(task.id),
+                    "state_token": str(task.state_token),
+                },
+            )
+        )
+    structured = result["structuredContent"]
+    assert structured["kind"] == "interrupted"
+    assert structured["task_block"]["reason"] == "owner_action_required"
+    assert structured["interrupt_outcomes"][0]["workflow_role"] == "producer"
+    assert structured["interrupt_outcomes"][0]["status"] == "dispatched"
+    _assert_tool_conforms(result, "abort_task")
+
+
+def test_stale_and_foreign_subjects_project_to_actionable_tool_errors(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The typed application vocabulary is the actionable tool execution
+    error: fail closed, hide missing/foreign subjects uniformly, and direct
+    the client to canonical reads — never protocol-level failures."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE)
+    _install_pool_seam(monkeypatch)
+    _install_github_client_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(workspace_id)
+
+    def stale(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        raise ConflictError("the addressed task state token is stale; re-query get_task")
+
+    def missing(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        raise NotFoundError("the requested task is not available in this workspace")
+
+    monkeypatch.setattr("openorc.services.task_cancellation.cancel_task", stale)
+    monkeypatch.setattr("openorc.services.task_reads.get_task_for_owner", missing)
+    with client:
+        stale_result = _result(
+            _call_tool(
+                client,
+                token,
+                "cancel_task",
+                {
+                    "workspace_id": str(workspace_id),
+                    "task_id": str(task.id),
+                    "state_token": str(uuid4()),
+                },
+            )
+        )
+        missing_result = _result(
+            _call_tool(
+                client,
+                token,
+                "get_task",
+                {"workspace_id": str(workspace_id), "task_id": str(task.id)},
+            )
+        )
+    assert stale_result["isError"] is True
+    assert "state token is stale" in stale_result["content"][0]["text"]
+    assert "structuredContent" not in stale_result
+    assert missing_result["isError"] is True
+    assert "not available in this workspace" in missing_result["content"][0]["text"]
+
+
+# --- the discussion admission seam ---------------------------------------------------
+
+
+def _prepare_discussion_seam(
+    monkeypatch: pytest.MonkeyPatch,
+    task: Task,
+    gate: OwnerGate,
+) -> tuple[SimpleNamespace, UUID]:
+    receipt_id = uuid4()
+    prepared = SimpleNamespace(
+        receipt=SimpleNamespace(id=receipt_id, status=_enum("claimed"), claimed_at=NOW),
+        owner_gate=gate,
+        reviewer_session=SimpleNamespace(id=uuid4()),
+        task=task,
+    )
+    monkeypatch.setattr(
+        "openorc.services.task_owner_reviewer_discussion.prepare_owner_reviewer_discussion",
+        lambda *args, **kwargs: prepared,
+    )
+    return prepared, receipt_id
+
+
+def _gate_arguments(task: Task, gate: OwnerGate) -> dict[str, Any]:
+    return {
+        "workspace_id": str(task.workspace_id),
+        "task_id": str(task.id),
+        "owner_gate_id": str(gate.id),
+        "message": "Please re-check the merge base.",
+    }
+
+
+def test_send_discussion_message_accepted_for_delivery_returns_the_receipt(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """202-equivalent transport acceptance only: the prepared receipt's
+    identity is returned for the separately-read durable lifecycle."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(workspace_id, status=TaskStatus.WAITING_FOR_OWNER)
+    gate = _pending_gate(workspace_id, task.id)
+    prepared, receipt_id = _prepare_discussion_seam(monkeypatch, task, gate)
+    submitter = _RecordingSubmitter(SubmissionOutcome.ACCEPTED_FOR_DELIVERY)
+    with client:
+        # The lifespan owns the serving process's submitter; the recorded
+        # fake replaces it deterministically for this session.
+        _patch_submitter(monkeypatch, client, submitter)
+        result = _result(
+            _call_tool(
+                client, token, "send_owner_gate_discussion_message", _gate_arguments(task, gate)
+            )
+        )
+    # The invocation composes the exact durable identities with the
+    # Reviewer role and the already-prepared gate-bound receipt.
+    assert len(submitter.invocations) == 1
+    payload = submitter.invocations[0].payload
+    assert payload.task.task_id == str(task.id)
+    assert payload.task.role.value == "reviewer"
+    assert payload.profile_id == str(PROFILE_ID)
+    assert payload.owner_gate_id == str(gate.id)
+    assert payload.receipt_id == str(receipt_id)
+    assert payload.message == "Please re-check the merge base."
+    structured = result["structuredContent"]
+    assert structured["receipt_id"] == str(receipt_id)
+    assert structured["reviewer_session_id"] == str(prepared.reviewer_session.id)
+    assert structured["status"] == "claimed"
+    _assert_tool_conforms(result, "send_owner_gate_discussion_message")
+
+
+def test_send_discussion_message_known_refusal_releases_the_prepared_receipt(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A positively refused submission means no worker will ever run: the
+    prepared receipt is released through the one-shot refusal transition and
+    the response is the honest failure — never acceptance."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(workspace_id, status=TaskStatus.WAITING_FOR_OWNER)
+    gate = _pending_gate(workspace_id, task.id)
+    _, receipt_id = _prepare_discussion_seam(monkeypatch, task, gate)
+    released: list[UUID] = []
+    monkeypatch.setattr(
+        "openorc.services.task_owner_reviewer_discussion.release_prepared_discussion_receipt",
+        lambda *args, **kwargs: released.append(kwargs["receipt_id"]),
+    )
+    with client:
+        _patch_submitter(monkeypatch, client, _RecordingSubmitter(SubmissionOutcome.KNOWN_REFUSED))
+        result = _result(
+            _call_tool(
+                client, token, "send_owner_gate_discussion_message", _gate_arguments(task, gate)
+            )
+        )
+    assert released == [receipt_id]
+    assert result["isError"] is True
+    assert "refused before delivery" in result["content"][0]["text"]
+    assert "structuredContent" not in result
+
+
+def test_send_discussion_message_uncertainty_keeps_the_receipt_claimed(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An uncertain submission is neither acceptance nor proven non-delivery:
+    the receipt stays conservatively claimed, OpenOrc never blindly
+    re-submits, and the status projection remains the Owner-visible truth."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(workspace_id, status=TaskStatus.WAITING_FOR_OWNER)
+    gate = _pending_gate(workspace_id, task.id)
+    _, receipt_id = _prepare_discussion_seam(monkeypatch, task, gate)
+    released: list[UUID] = []
+    monkeypatch.setattr(
+        "openorc.services.task_owner_reviewer_discussion.release_prepared_discussion_receipt",
+        lambda *args, **kwargs: released.append(kwargs["receipt_id"]),
+    )
+    with client:
+        _patch_submitter(monkeypatch, client, _RecordingSubmitter(SubmissionOutcome.UNCERTAIN))
+        result = _result(
+            _call_tool(
+                client, token, "send_owner_gate_discussion_message", _gate_arguments(task, gate)
+            )
+        )
+    assert released == []  # never claimed released on uncertainty
+    assert result["isError"] is True
+    assert "unknown" in result["content"][0]["text"]
