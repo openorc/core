@@ -31,6 +31,7 @@ from openorc.workers.invocation import OperationDependencies, RQQueueOperationSu
 from openorc.workers.queue_observer_registration import (
     QueueDetachedTurnObservationRegistrar,
 )
+from tests.conftest import install_startup_recovery_dependencies
 from tests.fakes.cline_sdk_backend import FakeClineSdkBackend
 from tests.test_services_task_detached_turn_observation import (
     _EXTERNAL_SESSION,
@@ -184,10 +185,17 @@ def test_every_invalid_credential_is_the_same_uniform_detail_free_rejection(
     assert _REGISTRATION_SECRET not in response.text
 
 
-def test_an_unconfigured_registration_secret_fails_closed(settings_factory: Any) -> None:
+def test_an_unconfigured_registration_secret_fails_closed(
+    settings_factory: Any, monkeypatch: Any
+) -> None:
     # A regular-mode serving process has no registration secret: the route
-    # refuses loudly rather than accepting unverified registrations.
-    with TestClient(create_app(settings_factory())) as client:
+    # refuses loudly rather than accepting unverified registrations. The
+    # lifespan's F11/F12 startup-recovery passes are bound deterministically
+    # (no-candidates scripted pool); the route behavior under test here is
+    # unchanged.
+    settings = settings_factory()
+    install_startup_recovery_dependencies(monkeypatch, settings)
+    with TestClient(create_app(settings)) as client:
         response = client.post("/internal/observer/registrations", json=_registration_body())
 
     assert response.status_code == 503

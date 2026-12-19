@@ -25,6 +25,7 @@ from openorc.workers.invocation import (
     WebhookDeliveryDispatchPayload,
 )
 from openorc.workers.local_executor import BoundedLocalExecutor
+from tests.conftest import install_startup_recovery_dependencies
 from tests.test_services_task_detached_turn_observation import (
     ScriptedConnection,
     _pool,
@@ -78,8 +79,14 @@ def test_healthz_returns_deterministic_payload(settings_factory: Callable[..., S
 
 def test_lifespan_owns_exactly_one_executor_in_regular_mode(
     settings_factory: Callable[..., Settings],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     settings = settings_factory()
+    # The lifespan's F11/F12 startup-recovery passes are bound deterministically
+    # (no-candidates scripted pool); the executor, observation host, and
+    # submitter wiring under test here stay exactly as the real composition
+    # root builds them.
+    install_startup_recovery_dependencies(monkeypatch, settings)
     app = create_app(settings)
 
     with TestClient(app) as client:

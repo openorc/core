@@ -68,9 +68,12 @@ jobs:
       - name: Run tests (pytest)
         # Required mode: the Python-to-Node bridge seam test must execute in
         # CI — a missing prerequisite is a hard failure, not a silent skip.
+        # --durations=20 keeps the slowest deterministic tests visible so
+        # accidental infrastructure waits or blocking regressions surface in
+        # every run instead of compounding silently.
         env:
           OPENORC_BRIDGE_SEAM_REQUIRED: "1"
-        run: .venv/bin/python -m pytest
+        run: .venv/bin/python -m pytest --durations=20
 
       - name: Lint (ruff check)
         run: .venv/bin/python -m ruff check .

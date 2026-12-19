@@ -21,6 +21,7 @@ from openorc.api.app import create_app
 from openorc.config import ExecutionMode, Settings
 from openorc.observability import shutdown_observability
 from openorc.workers.invocation import OperationDependencies
+from tests.conftest import install_startup_recovery_dependencies
 from tests.test_services_task_detached_turn_observation import (
     ScriptedConnection,
     _pool,
@@ -70,6 +71,10 @@ def test_lifespan_owns_exactly_one_listener_in_regular_mode(
     settings = settings_factory()
     listener = FakeNotificationListener()
     _install_listener_factory(monkeypatch, listener)
+    # The lifespan's F11/F12 startup-recovery passes are bound deterministically
+    # (no-candidates scripted pool); the listener ownership under test here
+    # stays exactly as the real lifespan performs it.
+    install_startup_recovery_dependencies(monkeypatch, settings)
     app = create_app(settings)
 
     with TestClient(app) as client:

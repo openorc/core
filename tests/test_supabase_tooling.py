@@ -729,6 +729,10 @@ def test_env_file_supplies_branch_configuration(
         env={
             "SUPABASE_STUB_BRANCH_POSTGRES_URL": BRANCH_DB_URL,
             "SUPABASE_STUB_BRANCH_API_URL": BRANCH_API_URL,
+            # The env-file precedence contract is the subject here, not the
+            # settle window: skip the default provisioning-settle sleep that
+            # the dedicated settle-behavior tests own.
+            "OPENORC_SUPABASE_BRANCH_SETTLE_SECONDS": "0",
         },
         with_migration=True,
     )
