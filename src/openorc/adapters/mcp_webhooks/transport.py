@@ -444,6 +444,16 @@ class OutboundWebhookClient:
                 if deadline_fired.is_set():
                     return WebhookPostEvidence(CATEGORY_TIMEOUT, status)
                 return WebhookPostEvidence(CATEGORY_TRANSPORT_FAILURE, status)
+            # A watchdog-induced shutdown can surface as a clean EOF: the
+            # deadline state is rechecked immediately after the read
+            # returns, before an empty chunk is interpreted as successful
+            # end-of-body.
+            if deadline_fired.is_set() or deadline - time.monotonic() <= 0:
+                return WebhookPostEvidence(
+                    CATEGORY_TIMEOUT,
+                    status,
+                    bytes(chunks[: self._max_response_body_bytes]),
+                )
             if not chunk:
                 break
             chunks += chunk
