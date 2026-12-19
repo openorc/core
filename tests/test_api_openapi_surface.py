@@ -76,6 +76,7 @@ _ISSUE_TASKS_PATH = (
 _PROJECT_PATH = "/api/v1/workspaces/{workspace_id}/projects/{project_id}"
 _ISSUES_PATH = "/api/v1/workspaces/{workspace_id}/repositories/{repository_id}/issues"
 _ISSUE_PATH = _ISSUES_PATH + "/{issue_id}"
+_ISSUE_BY_NUMBER_PATH = _ISSUES_PATH + "/by-number/{issue_number}"
 _WORKSPACE_REFRESH_PATH = "/api/v1/workspaces/{workspace_id}/refresh"
 _REPOSITORY_REFRESH_PATH = "/api/v1/workspaces/{workspace_id}/repositories/{repository_id}/refresh"
 _REFRESH_STATUS_PATH = _WORKSPACE_REFRESH_PATH + "/{refresh_id}"
@@ -142,6 +143,7 @@ _PUBLIC_V1_OPERATIONS: dict[tuple[str, str], str] = {
     (_ACCOUNT_DELETION_PATH, "delete"): "delete_account",
     (_ISSUES_PATH, "get"): "list_repository_github_issues",
     (_ISSUE_PATH, "get"): "get_repository_github_issue",
+    (_ISSUE_BY_NUMBER_PATH, "get"): "get_repository_github_issue_by_number",
     (_WORKSPACE_REFRESH_PATH, "post"): "request_workspace_github_refresh",
     (_REPOSITORY_REFRESH_PATH, "post"): "request_repository_github_refresh",
     (_REFRESH_STATUS_PATH, "get"): "get_workspace_github_refresh",
@@ -209,6 +211,7 @@ _OPERATION_TAGS: dict[tuple[str, str], str] = {
     (_ACCOUNT_DELETION_PATH, "delete"): "account",
     (_ISSUES_PATH, "get"): "github-issues",
     (_ISSUE_PATH, "get"): "github-issues",
+    (_ISSUE_BY_NUMBER_PATH, "get"): "github-issues",
     (_WORKSPACE_REFRESH_PATH, "post"): "github-refresh",
     (_REPOSITORY_REFRESH_PATH, "post"): "github-refresh",
     (_REFRESH_STATUS_PATH, "get"): "github-refresh",
@@ -272,6 +275,7 @@ _DOCUMENTED_ERROR_STATUSES: dict[tuple[str, str], set[str]] = {
     (_ACCOUNT_DELETION_PATH, "delete"): {"401", "409", "503"},
     (_ISSUES_PATH, "get"): {"401", "404", "422", "503"},
     (_ISSUE_PATH, "get"): {"401", "404", "422", "503"},
+    (_ISSUE_BY_NUMBER_PATH, "get"): {"401", "404", "422", "503"},
     (_WORKSPACE_REFRESH_PATH, "post"): {"401", "404", "409", "422", "503"},
     (_REPOSITORY_REFRESH_PATH, "post"): {"401", "404", "409", "422", "503"},
     (_REFRESH_STATUS_PATH, "get"): {"401", "404", "422", "503"},

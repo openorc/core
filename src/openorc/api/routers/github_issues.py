@@ -17,7 +17,7 @@ from __future__ import annotations
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Path, Query, Request
 
 from openorc.api.dependencies.application_errors import (
     DOCUMENTED_AUTH_401,
@@ -48,6 +48,7 @@ from openorc.domain.ownership import Profile
 from openorc.persistence.pool import get_database_pool
 from openorc.services import github_issue_reads
 from openorc.services.github_issue_reads import (
+    MAX_GITHUB_ISSUE_NUMBER,
     RELATION_PRESENTATION_BOUND,
     RepositoryIssueDetail,
     RepositoryIssueListItem,
@@ -59,6 +60,7 @@ AuthenticatedProfile = Annotated[Profile, Depends(authenticated_profile)]
 
 _ISSUES_PATH = "/workspaces/{workspace_id}/repositories/{repository_id}/issues"
 _ISSUE_PATH = "/workspaces/{workspace_id}/repositories/{repository_id}/issues/{issue_id}"
+_ISSUE_BY_NUMBER_PATH = _ISSUES_PATH + "/by-number/{issue_number}"
 
 _READ_RESPONSES: dict[int | str, dict[str, Any]] = {
     401: DOCUMENTED_AUTH_401,
@@ -276,37 +278,16 @@ def list_repository_issues(
     )
 
 
-@router.get(
-    _ISSUE_PATH,
-    response_model=GitHubIssueDetailRead,
-    operation_id="get_repository_github_issue",
-    responses=_READ_RESPONSES,
-)
-def get_repository_issue(
-    request: Request,
-    profile: AuthenticatedProfile,
-    workspace_id: UUID,
-    repository_id: UUID,
-    issue_id: UUID,
-) -> GitHubIssueDetailRead:
-    """Return one authorized GitHub issue projection's full detail.
+def _github_detail_block_to_wire(item: RepositoryIssueListItem) -> GitHubIssueDetailBlockRead:
+    """Map one composed item to the detail's full-body GitHub block.
 
-    Addressed by the internal projection UUID and scoped to the addressed
-    Workspace Repository; the detail carries the full nullable GitHub body
-    plus the same ownership-separated fact set as the list items.
+    Both the UUID-addressed and the issue-number-addressed detail routes
+    project through this one mapping, so the two read addresses emit the
+    identical canonical detail read model.
     """
-    settings: Settings = request.app.state.settings
-    detail: RepositoryIssueDetail = github_issue_reads.get_repository_issue_for_owner(
-        get_database_pool(settings),
-        profile_id=profile.id,
-        workspace_id=workspace_id,
-        repository_id=repository_id,
-        issue_id=issue_id,
-    )
-    item = detail.item
     projection = item.projection
     parent, sub_issues, sub_total, blocked_by, blocked_total = _relations_to_wire(item)
-    github_block = GitHubIssueDetailBlockRead(
+    return GitHubIssueDetailBlockRead(
         id=projection.identity.github_issue_id,
         number=projection.issue_number,
         title=projection.title,
@@ -335,7 +316,75 @@ def get_repository_issue(
         blocked_by=blocked_by,
         blocked_by_total=blocked_total,
     )
+
+
+@router.get(
+    _ISSUE_PATH,
+    response_model=GitHubIssueDetailRead,
+    operation_id="get_repository_github_issue",
+    responses=_READ_RESPONSES,
+)
+def get_repository_issue(
+    request: Request,
+    profile: AuthenticatedProfile,
+    workspace_id: UUID,
+    repository_id: UUID,
+    issue_id: UUID,
+) -> GitHubIssueDetailRead:
+    """Return one authorized GitHub issue projection's full detail.
+
+    Addressed by the internal projection UUID and scoped to the addressed
+    Workspace Repository; the detail carries the full nullable GitHub body
+    plus the same ownership-separated fact set as the list items.
+    """
+    settings: Settings = request.app.state.settings
+    detail: RepositoryIssueDetail = github_issue_reads.get_repository_issue_for_owner(
+        get_database_pool(settings),
+        profile_id=profile.id,
+        workspace_id=workspace_id,
+        repository_id=repository_id,
+        issue_id=issue_id,
+    )
+    item = detail.item
     return GitHubIssueDetailRead(
-        github=github_block,
+        github=_github_detail_block_to_wire(item),
+        openorc=_openorc_to_wire(item, workspace_id=workspace_id, repository_id=repository_id),
+    )
+
+
+@router.get(
+    _ISSUE_BY_NUMBER_PATH,
+    response_model=GitHubIssueDetailRead,
+    operation_id="get_repository_github_issue_by_number",
+    responses=_READ_RESPONSES,
+)
+def get_repository_issue_by_number(
+    request: Request,
+    profile: AuthenticatedProfile,
+    workspace_id: UUID,
+    repository_id: UUID,
+    issue_number: Annotated[int, Path(gt=0, le=MAX_GITHUB_ISSUE_NUMBER)],
+) -> GitHubIssueDetailRead:
+    """Return one authorized GitHub issue projection's full detail by its number.
+
+    The repository-local GitHub issue number is an alternate scoped read
+    address for the same durable projection the internal UUID route serves:
+    the identical composed detail read model, resolved only within the
+    addressed Workspace Repository's durable projection. A missing or
+    inaccessible projection is the same uniform not-found outcome, and the
+    stable GitHub identity plus the internal projection UUID stay the
+    canonical identities for every subsequent command.
+    """
+    settings: Settings = request.app.state.settings
+    detail: RepositoryIssueDetail = github_issue_reads.get_repository_issue_for_owner_by_number(
+        get_database_pool(settings),
+        profile_id=profile.id,
+        workspace_id=workspace_id,
+        repository_id=repository_id,
+        issue_number=issue_number,
+    )
+    item = detail.item
+    return GitHubIssueDetailRead(
+        github=_github_detail_block_to_wire(item),
         openorc=_openorc_to_wire(item, workspace_id=workspace_id, repository_id=repository_id),
     )

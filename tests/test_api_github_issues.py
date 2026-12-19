@@ -121,10 +121,12 @@ def service_seam(monkeypatch: pytest.MonkeyPatch):
         list_items: list[RepositoryIssueListItem] | None = None,
         list_cursor: str | None = None,
         detail: RepositoryIssueDetail | None = None,
+        number_detail: RepositoryIssueDetail | None = None,
         list_error: Exception | None = None,
         detail_error: Exception | None = None,
+        number_error: Exception | None = None,
     ) -> dict[str, Any]:
-        seam: dict[str, Any] = {"lists": [], "details": []}
+        seam: dict[str, Any] = {"lists": [], "details": [], "number_details": []}
 
         def _fake_get_database_pool(settings: Any) -> object:
             return object()
@@ -142,9 +144,19 @@ def service_seam(monkeypatch: pytest.MonkeyPatch):
             assert detail is not None
             return detail
 
+        def _detail_by_number(pool: Any, **command: Any) -> Any:
+            seam["number_details"].append(command)
+            if number_error is not None:
+                raise number_error
+            assert number_detail is not None
+            return number_detail
+
         monkeypatch.setattr(github_issues_router, "get_database_pool", _fake_get_database_pool)
         monkeypatch.setattr(github_issue_reads, "list_repository_issues_for_owner", _list)
         monkeypatch.setattr(github_issue_reads, "get_repository_issue_for_owner", _detail)
+        monkeypatch.setattr(
+            github_issue_reads, "get_repository_issue_for_owner_by_number", _detail_by_number
+        )
         return seam
 
     return _make
@@ -369,3 +381,80 @@ def test_a_foreign_workspace_issue_is_the_uniform_not_found(
 
     assert response.status_code == 404
     assert seam["details"][0]["workspace_id"] == workspace_id
+
+
+def test_the_by_number_detail_is_the_identical_canonical_detail(
+    service_seam, settings_factory, owner_profile
+) -> None:
+    workspace_id = uuid.uuid4()
+    repository_id = uuid.uuid4()
+    item = _item(workspace_id, repository_id)
+    detail = RepositoryIssueDetail(item=item)
+    seam = service_seam(detail=detail, number_detail=detail)
+    client = _client(settings_factory(), owner_profile)
+    issue_base = f"/api/v1/workspaces/{workspace_id}/repositories/{repository_id}/issues"
+
+    uuid_response = client.get(f"{issue_base}/{item.projection.id}")
+    number_response = client.get(f"{issue_base}/by-number/{item.projection.issue_number}")
+
+    # The issue number is an alternate scoped read address for the same
+    # durable projection: identical canonical detail, including the stable
+    # GitHub identity and the internal projection UUID.
+    assert uuid_response.status_code == 200
+    assert number_response.status_code == 200
+    assert number_response.json() == uuid_response.json()
+    assert number_response.json()["github"]["id"] == item.projection.identity.github_issue_id
+    assert number_response.json()["github"]["number"] == item.projection.issue_number
+    assert number_response.json()["openorc"]["id"] == str(item.projection.id)
+    assert number_response.json()["openorc"]["actions"] == ["create_task"]
+    assert seam["number_details"] == [
+        {
+            "profile_id": owner_profile.id,
+            "workspace_id": workspace_id,
+            "repository_id": repository_id,
+            "issue_number": item.projection.issue_number,
+        }
+    ]
+
+
+def test_a_missing_or_foreign_by_number_projection_is_the_uniform_not_found(
+    service_seam, settings_factory, owner_profile
+) -> None:
+    workspace_id = uuid.uuid4()
+    repository_id = uuid.uuid4()
+    seam = service_seam(number_error=NotFoundError("not available"))
+    client = _client(settings_factory(), owner_profile)
+
+    response = client.get(
+        f"/api/v1/workspaces/{workspace_id}/repositories/{repository_id}/issues/by-number/375"
+    )
+
+    assert response.status_code == 404
+    assert seam["number_details"][0]["workspace_id"] == workspace_id
+
+
+def test_an_out_of_domain_by_number_path_is_rejected_before_the_service(
+    service_seam, settings_factory, owner_profile
+) -> None:
+    workspace_id = uuid.uuid4()
+    repository_id = uuid.uuid4()
+    seam = service_seam()
+    client = _client(settings_factory(), owner_profile)
+    issue_base = f"/api/v1/workspaces/{workspace_id}/repositories/{repository_id}/issues"
+
+    zero_response = client.get(f"{issue_base}/by-number/0")
+    negative_response = client.get(f"{issue_base}/by-number/-1")
+    non_integer_response = client.get(f"{issue_base}/by-number/not-a-number")
+    # The documented positive-integer number is bounded by the persisted
+    # numeric domain (PostgreSQL bigint): an oversized positive integer is
+    # also out-of-domain and never reaches the service.
+    oversized_response = client.get(f"{issue_base}/by-number/{2**63}")
+
+    # The documented positive-integer number is path-validated before any
+    # service invocation; out-of-domain or malformed values are the normal
+    # 422 input contract, never a lookup attempt.
+    assert zero_response.status_code == 422
+    assert negative_response.status_code == 422
+    assert non_integer_response.status_code == 422
+    assert oversized_response.status_code == 422
+    assert seam["number_details"] == []
