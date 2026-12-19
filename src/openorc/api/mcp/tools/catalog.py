@@ -19,7 +19,16 @@ amounts) without importing the FastAPI DTOs.
 
 from __future__ import annotations
 
-from mcp_types import Tool, ToolAnnotations
+from mcp_types import Tool
+
+from openorc.api.mcp.tools.transport import DATE_TIME_FIELD as _DATE_TIME
+from openorc.api.mcp.tools.transport import INT_FIELD as _INT
+from openorc.api.mcp.tools.transport import TEXT_FIELD as _TEXT
+from openorc.api.mcp.tools.transport import UUID_FIELD as _UUID
+from openorc.api.mcp.tools.transport import list_envelope as _list_of
+from openorc.api.mcp.tools.transport import nullable_schema as _nullable
+from openorc.api.mcp.tools.transport import object_schema as _object
+from openorc.api.mcp.tools.transport import tool_annotations as _annotations
 
 __all__ = ["MCP_SERVER_INSTRUCTIONS", "CATALOG_TOOLS"]
 
@@ -35,60 +44,14 @@ MCP_SERVER_INSTRUCTIONS = (
     "installations through the list_* tools. Claims and routes are unverified "
     "Owner configuration — establish recorded facts with request_github_refresh "
     "and re-read the affected resources afterwards. Current Workspace settings "
-    "are always read through get_workspace, never assumed from a change result."
+    "are always read through get_workspace, never assumed from a change result. "
+    "Connections and per-role runtime bindings are Workspace-scoped too: "
+    "discover Connections with list_connections and read the current role "
+    "binding with get_role_binding before replace_role_binding, re-querying "
+    "the binding afterwards."
 )
 
 
-def _object(
-    properties: dict[str, object],
-    required: list[str],
-    *,
-    additional_properties: bool = False,
-    conditionals: list[dict[str, object]] | None = None,
-) -> dict[str, object]:
-    """One typed object schema (draft 2020-12).
-
-    ``additional_properties=True`` closes the object: undeclared properties
-    are rejected as invalid requests, so a misspelled identifier can never
-    be silently ignored. ``conditionals`` carries draft-2020-12 ``if/then``
-    refinements for tools whose required properties depend on a declared
-    discriminator value.
-    """
-    schema: dict[str, object] = {"type": "object", "properties": properties, "required": required}
-    if additional_properties:
-        schema["additionalProperties"] = False
-    if conditionals:
-        schema["allOf"] = conditionals
-    return schema
-
-
-def _nullable(schema: dict[str, object]) -> dict[str, object]:
-    """One object-typed field that is also legitimately null (absent block)."""
-    return {**schema, "type": ["object", "null"]}
-
-
-def _annotations(
-    *,
-    read_only: bool = False,
-    destructive: bool = False,
-    idempotent: bool = False,
-    open_world: bool = False,
-) -> ToolAnnotations:
-    """One explicit standard annotation set reflecting actual effects."""
-    return ToolAnnotations(
-        read_only_hint=read_only,
-        destructive_hint=destructive,
-        idempotent_hint=idempotent,
-        open_world_hint=open_world,
-    )
-
-
-# --- shared field schemas -----------------------------------------------------
-
-_UUID = {"type": "string", "format": "uuid"}
-_INT = {"type": "integer"}
-_TEXT = {"type": "string"}
-_DATE_TIME = {"type": "string", "format": "date-time"}
 # Exact USD amounts are canonical decimal text (never a binary float), like
 # the REST wire contract; requests may carry the text or a JSON number, and
 # explicit null disables the spending policy.
@@ -352,21 +315,6 @@ _BUDGET_CHANGE_SCHEMA: dict[str, object] = {
         "new_default_task_budget_usd",
     ],
 }
-
-
-def _list_of(item_schema: dict[str, object]) -> dict[str, object]:
-    """The complete-collection result envelope: every authorized record, no cap.
-
-    The ``items`` envelope keeps the legacy-negotiation structural
-    restriction (``structuredContent`` is a JSON object at its root) while
-    carrying the complete deterministic collection the owning service
-    returns.
-    """
-    return {
-        "type": "object",
-        "properties": {"items": {"type": "array", "items": item_schema}},
-        "required": ["items"],
-    }
 
 
 # --- the approved catalog (exact identifiers) ---------------------------------

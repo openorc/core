@@ -51,7 +51,7 @@ from openorc.api.mcp.admission import (
     McpRateLimitMiddleware,
     McpUnavailableOutcomeMiddleware,
 )
-from openorc.api.mcp.tools import build_workspace_github_tools
+from openorc.api.mcp.tools import build_mcp_tools
 from openorc.api.mcp.tools.catalog import MCP_SERVER_INSTRUCTIONS
 from openorc.config import Settings
 from openorc.persistence.pool import get_database_pool
@@ -123,20 +123,20 @@ def build_mcp_surface(settings: Settings) -> McpSurface | None:
         compat_profile_id=compat_profile_id,
     )
 
-    # The MCP protocol server (issue #525, extended by issue #541): ordinary
-    # SDK initialization and capability negotiation only. The owning AX
-    # leaves register their tool catalogs on this server here: the C2
-    # Workspace & GitHub leaf's handlers advertise the exact approved
-    # catalog and dispatch every execution through the shared application
-    # services — no extra tools, no synthetic capability, and no production
-    # placeholder. The concise standard instructions field carries
-    # product/resource navigation only.
-    workspace_github_tools = build_workspace_github_tools(settings)
+    # The MCP protocol server (issue #525, extended by issues #541/#542):
+    # ordinary SDK initialization and capability negotiation only. The
+    # owning AX leaves compose their exact approved catalogs on this server
+    # here: every tool advertisement is registered exactly once and every
+    # execution dispatches through the shared application services — no
+    # extra tools, no synthetic capability, and no production placeholder.
+    # The concise standard instructions field carries product/resource
+    # navigation only.
+    mcp_tools = build_mcp_tools(settings)
     mcp_server = Server(
         name=_MCP_SERVER_NAME,
         instructions=MCP_SERVER_INSTRUCTIONS,
-        on_list_tools=workspace_github_tools.on_list_tools,
-        on_call_tool=workspace_github_tools.on_call_tool,
+        on_list_tools=mcp_tools.on_list_tools,
+        on_call_tool=mcp_tools.on_call_tool,
     )
     session_manager = StreamableHTTPSessionManager(
         app=mcp_server,
