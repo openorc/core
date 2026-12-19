@@ -80,6 +80,7 @@ from openorc.persistence.deletion import (
 from openorc.persistence.ownership import get_workspace_for_update
 from openorc.persistence.pool import DatabasePool
 from openorc.persistence.runtime_control_secrets import RuntimeControlSecretReferenceError
+from openorc.services import mcp_event_subscriptions
 from openorc.services.connection_authority import (
     OWNER_CONFIGURATION_AUTHORITY,
     ConfigurationAuthority,
@@ -399,6 +400,12 @@ def purge_archived_task_record(
                     workspace_id=workspace_id,
                     task_id=task_id,
                 )
+                # Subscriptions filtered to this exact Task are true-owned
+                # Task state (issue #544): their rows and referenced Vault
+                # signing secrets go before the purge cascade.
+                mcp_event_subscriptions.cleanup_task_subscription_secrets(
+                    transaction_pool, task_id=task_id
+                )
                 purged = purge_archived_task(transaction_pool, task_id)
                 if purged is None:
                     # The Task vanished between the scope resolution and the
@@ -540,6 +547,13 @@ def delete_workspace_record(
                 raise ConflictError(_PROTECTED_WORKSPACE_MESSAGE)
             for connection in connections:
                 _cleanup_connection_credential(transaction_pool, connection)
+            # The Workspace's MCP Events webhook subscriptions are true-owned
+            # Workspace state (issue #544): their rows and referenced Vault
+            # signing secrets are cleaned up explicitly before the aggregate
+            # deletion — a cascade never silently orphans a secret reference.
+            mcp_event_subscriptions.cleanup_workspace_subscription_secrets(
+                transaction_pool, workspace_id=workspace_id
+            )
             deleted = delete_workspace(transaction_pool, workspace_id)
             if deleted is None:
                 # Unreachable while the composition holds the root lock.

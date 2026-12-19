@@ -272,8 +272,13 @@ def test_modern_protocol_request_admits_a_resource_bound_token(
     assert result["supportedVersions"] == [MODERN_PROTOCOL_VERSION]
     # The tools capability (issues #541/#542): the composed AX leaves'
     # registered catalog is the advertised capability; the catalog never
-    # changes at runtime, so the listChanged flag is absent (False).
-    assert result["capabilities"] == {"tools": {"listChanged": False}}
+    # changes at runtime, so the listChanged flag is absent (False). The
+    # official MCP Events extension (issue #544) is advertised beside it
+    # with its empty settings object (no list-change notifications).
+    assert result["capabilities"] == {
+        "tools": {"listChanged": False},
+        "extensions": {"io.modelcontextprotocol/events": {}},
+    }
     assert result["instructions"].startswith("OpenOrc is a Cline-first")
     assert result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "openorc"
     assert response.headers["content-type"].startswith("application/json")

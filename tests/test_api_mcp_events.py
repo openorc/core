@@ -1,0 +1,471 @@
+"""Deterministic protocol tests for the MCP Events extension (issue #544).
+
+The tests drive the ACTUAL composed application (``create_app`` with the MCP
+surface and the events extension applied through the SDK's public extension
+seam) over real HTTP via the test client, with only the external-world edges
+made deterministic: the Supabase Auth verifier is bound to an in-memory JWKS,
+the admission seams are recorded fakes (the established issue #525 test
+scaffolding), and the subscription lifecycle service is a recorded fake at
+the focused transport↔service boundary. The wire behavior — the extension
+negotiation advertisement, the exact ``events/list`` catalog conformance,
+the params validation, the pinned error-code projection, the emit-only
+result shapes, and ordinary tool coexistence — is the real SDK-plus-Core
+integration behavior. The lifecycle's durable behavior is proven by the
+integration suite and the service's pure decision surfaces by the
+deterministic service tests.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from mcp_types import CLIENT_CAPABILITIES_META_KEY, PROTOCOL_VERSION_META_KEY
+
+from openorc.services.mcp_event_subscriptions import (
+    CallbackEndpointVerificationError,
+    EventNotInCatalogError,
+    SubscriptionForbiddenError,
+    SubscriptionGrant,
+    SubscriptionKeyNotFoundError,
+    SubscriptionQuotaExceededError,
+)
+from tests.test_api_mcp import (
+    CLIENT_ID,
+    MODERN_PROTOCOL_VERSION,
+    RESOURCE,
+    _client_token,
+    _mcp_client,
+)
+
+EVENTS_IDENTIFIER = "io.modelcontextprotocol/events"
+
+
+@pytest.fixture()
+def recorded_subscribe(monkeypatch: pytest.MonkeyPatch) -> RecordedSubscriptionService:
+    """The transport↔service boundary fake: records and replays outcomes."""
+    fake = RecordedSubscriptionService()
+    import openorc.api.mcp.events.extension as extension_module
+
+    monkeypatch.setattr(extension_module, "subscribe_mcp_event_webhook", fake.subscribe)
+    monkeypatch.setattr(extension_module, "unsubscribe_mcp_event_webhook", fake.unsubscribe)
+    return fake
+
+
+class RecordedSubscriptionService:
+    """Recording stand-in for the subscription lifecycle service seam."""
+
+    def __init__(self) -> None:
+        self.subscribe_calls: list[dict[str, Any]] = []
+        self.unsubscribe_calls: list[dict[str, Any]] = []
+        self.subscribe_error: Exception | None = None
+        self.unsubscribe_error: Exception | None = None
+
+    def subscribe(self, _pool: object, **kwargs: Any) -> SubscriptionGrant:
+        self.subscribe_calls.append(kwargs)
+        if self.subscribe_error is not None:
+            raise self.subscribe_error
+        return SubscriptionGrant(
+            subscription_id="01234567-89ab-cdef-0123-456789abcdef",
+            refresh_before=datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC),
+        )
+
+    def unsubscribe(self, _pool: object, **kwargs: Any) -> None:
+        self.unsubscribe_calls.append(kwargs)
+        if self.unsubscribe_error is not None:
+            raise self.unsubscribe_error
+
+
+def _events_request(
+    method: str,
+    token: str,
+    params: dict[str, Any],
+    *,
+    request_id: int = 2,
+) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": method,
+        "params": {
+            "_meta": {
+                PROTOCOL_VERSION_META_KEY: MODERN_PROTOCOL_VERSION,
+                CLIENT_CAPABILITIES_META_KEY: {"extensions": {EVENTS_IDENTIFIER: {}}},
+            },
+            **params,
+        },
+    }
+
+
+def _events_headers(token: str, method: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "MCP-Protocol-Version": MODERN_PROTOCOL_VERSION,
+        "MCP-Method": method,
+    }
+
+
+def _post(
+    client: TestClient,
+    token: str,
+    method: str,
+    params: dict[str, Any],
+    *,
+    request_id: int = 2,
+) -> dict[str, Any]:
+    response = client.post(
+        "/mcp",
+        json=_events_request(method, token, params, request_id=request_id),
+        headers=_events_headers(token, method),
+    )
+    # A JSON-RPC error may surface as an HTTP-level 4xx (the transport's
+    # own invalid-request semantics); the body carries the JSON-RPC outcome.
+    return response.json()
+
+
+def _subscribe_params(**overrides: Any) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "name": "task_created",
+        "delivery": {
+            "mode": "webhook",
+            "url": "https://receiver.example.com/hooks/mcp",
+            "secret": "whsec_" + _b64(bytes(range(24))),
+        },
+        "arguments": {"workspace_id": "11111111-1111-1111-1111-111111111111"},
+    }
+    params.update(overrides)
+    return params
+
+
+def _b64(raw: bytes) -> str:
+    import base64
+
+    return base64.b64encode(raw).decode()
+
+
+class TestNegotiation:
+    def test_server_discover_advertises_the_extension_with_empty_settings(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            response = client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "server/discover",
+                    "params": {
+                        "_meta": {
+                            PROTOCOL_VERSION_META_KEY: MODERN_PROTOCOL_VERSION,
+                            CLIENT_CAPABILITIES_META_KEY: {},
+                        }
+                    },
+                },
+                headers=_events_headers(token, "server/discover"),
+            )
+            assert response.status_code == 200
+            capabilities = response.json()["result"]["capabilities"]
+            assert capabilities["extensions"][EVENTS_IDENTIFIER] == {}
+
+
+class TestEventsList:
+    def test_the_catalog_is_the_complete_static_11_descriptor_list(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            payload = _post(client, token, "events/list", {})
+            result = payload["result"]
+            assert result["resultType"] == "complete"
+            assert "nextCursor" not in result
+            events = result["events"]
+            assert len(events) == 11
+            names = [event["name"] for event in events]
+            assert names[0] == "workspace_configuration_changed"
+            assert all(event["delivery"] == ["webhook"] for event in events)
+            assert all(event["inputSchema"]["additionalProperties"] is False for event in events)
+
+    def test_a_client_supplied_cursor_is_rejected_not_paginated(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            payload = _post(client, token, "events/list", {"cursor": "opaque"})
+            assert payload["error"]["code"] == -32602
+
+
+class TestSubscribe:
+    def test_a_valid_subscribe_grants_the_pinned_emit_only_result(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            payload = _post(client, token, "events/subscribe", _subscribe_params())
+            result = payload["result"]
+            assert result["id"] == "01234567-89ab-cdef-0123-456789abcdef"
+            assert result["refreshBefore"] == "2026-12-21T12:00:00+00:00"
+            assert result["cursor"] is None
+            assert result["truncated"] is False
+            assert result["resultType"] == "complete"
+
+    def test_the_identity_comes_from_the_verified_admission_only(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        subject = uuid4()
+        token = _client_token(key, aud=RESOURCE, subject=subject)
+        with client:
+            _post(client, token, "events/subscribe", _subscribe_params())
+        principal = recorded_subscribe.subscribe_calls[0]["principal"]
+        assert principal.profile_id == subject
+        assert str(principal.oauth_client_id) == CLIENT_ID
+        assert principal.resource_scope == RESOURCE
+        assert principal.admission_mode == "strict"
+
+    def test_an_unknown_event_name_is_the_pinned_not_found(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            payload = _post(
+                client, token, "events/subscribe", _subscribe_params(name="no_such_event")
+            )
+            error = payload["error"]
+            assert error["code"] == -32023
+            assert error["data"] == {"kind": "event"}
+
+    def test_an_unsupported_delivery_mode_is_the_pinned_unsupported(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            params = _subscribe_params(
+                delivery={
+                    "mode": "push",
+                    "url": "https://r.example.com/h",
+                    "secret": "whsec_" + _b64(bytes(range(24))),
+                }
+            )
+            payload = _post(client, token, "events/subscribe", params)
+            error = payload["error"]
+            assert error["code"] == -32026
+            assert error["data"] == {"feature": "deliveryMode", "value": "push"}
+
+    def test_a_malformed_callback_url_is_invalid_params(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            params = _subscribe_params(
+                delivery={
+                    "mode": "webhook",
+                    "url": "http://insecure.example.com/h",
+                    "secret": "whsec_" + _b64(bytes(range(24))),
+                }
+            )
+            payload = _post(client, token, "events/subscribe", params)
+            assert payload["error"]["code"] == -32602
+
+    def test_a_malformed_secret_is_invalid_params(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            params = _subscribe_params(
+                delivery={
+                    "mode": "webhook",
+                    "url": "https://r.example.com/h",
+                    "secret": "not-a-whsec",
+                }
+            )
+            payload = _post(client, token, "events/subscribe", params)
+            assert payload["error"]["code"] == -32602
+
+    @pytest.mark.parametrize(
+        ("error", "expected_code", "expected_data"),
+        [
+            (
+                EventNotInCatalogError("the requested event is not available"),
+                -32023,
+                {"kind": "event"},
+            ),
+            (
+                SubscriptionKeyNotFoundError("no subscription matches this key"),
+                -32023,
+                {"kind": "subscription"},
+            ),
+            (SubscriptionForbiddenError("not permitted"), -32024, None),
+            (
+                SubscriptionQuotaExceededError(
+                    "limit", limit="subscriptions", max_subscriptions=128
+                ),
+                -32025,
+                {"limit": "subscriptions", "max": 128},
+            ),
+            (
+                CallbackEndpointVerificationError("failed", reason="challenge_failed"),
+                -32027,
+                {"reason": "challenge_failed"},
+            ),
+        ],
+    )
+    def test_the_service_vocabulary_projects_onto_the_pinned_codes(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+        error: Exception,
+        expected_code: int,
+        expected_data: dict[str, Any] | None,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        recorded_subscribe.subscribe_error = error
+        with client:
+            payload = _post(client, token, "events/subscribe", _subscribe_params())
+            assert payload["error"]["code"] == expected_code
+            if expected_data is None:
+                assert "data" not in payload["error"]
+            else:
+                assert payload["error"]["data"] == expected_data
+
+    def test_dependency_unavailability_is_never_a_revoked_authority(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+    ) -> None:
+        from openorc.services.errors import ExternalOperationUncertainError
+
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        recorded_subscribe.subscribe_error = ExternalOperationUncertainError(
+            "the subscription grant authority is temporarily unavailable"
+        )
+        with client:
+            payload = _post(client, token, "events/subscribe", _subscribe_params())
+            assert payload["error"]["code"] == -32603
+            assert "revoked" not in payload["error"]["message"]
+
+    def test_the_ttl_suggestion_reaches_the_service(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            _post(client, token, "events/subscribe", _subscribe_params(ttlMs=60_000))
+            _post(client, token, "events/subscribe", _subscribe_params(ttlMs=None), request_id=3)
+            _post(client, token, "events/subscribe", _subscribe_params(), request_id=4)
+        suggestions = [call["ttl_suggestion_ms"] for call in recorded_subscribe.subscribe_calls]
+        assert suggestions == [60_000, None, None]
+
+
+class TestUnsubscribe:
+    def test_a_valid_unsubscribe_returns_the_empty_standard_result(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            payload = _post(
+                client,
+                token,
+                "events/unsubscribe",
+                {
+                    "name": "task_created",
+                    "delivery": {"url": "https://receiver.example.com/hooks/mcp"},
+                    "arguments": {"workspace_id": "11111111-1111-1111-1111-111111111111"},
+                },
+            )
+            result = payload["result"]
+            # The SDK's runner stamps its standard serverInfo _meta onto the
+            # handler's result; the protocol fields are the empty Result's.
+            assert result["resultType"] == "complete"
+            assert set(result) - {"_meta"} == {"resultType"}
+
+    def test_a_foreign_or_missing_key_is_the_uniform_not_found(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        recorded_subscribe.unsubscribe_error = SubscriptionKeyNotFoundError(
+            "no subscription matches this key"
+        )
+        with client:
+            payload = _post(
+                client,
+                token,
+                "events/unsubscribe",
+                {
+                    "name": "task_created",
+                    "delivery": {"url": "https://receiver.example.com/hooks/mcp"},
+                },
+            )
+            assert payload["error"]["code"] == -32023
+            assert payload["error"]["data"] == {"kind": "subscription"}
+
+
+class TestOrdinaryCoexistence:
+    def test_the_approved_tool_catalog_is_unchanged_beside_the_extension(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            payload = _post(client, token, "tools/list", {})
+            tools = payload["result"]["tools"]
+            assert len(tools) == 44
+            tool_names = {tool["name"] for tool in tools}
+            assert not any(name.startswith("events/") for name in tool_names)

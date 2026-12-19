@@ -118,6 +118,7 @@ from openorc.persistence.ownership import (
 )
 from openorc.persistence.pool import DatabasePool
 from openorc.persistence.runtime_control_secrets import RuntimeControlSecretReferenceError
+from openorc.services import mcp_event_subscriptions
 from openorc.services.errors import (
     ConflictError,
     ExternalOperationFailedError,
@@ -237,6 +238,12 @@ def _revoke_profile_runtime_credentials(transaction_pool, *, profile_id: UUID) -
                 )
         disconnect_connection(transaction_pool, connection.id)
     _revoke_profile_github_user_authorization(transaction_pool, profile_id=profile_id)
+    # The Profile's MCP Events webhook subscriptions are true-owned account
+    # state (issue #544): their rows and referenced Vault signing secrets go
+    # in the same revocation transaction, before the external Auth delete.
+    mcp_event_subscriptions.cleanup_profile_subscription_secrets(
+        transaction_pool, profile_id=profile_id
+    )
 
 
 def _revoke_profile_github_user_authorization(transaction_pool, *, profile_id: UUID) -> None:

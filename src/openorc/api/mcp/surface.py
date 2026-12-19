@@ -51,6 +51,7 @@ from openorc.api.mcp.admission import (
     McpRateLimitMiddleware,
     McpUnavailableOutcomeMiddleware,
 )
+from openorc.api.mcp.events import apply_events_extension, build_mcp_events_extension
 from openorc.api.mcp.tools import build_mcp_tools
 from openorc.api.mcp.tools.catalog import MCP_SERVER_INSTRUCTIONS
 from openorc.config import Settings
@@ -138,6 +139,11 @@ def build_mcp_surface(settings: Settings) -> McpSurface | None:
         on_list_tools=mcp_tools.on_list_tools,
         on_call_tool=mcp_tools.on_call_tool,
     )
+    # The official MCP Events extension (issue #544) composes onto the same
+    # server through the SDK's public extension application: the static
+    # catalog advertisement and the three webhook-mode methods, additive to
+    # the approved tool catalog and enabled only with the surface itself.
+    apply_events_extension(mcp_server, build_mcp_events_extension(settings))
     session_manager = StreamableHTTPSessionManager(
         app=mcp_server,
         event_store=None,

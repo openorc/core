@@ -45,6 +45,23 @@ from openorc.services.workspace_authorization import require_profile_workspace
 _OBSERVED = datetime(2026, 9, 22, 12, 0, 0, tzinfo=UTC)
 
 
+@pytest.fixture(autouse=True)
+def _record_subscription_cleanup(monkeypatch: pytest.MonkeyPatch) -> list[UUID]:
+    """Record the #544 profile subscription-cleanup seam instead of scripting
+    its durable SQL into every revocation sequence (the real lifecycle is
+    proven by the integration suite and the subscription service tests)."""
+    import openorc.services.mcp_event_subscriptions as subscription_service
+
+    calls: list[UUID] = []
+
+    def fake_cleanup(pool: Any, *, profile_id: UUID) -> int:
+        calls.append(profile_id)
+        return 0
+
+    monkeypatch.setattr(subscription_service, "cleanup_profile_subscription_secrets", fake_cleanup)
+    return calls
+
+
 class FakeCursor:
     """Returns one canned row (or canned rows), like a psycopg cursor."""
 
@@ -972,3 +989,29 @@ def test_revocation_allows_a_retired_protected_connection() -> None:
     sqls = [sql for sql, _ in conn.executed]
     assert any("update openorc.connections" in sql for sql in sqls)
     assert admin.delete_calls == [profile_id]
+
+
+def test_deletion_revocation_composes_the_profile_subscription_cleanup(
+    _record_subscription_cleanup: list[UUID],
+) -> None:
+    """The Profile's #544 webhook subscriptions and their Vault secrets are
+    cleaned up inside the same revocation transaction (issue #544), after
+    the credential and GitHub-authorization revocations and before the
+    external Auth delete."""
+    profile_id = uuid.uuid4()
+    conn = ScriptedConnection(
+        [
+            _profile_attempt_row(profile_id),
+            (1,),  # claim
+            [],  # zero Connections
+            None,  # pending-flow correlation cleanup: none pending
+            None,  # no current GitHub authorization to revoke
+        ]
+    )
+    admin = FakeAdminClient()
+    admin.delete_results.append(None)
+
+    outcome = account_lifecycle.delete_account(_pool(conn), admin, profile_id=profile_id)
+
+    assert outcome == AccountDeletionOutcome(profile_id=profile_id, result="deleted")
+    assert _record_subscription_cleanup == [profile_id]
