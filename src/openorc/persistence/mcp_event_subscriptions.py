@@ -67,7 +67,7 @@ ADMISSION_MODE_COMPATIBILITY: Final[str] = "compatibility"
 
 _COLUMNS: Final[str] = (
     "id, profile_id, workspace_id, task_id, oauth_client_id, session_id, "
-    "resource_scope, admission_mode, event_name, arguments, callback_url, "
+    "resource_scope, issuer, admission_mode, event_name, arguments, callback_url, "
     "secret_reference, previous_secret_reference, previous_secret_expires_at, "
     "secret_fingerprint, url_verified_at, expires_at, revision, created_at, updated_at"
 )
@@ -95,6 +95,7 @@ class McpEventSubscriptionRow:
     oauth_client_id: UUID
     session_id: UUID
     resource_scope: str
+    issuer: str
     admission_mode: str
     event_name: str
     arguments: str
@@ -116,6 +117,7 @@ def compute_subscription_id(
     oauth_client_id: UUID,
     session_id: UUID,
     resource_scope: str,
+    issuer: str,
     admission_mode: str,
     callback_url: str,
     event_name: str,
@@ -134,6 +136,7 @@ def compute_subscription_id(
             str(oauth_client_id),
             str(session_id),
             resource_scope,
+            issuer,
             admission_mode,
             callback_url,
             event_name,
@@ -164,19 +167,20 @@ def _subscription_from_row(row: Sequence[Any]) -> McpEventSubscriptionRow:
         oauth_client_id=row[4],
         session_id=row[5],
         resource_scope=row[6],
-        admission_mode=row[7],
-        event_name=row[8],
-        arguments=canonical_arguments_json(row[9]),
-        callback_url=row[10],
-        secret_reference=row[11],
-        previous_secret_reference=row[12],
-        previous_secret_expires_at=row[13],
-        secret_fingerprint=row[14],
-        url_verified_at=row[15],
-        expires_at=row[16],
-        revision=row[17],
-        created_at=row[18],
-        updated_at=row[19],
+        issuer=row[7],
+        admission_mode=row[8],
+        event_name=row[9],
+        arguments=canonical_arguments_json(row[10]),
+        callback_url=row[11],
+        secret_reference=row[12],
+        previous_secret_reference=row[13],
+        previous_secret_expires_at=row[14],
+        secret_fingerprint=row[15],
+        url_verified_at=row[16],
+        expires_at=row[17],
+        revision=row[18],
+        created_at=row[19],
+        updated_at=row[20],
     )
 
 
@@ -220,30 +224,56 @@ def lock_profile_for_subscription_mutation(pool: DatabasePool, *, profile_id: UU
         )
 
 
-def count_live_subscriptions(pool: DatabasePool, *, profile_id: UUID, now: datetime) -> int:
-    """Count the Profile's live (unexpired) subscriptions — the quota basis."""
+def count_live_subscriptions(
+    pool: DatabasePool, *, profile_id: UUID, now: datetime, exclude_id: UUID | None = None
+) -> int:
+    """Count the Profile's live (unexpired) subscriptions — the quota basis.
+
+    ``exclude_id`` removes one row from the count: an expired key's
+    reactivation counts as a new live slot, so its own expired row (which
+    no longer counts) must not mask the decision."""
     with transaction(pool) as conn:
         row = conn.execute(
             "select count(*) from openorc.mcp_event_subscriptions "
-            "where profile_id = %s and expires_at > %s",
-            (profile_id, now),
+            "where profile_id = %s and expires_at > %s "
+            "and (%s::uuid is null or id <> %s::uuid)",
+            (profile_id, now, exclude_id, exclude_id),
         ).fetchone()
     assert row is not None, "count(*) always returns one row"
     return int(row[0])
 
 
 def newest_verification_evidence(
-    pool: DatabasePool, *, profile_id: UUID, callback_url: str, verified_after: datetime
+    pool: DatabasePool,
+    *,
+    principal: tuple[UUID, UUID, UUID, str, str, str],
+    callback_url: str,
+    verified_after: datetime,
 ) -> datetime | None:
     """Return the newest successful verification instant for the exact
-    (principal, callback URL) pair within the caller's evidence window, or
-    None. Evidence is bounded successful verification of that same pair —
-    never reused across principals or different URLs."""
+    (grant-bound principal, callback URL) pair within the caller's evidence
+    window, or None. The principal members are (Profile, OAuth client,
+    OAuth session, resource scope, issuer, admission mode): evidence is
+    bounded successful verification of that same pair — never reused across
+    principals, sessions, clients, issuers, resources, policies or
+    different URLs."""
+    profile_id, oauth_client_id, session_id, resource_scope, issuer, admission_mode = principal
     with transaction(pool) as conn:
         row = conn.execute(
             "select max(url_verified_at) from openorc.mcp_event_subscriptions "
-            "where profile_id = %s and callback_url = %s and url_verified_at > %s",
-            (profile_id, callback_url, verified_after),
+            "where profile_id = %s and oauth_client_id = %s and session_id = %s "
+            "and resource_scope = %s and issuer = %s and admission_mode = %s "
+            "and callback_url = %s and url_verified_at > %s",
+            (
+                profile_id,
+                oauth_client_id,
+                session_id,
+                resource_scope,
+                issuer,
+                admission_mode,
+                callback_url,
+                verified_after,
+            ),
         ).fetchone()
     return None if row is None else row[0]
 
@@ -258,6 +288,7 @@ def insert_subscription(
     oauth_client_id: UUID,
     session_id: UUID,
     resource_scope: str,
+    issuer: str,
     admission_mode: str,
     event_name: str,
     arguments_json: str,
@@ -274,7 +305,7 @@ def insert_subscription(
     with transaction(pool) as conn:
         row = conn.execute(
             f"insert into openorc.mcp_event_subscriptions ({_COLUMNS}) values ("
-            "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, null, null, "
+            "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, null, null, "
             "%s, %s, %s, 0, now(), now()) returning " + _COLUMNS,
             (
                 subscription_id,
@@ -284,6 +315,7 @@ def insert_subscription(
                 oauth_client_id,
                 session_id,
                 resource_scope,
+                issuer,
                 admission_mode,
                 event_name,
                 arguments_json,
@@ -373,15 +405,16 @@ def list_eligible_for_event(
 
     The C6 handoff's candidate query: an active (unexpired) subscription of
     the exact event name and Workspace matches when it filters the whole
-    Workspace (``task_id`` null) or the exact committed Task. Exact
-    ownership/currentness is re-proved by the caller before any send; this
-    query never trusts the filter schema alone."""
+    Workspace (``task_id`` null) or the exact committed Task — a
+    Workspace-wide filter covers every Task occurrence in the Workspace. A
+    Workspace-level occurrence (no Task) only matches Workspace-wide rows.
+    Exact ownership/currentness is re-proved by the caller before any send;
+    this query never trusts the filter schema alone."""
     with transaction(pool) as conn:
         rows = conn.execute(
             f"select {_COLUMNS} from openorc.mcp_event_subscriptions "
             "where workspace_id = %s and event_name = %s and expires_at > %s "
-            "and ((%s::uuid is null and task_id is null) "
-            "or (task_id is not null and task_id = %s::uuid))",
+            "and (task_id is null or (%s::uuid is not null and task_id = %s::uuid))",
             (workspace_id, event_name, now, task_id, task_id),
         ).fetchall()
     return [_subscription_from_row(row) for row in rows]

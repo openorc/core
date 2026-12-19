@@ -4,12 +4,16 @@
 These tests run against the explicitly supplied, already-migrated
 non-production database and prove the durable grant-bound subscription
 lifecycle end to end: atomic subscription/Vault-secret creation, idempotent
-same-key refresh without secret multiplication, rotation with the bounded
-previous-reference grace, unsubscribe and expiry reclamation with their
-secret cleanup, the per-Profile live-subscription quota, the verification
-evidence reuse window, the aggregate-deletion cleanup integration, and the
-C6 matching seam. They are excluded from the ordinary deterministic baseline
-by the repository pytest configuration.
+same-key refresh without secret multiplication, rotation retaining only the
+current secret and the immediate predecessor (successive rotations never
+orphan a Vault secret), unsubscribe and expiry reclamation with their secret
+cleanup, the per-Profile live-subscription quota (including expired-key
+reactivation), the verification-evidence isolation across sessions and
+clients, the authoritative re-proofs inside the commit transaction (a grant
+revoked during the challenge installs nothing), the aggregate-deletion
+cleanup integration, and the C6 matching seam including Workspace-wide
+filters covering Task occurrences. They are excluded from the ordinary
+deterministic baseline by the repository pytest configuration.
 
 Run explicitly when a target has been made available:
 
@@ -20,10 +24,11 @@ Run explicitly when a target has been made available:
 The #551 verification network boundary is replaced by recording/failing
 verifier fakes at the service's own seam — this suite owns the durable
 lifecycle, not the address/signature matrix (which #551's focused suite
-owns). The Supabase Auth session lookup runs against the established
+owns). The real Supabase Auth session lookup runs against the established
 test-only schema fixture (the integration role cannot install DDL on the
-Supabase-owned namespace). Per-test transaction rollback keeps every
-scenario isolated, including the Vault rows.
+Supabase-owned namespace) — it is never mocked away on the paths under
+test. Per-test transaction rollback keeps every scenario isolated,
+including the Vault rows.
 """
 
 from __future__ import annotations
@@ -48,6 +53,7 @@ from openorc.services.mcp_event_subscriptions import (
     CallbackEndpointVerificationError,
     McpEventPrincipal,
     SubscriptionForbiddenError,
+    SubscriptionKeyNotFoundError,
     SubscriptionQuotaExceededError,
     bounded_subscription_cleanup_pass,
     cleanup_task_subscription_secrets,
@@ -78,6 +84,7 @@ create table if not exists {schema}.sessions (
 
 _NOW = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
 _RESOURCE_SCOPE = "https://mcp.example.com/mcp"
+_ISSUER = "https://issuer.example.com/auth/v1"
 _CALLBACK_URL = "https://receiver.example.com/hooks/mcp"
 
 
@@ -109,9 +116,13 @@ def _install_auth_fixture(conn: Connection[Any], monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(auth_sessions_module, "AUTH_SCHEMA", _TEST_SCHEMA)
 
 
-def _insert_live_session(
-    conn: Connection[Any], *, user_id: uuid.UUID, oauth_client_id: uuid.UUID
-) -> uuid.UUID:
+def _insert_live_grant(
+    conn: Connection[Any], *, user_id: uuid.UUID
+) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
+    """Insert one live OAuth client + session for the user and return the
+    exact (client, session) identity the principal must carry — the same
+    identifiers the real lookup correlates."""
+    oauth_client_id = uuid.uuid4()
     session_id = uuid.uuid4()
     conn.execute(
         psycopg_sql.SQL("insert into {schema}.oauth_clients (id) values (%s)").format(
@@ -125,7 +136,7 @@ def _insert_live_session(
         ).format(schema=psycopg_sql.Identifier(_TEST_SCHEMA)),
         (session_id, user_id, oauth_client_id),
     )
-    return session_id
+    return oauth_client_id, session_id, session_id
 
 
 def _principal(
@@ -139,6 +150,7 @@ def _principal(
         oauth_client_id=oauth_client_id,
         session_id=session_id,
         resource_scope=_RESOURCE_SCOPE,
+        issuer=_ISSUER,
         admission_mode="strict",
     )
 
@@ -249,6 +261,12 @@ def _row(pool: DatabasePool, subscription_id: uuid.UUID) -> subscriptions.McpEve
     return row
 
 
+def _seeded_principal(conn: Connection[Any], *, profile_id: uuid.UUID) -> McpEventPrincipal:
+    """Seed one live grant and return its exact principal."""
+    oauth_client_id, session_id, _ = _insert_live_grant(conn, user_id=profile_id)
+    return _principal(profile_id=profile_id, oauth_client_id=oauth_client_id, session_id=session_id)
+
+
 class TestAuthorizedSubscriptionLifecycle:
     def test_an_authorized_subscribe_creates_the_durable_row_and_its_vault_secret(
         self, conn: Connection[Any], monkeypatch: pytest.MonkeyPatch
@@ -256,19 +274,13 @@ class TestAuthorizedSubscriptionLifecycle:
         _install_auth_fixture(conn, monkeypatch)
         profile_id = _insert_profile(conn)
         workspace_id = _insert_workspace(conn, profile_id)
-        oauth_client_id, session_id = uuid.uuid4(), uuid.uuid4()
-        _insert_live_session(conn, user_id=profile_id, oauth_client_id=oauth_client_id)
         pool = cast(DatabasePool, _SingleConnectionPool(conn))
         verifier_calls: list[str] = []
 
         grant = _subscribe(
             pool,
             conn,
-            principal=_principal(
-                profile_id=profile_id,
-                oauth_client_id=oauth_client_id,
-                session_id=session_id,
-            ),
+            principal=_seeded_principal(conn, profile_id=profile_id),
             arguments={"workspace_id": str(workspace_id)},
             verifier_calls=verifier_calls,
         )
@@ -283,6 +295,7 @@ class TestAuthorizedSubscriptionLifecycle:
         assert row.event_name == "task_created"
         assert row.callback_url == _CALLBACK_URL
         assert row.resource_scope == _RESOURCE_SCOPE
+        assert row.issuer == _ISSUER
         assert row.admission_mode == "strict"
         assert row.revision == 0
         assert _secret_exists(pool, row.secret_reference)
@@ -293,13 +306,9 @@ class TestAuthorizedSubscriptionLifecycle:
         _install_auth_fixture(conn, monkeypatch)
         profile_id = _insert_profile(conn)
         workspace_id = _insert_workspace(conn, profile_id)
-        oauth_client_id, session_id = uuid.uuid4(), uuid.uuid4()
-        _insert_live_session(conn, user_id=profile_id, oauth_client_id=oauth_client_id)
         pool = cast(DatabasePool, _SingleConnectionPool(conn))
         verifier_calls: list[str] = []
-        principal = _principal(
-            profile_id=profile_id, oauth_client_id=oauth_client_id, session_id=session_id
-        )
+        principal = _seeded_principal(conn, profile_id=profile_id)
         arguments = {"workspace_id": str(workspace_id)}
         first = _subscribe(
             pool, conn, principal=principal, arguments=arguments, verifier_calls=verifier_calls
@@ -327,16 +336,11 @@ class TestAuthorizedSubscriptionLifecycle:
         _install_auth_fixture(conn, monkeypatch)
         profile_id = _insert_profile(conn)
         workspace_id = _insert_workspace(conn, profile_id)
-        oauth_client_id, session_id = uuid.uuid4(), uuid.uuid4()
-        _insert_live_session(conn, user_id=profile_id, oauth_client_id=oauth_client_id)
         pool = cast(DatabasePool, _SingleConnectionPool(conn))
-        principal = _principal(
-            profile_id=profile_id, oauth_client_id=oauth_client_id, session_id=session_id
-        )
+        principal = _seeded_principal(conn, profile_id=profile_id)
         arguments = {"workspace_id": str(workspace_id)}
         first = _subscribe(pool, conn, principal=principal, arguments=arguments)
-        first_row = _row(pool, uuid.UUID(first.subscription_id))
-        old_reference = first_row.secret_reference
+        old_reference = _row(pool, uuid.UUID(first.subscription_id)).secret_reference
 
         second = _subscribe(
             pool,
@@ -369,22 +373,62 @@ class TestAuthorizedSubscriptionLifecycle:
         assert not _secret_exists(pool, old_reference)
         assert _secret_exists(pool, pruned.secret_reference)
 
+    def test_successive_rotations_never_orphan_a_displaced_secret(
+        self, conn: Connection[Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A -> B -> C within the grace window: A's Vault secret is deleted
+        atomically when B displaces it as the previous reference; only the
+        current secret and the immediate predecessor are ever retained."""
+        _install_auth_fixture(conn, monkeypatch)
+        profile_id = _insert_profile(conn)
+        workspace_id = _insert_workspace(conn, profile_id)
+        pool = cast(DatabasePool, _SingleConnectionPool(conn))
+        principal = _seeded_principal(conn, profile_id=profile_id)
+        arguments = {"workspace_id": str(workspace_id)}
+
+        first = _subscribe(pool, conn, principal=principal, arguments=arguments)
+        reference_a = _row(pool, uuid.UUID(first.subscription_id)).secret_reference
+        _subscribe(
+            pool,
+            conn,
+            principal=principal,
+            arguments=arguments,
+            secret="whsec_" + base64.b64encode(bytes(range(1, 25))).decode(),
+            now=_NOW + timedelta(minutes=1),
+        )
+        after_b = _row(pool, uuid.UUID(first.subscription_id))
+        reference_b = after_b.secret_reference
+        assert after_b.previous_secret_reference == reference_a
+
+        third = _subscribe(
+            pool,
+            conn,
+            principal=principal,
+            arguments=arguments,
+            secret="whsec_" + base64.b64encode(bytes(range(2, 26))).decode(),
+            now=_NOW + timedelta(minutes=2),
+        )
+        assert third.subscription_id == first.subscription_id
+        after_c = _row(pool, uuid.UUID(first.subscription_id))
+        assert after_c.secret_reference not in (reference_a,)
+        assert after_c.previous_secret_reference == reference_b
+        # A's secret was deleted in the B -> C rotation composition; B is
+        # still within its grace and C is current.
+        assert not _secret_exists(pool, reference_a)
+        assert _secret_exists(pool, reference_b)
+        assert _secret_exists(pool, after_c.secret_reference)
+
     def test_unsubscribe_removes_the_row_and_both_secret_references(
         self, conn: Connection[Any], monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _install_auth_fixture(conn, monkeypatch)
         profile_id = _insert_profile(conn)
         workspace_id = _insert_workspace(conn, profile_id)
-        oauth_client_id, session_id = uuid.uuid4(), uuid.uuid4()
-        _insert_live_session(conn, user_id=profile_id, oauth_client_id=oauth_client_id)
         pool = cast(DatabasePool, _SingleConnectionPool(conn))
-        principal = _principal(
-            profile_id=profile_id, oauth_client_id=oauth_client_id, session_id=session_id
-        )
+        principal = _seeded_principal(conn, profile_id=profile_id)
         arguments = {"workspace_id": str(workspace_id)}
         grant = _subscribe(pool, conn, principal=principal, arguments=arguments)
-        row = _row(pool, uuid.UUID(grant.subscription_id))
-        current_reference = row.secret_reference
+        current_reference = _row(pool, uuid.UUID(grant.subscription_id)).secret_reference
         _subscribe(
             pool,
             conn,
@@ -436,101 +480,31 @@ class TestAuthorizationAndBounds:
         assert verifier_calls == []
         assert _row_count(conn, "profile_id = %s", (profile_id,)) == 0
 
-    def test_an_unavailable_session_authority_is_never_a_revoked_grant(
-        self,
-        conn: Connection[Any],
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        _install_auth_fixture(conn, monkeypatch)
-        profile_id = _insert_profile(conn)
-        workspace_id = _insert_workspace(conn, profile_id)
-        oauth_client_id, session_id = uuid.uuid4(), uuid.uuid4()
-        _insert_live_session(conn, user_id=profile_id, oauth_client_id=oauth_client_id)
-
-        import psycopg
-
-        from openorc.persistence import auth_sessions as auth_sessions_module
-
-        def unavailable(*args: Any, **kwargs: Any) -> None:
-            raise psycopg.Error("the authority is down")
-
-        monkeypatch.setattr(auth_sessions_module, "lookup_live_oauth_session", unavailable)
-        pool = cast(DatabasePool, _SingleConnectionPool(conn))
-        with pytest.raises(ExternalOperationUncertainError):
-            _subscribe(
-                pool,
-                conn,
-                principal=_principal(
-                    profile_id=profile_id,
-                    oauth_client_id=oauth_client_id,
-                    session_id=session_id,
-                ),
-                arguments={"workspace_id": str(workspace_id)},
-            )
-
-    def test_the_per_profile_live_subscription_quota_bounds_new_keys(
+    def test_a_grant_revoked_during_the_challenge_installs_nothing(
         self, conn: Connection[Any], monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """The authoritative re-proofs run inside the commit transaction: a
+        session revoked while the challenge is in flight can never install a
+        subscription or its Vault secret."""
         _install_auth_fixture(conn, monkeypatch)
         profile_id = _insert_profile(conn)
         workspace_id = _insert_workspace(conn, profile_id)
-        oauth_client_id, session_id = uuid.uuid4(), uuid.uuid4()
-        _insert_live_session(conn, user_id=profile_id, oauth_client_id=oauth_client_id)
-        pool = cast(DatabasePool, _SingleConnectionPool(conn))
-        for _ in range(subscriptions.MAX_SUBSCRIPTIONS_PER_PROFILE):
-            conn.execute(
-                "insert into openorc.mcp_event_subscriptions (id, profile_id, workspace_id, "
-                "oauth_client_id, session_id, resource_scope, admission_mode, event_name, "
-                "arguments, callback_url, secret_reference, secret_fingerprint, "
-                "url_verified_at, expires_at) "
-                "values (%s, %s, %s, %s, %s, %s, 'strict', 'task_created', %s::jsonb, %s, "
-                "'openorc:mcp-webhook-subscription:v1:vault:00000000-0000-0000-0000-000000000001', "
-                "'fp', %s, %s)",
-                (
-                    uuid.uuid4(),
-                    profile_id,
-                    workspace_id,
-                    oauth_client_id,
-                    session_id,
-                    _RESOURCE_SCOPE,
-                    '{"workspace_id":"00000000-0000-0000-0000-000000000009"}',
-                    "https://filler.example.com/hooks",
-                    _NOW,
-                    _NOW + timedelta(hours=1),
-                ),
-            )
-        with pytest.raises(SubscriptionQuotaExceededError) as excinfo:
-            _subscribe(
-                pool,
-                conn,
-                principal=_principal(
-                    profile_id=profile_id,
-                    oauth_client_id=oauth_client_id,
-                    session_id=session_id,
-                ),
-                arguments={"workspace_id": str(workspace_id)},
-            )
-        assert excinfo.value.max_subscriptions == subscriptions.MAX_SUBSCRIPTIONS_PER_PROFILE
-
-    def test_a_failed_challenge_yields_no_active_new_subscription(
-        self, conn: Connection[Any], monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _install_auth_fixture(conn, monkeypatch)
-        profile_id = _insert_profile(conn)
-        workspace_id = _insert_workspace(conn, profile_id)
-        oauth_client_id, session_id = uuid.uuid4(), uuid.uuid4()
-        _insert_live_session(conn, user_id=profile_id, oauth_client_id=oauth_client_id)
+        oauth_client_id, session_id, _ = _insert_live_grant(conn, user_id=profile_id)
         pool = cast(DatabasePool, _SingleConnectionPool(conn))
 
-        def failing_verifier(
+        def revoking_verifier(
             destination: WebhookDestination, secrets: Any, subscription_id: str
         ) -> None:
-            raise CallbackEndpointVerificationError(
-                "the callback endpoint did not verify the subscription challenge",
-                reason="challenge_failed",
+            # The signed challenge "succeeds" while the grant is revoked
+            # out from under it (the session row disappears).
+            conn.execute(
+                psycopg_sql.SQL("delete from {schema}.sessions where id = %s").format(
+                    schema=psycopg_sql.Identifier(_TEST_SCHEMA)
+                ),
+                (session_id,),
             )
 
-        with pytest.raises(CallbackEndpointVerificationError):
+        with pytest.raises(SubscriptionForbiddenError):
             subscribe_mcp_event_webhook(
                 pool,
                 principal=_principal(
@@ -544,9 +518,250 @@ class TestAuthorizationAndBounds:
                 signing_secret="whsec_" + base64.b64encode(bytes(range(24))).decode(),
                 ttl_suggestion_ms=None,
                 now=_NOW,
+                verify_callback=revoking_verifier,
+            )
+        assert _row_count(conn, "profile_id = %s", (profile_id,)) == 0
+
+    def test_an_unavailable_session_authority_is_never_a_revoked_grant(
+        self,
+        conn: Connection[Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _install_auth_fixture(conn, monkeypatch)
+        profile_id = _insert_profile(conn)
+        workspace_id = _insert_workspace(conn, profile_id)
+        principal = _seeded_principal(conn, profile_id=profile_id)
+
+        import psycopg
+
+        def unavailable(*args: Any, **kwargs: Any) -> None:
+            raise psycopg.Error("the authority is down")
+
+        # The service imports the lookup by name; patch its own binding.
+        monkeypatch.setattr(subscriptions, "lookup_live_oauth_session", unavailable)
+        pool = cast(DatabasePool, _SingleConnectionPool(conn))
+        with pytest.raises(ExternalOperationUncertainError):
+            _subscribe(
+                pool,
+                conn,
+                principal=principal,
+                arguments={"workspace_id": str(workspace_id)},
+            )
+
+    def test_the_per_profile_live_subscription_quota_bounds_new_keys(
+        self, conn: Connection[Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_auth_fixture(conn, monkeypatch)
+        profile_id = _insert_profile(conn)
+        workspace_id = _insert_workspace(conn, profile_id)
+        pool = cast(DatabasePool, _SingleConnectionPool(conn))
+        principal = _seeded_principal(conn, profile_id=profile_id)
+        for index in range(subscriptions.MAX_SUBSCRIPTIONS_PER_PROFILE):
+            conn.execute(
+                "insert into openorc.mcp_event_subscriptions (id, profile_id, workspace_id, "
+                "oauth_client_id, session_id, resource_scope, issuer, admission_mode, "
+                "event_name, arguments, callback_url, secret_reference, "
+                "secret_fingerprint, url_verified_at, expires_at) "
+                "values (%s, %s, %s, %s, %s, %s, %s, 'strict', 'task_created', %s::jsonb, %s, "
+                "'openorc:mcp-webhook-subscription:v1:vault:00000000-0000-0000-0000-000000000001', "
+                "'fp', %s, %s)",
+                (
+                    uuid.uuid4(),
+                    profile_id,
+                    workspace_id,
+                    principal.oauth_client_id,
+                    principal.session_id,
+                    _RESOURCE_SCOPE,
+                    _ISSUER,
+                    '{"workspace_id":"00000000-0000-0000-0000-000000000009"}',
+                    f"https://filler-{index}.example.com/hooks",
+                    _NOW,
+                    _NOW + timedelta(hours=1),
+                ),
+            )
+        with pytest.raises(SubscriptionQuotaExceededError) as excinfo:
+            _subscribe(
+                pool,
+                conn,
+                principal=principal,
+                arguments={"workspace_id": str(workspace_id)},
+            )
+        assert excinfo.value.max_subscriptions == subscriptions.MAX_SUBSCRIPTIONS_PER_PROFILE
+
+    def test_reactivating_an_expired_key_consumes_a_new_live_slot(
+        self, conn: Connection[Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_auth_fixture(conn, monkeypatch)
+        profile_id = _insert_profile(conn)
+        workspace_id = _insert_workspace(conn, profile_id)
+        pool = cast(DatabasePool, _SingleConnectionPool(conn))
+        principal = _seeded_principal(conn, profile_id=profile_id)
+        arguments = {"workspace_id": str(workspace_id)}
+        expiring = _subscribe(
+            pool,
+            conn,
+            principal=principal,
+            arguments=arguments,
+            ttl=60_000,
+        )
+        # Fill every remaining slot with other live keys.
+        for index in range(subscriptions.MAX_SUBSCRIPTIONS_PER_PROFILE - 1):
+            conn.execute(
+                "insert into openorc.mcp_event_subscriptions (id, profile_id, workspace_id, "
+                "oauth_client_id, session_id, resource_scope, issuer, admission_mode, "
+                "event_name, arguments, callback_url, secret_reference, "
+                "secret_fingerprint, url_verified_at, expires_at) "
+                "values (%s, %s, %s, %s, %s, %s, %s, 'strict', 'task_created', %s::jsonb, %s, "
+                "'openorc:mcp-webhook-subscription:v1:vault:00000000-0000-0000-0000-000000000001', "
+                "'fp', %s, %s)",
+                (
+                    uuid.uuid4(),
+                    profile_id,
+                    workspace_id,
+                    principal.oauth_client_id,
+                    principal.session_id,
+                    _RESOURCE_SCOPE,
+                    _ISSUER,
+                    '{"workspace_id":"00000000-0000-0000-0000-000000000009"}',
+                    f"https://filler-{index}.example.com/hooks",
+                    _NOW,
+                    _NOW + timedelta(hours=1),
+                ),
+            )
+        # The expired key's refresh is a reactivation: it consumes a new
+        # live slot and is denied at the full quota.
+        with pytest.raises(SubscriptionQuotaExceededError):
+            _subscribe(
+                pool,
+                conn,
+                principal=principal,
+                arguments=arguments,
+                now=_NOW + timedelta(minutes=2),
+            )
+        assert _row_count(conn, "id = %s", (uuid.UUID(expiring.subscription_id),)) == 1
+
+    def test_a_failed_challenge_yields_no_active_new_subscription(
+        self, conn: Connection[Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_auth_fixture(conn, monkeypatch)
+        profile_id = _insert_profile(conn)
+        workspace_id = _insert_workspace(conn, profile_id)
+        pool = cast(DatabasePool, _SingleConnectionPool(conn))
+
+        def failing_verifier(
+            destination: WebhookDestination, secrets: Any, subscription_id: str
+        ) -> None:
+            raise CallbackEndpointVerificationError(
+                "the callback endpoint did not verify the subscription challenge",
+                reason="challenge_failed",
+            )
+
+        with pytest.raises(CallbackEndpointVerificationError):
+            subscribe_mcp_event_webhook(
+                pool,
+                principal=_seeded_principal(conn, profile_id=profile_id),
+                event_name="task_created",
+                arguments={"workspace_id": str(workspace_id)},
+                destination=parse_webhook_destination_url(_CALLBACK_URL),
+                signing_secret="whsec_" + base64.b64encode(bytes(range(24))).decode(),
+                ttl_suggestion_ms=None,
+                now=_NOW,
                 verify_callback=failing_verifier,
             )
         assert _row_count(conn, "profile_id = %s", (profile_id,)) == 0
+
+    def test_verification_evidence_never_crosses_sessions_or_clients(
+        self, conn: Connection[Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Bounded verification evidence is scoped to the complete
+        grant-bound principal: a different OAuth session or client of the
+        same Profile re-proves the endpoint with its own challenge."""
+        _install_auth_fixture(conn, monkeypatch)
+        profile_id = _insert_profile(conn)
+        workspace_id = _insert_workspace(conn, profile_id)
+        pool = cast(DatabasePool, _SingleConnectionPool(conn))
+        first = _seeded_principal(conn, profile_id=profile_id)
+        arguments = {"workspace_id": str(workspace_id)}
+        verifier_calls: list[str] = []
+        _subscribe(
+            pool,
+            conn,
+            principal=first,
+            arguments=arguments,
+            verifier_calls=verifier_calls,
+        )
+        assert len(verifier_calls) == 1
+
+        # A different session of the same client: no evidence reuse.
+        second_session = uuid.uuid4()
+        conn.execute(
+            psycopg_sql.SQL(
+                "insert into {schema}.sessions (id, user_id, oauth_client_id) values (%s, %s, %s)"
+            ).format(schema=psycopg_sql.Identifier(_TEST_SCHEMA)),
+            (second_session, profile_id, first.oauth_client_id),
+        )
+        _subscribe(
+            pool,
+            conn,
+            principal=_principal(
+                profile_id=profile_id,
+                oauth_client_id=first.oauth_client_id,
+                session_id=second_session,
+            ),
+            arguments=arguments,
+            verifier_calls=verifier_calls,
+        )
+        assert len(verifier_calls) == 2
+
+        # A different client of the same Profile: no evidence reuse either.
+        other_client, other_client_session, _ = _insert_live_grant(conn, user_id=profile_id)
+        _subscribe(
+            pool,
+            conn,
+            principal=_principal(
+                profile_id=profile_id,
+                oauth_client_id=other_client,
+                session_id=other_client_session,
+            ),
+            arguments=arguments,
+            verifier_calls=verifier_calls,
+        )
+        assert len(verifier_calls) == 3
+
+    def test_a_foreign_session_cannot_manage_another_session_subscription(
+        self, conn: Connection[Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_auth_fixture(conn, monkeypatch)
+        profile_id = _insert_profile(conn)
+        workspace_id = _insert_workspace(conn, profile_id)
+        pool = cast(DatabasePool, _SingleConnectionPool(conn))
+        owner = _seeded_principal(conn, profile_id=profile_id)
+        arguments = {"workspace_id": str(workspace_id)}
+        grant = _subscribe(
+            pool, conn, principal=owner, arguments=arguments, event_name="task_cancelled"
+        )
+
+        other_session = uuid.uuid4()
+        conn.execute(
+            psycopg_sql.SQL(
+                "insert into {schema}.sessions (id, user_id, oauth_client_id) values (%s, %s, %s)"
+            ).format(schema=psycopg_sql.Identifier(_TEST_SCHEMA)),
+            (other_session, profile_id, owner.oauth_client_id),
+        )
+        with pytest.raises(SubscriptionKeyNotFoundError):
+            unsubscribe_mcp_event_webhook(
+                pool,
+                principal=_principal(
+                    profile_id=profile_id,
+                    oauth_client_id=owner.oauth_client_id,
+                    session_id=other_session,
+                ),
+                event_name="task_cancelled",
+                arguments=arguments,
+                callback_url=_CALLBACK_URL,
+                now=_NOW + timedelta(minutes=1),
+            )
+        assert _row_count(conn, "id = %s", (uuid.UUID(grant.subscription_id),)) == 1
 
 
 class TestExpiryReclaimAndMatching:
@@ -556,14 +771,8 @@ class TestExpiryReclaimAndMatching:
         _install_auth_fixture(conn, monkeypatch)
         profile_id = _insert_profile(conn)
         workspace_id = _insert_workspace(conn, profile_id)
-        oauth_client_id, session_id = uuid.uuid4(), uuid.uuid4()
-        _insert_live_session(conn, user_id=profile_id, oauth_client_id=oauth_client_id)
         pool = cast(DatabasePool, _SingleConnectionPool(conn))
-        principal = _principal(
-            profile_id=profile_id, oauth_client_id=oauth_client_id, session_id=session_id
-        )
-        # One live subscription and one that will expire between the two
-        # lifecycle instants.
+        principal = _seeded_principal(conn, profile_id=profile_id)
         live = _subscribe(
             pool,
             conn,
@@ -578,8 +787,7 @@ class TestExpiryReclaimAndMatching:
             event_name="task_cancelled",
             ttl=60_000,
         )
-        expiring_row = _row(pool, uuid.UUID(expiring.subscription_id))
-        expiring_reference = expiring_row.secret_reference
+        expiring_reference = _row(pool, uuid.UUID(expiring.subscription_id)).secret_reference
 
         reclaimed = bounded_subscription_cleanup_pass(pool, now=_NOW + timedelta(hours=1))
         assert reclaimed >= 1
@@ -595,14 +803,16 @@ class TestExpiryReclaimAndMatching:
         profile_id = _insert_profile(conn)
         workspace_id = _insert_workspace(conn, profile_id)
         task_id = _insert_task(conn, workspace_id=workspace_id)
-        oauth_client_id, session_id = uuid.uuid4(), uuid.uuid4()
-        _insert_live_session(conn, user_id=profile_id, oauth_client_id=oauth_client_id)
         pool = cast(DatabasePool, _SingleConnectionPool(conn))
-        principal = _principal(
-            profile_id=profile_id, oauth_client_id=oauth_client_id, session_id=session_id
-        )
+        principal = _seeded_principal(conn, profile_id=profile_id)
+        # The Workspace-wide filter covers every Task occurrence of the
+        # Workspace; the exact-Task filter covers only that Task.
         workspace_wide = _subscribe(
-            pool, conn, principal=principal, arguments={"workspace_id": str(workspace_id)}
+            pool,
+            conn,
+            principal=principal,
+            arguments={"workspace_id": str(workspace_id)},
+            event_name="task_cancelled",
         )
         exact_task = _subscribe(
             pool,
@@ -631,6 +841,15 @@ class TestExpiryReclaimAndMatching:
             uuid.UUID(exact_task.subscription_id),
         }
 
+        # A Workspace-level occurrence (no Task) matches only Workspace-wide
+        # rows of its event name — never a Task-filtered subscription.
+        other_workspace_wide = _subscribe(
+            pool,
+            conn,
+            principal=principal,
+            arguments={"workspace_id": str(workspace_id)},
+            event_name="workspace_configuration_changed",
+        )
         workspace_event_matches = list_eligible_subscriptions_for_event(
             pool,
             workspace_id=workspace_id,
@@ -638,7 +857,9 @@ class TestExpiryReclaimAndMatching:
             event_name="workspace_configuration_changed",
             now=_NOW + timedelta(minutes=5),
         )
-        assert workspace_event_matches == []
+        assert {row.id for row in workspace_event_matches} == {
+            uuid.UUID(other_workspace_wide.subscription_id),
+        }
 
 
 class TestAggregateDeletionCleanup:
@@ -651,12 +872,8 @@ class TestAggregateDeletionCleanup:
         profile_id = _insert_profile(conn)
         workspace_id = _insert_workspace(conn, profile_id)
         sibling_id = _insert_workspace(conn, profile_id)
-        oauth_client_id, session_id = uuid.uuid4(), uuid.uuid4()
-        _insert_live_session(conn, user_id=profile_id, oauth_client_id=oauth_client_id)
         pool = cast(DatabasePool, _SingleConnectionPool(conn))
-        principal = _principal(
-            profile_id=profile_id, oauth_client_id=oauth_client_id, session_id=session_id
-        )
+        principal = _seeded_principal(conn, profile_id=profile_id)
         doomed = _subscribe(
             pool,
             conn,
@@ -697,12 +914,8 @@ class TestAggregateDeletionCleanup:
             "update openorc.tasks set archived_at = now(), status = 'completed' where id = %s",
             (task_id,),
         )
-        oauth_client_id, session_id = uuid.uuid4(), uuid.uuid4()
-        _insert_live_session(conn, user_id=profile_id, oauth_client_id=oauth_client_id)
         pool = cast(DatabasePool, _SingleConnectionPool(conn))
-        principal = _principal(
-            profile_id=profile_id, oauth_client_id=oauth_client_id, session_id=session_id
-        )
+        principal = _seeded_principal(conn, profile_id=profile_id)
         exact = _subscribe(
             pool,
             conn,

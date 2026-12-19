@@ -104,6 +104,11 @@ class TestGrantExpiry:
     def test_an_over_long_suggestion_is_clamped_down(self) -> None:
         assert self._grant(10**12) == _NOW + SUBSCRIPTION_TTL_MAX
 
+    def test_an_enormous_valid_integer_never_overflows_the_grant(self) -> None:
+        # The clamp happens in integer milliseconds before any timedelta
+        # construction, so even a 10**30 millisecond suggestion is safe.
+        assert self._grant(10**30) == _NOW + SUBSCRIPTION_TTL_MAX
+
     @pytest.mark.parametrize("bad", [0, -5, True])
     def test_a_malformed_suggestion_is_rejected_before_effects(self, bad: int | bool) -> None:
         with pytest.raises(InvalidCommandError):
@@ -127,6 +132,7 @@ class TestSecretFingerprint:
 class TestSubscriptionKeyIdentity:
     _BASE: ClassVar[dict[str, object]] = {
         "resource_scope": "https://mcp.example.com/mcp",
+        "issuer": "https://issuer.example.com/auth/v1",
         "admission_mode": "strict",
         "callback_url": "https://receiver.example.com/hooks/mcp",
         "event_name": "task_created",
@@ -149,6 +155,7 @@ class TestSubscriptionKeyIdentity:
             "oauth_client_id": uuid4(),
             "session_id": uuid4(),
             "resource_scope": "https://mcp.example.com/mcp",
+            "issuer": "https://issuer.example.com/auth/v1",
             "admission_mode": "strict",
             "callback_url": "https://receiver.example.com/hooks/mcp",
             "event_name": "task_created",
@@ -163,6 +170,7 @@ class TestSubscriptionKeyIdentity:
             {"oauth_client_id": uuid4()},
             {"session_id": uuid4()},
             {"resource_scope": "https://other.example.com/mcp"},
+            {"issuer": "https://other-issuer.example.com/auth/v1"},
             {"admission_mode": "compatibility"},
             {"callback_url": "https://receiver.example.com/hooks/other"},
             {"event_name": "task_cancelled"},

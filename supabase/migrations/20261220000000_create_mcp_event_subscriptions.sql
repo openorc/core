@@ -23,10 +23,12 @@
 --   OAuth session UUID). No bearer, refresh, or authorization-code material
 --   has a column here; Supabase Auth stays the grant authority and every
 --   service-level authorization re-proof consults it live.
--- - ``resource_scope`` and ``admission_mode`` bind the row to the exact
---   deployment admission provenance: changing the configured MCP resource or
---   retiring the #525 audience-compatibility exception cannot keep a formerly
---   inadmissible grant live.
+-- - ``resource_scope``, ``issuer`` and ``admission_mode`` bind the row to
+--   the exact deployment admission provenance: changing the configured MCP
+--   resource, the issuing Auth project, or retiring the #525
+--   audience-compatibility exception cannot keep a formerly inadmissible
+--   grant live, and endpoint-verification evidence never crosses an issuer
+--   or principal boundary.
 -- - ``event_name`` is closed to the approved 11-event catalog; the catalog
 --   vocabulary is owned by the transport seam and mirrored by this CHECK so
 --   no unknown event name can ever persist.
@@ -66,6 +68,7 @@ create table openorc.mcp_event_subscriptions (
     oauth_client_id uuid not null,
     session_id uuid not null,
     resource_scope text not null check (resource_scope ~ '\S'),
+    issuer text not null check (issuer ~ '\S'),
     admission_mode text not null check (admission_mode in ('strict', 'compatibility')),
     event_name text not null check (event_name in (
         'workspace_configuration_changed',

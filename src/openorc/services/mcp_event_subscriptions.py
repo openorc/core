@@ -124,6 +124,7 @@ from openorc.services.mcp_event_catalog import (
     event_descriptor,
     validate_and_canonicalize_arguments,
 )
+from openorc.services.profile_lifecycle_guard import require_account_operational
 from openorc.services.transaction_composition import composed_transaction
 from openorc.services.workspace_authorization import (
     require_profile_workspace,
@@ -259,6 +260,7 @@ class McpEventPrincipal:
     oauth_client_id: UUID
     session_id: UUID
     resource_scope: str
+    issuer: str
     admission_mode: str
 
 
@@ -346,15 +348,18 @@ def _grant_expiry(ttl_suggestion_ms: int | None, now: datetime) -> datetime:
     returned exact ``refreshBefore``. Core grants only finite TTLs: an
     explicit no-expiry request still receives the finite maximum."""
     if ttl_suggestion_ms is None:
-        granted = SUBSCRIPTION_TTL_DEFAULT
+        granted_ms = int(SUBSCRIPTION_TTL_DEFAULT.total_seconds() * 1000)
     else:
         if isinstance(ttl_suggestion_ms, bool) or not isinstance(ttl_suggestion_ms, int):
             raise InvalidCommandError("ttlMs must be an integer or null")
         if ttl_suggestion_ms < 1:
             raise InvalidCommandError("ttlMs must be a positive integer or null")
-        granted = timedelta(milliseconds=ttl_suggestion_ms)
-        granted = max(SUBSCRIPTION_TTL_MIN, min(SUBSCRIPTION_TTL_MAX, granted))
-    return now + granted
+        # Clamp in integer milliseconds BEFORE any timedelta construction: a
+        # valid but enormous suggestion can never overflow the grant.
+        max_ms = int(SUBSCRIPTION_TTL_MAX.total_seconds() * 1000)
+        min_ms = int(SUBSCRIPTION_TTL_MIN.total_seconds() * 1000)
+        granted_ms = max(min_ms, min(max_ms, ttl_suggestion_ms))
+    return now + timedelta(milliseconds=granted_ms)
 
 
 def _require_live_session(pool: DatabasePool, principal: McpEventPrincipal) -> None:
@@ -449,16 +454,26 @@ def subscribe_mcp_event_webhook(
 ) -> SubscriptionGrant:
     """Create or idempotently refresh one webhook subscription (issue #544).
 
-    The full grant-bound lifecycle: static filter validation before any
-    external effect, live re-proof of the OAuth session/grant and canonical
-    Workspace (and optional exact Task) ownership, endpoint verification
-    through the #551 seam before first activation of a not-yet-verified
-    (principal, exact URL) pair, and one atomic final commit that re-proves
-    the scoped key under the row lock. A challenge failure, quota denial or
-    lost authorization yields no active new subscription and never installs
-    a failed replacement over a valid existing one."""
+    The full grant-bound lifecycle: static filter validation and TTL grant
+    resolution before any external effect, live re-proof of the OAuth
+    session/grant and canonical Workspace (and optional exact Task)
+    ownership, endpoint verification through the #551 seam before first
+    activation of a not-yet-verified (principal, exact URL) pair, and one
+    atomic final commit that re-proves the account-deletion barrier, the
+    current session/grant, the scoped ownership and the exact key under the
+    Profile-root and row locks — so a grant revoked or an account deleted
+    during the challenge can never install a subscription, and a losing
+    racing operation can never revive a revoked grant, leak a secret, or
+    alter another caller's key. A challenge failure, quota denial or lost
+    authorization yields no active new subscription and never installs a
+    failed replacement over a valid existing one."""
     _validated = _validated_catalog_entry(event_name, arguments)
     _descriptor, canonical, workspace_id, task_id = _validated
+    # Static TTL grant resolution BEFORE any external effect: a malformed
+    # suggestion is rejected without ever touching the callback.
+    expires_at = _grant_expiry(ttl_suggestion_ms, now)
+    # Fail-fast authorization before the challenge (the authoritative
+    # re-proofs run again inside the final commit).
     _require_live_session(pool, principal)
     require_profile_workspace(pool, profile_id=principal.profile_id, workspace_id=workspace_id)
     if task_id is not None:
@@ -480,6 +495,7 @@ def subscribe_mcp_event_webhook(
         oauth_client_id=principal.oauth_client_id,
         session_id=principal.session_id,
         resource_scope=principal.resource_scope,
+        issuer=principal.issuer,
         admission_mode=principal.admission_mode,
         callback_url=callback_url,
         event_name=event_name,
@@ -488,11 +504,18 @@ def subscribe_mcp_event_webhook(
 
     # Pre-check (short transactions, no lock held across network I/O): the
     # existing key row and the bounded reusable verification evidence for
-    # this exact (principal, URL) pair.
+    # this exact (grant-bound principal, URL) pair.
     existing = get_subscription(pool, subscription_id=subscription_id)
     reused = newest_verification_evidence(
         pool,
-        profile_id=principal.profile_id,
+        principal=(
+            principal.profile_id,
+            principal.oauth_client_id,
+            principal.session_id,
+            principal.resource_scope,
+            principal.issuer,
+            principal.admission_mode,
+        ),
         callback_url=callback_url,
         verified_after=now - SUBSCRIPTION_VERIFICATION_EVIDENCE_MAX_AGE,
     )
@@ -504,20 +527,37 @@ def subscribe_mcp_event_webhook(
         verify_callback(destination, _resolve_secret_holders(None, incoming), str(subscription_id))
         url_verified_at = now
 
-    expires_at = _grant_expiry(ttl_suggestion_ms, now)
-
     with composed_transaction(pool) as transaction_pool:
-        current = get_subscription_for_update(transaction_pool, subscription_id=subscription_id)
-        if current is None:
-            # A fresh key: the per-Profile live-subscription quota applies
-            # (a refresh of an existing key never consumes another slot).
-            # The Profile-root lock makes the quota exact against concurrent
-            # subscribes of different keys.
-            lock_profile_for_subscription_mutation(
-                transaction_pool, profile_id=principal.profile_id
+        # Consistent lock ordering, before the authoritative key read: the
+        # Profile root serializes the quota, the deletion barrier read
+        # conflicts with account deletion, and the live-session re-proof
+        # consults the revocation authority inside the commit.
+        lock_profile_for_subscription_mutation(transaction_pool, profile_id=principal.profile_id)
+        require_account_operational(transaction_pool, profile_id=principal.profile_id)
+        _require_live_session(transaction_pool, principal)
+        require_profile_workspace(
+            transaction_pool, profile_id=principal.profile_id, workspace_id=workspace_id
+        )
+        if task_id is not None:
+            require_workspace_task(
+                transaction_pool,
+                profile_id=principal.profile_id,
+                workspace_id=workspace_id,
+                task_id=task_id,
             )
+
+        current = get_subscription_for_update(transaction_pool, subscription_id=subscription_id)
+        # A fresh key — or an expired key's reactivation — consumes a live
+        # slot: the quota counts every live row except the row being
+        # reactivated (its expired self no longer counts and must not mask
+        # the decision). A refresh of an already-live key consumes nothing.
+        needs_slot = current is None or current.expires_at <= now
+        if needs_slot:
             live = count_live_subscriptions(
-                transaction_pool, profile_id=principal.profile_id, now=now
+                transaction_pool,
+                profile_id=principal.profile_id,
+                now=now,
+                exclude_id=subscription_id,
             )
             if live >= MAX_SUBSCRIPTIONS_PER_PROFILE:
                 raise SubscriptionQuotaExceededError(
@@ -525,6 +565,7 @@ def subscribe_mcp_event_webhook(
                     limit="subscriptions",
                     max_subscriptions=MAX_SUBSCRIPTIONS_PER_PROFILE,
                 )
+        if current is None:
             secret_id = create_webhook_signing_secret(
                 transaction_pool,
                 secret=signing_secret,
@@ -540,6 +581,7 @@ def subscribe_mcp_event_webhook(
                 oauth_client_id=principal.oauth_client_id,
                 session_id=principal.session_id,
                 resource_scope=principal.resource_scope,
+                issuer=principal.issuer,
                 admission_mode=principal.admission_mode,
                 event_name=event_name,
                 arguments_json=arguments_json,
@@ -658,13 +700,15 @@ def _rotation_plan(
             return current.secret_reference, None, None
         return current.secret_reference, previous, current.previous_secret_expires_at
     # Rotation: the immediate prior current reference becomes the previous
-    # one with a fresh bounded grace. An expired prior previous reference is
-    # pruned first (it can never be the reference becoming previous — that
-    # is the current one by construction).
-    if previous_expired:
-        assert previous is not None
-        if previous != current.secret_reference:
-            _delete_secret_reference(transaction_pool, previous)
+    # one with a fresh bounded grace. Any displaced prior reference is
+    # deleted atomically in the same composition — the one being superseded
+    # by this rotation (an expired one whose grace is past, or a still-live
+    # one displaced by a faster successive rotation) — so only the current
+    # secret and the immediate predecessor are ever retained and no Vault
+    # secret is ever orphaned behind an overwritten reference. The current
+    # reference itself is never deleted here: it becomes the new previous.
+    if previous is not None and previous != current.secret_reference:
+        _delete_secret_reference(transaction_pool, previous)
     rotated_id = create_webhook_signing_secret(
         transaction_pool,
         secret=incoming,
@@ -703,19 +747,26 @@ def unsubscribe_mcp_event_webhook(
     composition."""
     _validated = _validated_catalog_entry(event_name, arguments)
     _descriptor, canonical, _workspace_id, _task_id = _validated
-    _require_live_session(pool, principal)
     arguments_json = canonical_arguments_json(canonical)
     subscription_id = compute_subscription_id(
         profile_id=principal.profile_id,
         oauth_client_id=principal.oauth_client_id,
         session_id=principal.session_id,
         resource_scope=principal.resource_scope,
+        issuer=principal.issuer,
         admission_mode=principal.admission_mode,
         callback_url=callback_url,
         event_name=event_name,
         arguments_json=arguments_json,
     )
     with composed_transaction(pool) as transaction_pool:
+        # The authoritative authorization re-proof runs inside the mutation
+        # transaction: the account-deletion barrier and the current
+        # session/grant observation, so a grant revoked or an account
+        # deleted between admission and this call cannot remove anything.
+        lock_profile_for_subscription_mutation(transaction_pool, profile_id=principal.profile_id)
+        require_account_operational(transaction_pool, profile_id=principal.profile_id)
+        _require_live_session(transaction_pool, principal)
         row = get_subscription_for_update(transaction_pool, subscription_id=subscription_id)
         if row is None:
             raise SubscriptionKeyNotFoundError("no subscription matches this key")

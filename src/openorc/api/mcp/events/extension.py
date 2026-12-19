@@ -46,7 +46,8 @@ from mcp.server.extension import Extension, MethodBinding
 from mcp.server.lowlevel.server import Server
 from mcp.server.mcpserver import require_client_extension
 from mcp.shared.exceptions import MCPError
-from mcp_types import INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND
+from mcp.shared.inbound import MCP_NAME_HEADER, decode_header_value
+from mcp_types import HEADER_MISMATCH, INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND
 from starlette.requests import Request
 
 from openorc.adapters.mcp_webhooks import (
@@ -62,6 +63,7 @@ from openorc.adapters.mcp_webhooks import (
     parse_webhook_destination_url,
     parse_webhook_signing_secret,
 )
+from openorc.adapters.supabase.auth import AUTH_ISSUER_PATH
 from openorc.api.mcp.events.params import (
     EventsListParams,
     SubscribeEventsParams,
@@ -75,6 +77,7 @@ from openorc.services.errors import (
     ExternalOperationUncertainError,
     IntegrationNotConfiguredError,
     InvalidCommandError,
+    NotFoundError,
 )
 from openorc.services.mcp_event_catalog import describe_catalog, event_descriptor
 from openorc.services.mcp_event_subscriptions import (
@@ -131,7 +134,12 @@ def _project_service_error(error: ApplicationError) -> MCPError:
             "no subscription matches this key",
             data={"kind": "subscription"},
         )
-    if isinstance(error, SubscriptionForbiddenError):
+    if isinstance(error, (SubscriptionForbiddenError, NotFoundError)):
+        # The uniform events outcome for an unauthorized subject — including
+        # the authorization guards' uniform absent/foreign-Workspace
+        # vocabulary — is Forbidden: the NotFound contract is reserved for
+        # unknown events and missing subscriptions, so an inaccessible
+        # subject can never become a probing oracle.
         return _mcp_error(
             _EVENTS_FORBIDDEN,
             "the authenticated principal is not permitted for this subscription",
@@ -206,8 +214,39 @@ def _verified_principal(
         oauth_client_id=oauth_client_id,
         session_id=session_id,
         resource_scope=settings.mcp_resource_url or "",
+        issuer=_auth_issuer(settings),
         admission_mode=admission_mode,
     )
+
+
+def _auth_issuer(settings: Settings) -> str:
+    """The configured Supabase Auth issuer URL (deployment configuration)."""
+    project_url = (settings.supabase_url or "").strip()
+    if not project_url:
+        raise IntegrationNotConfiguredError(
+            "the Supabase project URL is not configured for this process"
+        )
+    return project_url.rstrip("/") + AUTH_ISSUER_PATH
+
+
+def _require_name_header(request: Request, name: str) -> None:
+    """Validate the pinned routing header through the supported seam.
+
+    The SDK attaches the verified HTTP request to the handler context, so
+    the SEP-3415 ``Mcp-Name`` routing rule for the named events methods is
+    enforced here without any SDK patch: a missing or mismatching header is
+    the pinned HeaderMismatch (-32020) rejection (the transport surfaces
+    JSON-RPC errors with the HTTP 400 status the spec requires). The
+    ``Mcp-Method`` header is already validated by the SDK's own inbound
+    ladder for every request."""
+    header_value = decode_header_value(request.headers.get(MCP_NAME_HEADER))
+    if header_value is None or header_value != name:
+        raise MCPError(
+            code=HEADER_MISMATCH,
+            message=(
+                f"{MCP_NAME_HEADER} header does not match the request body's 'name' parameter"
+            ),
+        )
 
 
 def _parse_callback_url(value: str) -> WebhookDestination:
@@ -328,6 +367,8 @@ class OpenOrcEventsExtension(Extension):
             params: SubscribeEventsParams,
         ) -> dict[str, Any]:
             require_client_extension(ctx, EVENTS_EXTENSION_IDENTIFIER)
+            request, _ = _verified_principal(ctx, settings)
+            _require_name_header(request, params.name)
             descriptor = event_descriptor(params.name)
             if descriptor is None:
                 raise MCPError(
@@ -343,7 +384,7 @@ class OpenOrcEventsExtension(Extension):
                 )
             destination = _parse_callback_url(params.delivery.url)
             _validate_secret_format(params.delivery.secret)
-            request, principal = _verified_principal(ctx, settings)
+            _, principal = _verified_principal(ctx, settings)
             # Absent and explicit-null suggestions both resolve to the
             # server's finite default/max grant (Core grants only finite TTLs).
             ttl_suggestion = params.ttl_ms if "ttl_ms" in params.model_fields_set else None
@@ -375,6 +416,8 @@ class OpenOrcEventsExtension(Extension):
             params: UnsubscribeEventsParams,
         ) -> dict[str, Any]:
             require_client_extension(ctx, EVENTS_EXTENSION_IDENTIFIER)
+            request, _ = _verified_principal(ctx, settings)
+            _require_name_header(request, params.name)
             if event_descriptor(params.name) is None:
                 raise MCPError(
                     code=_EVENTS_NOT_FOUND,
@@ -382,7 +425,7 @@ class OpenOrcEventsExtension(Extension):
                     data={"kind": "event"},
                 )
             destination = _parse_callback_url(params.delivery.url)
-            _request, principal = _verified_principal(ctx, settings)
+            _, principal = _verified_principal(ctx, settings)
             try:
                 await asyncio.to_thread(
                     unsubscribe_mcp_event_webhook,

@@ -19,13 +19,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Final
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 from mcp_types import CLIENT_CAPABILITIES_META_KEY, PROTOCOL_VERSION_META_KEY
 
+from openorc.services.errors import NotFoundError
 from openorc.services.mcp_event_subscriptions import (
     CallbackEndpointVerificationError,
     EventNotInCatalogError,
@@ -37,6 +38,7 @@ from openorc.services.mcp_event_subscriptions import (
 from tests.test_api_mcp import (
     CLIENT_ID,
     MODERN_PROTOCOL_VERSION,
+    PROJECT_URL,
     RESOURCE,
     _client_token,
     _mcp_client,
@@ -101,12 +103,20 @@ def _events_request(
     }
 
 
-def _events_headers(token: str, method: str) -> dict[str, str]:
-    return {
+_MISSING: Final[Any] = object()
+
+
+def _events_headers(token: str, method: str, *, name: str | None = _MISSING) -> dict[str, str]:
+    headers = {
         "Authorization": f"Bearer {token}",
         "MCP-Protocol-Version": MODERN_PROTOCOL_VERSION,
         "MCP-Method": method,
     }
+    if name is not _MISSING and name is not None:
+        # The pinned routing rule: the named events methods mirror
+        # params.name as the Mcp-Name header (SEP-3415 / SEP-2243).
+        headers["MCP-Name"] = name
+    return headers
 
 
 def _post(
@@ -116,11 +126,14 @@ def _post(
     params: dict[str, Any],
     *,
     request_id: int = 2,
+    name: str | None = _MISSING,
 ) -> dict[str, Any]:
+    if name is _MISSING:
+        name = params.get("name") if isinstance(params.get("name"), str) else None
     response = client.post(
         "/mcp",
         json=_events_request(method, token, params, request_id=request_id),
-        headers=_events_headers(token, method),
+        headers=_events_headers(token, method, name=name),
     )
     # A JSON-RPC error may surface as an HTTP-level 4xx (the transport's
     # own invalid-request semantics); the body carries the JSON-RPC outcome.
@@ -244,6 +257,7 @@ class TestSubscribe:
         assert principal.profile_id == subject
         assert str(principal.oauth_client_id) == CLIENT_ID
         assert principal.resource_scope == RESOURCE
+        assert principal.issuer == PROJECT_URL + "/auth/v1"
         assert principal.admission_mode == "strict"
 
     def test_an_unknown_event_name_is_the_pinned_not_found(
@@ -335,6 +349,9 @@ class TestSubscribe:
                 {"kind": "subscription"},
             ),
             (SubscriptionForbiddenError("not permitted"), -32024, None),
+            # The authorization guards' uniform absent/foreign-Subject
+            # vocabulary is the events Forbidden outcome (no probing oracle).
+            (NotFoundError("the requested workspace is not available"), -32024, None),
             (
                 SubscriptionQuotaExceededError(
                     "limit", limit="subscriptions", max_subscriptions=128
@@ -452,6 +469,62 @@ class TestUnsubscribe:
             )
             assert payload["error"]["code"] == -32023
             assert payload["error"]["data"] == {"kind": "subscription"}
+
+
+class TestRoutingHeaders:
+    def test_a_missing_name_header_is_the_pinned_header_mismatch(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            payload = _post(client, token, "events/subscribe", _subscribe_params(), name=None)
+            assert payload["error"]["code"] == -32020
+
+    def test_a_mismatched_name_header_is_the_pinned_header_mismatch(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            payload = _post(
+                client,
+                token,
+                "events/subscribe",
+                _subscribe_params(),
+                name="task_cancelled",
+            )
+            assert payload["error"]["code"] == -32020
+
+    def test_the_matching_name_header_is_accepted(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            payload = _post(client, token, "events/subscribe", _subscribe_params())
+            assert "result" in payload
+
+    def test_events_list_carries_no_name_header(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            payload = _post(client, token, "events/list", {})
+            assert payload["result"]["resultType"] == "complete"
 
 
 class TestOrdinaryCoexistence:
