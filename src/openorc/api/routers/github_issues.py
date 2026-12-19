@@ -48,6 +48,7 @@ from openorc.domain.ownership import Profile
 from openorc.persistence.pool import get_database_pool
 from openorc.services import github_issue_reads
 from openorc.services.github_issue_reads import (
+    MAX_GITHUB_ISSUE_NUMBER,
     RELATION_PRESENTATION_BOUND,
     RepositoryIssueDetail,
     RepositoryIssueListItem,
@@ -362,7 +363,7 @@ def get_repository_issue_by_number(
     profile: AuthenticatedProfile,
     workspace_id: UUID,
     repository_id: UUID,
-    issue_number: Annotated[int, Path(gt=0)],
+    issue_number: Annotated[int, Path(gt=0, le=MAX_GITHUB_ISSUE_NUMBER)],
 ) -> GitHubIssueDetailRead:
     """Return one authorized GitHub issue projection's full detail by its number.
 

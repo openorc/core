@@ -278,9 +278,12 @@ def test_a_missing_projection_is_the_uniform_not_found(read_seam) -> None:
     assert len(read_seam["calls"]["by_id"]) == 1
 
 
-@pytest.mark.parametrize("bad_number", [0, -1, 5.0, "546", True, None])
+@pytest.mark.parametrize("bad_number", [0, -1, 5.0, "546", True, None, 2**63, 2**64])
 def test_invalid_numbers_fail_closed_before_any_call(read_seam, bad_number) -> None:
-    with pytest.raises(InvalidCommandError, match="issue_number must be a positive integer"):
+    with pytest.raises(
+        InvalidCommandError,
+        match="issue_number must be a positive integer within the persisted numeric domain",
+    ):
         github_issue_reads.get_repository_issue_for_owner_by_number(
             _POOL,
             profile_id=_PROFILE_ID,

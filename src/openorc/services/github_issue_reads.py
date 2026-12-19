@@ -56,6 +56,7 @@ from openorc.services.workspace_authorization import require_workspace_repositor
 
 __all__ = [
     "ISSUE_PAGE_LIMIT",
+    "MAX_GITHUB_ISSUE_NUMBER",
     "RELATION_PRESENTATION_BOUND",
     "RepositoryIssueDetail",
     "RepositoryIssueListItem",
@@ -74,6 +75,11 @@ ISSUE_PAGE_LIMIT = 50
 # more observed entries presents the first bound in deterministic order with
 # its durable total as the companion count.
 RELATION_PRESENTATION_BOUND = 50
+# The persisted numeric domain of the durable issue-number projection
+# (PostgreSQL ``bigint`` with a positive check): one valid repository-local
+# issue number, which the read address validation enforces without touching
+# persistence.
+MAX_GITHUB_ISSUE_NUMBER = 2**63 - 1
 
 _READS_TRACER_SCOPE = "openorc.services.github_issue_reads"
 _LIST_SPAN_NAME = "github_issue_reads.list_repository_issues_for_owner"
@@ -342,8 +348,15 @@ def get_repository_issue_for_owner_by_number(
         raise InvalidCommandError("workspace_id must be a UUID")
     if not isinstance(repository_id, UUID):
         raise InvalidCommandError("repository_id must be a UUID")
-    if isinstance(issue_number, bool) or not isinstance(issue_number, int) or issue_number <= 0:
-        raise InvalidCommandError("issue_number must be a positive integer")
+    if (
+        isinstance(issue_number, bool)
+        or not isinstance(issue_number, int)
+        or issue_number <= 0
+        or issue_number > MAX_GITHUB_ISSUE_NUMBER
+    ):
+        raise InvalidCommandError(
+            "issue_number must be a positive integer within the persisted numeric domain"
+        )
     with application_span(_READS_TRACER_SCOPE, _DETAIL_BY_NUMBER_SPAN_NAME) as span:
         annotate_span(span, operation=_DETAIL_BY_NUMBER_SPAN_NAME)
         require_workspace_repository(

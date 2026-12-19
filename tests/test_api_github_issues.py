@@ -445,6 +445,10 @@ def test_an_out_of_domain_by_number_path_is_rejected_before_the_service(
     zero_response = client.get(f"{issue_base}/by-number/0")
     negative_response = client.get(f"{issue_base}/by-number/-1")
     non_integer_response = client.get(f"{issue_base}/by-number/not-a-number")
+    # The documented positive-integer number is bounded by the persisted
+    # numeric domain (PostgreSQL bigint): an oversized positive integer is
+    # also out-of-domain and never reaches the service.
+    oversized_response = client.get(f"{issue_base}/by-number/{2**63}")
 
     # The documented positive-integer number is path-validated before any
     # service invocation; out-of-domain or malformed values are the normal
@@ -452,4 +456,5 @@ def test_an_out_of_domain_by_number_path_is_rejected_before_the_service(
     assert zero_response.status_code == 422
     assert negative_response.status_code == 422
     assert non_integer_response.status_code == 422
+    assert oversized_response.status_code == 422
     assert seam["number_details"] == []
