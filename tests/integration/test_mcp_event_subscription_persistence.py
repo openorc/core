@@ -604,8 +604,10 @@ class TestAuthorizationAndBounds:
             arguments=arguments,
             ttl=60_000,
         )
-        # Fill every remaining slot with other live keys.
-        for index in range(subscriptions.MAX_SUBSCRIPTIONS_PER_PROFILE - 1):
+        # Fill the whole quota with other live keys: the expired row no
+        # longer counts as live, so the reactivation decision sees exactly
+        # MAX live rows and must deny the new slot.
+        for index in range(subscriptions.MAX_SUBSCRIPTIONS_PER_PROFILE):
             conn.execute(
                 "insert into openorc.mcp_event_subscriptions (id, profile_id, workspace_id, "
                 "oauth_client_id, session_id, resource_scope, issuer, admission_mode, "
