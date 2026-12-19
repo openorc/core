@@ -438,6 +438,69 @@ def test_replace_role_binding_replaces_the_full_record(
     _assert_tool_conforms(result, "replace_role_binding")
 
 
+def test_an_explicit_null_reasoning_effort_delegates_and_canonicalizes_to_omission(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The authoritative adapter schema accepts omission and an explicit null
+    reasoning effort identically: the transport delegates the declared value
+    verbatim and the service's canonical form (the returned configuration)
+    carries the omission."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    connection_id = uuid4()
+    canonical_binding = _binding(
+        workspace_id, connection_id, runtime_config=_CONFIGURED_RUNTIME_CONFIG
+    )
+    calls: dict[str, Any] = {}
+
+    def fake_replace(*args: Any, **kwargs: Any) -> RoleBindingConfigurationUpdate:
+        calls.update(kwargs)
+        return RoleBindingConfigurationUpdate(binding=canonical_binding, changed=True)
+
+    monkeypatch.setattr(
+        "openorc.services.role_binding_configuration.set_role_binding_configuration",
+        fake_replace,
+    )
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "replace_role_binding",
+                {
+                    "workspace_id": str(workspace_id),
+                    "role": "producer",
+                    "connection_id": str(connection_id),
+                    "runtime_config": {
+                        "cline": {
+                            "provider": "openrouter",
+                            "model": "anthropic/claude-sonnet-4.5",
+                            "reasoning_effort": None,
+                        }
+                    },
+                    "role_prompt_override": None,
+                },
+            )
+        )
+    # The declared value (explicit null) reaches the shared service verbatim;
+    # canonicalization is the service's single boundary.
+    assert calls["runtime_config"] == {
+        "cline": {
+            "provider": "openrouter",
+            "model": "anthropic/claude-sonnet-4.5",
+            "reasoning_effort": None,
+        }
+    }
+    # The returned configuration is the canonical form: the unset effort is
+    # omitted, never serialized as null.
+    assert result["structuredContent"]["runtime_config"] == _CONFIGURED_RUNTIME_CONFIG
+    assert result["isError"] is False
+    _assert_tool_conforms(result, "replace_role_binding")
+
+
 def test_replace_role_binding_carries_the_explicit_null_resets(
     settings_factory: Callable[..., Any],
     monkeypatch: pytest.MonkeyPatch,
@@ -712,8 +775,32 @@ def test_malformed_requests_never_reach_the_service(
                 "role_prompt_override": None,
             },
         )
+        # An undeclared root argument (e.g. a client-invented dry_run) is an
+        # invalid request: it can never be silently ignored while the actual
+        # mutation proceeds.
+        undeclared_argument = _call_tool(
+            client,
+            token,
+            "replace_role_binding",
+            {
+                "workspace_id": str(uuid4()),
+                "role": "producer",
+                "connection_id": str(uuid4()),
+                "runtime_config": None,
+                "role_prompt_override": None,
+                "dry_run": True,
+            },
+        )
+        undeclared_read_argument = _call_tool(
+            client,
+            token,
+            "list_connections",
+            {"workspace_id": str(uuid4()), "verbose": True},
+        )
 
     assert unknown_role.json()["error"]["code"] == INVALID_PARAMS
     assert omitted_field.json()["error"]["code"] == INVALID_PARAMS
     assert undeclared_config_key.json()["error"]["code"] == INVALID_PARAMS
+    assert undeclared_argument.json()["error"]["code"] == INVALID_PARAMS
+    assert undeclared_read_argument.json()["error"]["code"] == INVALID_PARAMS
     assert called == []

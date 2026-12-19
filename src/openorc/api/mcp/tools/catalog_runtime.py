@@ -109,8 +109,8 @@ _CLINE_RUNTIME_CONFIG_SCHEMA: dict[str, object] = {
             "description": "the known Cline model identifier (opaque, verbatim)",
         },
         "reasoning_effort": {
-            "type": "string",
-            "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+            "type": ["string", "null"],
+            "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", None],
             "description": "the optional reasoning-effort preference; absent or "
             "null means no explicit override",
         },
@@ -181,7 +181,11 @@ RUNTIME_CATALOG_TOOLS: tuple[Tool, ...] = (
             "health, session readiness, or active-run state. Inspect one "
             "record with get_connection."
         ),
-        input_schema=object_schema({"workspace_id": UUID_FIELD}, ["workspace_id"]),
+        input_schema=object_schema(
+            {"workspace_id": UUID_FIELD},
+            ["workspace_id"],
+            additional_properties=True,
+        ),
         output_schema=list_envelope(_CONNECTION_SCHEMA),
         annotations=tool_annotations(read_only=True),
     ),
@@ -202,6 +206,7 @@ RUNTIME_CATALOG_TOOLS: tuple[Tool, ...] = (
         input_schema=object_schema(
             {"workspace_id": UUID_FIELD, "connection_id": UUID_FIELD},
             ["workspace_id", "connection_id"],
+            additional_properties=True,
         ),
         output_schema=_CONNECTION_SCHEMA,
         annotations=tool_annotations(read_only=True),
@@ -222,6 +227,7 @@ RUNTIME_CATALOG_TOOLS: tuple[Tool, ...] = (
         input_schema=object_schema(
             {"workspace_id": UUID_FIELD, "role": _ROLE_FIELD},
             ["workspace_id", "role"],
+            additional_properties=True,
         ),
         output_schema=_ROLE_BINDING_SCHEMA,
         annotations=tool_annotations(read_only=True),
@@ -266,6 +272,7 @@ RUNTIME_CATALOG_TOOLS: tuple[Tool, ...] = (
                 "runtime_config",
                 "role_prompt_override",
             ],
+            additional_properties=True,
         ),
         output_schema=_ROLE_BINDING_SCHEMA,
         annotations=tool_annotations(destructive=True, idempotent=True),
