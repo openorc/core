@@ -45,17 +45,19 @@ import http.client
 import ipaddress
 import socket
 import ssl
+import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import Protocol
 
-from . import resolution
+from . import resolution, signing
 from .destination import WebhookDestination
 from .resolution import (
     WebhookDestinationAddressError,
     WebhookResolutionError,
     WebhookResolutionTimeout,
 )
+from .signing import WebhookSigningSecret
 
 __all__ = [
     "CATEGORY_CONNECTION_REFUSED",
@@ -123,8 +125,13 @@ class WebhookPostEvidence:
             self._status is not None and 200 <= self._status < 300
         )
 
-    def challenge_response_bytes(self) -> bytes:
-        """The bounded response body, reserved for the in-package challenge seam."""
+    def response_body_for_challenge_verification(self) -> bytes:
+        """The bounded response body, reserved for the in-package challenge seam.
+
+        Deliberately package-private API: ordinary event delivery
+        classifies the received HTTP status and never inspects or surfaces
+        an arbitrary receiver response body (#551).
+        """
         return self._response_body
 
     def __repr__(self) -> str:
@@ -183,18 +190,31 @@ class OutboundWebhookClient:
         self,
         destination: WebhookDestination,
         body: bytes,
-        headers: Mapping[str, str],
+        *,
+        subscription_id: str,
+        message_id: str,
+        secrets: list[WebhookSigningSecret] | tuple[WebhookSigningSecret, ...],
+        read_response_body: bool = False,
     ) -> WebhookPostEvidence:
         """Post one signed JSON envelope to the destination.
 
-        ``body`` must be the exact signed serialized UTF-8 bytes and
-        ``headers`` the complete signed header set built by
-        :func:`...signing.delivery_request_headers`. The attempt either
-        receives an HTTP status (classified ``delivered`` regardless of the
-        status value; redirects are never followed) or ends in one of the
-        safe failure categories. Programming errors (wrong body type, an
-        oversized body, a non-validated destination) raise a ``ValueError``
-        before any network action.
+        The outbound header set is constructed **here**, from the signing
+        contract (:func:`...signing.delivery_request_headers`, with a fresh
+        timestamp and signature for this attempt) and the validated
+        destination (the Host header). Callers cannot supply arbitrary
+        headers, override Host, or add authorization, cookies or other
+        material: #551 prohibits caller-supplied extra authorization or
+        arbitrary request methods on the shared boundary.
+
+        ``body`` must be the exact signed serialized UTF-8 bytes. The
+        attempt either receives an HTTP status (classified ``delivered``
+        regardless of the status value; redirects are never followed) or
+        ends in one of the safe failure categories. Ordinary event delivery
+        classifies the received status without reading the receiver body;
+        only the in-package challenge seam passes
+        ``read_response_body=True``. Programming errors (wrong body type,
+        an oversized body, a non-validated destination) raise a
+        ``ValueError`` before any network action.
         """
         if not isinstance(body, bytes):
             raise ValueError("the outbound body must be exact serialized bytes")
@@ -202,12 +222,16 @@ class OutboundWebhookClient:
             raise ValueError("the outbound body exceeds the pinned outgoing cap")
         if not isinstance(destination, WebhookDestination):
             raise ValueError("the outbound destination must be a validated destination")
+        timestamp = int(time.time())
+        headers = signing.delivery_request_headers(
+            subscription_id, message_id, timestamp, body, secrets
+        )
         deadline = time.monotonic() + self._deadline_seconds
         denial, target = self._resolve_target(destination, deadline)
         if target is None:
             assert denial is not None
             return denial
-        return self._attempt(destination, target, body, headers, deadline)
+        return self._attempt(destination, target, body, headers, deadline, read_response_body)
 
     def _resolve_target(
         self, destination: WebhookDestination, deadline: float
@@ -242,8 +266,9 @@ class OutboundWebhookClient:
         destination: WebhookDestination,
         target: ipaddress.IPv4Address | ipaddress.IPv6Address,
         body: bytes,
-        headers: Mapping[str, str],
+        headers: dict[str, str],
         deadline: float,
+        read_response_body: bool,
     ) -> WebhookPostEvidence:
         """Dial, TLS-wrap and POST to the validated IP within the end-to-end budget."""
         remaining = deadline - time.monotonic()
@@ -276,7 +301,9 @@ class OutboundWebhookClient:
             socket_.close()
             return WebhookPostEvidence(CATEGORY_TRANSPORT_FAILURE, None)
         try:
-            return self._exchange(tls_socket, destination, body, headers, deadline)
+            return self._exchange(
+                tls_socket, destination, body, headers, deadline, read_response_body
+            )
         finally:
             with contextlib.suppress(OSError):
                 tls_socket.close()
@@ -286,35 +313,69 @@ class OutboundWebhookClient:
         tls_socket: ssl.SSLSocket,
         destination: WebhookDestination,
         body: bytes,
-        headers: Mapping[str, str],
+        headers: dict[str, str],
         deadline: float,
+        read_response_body: bool,
     ) -> WebhookPostEvidence:
-        """Issue the POST over the validated TLS socket and bound the response."""
+        """Issue the POST over the validated TLS socket and bound the response.
+
+        The Host header is derived exclusively from the validated
+        destination. The absolute end-to-end deadline is enforced across
+        the whole HTTP processing — request write, status line and headers
+        included — by a deadline watchdog that closes the validated socket
+        at the deadline: a peer trickling status-line or header bytes one
+        fragment at a time still consumes the budget monotonically and can
+        never stretch the attempt past the pinned deadline.
+        """
         host_header = destination.hostname()
         if destination.port() != 443:
             host_header = f"{host_header}:{destination.port()}"
         sent_headers = dict(headers)
-        sent_headers.setdefault("Host", host_header)
+        sent_headers["Host"] = host_header
         connection = http.client.HTTPConnection(destination.hostname())
         # The validated TLS socket is injected directly: the HTTP layer's
         # connect path (and with it any implicit re-resolution) is never
         # invoked for this attempt.
         connection.sock = tls_socket
+        deadline_fired = threading.Event()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return WebhookPostEvidence(CATEGORY_TIMEOUT, None)
+        watchdog = threading.Timer(
+            remaining, self._close_at_deadline, args=(tls_socket, deadline_fired)
+        )
+        watchdog.daemon = True
+        watchdog.start()
         status: int | None = None
         response: http.client.HTTPResponse | None = None
         try:
-            tls_socket.settimeout(remaining)
             connection.request("POST", destination.request_path(), body=body, headers=sent_headers)
             response = connection.getresponse()
             status = response.status
+            if deadline_fired.is_set():
+                return WebhookPostEvidence(CATEGORY_TIMEOUT, status)
         except TimeoutError:
             return WebhookPostEvidence(CATEGORY_TIMEOUT, status)
         except (http.client.HTTPException, ConnectionError, OSError):
+            if deadline_fired.is_set():
+                return WebhookPostEvidence(CATEGORY_TIMEOUT, status)
             return WebhookPostEvidence(CATEGORY_TRANSPORT_FAILURE, status)
-        return self._read_response(response, status, deadline, tls_socket)
+        finally:
+            watchdog.cancel()
+            if deadline_fired.is_set():
+                with contextlib.suppress(OSError):
+                    tls_socket.close()
+        return self._read_response(
+            response, status, deadline, tls_socket, deadline_fired, read_response_body
+        )
+
+    def _close_at_deadline(
+        self, tls_socket: ssl.SSLSocket, deadline_fired: threading.Event
+    ) -> None:
+        """Deadline enforcement: close the validated socket and mark the cause."""
+        deadline_fired.set()
+        with contextlib.suppress(OSError):
+            tls_socket.close()
 
     def _read_response(
         self,
@@ -322,21 +383,26 @@ class OutboundWebhookClient:
         status: int,
         deadline: float,
         tls_socket: ssl.SSLSocket,
+        deadline_fired: threading.Event,
+        read_response_body: bool,
     ) -> WebhookPostEvidence:
-        """Read the response in bounded chunks within the remaining budget.
+        """Classify the received status; optionally read the bounded body.
 
-        Each chunk read uses the recomputed remaining budget as its socket
-        timeout, so a peer that trickles bytes continuously still consumes
-        the budget monotonically and cannot stretch the attempt past the
-        end-to-end deadline. Body bytes beyond the response cap are read
-        only as a bounded excess check and discarded — nothing arbitrary is
-        buffered.
+        Ordinary event delivery classifies the received HTTP status without
+        reading the receiver response body at all. Only the in-package
+        challenge seam requests the body, which is then read in bounded
+        chunks within the remaining budget (recomputed per chunk), with the
+        deadline watchdog still enforcing the absolute bound. Body bytes
+        beyond the response cap are read only as a bounded excess check and
+        discarded — nothing arbitrary is buffered or surfaced.
         """
+        if not read_response_body:
+            return WebhookPostEvidence(CATEGORY_DELIVERED, status)
         chunks = bytearray()
         response_oversized = False
         while True:
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if remaining <= 0 or deadline_fired.is_set():
                 return WebhookPostEvidence(
                     CATEGORY_TIMEOUT,
                     status,
@@ -345,6 +411,12 @@ class OutboundWebhookClient:
             try:
                 tls_socket.settimeout(remaining)
             except OSError:
+                if deadline_fired.is_set():
+                    return WebhookPostEvidence(
+                        CATEGORY_TIMEOUT,
+                        status,
+                        bytes(chunks[: self._max_response_body_bytes]),
+                    )
                 # The HTTP layer drained the response and closed the
                 # underlying socket; the buffered body is complete.
                 break
@@ -353,6 +425,8 @@ class OutboundWebhookClient:
             except TimeoutError:
                 return WebhookPostEvidence(CATEGORY_TIMEOUT, status)
             except (http.client.HTTPException, ConnectionError, OSError):
+                if deadline_fired.is_set():
+                    return WebhookPostEvidence(CATEGORY_TIMEOUT, status)
                 return WebhookPostEvidence(CATEGORY_TRANSPORT_FAILURE, status)
             if not chunk:
                 break

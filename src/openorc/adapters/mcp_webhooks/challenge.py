@@ -124,9 +124,15 @@ def verify_challenge_response(
     if not isinstance(parsed, dict):
         return CHALLENGE_REASON_RESPONSE_INVALID
     challenge = parsed.get("challenge")
-    if not isinstance(challenge, str) or parsed.get("type") != _VERIFICATION_TYPE:
+    if not isinstance(challenge, str):
         return CHALLENGE_REASON_RESPONSE_INVALID
-    if not hmac.compare_digest(nonce.encode("utf-8"), challenge.encode("utf-8")):
+    try:
+        challenge_bytes = challenge.encode("utf-8")
+    except UnicodeEncodeError:
+        # A malformed challenge string (e.g. a lone surrogate) is a safe
+        # classified failure, never an escaping encoding exception.
+        return CHALLENGE_REASON_RESPONSE_INVALID
+    if not hmac.compare_digest(nonce.encode("utf-8"), challenge_bytes):
         return CHALLENGE_REASON_NONCE_MISMATCH
     return ""
 
@@ -156,24 +162,22 @@ class WebhookChallengeSender:
         self._subscription_id = subscription_id
         self._nonce_ttl_seconds = nonce_ttl_seconds
 
-    def send(
-        self,
-        destination: WebhookDestination,
-        *,
-        timestamp: int | None = None,
-    ) -> ChallengeOutcome:
+    def send(self, destination: WebhookDestination) -> ChallengeOutcome:
         """Send one signed verification envelope and classify the outcome."""
         nonce = token_urlsafe(_NONCE_TOKEN_BYTES)
         issued_at = time.monotonic()
         message_id = f"{_MESSAGE_ID_PREFIX}{token_hex(8)}"
-        attempt_timestamp = timestamp if timestamp is not None else int(time.time())
         body = json.dumps(
             {"type": _VERIFICATION_TYPE, "challenge": nonce}, separators=(",", ":")
         ).encode("utf-8")
-        headers = signing.delivery_request_headers(
-            self._subscription_id, message_id, attempt_timestamp, body, self._secrets
+        evidence: WebhookPostEvidence = self._client.post(
+            destination,
+            body,
+            subscription_id=self._subscription_id,
+            message_id=message_id,
+            secrets=self._secrets,
+            read_response_body=True,
         )
-        evidence: WebhookPostEvidence = self._client.post(destination, body, headers)
         if not evidence.delivered():
             if evidence.category() == CATEGORY_DELIVERED:
                 # A received non-2xx status is a delivered-but-unverified
@@ -181,7 +185,7 @@ class WebhookChallengeSender:
                 return ChallengeOutcome(False, CHALLENGE_REASON_NONCE_MISMATCH, evidence.status())
             return ChallengeOutcome(False, evidence.category(), evidence.status())
         reason = verify_challenge_response(
-            evidence.challenge_response_bytes(),
+            evidence.response_body_for_challenge_verification(),
             nonce,
             ttl_seconds=self._nonce_ttl_seconds,
             now=time.monotonic(),

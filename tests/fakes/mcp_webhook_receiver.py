@@ -158,6 +158,18 @@ def stall(seconds: float) -> Behavior:
     return behavior
 
 
+def partial_headers(seconds: float) -> Behavior:
+    """Send only a fragment of the status line, then stall (slow-header probe)."""
+
+    def behavior(handler: BaseHTTPRequestHandler, _request: RecordedRequest) -> None:
+        handler.wfile.write(b"HTTP/1.1 200 O")
+        handler.wfile.flush()
+        time.sleep(seconds)
+        handler.close_connection = True
+
+    return behavior
+
+
 def trickle(interval: float, chunk: int = 64) -> Behavior:
     """Answer headers, then trickle body bytes forever (budget probe)."""
 

@@ -32,6 +32,7 @@ import concurrent.futures
 import ipaddress
 import socket
 import threading
+import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -67,10 +68,18 @@ def address_is_deliverable(address: ipaddress.IPv4Address | ipaddress.IPv6Addres
 
     The policy is the global-unicast notion of the IANA IPv4 and IPv6
     special-purpose address registries: loopback, private, link-local,
-    unspecified, multicast, reserved and other non-public ranges are not
-    deliverable. IPv4-mapped and IPv4-compatible IPv6 representations are
-    additionally rejected outright as non-public representations.
+    unspecified, multicast, reserved, scoped and other non-public ranges
+    are not deliverable. Prohibited classes are rejected explicitly —
+    ``is_global`` alone is not the contract, because Python classifies
+    some multicast and special-purpose IPv6 addresses as global. IPv4-
+    mapped and IPv4-compatible IPv6 representations, IPv6 site-local
+    (``fec0::/10``), and the 6to4/Teredo transition ranges fail closed as
+    non-public representations.
     """
+    if address.is_multicast or address.is_reserved or address.is_unspecified:
+        return False
+    if address.is_loopback or address.is_link_local or address.is_private:
+        return False
     if isinstance(address, ipaddress.IPv6Address):
         if address.ipv4_mapped is not None:
             return False
@@ -78,7 +87,19 @@ def address_is_deliverable(address: ipaddress.IPv4Address | ipaddress.IPv6Addres
             # IPv4-compatible (::a.b.c.d) and other zero-prefix
             # representations are not public unicast forms.
             return False
+        if address.is_site_local:
+            return False
+        if address in _IPV6_TRANSITION_NETWORKS:
+            return False
     return address.is_global
+
+
+# Scoped/transition IPv6 representations outside the ordinary unicast
+# space (IANA special-purpose: 6to4 and Teredo transition technologies).
+_IPV6_TRANSITION_NETWORKS = (
+    ipaddress.IPv6Network("2002::/16"),
+    ipaddress.IPv6Network("2001:0::/32"),
+)
 
 
 def deliverable_addresses(
@@ -116,7 +137,7 @@ ResolveCall = Callable[..., Sequence[tuple[Any, ...]]]
 def _getaddrinfo_answers(host: str, resolve_call: ResolveCall) -> list[str]:
     """Run one bounded resolution and extract the unique address strings."""
     try:
-        results = resolve_call(host, 0, socket.SOCK_STREAM)
+        results = resolve_call(host, 0, 0, socket.SOCK_STREAM)
     except OSError as error:
         raise WebhookResolutionError("the destination could not be resolved") from error
     answers: list[str] = []
@@ -162,28 +183,45 @@ class BoundedHostResolver:
     def resolve(self, host: str, budget_seconds: float) -> list[str]:
         """Resolve one hostname within the attempt's remaining time budget.
 
-        Returns the unique address strings the resolver answered with, or
-        raises :class:`WebhookResolutionCapacityTimeout` when admission is
-        not granted in budget, :class:`WebhookResolutionTimeout` when the
+        One absolute deadline governs both the admission wait and the
+        resolution itself. Admission is retained until the resolution task
+        completes — a caller whose wait is abandoned never releases the
+        slot — so repeated timeouts cannot accumulate unbounded queued or
+        active resolution work beyond the fixed admission bound. Raises
+        :class:`WebhookResolutionCapacityTimeout` when admission is not
+        granted in budget, :class:`WebhookResolutionTimeout` when the
         resolution does not complete in budget, or
         :class:`WebhookResolutionError` when the answer set is empty.
         """
         if budget_seconds <= 0:
             raise WebhookResolutionTimeout("the resolution time budget is exhausted")
-        if not self._slots.acquire(timeout=budget_seconds):
+        deadline = time.monotonic() + budget_seconds
+        remaining = deadline - time.monotonic()
+        if not self._slots.acquire(timeout=remaining):
             raise WebhookResolutionCapacityTimeout(
                 "the resolution admission bound could not be granted in budget"
             )
-        future = self._pool.submit(_getaddrinfo_answers, host, self._resolve_call)
         try:
-            answers = future.result(timeout=budget_seconds)
+            future = self._pool.submit(self._resolve_task, host)
+        except BaseException:
+            # Only a failed submission abandons the slot here; an abandoned
+            # wait below keeps the slot until the task completes.
+            self._slots.release()
+            raise
+        try:
+            answers = future.result(timeout=max(0.0, deadline - time.monotonic()))
         except concurrent.futures.TimeoutError:
             raise WebhookResolutionTimeout("the resolution did not complete in budget") from None
-        finally:
-            self._slots.release()
         if not answers:
             raise WebhookResolutionError("the destination resolution returned no addresses")
         return answers
+
+    def _resolve_task(self, host: str) -> list[str]:
+        """Run one resolution and release its admission slot on completion."""
+        try:
+            return _getaddrinfo_answers(host, self._resolve_call)
+        finally:
+            self._slots.release()
 
     def active_bound(self) -> int:
         """Return the fixed admission bound (active and queued work together)."""

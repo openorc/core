@@ -205,7 +205,7 @@ def test_verify_challenge_response_classifies_the_pure_contract() -> None:
     )
     assert (
         verify_challenge_response(
-            b'{"type":"verification","challenge":null}',
+            b'{"challenge":null}',
             nonce,
             ttl_seconds=300.0,
             now=0.0,

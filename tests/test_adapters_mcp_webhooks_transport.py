@@ -26,7 +26,6 @@ from openorc.adapters.mcp_webhooks import (
     CATEGORY_TIMEOUT,
     CATEGORY_TLS_ERROR,
     OutboundWebhookClient,
-    delivery_request_headers,
     parse_webhook_destination_url,
     resolution,
 )
@@ -34,6 +33,7 @@ from openorc.adapters.mcp_webhooks.transport import _dial
 from tests.fakes.mcp_webhook_receiver import (
     McpWebhookReceiver,
     fixed_response,
+    partial_headers,
     stall,
     trickle,
 )
@@ -124,9 +124,8 @@ def _fixture_trusted_client(
     return client
 
 
-def _signed_headers(body: bytes, message_id: str, timestamp: int) -> dict[str, str]:
-    secret = webhooks.parse_webhook_signing_secret("whsec_" + base64.b64encode(b"k" * 32).decode())
-    return delivery_request_headers(SUBSCRIPTION_ID, message_id, timestamp, body, (secret,))
+def _post_secrets() -> tuple[webhooks.WebhookSigningSecret, ...]:
+    return (webhooks.parse_webhook_signing_secret("whsec_" + base64.b64encode(b"k" * 32).decode()),)
 
 
 def _post(
@@ -134,7 +133,11 @@ def _post(
 ) -> webhooks.WebhookPostEvidence:
     destination = parse_webhook_destination_url(receiver.url())
     return client.post(
-        destination, body, _signed_headers(body, "msg_test_abcdef1234", 1_700_000_000)
+        destination,
+        body,
+        subscription_id=SUBSCRIPTION_ID,
+        message_id="msg_test_abcdef1234",
+        secrets=_post_secrets(),
     )
 
 
@@ -178,7 +181,13 @@ def test_the_original_hostname_is_used_for_certificate_validation(
     client = _fixture_trusted_client(receiver, monkeypatch, resolver=resolver)
     destination = parse_webhook_destination_url(receiver.url())
 
-    evidence = client.post(destination, BODY, _signed_headers(BODY, "msg_test_sni01", 1))
+    evidence = client.post(
+        destination,
+        BODY,
+        subscription_id=SUBSCRIPTION_ID,
+        message_id="msg_test_sni01",
+        secrets=_post_secrets(),
+    )
 
     assert evidence.category() == CATEGORY_DELIVERED
 
@@ -193,7 +202,13 @@ def test_a_certificate_name_mismatch_fails_as_a_tls_error(
     client = _fixture_trusted_client(receiver, monkeypatch, resolver=resolver)
     destination = parse_webhook_destination_url(f"https://wrong-host.test:{receiver.port}/callback")
 
-    evidence = client.post(destination, BODY, _signed_headers(BODY, "msg_test_bad01", 1))
+    evidence = client.post(
+        destination,
+        BODY,
+        subscription_id=SUBSCRIPTION_ID,
+        message_id="msg_test_bad01",
+        secrets=_post_secrets(),
+    )
 
     assert evidence.category() == CATEGORY_TLS_ERROR
     assert evidence.status() is None
@@ -240,7 +255,13 @@ def test_unsafe_ambiguous_or_failed_answers_deny_the_attempt(
     client = OutboundWebhookClient(resolver=resolver)
     destination = parse_webhook_destination_url(receiver.url())
 
-    evidence = client.post(destination, BODY, _signed_headers(BODY, "msg_test_deny1", 1))
+    evidence = client.post(
+        destination,
+        BODY,
+        subscription_id=SUBSCRIPTION_ID,
+        message_id="msg_test_deny1",
+        secrets=_post_secrets(),
+    )
 
     assert evidence.category() == CATEGORY_DESTINATION_DENIED
     assert evidence.status() is None
@@ -275,11 +296,22 @@ def test_private_resolution_after_a_public_answer_is_denied_per_attempt(
             return self._answers[self._calls - 1]
 
     destination = parse_webhook_destination_url("https://rebinding-target.test/callback")
-    headers = _signed_headers(BODY, "msg_test_rebind01", 1)
     client = OutboundWebhookClient(resolver=_RebindingResolver())
 
-    refused = client.post(destination, BODY, headers)
-    denied = client.post(destination, BODY, headers)
+    refused = client.post(
+        destination,
+        BODY,
+        subscription_id=SUBSCRIPTION_ID,
+        message_id="msg_test_rebind01",
+        secrets=_post_secrets(),
+    )
+    denied = client.post(
+        destination,
+        BODY,
+        subscription_id=SUBSCRIPTION_ID,
+        message_id="msg_test_rebind01",
+        secrets=_post_secrets(),
+    )
 
     assert refused.category() == CATEGORY_CONNECTION_REFUSED
     assert denied.category() == CATEGORY_DESTINATION_DENIED
@@ -297,7 +329,13 @@ def test_a_refused_connection_is_classified(
     destination = parse_webhook_destination_url(f"https://127.0.0.1:{closed_port}/callback")
     client = OutboundWebhookClient(resolver=_NoneResolver(), deadline_seconds=2.0)
 
-    evidence = client.post(destination, BODY, _signed_headers(BODY, "msg_test_ref01", 1))
+    evidence = client.post(
+        destination,
+        BODY,
+        subscription_id=SUBSCRIPTION_ID,
+        message_id="msg_test_ref01",
+        secrets=_post_secrets(),
+    )
 
     assert evidence.category() == CATEGORY_CONNECTION_REFUSED
 
@@ -307,7 +345,9 @@ def test_a_stalled_resolution_stays_inside_the_end_to_end_budget(
 ) -> None:
     release = threading.Event()
 
-    def stalled_getaddrinfo(host: str, port: int, type: int) -> list[tuple[object, ...]]:
+    def stalled_getaddrinfo(
+        host: str, port: int, family: int, type: int
+    ) -> list[tuple[object, ...]]:
         # The resolution outlives the attempt budget; the bounded resolver
         # abandons it as a typed timeout at the deadline, without any
         # subsequent dial.
@@ -322,7 +362,13 @@ def test_a_stalled_resolution_stays_inside_the_end_to_end_budget(
     destination = parse_webhook_destination_url(receiver.url())
 
     started = time.monotonic()
-    evidence = client.post(destination, BODY, _signed_headers(BODY, "msg_test_stall1", 1))
+    evidence = client.post(
+        destination,
+        BODY,
+        subscription_id=SUBSCRIPTION_ID,
+        message_id="msg_test_stall1",
+        secrets=_post_secrets(),
+    )
     elapsed = time.monotonic() - started
     release.set()
     resolver.shutdown()
@@ -343,7 +389,14 @@ def test_a_stalled_peer_response_stays_inside_the_end_to_end_budget(
     destination = parse_webhook_destination_url(receiver.url())
 
     started = time.monotonic()
-    evidence = client.post(destination, BODY, _signed_headers(BODY, "msg_test_stall2", 1))
+    evidence = client.post(
+        destination,
+        BODY,
+        subscription_id=SUBSCRIPTION_ID,
+        message_id="msg_test_stall2",
+        secrets=_post_secrets(),
+        read_response_body=True,
+    )
     elapsed = time.monotonic() - started
 
     assert evidence.category() == CATEGORY_TIMEOUT
@@ -361,7 +414,14 @@ def test_a_continuously_trickling_response_stays_inside_the_budget(
     destination = parse_webhook_destination_url(receiver.url())
 
     started = time.monotonic()
-    evidence = client.post(destination, BODY, _signed_headers(BODY, "msg_test_trik1", 1))
+    evidence = client.post(
+        destination,
+        BODY,
+        subscription_id=SUBSCRIPTION_ID,
+        message_id="msg_test_trik1",
+        secrets=_post_secrets(),
+        read_response_body=True,
+    )
     elapsed = time.monotonic() - started
 
     assert evidence.category() == CATEGORY_TIMEOUT
@@ -378,12 +438,21 @@ def test_an_oversized_response_is_a_bounded_transport_failure(
     resolver = ScriptedResolver([["127.0.0.1"]])
     client = _fixture_trusted_client(receiver, monkeypatch, resolver=resolver)
 
-    evidence = _post(client, receiver, BODY)
+    evidence = client.post(
+        parse_webhook_destination_url(receiver.url()),
+        BODY,
+        subscription_id=SUBSCRIPTION_ID,
+        message_id="msg_test_oversize1",
+        secrets=_post_secrets(),
+        read_response_body=True,
+    )
 
     assert evidence.category() == webhooks.CATEGORY_TRANSPORT_FAILURE
     assert evidence.status() == 200
     assert not evidence.delivered()
-    assert len(evidence.challenge_response_bytes()) <= webhooks.MAX_RESPONSE_BODY_BYTES
+    assert (
+        len(evidence.response_body_for_challenge_verification()) <= webhooks.MAX_RESPONSE_BODY_BYTES
+    )
 
 
 @pytest.mark.parametrize(
@@ -405,7 +474,9 @@ def test_invalid_outgoing_bodies_fail_closed_before_any_network_action(
         client.post(
             destination,
             bad_body,  # type: ignore[arg-type]
-            _signed_headers(b"{}", "msg_test_body1", 1),
+            subscription_id=SUBSCRIPTION_ID,
+            message_id="msg_test_body1",
+            secrets=_post_secrets(),
         )
 
     assert message in str(exc_info.value)
@@ -418,7 +489,7 @@ def test_resolution_admission_bounds_queued_and_active_work(
     gate = threading.Event()
     invocations = []
 
-    def gated_getaddrinfo(host: str, port: int, type: int) -> list[tuple[object, ...]]:
+    def gated_getaddrinfo(host: str, port: int, family: int, type: int) -> list[tuple[object, ...]]:
         invocations.append(host)
         gate.wait(timeout=5.0)
         return []
@@ -430,18 +501,108 @@ def test_resolution_admission_bounds_queued_and_active_work(
     client = OutboundWebhookClient(resolver=bounded, deadline_seconds=0.5)
     second = OutboundWebhookClient(resolver=bounded, deadline_seconds=0.3)
     destination = parse_webhook_destination_url(receiver.url())
-    headers = _signed_headers(BODY, "msg_test_adm101", 1)
-
-    holder = threading.Thread(target=lambda: client.post(destination, BODY, headers), daemon=True)
+    holder = threading.Thread(
+        target=lambda: client.post(
+            destination,
+            BODY,
+            subscription_id=SUBSCRIPTION_ID,
+            message_id="msg_test_adm101",
+            secrets=_post_secrets(),
+        ),
+        daemon=True,
+    )
     holder.start()
     time.sleep(0.15)
 
     # While the single slot is held, a second attempt is refused admission
     # (typed timeout) and must NOT submit additional resolution work.
-    evidence = second.post(destination, BODY, headers)
+    evidence = second.post(
+        destination,
+        BODY,
+        subscription_id=SUBSCRIPTION_ID,
+        message_id="msg_test_adm101",
+        secrets=_post_secrets(),
+    )
     gate.set()
     holder.join(timeout=5)
     bounded.shutdown()
 
     assert evidence.category() == CATEGORY_TIMEOUT
     assert len(invocations) == 1
+
+
+def test_slow_response_headers_stay_inside_the_end_to_end_budget(
+    receiver: McpWebhookReceiver,
+    loopback_policy: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The peer completes the TCP/TLS exchange and writes only a fragment
+    # of the status line, then stalls: getresponse's buffered header reads
+    # must still be bounded by the absolute attempt deadline.
+    receiver.set_behavior(partial_headers(30.0))
+    resolver = ScriptedResolver([["127.0.0.1"]])
+    client = _fixture_trusted_client(receiver, monkeypatch, resolver=resolver, deadline=0.6)
+    destination = parse_webhook_destination_url(receiver.url())
+
+    started = time.monotonic()
+    evidence = client.post(
+        destination,
+        BODY,
+        subscription_id=SUBSCRIPTION_ID,
+        message_id="msg_test_slowhdr1",
+        secrets=_post_secrets(),
+    )
+    elapsed = time.monotonic() - started
+
+    assert evidence.category() == CATEGORY_TIMEOUT
+    assert 0.55 <= elapsed < 2.5
+
+
+def test_the_host_header_is_derived_from_the_validated_destination(
+    receiver: McpWebhookReceiver,
+    loopback_policy: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    receiver.set_behavior(fixed_response(200, b"ok"))
+    resolver = ScriptedResolver([["127.0.0.1"]])
+    client = _fixture_trusted_client(receiver, monkeypatch, resolver=resolver)
+
+    evidence = _post(client, receiver, BODY)
+
+    assert evidence.category() == CATEGORY_DELIVERED
+    delivered = receiver.requests()[0]
+    assert delivered.headers["host"] == f"{RECEIVER_HOSTNAME}:{receiver.port}"
+
+
+def test_the_boundary_accepts_no_caller_supplied_headers() -> None:
+    # The post contract takes no header mapping: authorization, cookies,
+    # Host overrides and arbitrary request headers cannot enter the shared
+    # boundary structurally (#551). A caller attempting the old shape is a
+    # programming error, not a security seam.
+    client = OutboundWebhookClient(resolver=_NoneResolver())
+    destination = parse_webhook_destination_url("https://receiver.example.com/callback")
+
+    with pytest.raises(TypeError):
+        client.post(  # type: ignore[misc]
+            destination,
+            BODY,
+            {"authorization": "attacker"},  # type: ignore[arg-type]
+        )
+
+
+def test_ordinary_delivery_classifies_the_status_without_reading_the_body(
+    receiver: McpWebhookReceiver,
+    loopback_policy: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    receiver.set_behavior(fixed_response(200, b"arbitrary receiver response"))
+    resolver = ScriptedResolver([["127.0.0.1"]])
+    client = _fixture_trusted_client(receiver, monkeypatch, resolver=resolver)
+
+    evidence = _post(client, receiver, BODY)
+
+    assert evidence.category() == CATEGORY_DELIVERED
+    assert evidence.status() == 200
+    # The receiver body is not buffered for ordinary delivery; only the
+    # in-package challenge seam reads it (read_response_body=True).
+    assert evidence._response_body == b""
