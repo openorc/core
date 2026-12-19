@@ -30,11 +30,46 @@ from openorc.observability import CONNECTION_ID, OPERATION, WORKSPACE_ID, inject
 from openorc.persistence import runtime_control_secrets
 from openorc.persistence.pool import DatabasePool
 from openorc.services import administrative_deletion
+from openorc.services import mcp_event_subscriptions as _subscription_service_module
 from openorc.services.connection_authority import TRUSTED_CONFIGURATION_AUTHORITY
 from openorc.services.errors import AuthorizationError, ConflictError, NotFoundError
+from openorc.services.mcp_event_subscriptions import (
+    cleanup_workspace_subscription_secrets as _real_cleanup_workspace_subscription_secrets,
+)
 from tests.fakes.task_rows import task_row
 
 _OBSERVED = datetime(2026, 9, 22, 12, 0, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def _record_subscription_cleanup(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
+    """Record the #544 subscription-cleanup seams instead of scripting their
+    durable SQL into every aggregate-deletion sequence (the real lifecycle
+    is proven by the integration suite and the subscription service tests)."""
+    import openorc.services.mcp_event_subscriptions as subscription_service
+
+    calls: dict[str, list[Any]] = {"workspace": [], "task": []}
+
+    def fake_workspace_cleanup(pool: Any, *, workspace_id: Any) -> int:
+        calls["workspace"].append(workspace_id)
+        return 0
+
+    def fake_task_cleanup(pool: Any, *, task_id: Any) -> int:
+        calls["task"].append(task_id)
+        return 0
+
+    monkeypatch.setattr(
+        subscription_service,
+        "cleanup_workspace_subscription_secrets",
+        fake_workspace_cleanup,
+    )
+    monkeypatch.setattr(
+        subscription_service,
+        "cleanup_task_subscription_secrets",
+        fake_task_cleanup,
+    )
+    return calls
+
 
 _CREDENTIAL = "s3cr3t-credential-value"
 
@@ -1213,3 +1248,64 @@ def test_workspace_deletion_still_blocks_mixed_retired_and_non_retired_protected
     # Fail closed before any Vault effect or destructive write.
     assert all("vault" not in sql for sql, _ in conn.executed)
     assert all("delete from openorc" not in sql for sql, _ in conn.executed)
+
+
+def test_workspace_record_deletion_composes_the_subscription_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The #544 subscription secrets are cleaned up inside the aggregate
+    composition, before the Workspace cascade (issue #544): the real cleanup
+    seam runs here with no subscriptions present, ordered before the
+    aggregate delete."""
+    subscription_service = _subscription_service_module
+
+    # The autouse fixture stubs the cleanup seam for the sequence-scripted
+    # tests; this test restores the real seam and records its enumeration
+    # one level down instead.
+    monkeypatch.setattr(
+        subscription_service,
+        "cleanup_workspace_subscription_secrets",
+        _real_cleanup_workspace_subscription_secrets,
+    )
+    enumerated: list[Any] = []
+
+    real_list_for_workspace = subscription_service.list_for_workspace
+
+    def recording_list_for_workspace(pool: Any, *, workspace_id: Any) -> list[Any]:
+        enumerated.append(workspace_id)
+        return real_list_for_workspace(pool, workspace_id=workspace_id)
+
+    monkeypatch.setattr(subscription_service, "list_for_workspace", recording_list_for_workspace)
+
+    profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    workspace_row = (workspace_id, profile_id, "platform", _OBSERVED, _OBSERVED, 5, "", None)
+    conn = ScriptedConnection(
+        [
+            _guard_operational_row(),
+            _ws_row(profile_id),
+            workspace_row,
+            [],  # zero Connections in the aggregate
+            [],  # zero MCP event subscriptions to clean (issue #544 seam)
+            None,  # aggregate: tasks pointer clear
+            None,  # aggregate: tasks delete
+            None,  # aggregate: role bindings delete
+            None,  # aggregate: connections delete
+            None,  # aggregate: github installations delete (issue #57)
+            workspace_row,  # aggregate: workspaces delete returning
+        ]
+    )
+
+    administrative_deletion.delete_workspace_record(
+        _pool(conn), profile_id=profile_id, workspace_id=workspace_id
+    )
+
+    assert enumerated == [workspace_id]
+    sqls = [sql for sql, _ in conn.executed]
+    cleanup_index = next(
+        index for index, sql in enumerate(sqls) if "from openorc.mcp_event_subscriptions" in sql
+    )
+    aggregate_index = next(
+        index for index, sql in enumerate(sqls) if "delete from openorc.workspaces" in sql
+    )
+    assert cleanup_index < aggregate_index
