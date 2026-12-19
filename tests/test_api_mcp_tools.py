@@ -42,6 +42,7 @@ from mcp_types import (
 from openorc.api.mcp.tools import workspace_github
 from openorc.api.mcp.tools.catalog import CATALOG_TOOLS
 from openorc.api.mcp.tools.catalog_runtime import RUNTIME_CATALOG_TOOLS
+from openorc.api.mcp.tools.catalog_workflow import WORKFLOW_CATALOG_TOOLS
 from openorc.domain.github_installations import (
     GitHubInstallation,
     GitHubInstallationIdentity,
@@ -76,7 +77,9 @@ from tests.test_api_mcp import (
 
 PROFILE_ID = uuid4()
 NOW = datetime(2026, 12, 19, tzinfo=UTC)
-APPROVED_TOOL_NAMES = [tool.name for tool in (*CATALOG_TOOLS, *RUNTIME_CATALOG_TOOLS)]
+APPROVED_TOOL_NAMES = [
+    tool.name for tool in (*CATALOG_TOOLS, *RUNTIME_CATALOG_TOOLS, *WORKFLOW_CATALOG_TOOLS)
+]
 
 # --- request helpers -----------------------------------------------------------
 
@@ -238,6 +241,15 @@ def test_tools_list_advertises_exactly_the_approved_catalog(
             "list_connections",
             "get_connection",
             "get_role_binding",
+            "list_issues",
+            "get_issue",
+            "list_tasks",
+            "get_task",
+            "get_task_history",
+            "list_workflow_events",
+            "get_task_reviewer_conversation",
+            "get_task_telemetry",
+            "get_owner_gate_discussion_status",
         }
         assert annotations["readOnlyHint"] is read_only
     # Conservative, truthful annotations: the replacement updates (settings,
@@ -253,6 +265,15 @@ def test_tools_list_advertises_exactly_the_approved_catalog(
         "start_github_reauthorization",
         "request_github_refresh",
         "replace_role_binding",
+        "send_owner_gate_discussion_message",
+        "abort_task",
+        "resume_task",
+        "cancel_task",
+        "authorize_implementation",
+        "authorize_pr_publication",
+        "approve_and_merge_pr",
+        "ignore_github_source_change",
+        "continue_task_after_cost_limit",
     }
     assert all(by_name[name]["annotations"]["destructiveHint"] is True for name in destructive)
     assert by_name["create_workspace"]["annotations"]["destructiveHint"] is False
@@ -260,7 +281,27 @@ def test_tools_list_advertises_exactly_the_approved_catalog(
     assert by_name["claim_github_installation"]["annotations"]["destructiveHint"] is False
     assert by_name["request_github_refresh"]["annotations"]["openWorldHint"] is True
     assert by_name["start_github_authorization"]["annotations"]["openWorldHint"] is True
+    # The C4 commands are conservative, one-shot consequential operations;
+    # the real external GitHub/runtime boundaries are the merge, the issue
+    # intake/eligibility reads, the Start re-proof, the Abort interrupt
+    # dispatch, the Cancel PR-fact establishment, the Ignore re-proof, and
+    # the transient conversation/telemetry runtime reads.
+    for name in (
+        "get_task_reviewer_conversation",
+        "get_task_telemetry",
+        "approve_and_merge_pr",
+        "create_task",
+        "start_task",
+        "abort_task",
+        "cancel_task",
+        "ignore_github_source_change",
+    ):
+        assert by_name[name]["annotations"]["openWorldHint"] is True
+    assert by_name["create_task"]["annotations"]["destructiveHint"] is False
+    assert by_name["start_task"]["annotations"]["destructiveHint"] is False
     assert by_name["set_workspace_guidance"]["annotations"]["idempotentHint"] is True
+    # The canonical issue read is an explicitly repeatable projection.
+    assert by_name["get_issue"]["annotations"]["idempotentHint"] is True
     # The full-record role-binding replacement is a same-value no-op in the
     # shared service, so it is advertised as idempotent.
     assert by_name["replace_role_binding"]["annotations"]["idempotentHint"] is True

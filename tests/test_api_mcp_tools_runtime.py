@@ -46,6 +46,7 @@ from openorc.adapters.cline.connection_endpoint import (
 from openorc.api.mcp.tools import runtime_configuration
 from openorc.api.mcp.tools.catalog import CATALOG_TOOLS
 from openorc.api.mcp.tools.catalog_runtime import RUNTIME_CATALOG_TOOLS
+from openorc.api.mcp.tools.catalog_workflow import WORKFLOW_CATALOG_TOOLS
 from openorc.domain.connections import (
     AdapterType,
     Connection,
@@ -64,7 +65,9 @@ from tests.test_api_mcp import (
 PROFILE_ID = uuid4()
 NOW = datetime(2026, 12, 19, tzinfo=UTC)
 C3_TOOL_NAMES = [tool.name for tool in RUNTIME_CATALOG_TOOLS]
-ALL_TOOL_NAMES = [tool.name for tool in (*CATALOG_TOOLS, *RUNTIME_CATALOG_TOOLS)]
+ALL_TOOL_NAMES = [
+    tool.name for tool in (*CATALOG_TOOLS, *RUNTIME_CATALOG_TOOLS, *WORKFLOW_CATALOG_TOOLS)
+]
 
 # --- request helpers -----------------------------------------------------------
 
@@ -122,7 +125,11 @@ def _result(response: Any) -> dict[str, Any]:
 
 def _assert_tool_conforms(result: dict[str, Any], tool_name: str) -> None:
     """The structured content conforms to the tool's advertised output schema."""
-    tool = next(tool for tool in (*CATALOG_TOOLS, *RUNTIME_CATALOG_TOOLS) if tool.name == tool_name)
+    tool = next(
+        tool
+        for tool in (*CATALOG_TOOLS, *RUNTIME_CATALOG_TOOLS, *WORKFLOW_CATALOG_TOOLS)
+        if tool.name == tool_name
+    )
     output_schema = tool.output_schema
     assert output_schema is not None
     Draft202012Validator(output_schema).validate(result["structuredContent"])
