@@ -543,22 +543,22 @@ async def _start_github_user_flow(
 async def _request_github_refresh(
     call: _CallContext, arguments: dict[str, object]
 ) -> dict[str, object]:
-    """Request one explicit scoped refresh under the Owner boundary.
+    """Request one refresh under the caller's explicit scope discriminator.
 
-    The scope is exactly the caller's explicit choice: Workspace scope
-    alone, or the exact repository scope with the addressed Repository's
-    ID — no implicit widening. The submission seam is the serving process's
+    The scope is exactly the declared one: 'workspace' alone, or
+    'repository' with the addressed Repository's exact ID — the handler
+    never widens a request, and the input schema additionally rejects any
+    undeclared property so a misspelled identifier cannot silently fall
+    back to the wider scope. The submission seam is the serving process's
     own operation submitter, composed from the application state at call
     time like the REST router.
     """
+    scope = _text_argument(arguments, "scope")
     workspace_id = _uuid_argument(arguments, "workspace_id")
-    repository_scope: UUID | None = None
-    if arguments.get("repository_id") is not None:
-        repository_scope = _uuid_argument(arguments, "repository_id")
 
     def _request():
         submission = F1RefreshExecutionSubmission(call.request.app.state.operation_submitter)
-        if repository_scope is None:
+        if scope == "workspace":
             return github_refresh.request_workspace_github_refresh_for_owner(
                 call.pool,
                 submission,
@@ -570,7 +570,7 @@ async def _request_github_refresh(
             submission,
             profile_id=call.profile_id,
             workspace_id=workspace_id,
-            repository_id=repository_scope,
+            repository_id=_uuid_argument(arguments, "repository_id"),
         )
 
     record = await asyncio.to_thread(_request)

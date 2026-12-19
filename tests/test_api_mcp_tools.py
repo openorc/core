@@ -236,11 +236,29 @@ def test_tools_list_advertises_exactly_the_approved_catalog(
             "get_github_refresh_status",
         }
         assert annotations["readOnlyHint"] is read_only
-    # Consequential operations keep conservative, truthful annotations.
+    # Conservative, truthful annotations: the replacement updates (settings,
+    # route, flow supersession, refresh reconciliation) are destructive
+    # updates, never additive-only; the additive claims/creations are not.
     by_name = {tool["name"]: tool for tool in result["tools"]}
+    destructive = {
+        "set_workspace_guidance",
+        "set_workspace_review_iteration_limit",
+        "set_workspace_default_task_budget",
+        "bind_repository_installation",
+        "start_github_authorization",
+        "start_github_reauthorization",
+        "request_github_refresh",
+    }
+    assert all(by_name[name]["annotations"]["destructiveHint"] is True for name in destructive)
+    assert by_name["create_workspace"]["annotations"]["destructiveHint"] is False
+    assert by_name["claim_repository"]["annotations"]["destructiveHint"] is False
+    assert by_name["claim_github_installation"]["annotations"]["destructiveHint"] is False
     assert by_name["request_github_refresh"]["annotations"]["openWorldHint"] is True
     assert by_name["start_github_authorization"]["annotations"]["openWorldHint"] is True
     assert by_name["set_workspace_guidance"]["annotations"]["idempotentHint"] is True
+    # Route (re)binding re-applies the durable row on every call, so it is
+    # not advertised as idempotent.
+    assert by_name["bind_repository_installation"]["annotations"]["idempotentHint"] is False
     assert by_name["create_workspace"]["annotations"]["idempotentHint"] is False
 
 
@@ -669,6 +687,7 @@ def test_refresh_requests_delegate_the_explicit_scope(
                 token,
                 "request_github_refresh",
                 {
+                    "scope": "workspace",
                     "workspace_id": str(workspace_id),
                 },
             )
@@ -679,6 +698,7 @@ def test_refresh_requests_delegate_the_explicit_scope(
                 token,
                 "request_github_refresh",
                 {
+                    "scope": "repository",
                     "workspace_id": str(workspace_id),
                     "repository_id": str(repository_id),
                 },
@@ -686,7 +706,7 @@ def test_refresh_requests_delegate_the_explicit_scope(
         )
 
     # Workspace scope alone: the workspace command with no repository id;
-    # the explicit repository id selects the repository command exactly.
+    # the declared repository scope selects the repository command exactly.
     assert calls["workspace_kwargs"]["workspace_id"] == workspace_id
     assert calls["workspace_kwargs"]["profile_id"] == PROFILE_ID
     assert calls["repository_kwargs"]["repository_id"] == repository_id
@@ -701,6 +721,86 @@ def test_refresh_requests_delegate_the_explicit_scope(
     _assert_tool_conforms(workspace_scope, "request_github_refresh")
     assert repository_scope["structuredContent"]["repository_id"] == str(repository_id)
     _assert_tool_conforms(repository_scope, "request_github_refresh")
+
+
+def test_malformed_refresh_requests_never_widen_the_scope(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A malformed repository-scoped request can never submit a Workspace-wide
+    refresh: the schema rejects a missing/misspelled identifier, an undeclared
+    property, or a repository_id under the workspace scope, before any
+    service effect."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    repository_id = uuid4()
+    called: dict[str, int] = {"workspace": 0, "repository": 0}
+
+    def fake_workspace_request(*args: Any, **kwargs: Any) -> GitHubRefreshRecord:
+        called["workspace"] += 1
+        return _refresh_record(workspace_id)
+
+    def fake_repository_request(*args: Any, **kwargs: Any) -> GitHubRefreshRecord:
+        called["repository"] += 1
+        return _refresh_record(workspace_id, kwargs["repository_id"])
+
+    monkeypatch.setattr(
+        "openorc.services.github_refresh.request_workspace_github_refresh_for_owner",
+        fake_workspace_request,
+    )
+    monkeypatch.setattr(
+        "openorc.services.github_refresh.request_repository_github_refresh_for_owner",
+        fake_repository_request,
+    )
+
+    with client:
+        missing_identifier = _call_tool(
+            client,
+            token,
+            "request_github_refresh",
+            {
+                "scope": "repository",
+                "workspace_id": str(workspace_id),
+            },
+        )
+        misspelled_identifier = _call_tool(
+            client,
+            token,
+            "request_github_refresh",
+            {
+                "scope": "workspace",
+                "workspace_id": str(workspace_id),
+                "repositry_id": str(repository_id),
+            },
+        )
+        widener = _call_tool(
+            client,
+            token,
+            "request_github_refresh",
+            {
+                "scope": "workspace",
+                "workspace_id": str(workspace_id),
+                "repository_id": str(repository_id),
+            },
+        )
+        undeclared_discriminator = _call_tool(
+            client,
+            token,
+            "request_github_refresh",
+            {
+                "workspace_id": str(workspace_id),
+            },
+        )
+
+    assert missing_identifier.json()["error"]["code"] == INVALID_PARAMS
+    assert misspelled_identifier.json()["error"]["code"] == INVALID_PARAMS
+    assert widener.json()["error"]["code"] == INVALID_PARAMS
+    assert undeclared_discriminator.json()["error"]["code"] == INVALID_PARAMS
+    # No service effect of any kind: no Workspace-wide submission, no
+    # repository submission either.
+    assert called == {"workspace": 0, "repository": 0}
 
 
 def test_refresh_status_projects_the_truthful_lifecycle(

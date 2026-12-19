@@ -42,9 +42,24 @@ MCP_SERVER_INSTRUCTIONS = (
 def _object(
     properties: dict[str, object],
     required: list[str],
+    *,
+    additional_properties: bool = False,
+    conditionals: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
-    """One typed object schema (draft 2020-12)."""
-    return {"type": "object", "properties": properties, "required": required}
+    """One typed object schema (draft 2020-12).
+
+    ``additional_properties=True`` closes the object: undeclared properties
+    are rejected as invalid requests, so a misspelled identifier can never
+    be silently ignored. ``conditionals`` carries draft-2020-12 ``if/then``
+    refinements for tools whose required properties depend on a declared
+    discriminator value.
+    """
+    schema: dict[str, object] = {"type": "object", "properties": properties, "required": required}
+    if additional_properties:
+        schema["additionalProperties"] = False
+    if conditionals:
+        schema["allOf"] = conditionals
+    return schema
 
 
 def _nullable(schema: dict[str, object]) -> dict[str, object]:
@@ -418,7 +433,7 @@ _CATALOG_TOOLS: tuple[Tool, ...] = (
             ["workspace_id", "guidance"],
         ),
         output_schema=_GUIDANCE_CHANGE_SCHEMA,
-        annotations=_annotations(idempotent=True),
+        annotations=_annotations(destructive=True, idempotent=True),
     ),
     Tool(
         name="set_workspace_review_iteration_limit",
@@ -436,7 +451,7 @@ _CATALOG_TOOLS: tuple[Tool, ...] = (
             ["workspace_id", "review_iteration_limit"],
         ),
         output_schema=_REVIEW_LIMIT_CHANGE_SCHEMA,
-        annotations=_annotations(idempotent=True),
+        annotations=_annotations(destructive=True, idempotent=True),
     ),
     Tool(
         name="set_workspace_default_task_budget",
@@ -455,7 +470,7 @@ _CATALOG_TOOLS: tuple[Tool, ...] = (
             ["workspace_id", "default_task_budget_usd"],
         ),
         output_schema=_BUDGET_CHANGE_SCHEMA,
-        annotations=_annotations(idempotent=True),
+        annotations=_annotations(destructive=True, idempotent=True),
     ),
     Tool(
         name="list_projects",
@@ -566,7 +581,7 @@ _CATALOG_TOOLS: tuple[Tool, ...] = (
             ["workspace_id", "repository_id", "installation_id"],
         ),
         output_schema=_REPOSITORY_SCHEMA,
-        annotations=_annotations(idempotent=True),
+        annotations=_annotations(destructive=True),
     ),
     Tool(
         name="list_github_installations",
@@ -651,7 +666,7 @@ _CATALOG_TOOLS: tuple[Tool, ...] = (
         ),
         input_schema=_object({}, []),
         output_schema=_FLOW_START_SCHEMA,
-        annotations=_annotations(open_world=True),
+        annotations=_annotations(destructive=True, open_world=True),
     ),
     Tool(
         name="start_github_reauthorization",
@@ -667,27 +682,51 @@ _CATALOG_TOOLS: tuple[Tool, ...] = (
         ),
         input_schema=_object({}, []),
         output_schema=_FLOW_START_SCHEMA,
-        annotations=_annotations(open_world=True),
+        annotations=_annotations(destructive=True, open_world=True),
     ),
     Tool(
         name="request_github_refresh",
         title="Request GitHub Refresh",
         description=(
-            "Request one explicit scoped GitHub refresh: give only the "
-            "Workspace ID for the Workspace scope, or additionally the exact "
-            "repository_id (from list_repositories) for the Repository scope "
-            "— there is no implicit widening. Acceptance is not execution or "
-            "completion: pass the returned refresh ID to "
+            "Request one explicit scoped GitHub refresh under the declared "
+            "scope discriminator: scope 'workspace' with only the Workspace "
+            "ID, or scope 'repository' additionally requiring the exact "
+            "repository_id (from list_repositories) — there is no implicit "
+            "widening, and any undeclared property is rejected. Acceptance "
+            "is not execution or completion: pass the returned refresh ID to "
             "get_github_refresh_status, and re-read the affected resources "
             "after completion. An overlapping active refresh in the same "
             "scope is a conflict."
         ),
         input_schema=_object(
-            {"workspace_id": _UUID, "repository_id": _UUID},
-            ["workspace_id"],
+            {
+                "scope": {
+                    "type": "string",
+                    "enum": ["workspace", "repository"],
+                    "description": (
+                        "'workspace' refreshes the whole Workspace; "
+                        "'repository' additionally requires the exact "
+                        "repository_id — the scope is never widened."
+                    ),
+                },
+                "workspace_id": _UUID,
+                "repository_id": _UUID,
+            },
+            ["scope", "workspace_id"],
+            additional_properties=True,
+            conditionals=[
+                {
+                    "if": {"properties": {"scope": {"const": "repository"}}, "required": ["scope"]},
+                    "then": {"required": ["repository_id"]},
+                },
+                {
+                    "if": {"properties": {"scope": {"const": "workspace"}}, "required": ["scope"]},
+                    "then": {"not": {"required": ["repository_id"]}},
+                },
+            ],
         ),
         output_schema=_REFRESH_ADMISSION_SCHEMA,
-        annotations=_annotations(open_world=True),
+        annotations=_annotations(destructive=True, open_world=True),
     ),
     Tool(
         name="get_github_refresh_status",
