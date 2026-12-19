@@ -77,6 +77,8 @@ def test_the_destination_holder_never_represents_its_value() -> None:
         "https://[fec0::1]/callback",
         "https://[2002:c0a8:101::1]/callback",
         "https://[2001:0:1234::1]/callback",
+        "https://[2606:4700:4700::1111%eth0]/callback",
+        "https://[fe80::1%en0]/callback",
         "https://user:secret@receiver.example.com/",
         "https://@receiver.example.com/",
         "https://receiver.example.com/path#fragment",

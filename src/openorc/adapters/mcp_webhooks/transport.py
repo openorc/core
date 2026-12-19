@@ -349,33 +349,49 @@ class OutboundWebhookClient:
         status: int | None = None
         response: http.client.HTTPResponse | None = None
         try:
-            connection.request("POST", destination.request_path(), body=body, headers=sent_headers)
-            response = connection.getresponse()
-            status = response.status
-            if deadline_fired.is_set():
+            try:
+                connection.request(
+                    "POST", destination.request_path(), body=body, headers=sent_headers
+                )
+                response = connection.getresponse()
+                status = response.status
+                if deadline_fired.is_set():
+                    return WebhookPostEvidence(CATEGORY_TIMEOUT, status)
+            except TimeoutError:
                 return WebhookPostEvidence(CATEGORY_TIMEOUT, status)
-        except TimeoutError:
-            return WebhookPostEvidence(CATEGORY_TIMEOUT, status)
-        except (http.client.HTTPException, ConnectionError, OSError):
-            if deadline_fired.is_set():
-                return WebhookPostEvidence(CATEGORY_TIMEOUT, status)
-            return WebhookPostEvidence(CATEGORY_TRANSPORT_FAILURE, status)
+            except (http.client.HTTPException, ConnectionError, OSError):
+                if deadline_fired.is_set():
+                    return WebhookPostEvidence(CATEGORY_TIMEOUT, status)
+                return WebhookPostEvidence(CATEGORY_TRANSPORT_FAILURE, status)
+            # The watchdog stays active through the challenge-body phase:
+            # the whole exchange remains inside the absolute deadline.
+            return self._read_response(
+                response, status, deadline, tls_socket, deadline_fired, read_response_body
+            )
         finally:
             watchdog.cancel()
             if deadline_fired.is_set():
                 with contextlib.suppress(OSError):
                     tls_socket.close()
-        return self._read_response(
-            response, status, deadline, tls_socket, deadline_fired, read_response_body
-        )
 
     def _close_at_deadline(
         self, tls_socket: ssl.SSLSocket, deadline_fired: threading.Event
     ) -> None:
-        """Deadline enforcement: close the validated socket and mark the cause."""
+        """Actively interrupt blocked network operations at the deadline.
+
+        Closing the socket alone cannot interrupt a buffered read while the
+        HTTP response holds a socket file reference. The watchdog instead
+        marks the cause, shrinks the socket timeout so the next read fires
+        immediately against a trickling peer, and shuts the connection down
+        at the transport level so an in-progress or pending read fails at
+        once — every subsequent operation then classifies as a deadline
+        timeout via the fired marker.
+        """
         deadline_fired.set()
         with contextlib.suppress(OSError):
-            tls_socket.close()
+            tls_socket.settimeout(0.01)
+        with contextlib.suppress(OSError):
+            tls_socket.shutdown(socket.SHUT_RDWR)
 
     def _read_response(
         self,

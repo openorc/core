@@ -81,6 +81,10 @@ def address_is_deliverable(address: ipaddress.IPv4Address | ipaddress.IPv6Addres
     if address.is_loopback or address.is_link_local or address.is_private:
         return False
     if isinstance(address, ipaddress.IPv6Address):
+        if address.scope_id is not None:
+            # A globally addressed literal carrying a local interface scope
+            # is a scoped representation, not a public unicast destination.
+            return False
         if address.ipv4_mapped is not None:
             return False
         if address.packed[:12] == b"\x00" * 12:

@@ -113,6 +113,13 @@ def test_the_public_delivery_policy_rejects_prohibited_classes(
     assert resolution.address_is_deliverable(ipaddress.ip_address(literal)) is deliverable
 
 
+def test_a_scoped_ipv6_representation_fails_closed_even_when_globally_addressed() -> None:
+    address = ipaddress.IPv6Address("2606:4700:4700::1111%eth0")
+
+    assert address.scope_id == "eth0"
+    assert resolution.address_is_deliverable(address) is False
+
+
 def test_policy_failures_reject_the_whole_resolution_answer_set() -> None:
     with pytest.raises(resolution.WebhookDestinationAddressError):
         resolution.deliverable_addresses(["2606:4700:4700::1111", "fec0::1"])

@@ -33,9 +33,9 @@ from openorc.adapters.mcp_webhooks.transport import _dial
 from tests.fakes.mcp_webhook_receiver import (
     McpWebhookReceiver,
     fixed_response,
-    partial_headers,
     stall,
     trickle,
+    trickle_headers,
 )
 
 RECEIVER_HOSTNAME = "webhook-receiver.test"
@@ -536,10 +536,11 @@ def test_slow_response_headers_stay_inside_the_end_to_end_budget(
     loopback_policy: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The peer completes the TCP/TLS exchange and writes only a fragment
-    # of the status line, then stalls: getresponse's buffered header reads
-    # must still be bounded by the absolute attempt deadline.
-    receiver.set_behavior(partial_headers(30.0))
+    # The peer completes the TCP/TLS exchange and then trickles the status
+    # line and headers one byte at a time, indefinitely: each buffered
+    # header read succeeds before the per-read socket timeout, so only the
+    # absolute end-to-end deadline bound can interrupt the exchange.
+    receiver.set_behavior(trickle_headers(0.05))
     resolver = ScriptedResolver([["127.0.0.1"]])
     client = _fixture_trusted_client(receiver, monkeypatch, resolver=resolver, deadline=0.6)
     destination = parse_webhook_destination_url(receiver.url())

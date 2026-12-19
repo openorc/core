@@ -133,6 +133,20 @@ def echo_challenge(handler: BaseHTTPRequestHandler, request: RecordedRequest) ->
     handler.wfile.write(body)
 
 
+def trickle_headers(interval: float) -> Behavior:
+    """Trickle the status line and headers one byte at a time, forever."""
+
+    def behavior(handler: BaseHTTPRequestHandler, _request: RecordedRequest) -> None:
+        stream = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\n"
+        while True:
+            for byte in stream:
+                handler.wfile.write(bytes([byte]))
+                handler.wfile.flush()
+                time.sleep(interval)
+
+    return behavior
+
+
 def fixed_response(status: int, body: bytes) -> Behavior:
     """Answer one fixed status and body."""
 
