@@ -270,9 +270,9 @@ def test_modern_protocol_request_admits_a_resource_bound_token(
     assert response.status_code == 200
     result = response.json()["result"]
     assert result["supportedVersions"] == [MODERN_PROTOCOL_VERSION]
-    # The tools capability (issue #541): the C2 leaf's registered catalog is
-    # the advertised capability; the catalog never changes at runtime, so
-    # the listChanged flag is absent (False).
+    # The tools capability (issues #541/#542): the composed AX leaves'
+    # registered catalog is the advertised capability; the catalog never
+    # changes at runtime, so the listChanged flag is absent (False).
     assert result["capabilities"] == {"tools": {"listChanged": False}}
     assert result["instructions"].startswith("OpenOrc is a Cline-first")
     assert result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "openorc"
