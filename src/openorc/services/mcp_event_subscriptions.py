@@ -894,26 +894,33 @@ def deactivate_subscription(
     subscription_id: UUID,
     activation_generation: UUID,
     revision: int,
+    now: datetime,
 ) -> bool:
-    """Terminate one subscription under generation/revision conditioning.
+    """Terminate one subscription under generation/revision/expiry conditioning.
 
     The C6 server-initiated termination seam for confirmed lost
     authorization, subject loss or event-contract removal on a still-live,
     verified subscription: the exact still-current generation and revision
-    are re-proven under the row lock, and only then are the row and both of
-    its owned Vault references removed atomically — the delivery
-    bookkeeping rows cascade with the row, so queued work is discarded with
-    the removal commit.
+    are re-proven under the row lock — and the grant's finite TTL is
+    rechecked against the caller's fresh authoritative time, because TTL
+    expiry is never a termination (the lifecycle reclaim owns expired
+    rows) — and only then are the row and both of its owned Vault
+    references removed atomically. The delivery bookkeeping rows cascade
+    with the row, so queued work is discarded with the removal commit.
 
     Returns whether the removal happened. A superseded subscription (a
-    replacement generation installed during the challenge, or a revision
-    advanced by a concurrent refresh) is deliberately left untouched: the
-    caller omits the termination signal rather than racing a live grant."""
+    replacement generation installed during the challenge, a revision
+    advanced by a concurrent refresh, or a grant whose TTL has passed) is
+    deliberately left untouched: the caller omits the termination signal
+    rather than racing a live grant or sending a notice for an expired
+    one."""
     with composed_transaction(pool) as transaction_pool:
         row = get_subscription_for_update(transaction_pool, subscription_id=subscription_id)
         if row is None:
             return False
         if row.activation_generation != activation_generation or row.revision != revision:
+            return False
+        if row.expires_at <= now:
             return False
         _delete_secret_reference(transaction_pool, row.secret_reference)
         _delete_secret_reference(transaction_pool, row.previous_secret_reference)

@@ -50,7 +50,9 @@ from openorc.persistence.mcp_event_deliveries import (
     claim_due_deliveries,
     cleanup_retained_deliveries,
     get_delivery_record,
+    reclaim_unsent_claim,
     recover_expired_claims,
+    refresh_claim_admission,
     settle_claim,
 )
 from openorc.persistence.mcp_event_subscriptions import McpEventSubscriptionRow
@@ -61,6 +63,7 @@ from openorc.services.mcp_event_delivery import (
     destination_key_for,
     new_message_id,
 )
+from openorc.services.mcp_event_subscriptions import deactivate_subscription
 from tests.integration.test_mcp_event_subscription_persistence import (
     _CALLBACK_URL,
     _insert_profile,
@@ -782,3 +785,161 @@ class TestRetentionAndOwnershipCleanup:
         assert delete_subscription(pool, subscription_id=subscription.id) is True
 
         assert _deliveries(conn, "subscription_id = %s", (subscription.id,)) == 0
+
+
+class TestFinalAdmissionAndContention:
+    def _live_subscription(
+        self, conn: Connection[Any], monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[DatabasePool, McpEventSubscriptionRow, UUID, Any, Any]:
+        _install_auth_fixture(conn, monkeypatch)
+        profile_id = _insert_profile(conn)
+        workspace_id = _insert_workspace(conn, profile_id)
+        pool = cast(DatabasePool, _SingleConnectionPool(conn))
+        principal = _seeded_principal(conn, profile_id=profile_id)
+        grant = _subscribe(
+            pool, conn, principal=principal, arguments={"workspace_id": str(workspace_id)}
+        )
+        subscription = _row(pool, UUID(grant.subscription_id))
+        now = _db_now(conn)
+        event_id = _insert_committed_event(conn, workspace_id, occurred_at=now)
+        return pool, subscription, event_id, now, workspace_id
+
+    def test_the_final_admission_fences_token_lease_and_deadline(
+        self, conn: Connection[Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pool, subscription, event_id, now, _workspace_id = self._live_subscription(
+            conn, monkeypatch
+        )
+        _accept(pool, subscription, event_id, now=now)
+        claimed = claim_due_deliveries(
+            pool,
+            now=now,
+            lease_expires_at=now + timedelta(seconds=60),
+            limit=8,
+            max_attempts=_MAX_ATTEMPTS,
+        )
+        assert len(claimed) == 1
+        claimed_row = claimed[0]
+
+        # The still-owned claim admits within its window.
+        assert refresh_claim_admission(
+            pool,
+            subscription_id=claimed_row.subscription_id,
+            activation_generation=claimed_row.activation_generation,
+            workflow_event_id=claimed_row.workflow_event_id,
+            claim_token=claimed_row.claim_token,  # type: ignore[arg-type]
+            revision_evidence=0,
+        )
+        # A losing fencing token admits nothing.
+        assert not refresh_claim_admission(
+            pool,
+            subscription_id=claimed_row.subscription_id,
+            activation_generation=claimed_row.activation_generation,
+            workflow_event_id=claimed_row.workflow_event_id,
+            claim_token=uuid4(),
+            revision_evidence=0,
+        )
+
+        # A valid earlier claim whose original window the authoritative
+        # clock has since passed (simulated here against the frozen
+        # transaction clock) can never admit a request outside it.
+        conn.execute(
+            "update openorc.mcp_event_deliveries set retry_deadline = now() - interval '1 second' "
+            "where subscription_id = %s and workflow_event_id = %s",
+            (subscription.id, event_id),
+        )
+        assert not refresh_claim_admission(
+            pool,
+            subscription_id=claimed_row.subscription_id,
+            activation_generation=claimed_row.activation_generation,
+            workflow_event_id=claimed_row.workflow_event_id,
+            claim_token=claimed_row.claim_token,  # type: ignore[arg-type]
+            revision_evidence=0,
+        )
+
+    def test_a_locally_collided_claim_restores_its_attempt(
+        self, conn: Connection[Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pool, subscription, event_id, now, _workspace_id = self._live_subscription(
+            conn, monkeypatch
+        )
+        _accept(pool, subscription, event_id, now=now)
+        claimed = claim_due_deliveries(
+            pool,
+            now=now,
+            lease_expires_at=now + timedelta(seconds=60),
+            limit=8,
+            max_attempts=_MAX_ATTEMPTS,
+        )
+        assert len(claimed) == 1
+        claimed_row = claimed[0]
+        assert claimed_row.attempts == 1
+
+        # The local admission collision restored the consumed attempt: the
+        # durable budget is untouched by ordinary local contention.
+        assert reclaim_unsent_claim(
+            pool,
+            subscription_id=claimed_row.subscription_id,
+            activation_generation=claimed_row.activation_generation,
+            workflow_event_id=claimed_row.workflow_event_id,
+            claim_token=claimed_row.claim_token,  # type: ignore[arg-type]
+        )
+        restored = get_delivery_record(
+            pool,
+            subscription_id=subscription.id,
+            activation_generation=subscription.activation_generation,
+            workflow_event_id=event_id,
+        )
+        assert restored is not None
+        assert restored.state == STATE_PENDING
+        assert restored.attempts == 0
+        assert restored.claim_token is None
+
+        # The restored claim re-claims normally under a fresh token.
+        reclaimed = claim_due_deliveries(
+            pool,
+            now=now,
+            lease_expires_at=now + timedelta(seconds=60),
+            limit=8,
+            max_attempts=_MAX_ATTEMPTS,
+        )
+        assert len(reclaimed) == 1
+        assert reclaimed[0].attempts == 1
+        assert reclaimed[0].claim_token != claimed_row.claim_token
+
+    def test_deactivation_refuses_an_expired_grant(
+        self, conn: Connection[Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pool, subscription, _event_id, now, _workspace_id = self._live_subscription(
+            conn, monkeypatch
+        )
+        conn.execute(
+            "update openorc.mcp_event_subscriptions set expires_at = now() - interval '1 second' "
+            "where id = %s",
+            (subscription.id,),
+        )
+
+        # TTL expiry is never a termination: the conditioned removal
+        # refuses an expired grant under its own row lock.
+        assert not deactivate_subscription(
+            pool,
+            subscription_id=subscription.id,
+            activation_generation=subscription.activation_generation,
+            revision=subscription.revision,
+            now=now,
+        )
+        assert _deliveries(conn, "1=1", ()) == 0
+
+        # The conditioned removal proceeds for the still-live grant.
+        conn.execute(
+            "update openorc.mcp_event_subscriptions set expires_at = now() + interval '1 hour' "
+            "where id = %s",
+            (subscription.id,),
+        )
+        assert deactivate_subscription(
+            pool,
+            subscription_id=subscription.id,
+            activation_generation=subscription.activation_generation,
+            revision=subscription.revision,
+            now=now,
+        )

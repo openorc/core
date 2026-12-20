@@ -39,6 +39,7 @@ from openorc.notifications.listener import (
     NotificationConsumerRegistration,
     NotificationDelivery,
     NotificationDeliveryLost,
+    NotificationDeliveryReady,
 )
 from openorc.persistence.mcp_event_deliveries import (
     STATE_ABANDONED,
@@ -632,6 +633,7 @@ def _wire_composition(
     monkeypatch.setattr(
         module, "get_subscription", _recorder(log, "plain_row", returns=subscription)
     )
+    monkeypatch.setattr(module, "read_server_time", _recorder(log, "server_clock", returns=_NOW))
     monkeypatch.setattr(
         module,
         "event_descriptor",
@@ -885,6 +887,27 @@ class TestListenerGenerationCurrentness:
         assert engine.hints_discarded_stale == 1
         assert log[-1] == "accept"
 
+    def test_a_readiness_for_the_same_generation_revalidates_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The listener's documented overflow/reconnect contract: Lost(g)
+        # followed by Ready(g) for the same fresh generation. The buffered
+        # pre-loss hint stays discarded; the delivery AFTER the readiness
+        # is current and accepted.
+        log: list[str] = []
+        subscription = _subscription_row()
+        engine = _composed_engine(monkeypatch, log, subscription)
+        hint = _wire_acceptance_inputs(monkeypatch, subscription)
+        engine.on_listener_event(NotificationDelivery(generation=1, message=hint))
+        engine.on_listener_event(NotificationDeliveryLost(generation=1))
+        engine.on_listener_event(NotificationDeliveryReady(generation=1))
+        engine.on_listener_event(NotificationDelivery(generation=1, message=hint))
+
+        engine._drain_hints()
+
+        assert engine.hints_discarded_stale == 1
+        assert log[-1] == "accept"
+
     def test_already_accepted_durable_work_is_unaffected_by_listener_loss(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -909,11 +932,17 @@ class TestServerInitiatedTermination:
         log: list[str],
         current: Any,
         transport: _ScriptedTransport,
+        post_removal: Any = None,
     ) -> McpEventDeliveryEngine:
         module = mcp_event_delivery_module()
-        monkeypatch.setattr(
-            module, "read_subscription_grant_state", _recorder(log, "grant_state", returns=current)
-        )
+        reads = {"count": 0}
+
+        def _grant_state(_pool: Any, *, subscription_id: Any) -> Any:
+            _ = subscription_id
+            reads["count"] += 1
+            return current if reads["count"] == 1 else post_removal
+
+        monkeypatch.setattr(module, "read_subscription_grant_state", _grant_state)
         monkeypatch.setattr(
             module,
             "deactivate_subscription",
@@ -953,6 +982,48 @@ class TestServerInitiatedTermination:
         assert isinstance(envelope["error"]["code"], int)
         assert transport.message_ids[0].startswith("msg_terminated_")
         assert engine.termination_notices_sent == 1
+
+    def test_the_removal_receives_the_fresh_authoritative_clock(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log: list[str] = []
+        transport = _ScriptedTransport(_evidence(CATEGORY_DELIVERED, 200))
+        subscription = _subscription_row()
+        engine = self._wired_termination(monkeypatch, log, subscription, transport)
+        module = mcp_event_delivery_module()
+        removals: list[dict[str, Any]] = []
+
+        def _deactivating(_pool: Any, **kwargs: Any) -> bool:
+            removals.append(kwargs)
+            return True
+
+        monkeypatch.setattr(module, "deactivate_subscription", _deactivating)
+
+        engine._terminate_for_confirmed_loss(subscription, "forbidden")
+
+        assert len(removals) == 1
+        assert removals[0]["now"] == _NOW
+        assert removals[0]["revision"] == subscription.revision
+
+    def test_a_replacement_installed_before_the_notice_refuses_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log: list[str] = []
+        transport = _ScriptedTransport()
+        subscription = _subscription_row()
+        replacement = _subscription_row(activation_generation=uuid4())
+        engine = self._wired_termination(
+            monkeypatch, log, subscription, transport, post_removal=replacement
+        )
+
+        engine._terminate_for_confirmed_loss(subscription, "forbidden")
+
+        # The removal committed, but the post-removal re-read observes a
+        # replacement generation under the same id: the one notice is
+        # refused, never sent against a live replacement.
+        assert "deactivate" in log
+        assert transport.bodies == []
+        assert engine.termination_notices_omitted == 1
 
     def test_an_expired_grant_omits_the_signal(self, monkeypatch: pytest.MonkeyPatch) -> None:
         log: list[str] = []
@@ -1058,11 +1129,14 @@ class TestServerInitiatedTermination:
         module = mcp_event_delivery_module()
         row = _delivery_row(subscription)
         monkeypatch.setattr(module, "event_descriptor", _recorder(log, "descriptor", returns=None))
-        monkeypatch.setattr(
-            module,
-            "read_subscription_grant_state",
-            _recorder(log, "grant_state", returns=subscription),
-        )
+        reads = {"count": 0}
+
+        def _grant_state(_pool: Any, *, subscription_id: Any) -> Any:
+            _ = subscription_id
+            reads["count"] += 1
+            return subscription if reads["count"] == 1 else None
+
+        monkeypatch.setattr(module, "read_subscription_grant_state", _grant_state)
         monkeypatch.setattr(
             module, "deactivate_subscription", _recorder(log, "deactivate", returns=True)
         )
@@ -1082,17 +1156,29 @@ class TestServerInitiatedTermination:
 
 
 class TestBoundedClaiming:
-    """Claims align with actual local dispatch capacity."""
+    """Claims align with actual dispatch capacity and per-host slots."""
 
     @staticmethod
-    def _claiming_engine(monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]]) -> Any:
+    def _claiming_engine(
+        monkeypatch: pytest.MonkeyPatch,
+        calls: list[dict[str, Any]],
+        claimed_rows: list[Any] | None = None,
+        reclaims: list[Any] | None = None,
+    ) -> Any:
         module = mcp_event_delivery_module()
 
         def _claiming(pool: Any, **kwargs: Any) -> list[Any]:
             calls.append(kwargs)
-            return []
+            return list(claimed_rows or [])
 
         monkeypatch.setattr(module, "claim_due_deliveries", _claiming)
+
+        def _reclaiming(pool: Any, **kwargs: Any) -> bool:
+            assert reclaims is not None
+            reclaims.append(kwargs)
+            return True
+
+        monkeypatch.setattr(module, "reclaim_unsent_claim", _reclaiming)
         return McpEventDeliveryEngine(
             pool=cast(Any, _UnavailablePool()),
             listener=cast(Any, _FakeListener()),
@@ -1101,13 +1187,13 @@ class TestBoundedClaiming:
             clock=lambda: _NOW,
         )
 
-    def test_claims_are_limited_to_free_local_capacity(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_claims_align_with_free_dispatch_slots(self, monkeypatch: pytest.MonkeyPatch) -> None:
         calls: list[dict[str, Any]] = []
         engine = self._claiming_engine(monkeypatch, calls)
-        for _ in range(WORK_CAPACITY - 1):
-            engine._work.put(object())
+        subscription = _subscription_row()
+        engine._in_flight_sends = 1
+        for _ in range(2):
+            engine._work.put(_delivery_row(subscription))
 
         engine._claim_and_enqueue_due_work()
 
@@ -1115,20 +1201,221 @@ class TestBoundedClaiming:
         assert calls[0]["limit"] == 1
         assert calls[0]["max_attempts"] == 1 + MAX_ADDITIONAL_ATTEMPTS
 
-    def test_no_claims_beyond_capacity_or_for_in_flight_hosts(
+    def test_no_claims_without_free_dispatch_capacity(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         calls: list[dict[str, Any]] = []
         engine = self._claiming_engine(monkeypatch, calls)
-        for _ in range(WORK_CAPACITY):
-            engine._work.put(object())
+        engine._in_flight_sends = MAX_CONCURRENT_SENDS
 
         engine._claim_and_enqueue_due_work()
+
         assert calls == []
 
-        engine._work.get_nowait()
+    def test_a_full_queue_never_claims(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[dict[str, Any]] = []
+        engine = self._claiming_engine(monkeypatch, calls)
+        subscription = _subscription_row()
+        for _ in range(WORK_CAPACITY):
+            engine._work.put(_delivery_row(subscription))
+
+        engine._claim_and_enqueue_due_work()
+
+        assert calls == []
+
+    def test_in_flight_and_queued_hosts_are_excluded(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[dict[str, Any]] = []
+        engine = self._claiming_engine(monkeypatch, calls)
+        destination = parse_webhook_destination_url(_CALLBACK_URL)
+        other = parse_webhook_destination_url("https://other.example.com/hooks/a")
+        engine._in_flight_hosts.add(destination_key_for(destination))
+        engine._work.put(
+            _delivery_row(_subscription_row(), destination_key=destination_key_for(other))
+        )
+
+        engine._claim_and_enqueue_due_work()
+
+        assert len(calls) == 1
+        assert sorted(calls[0]["exclude_destination_keys"]) == sorted(
+            [destination_key_for(destination), destination_key_for(other)]
+        )
+
+    def test_same_host_collisions_in_one_batch_restore_their_attempts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[dict[str, Any]] = []
+        reclaims: list[Any] = []
+        subscription = _subscription_row()
+        first = _delivery_row(subscription)
+        second = _delivery_row(subscription)
+        third = _delivery_row(subscription)
+        engine = self._claiming_engine(
+            monkeypatch, calls, claimed_rows=[first, second, third], reclaims=reclaims
+        )
+
+        engine._claim_and_enqueue_due_work()
+
+        assert engine._work.qsize() == 1
+        assert engine._work.get_nowait() is first
+        assert [kwargs["workflow_event_id"] for kwargs in reclaims] == [
+            second.workflow_event_id,
+            third.workflow_event_id,
+        ]
+
+    def test_a_busy_host_bounce_restores_the_attempt_without_a_send(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log: list[str] = []
+        subscription = _subscription_row()
+        transport = _ScriptedTransport()
+        engine = _composed_engine(monkeypatch, log, subscription, transport=transport)
+        module = mcp_event_delivery_module()
+        row = _delivery_row(subscription)
+        reclaims: list[Any] = []
+
+        def _reclaiming(_pool: Any, **kwargs: Any) -> bool:
+            reclaims.append(kwargs)
+            return True
+
+        monkeypatch.setattr(module, "reclaim_unsent_claim", _reclaiming)
         destination = parse_webhook_destination_url(_CALLBACK_URL)
         engine._in_flight_hosts.add(destination_key_for(destination))
-        engine._claim_and_enqueue_due_work()
-        assert len(calls) == 1
-        assert calls[0]["exclude_destination_keys"] == [destination_key_for(destination)]
+
+        engine._deliver(row)
+
+        assert transport.bodies == []
+        assert len(reclaims) == 1
+        assert reclaims[0]["claim_token"] == row.claim_token
+
+
+class TestAdmissionRefusals:
+    """Final admission refusals never produce an outbound request."""
+
+    def test_a_lost_or_stale_claim_sends_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        log: list[str] = []
+        subscription = _subscription_row()
+        transport = _ScriptedTransport(_evidence(CATEGORY_DELIVERED, 200))
+        engine = _composed_engine(monkeypatch, log, subscription, transport=transport)
+        module = mcp_event_delivery_module()
+        row = _delivery_row(subscription)
+        monkeypatch.setattr(
+            module, "refresh_claim_admission", _recorder(log, "claim_admission", returns=False)
+        )
+        settlements: list[Any] = []
+
+        def _settling(_row: Any, state: str, due_at: Any) -> None:
+            settlements.append((_row, state, due_at))
+
+        monkeypatch.setattr(engine, "_settle", _settling)
+
+        engine._deliver(row)
+
+        assert transport.bodies == []
+        assert settlements == []
+
+    def test_the_grant_expiry_is_judged_at_the_fresh_admission_clock(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log: list[str] = []
+        subscription = _subscription_row()
+        transport = _ScriptedTransport(_evidence(CATEGORY_DELIVERED, 200))
+        engine = _composed_engine(monkeypatch, log, subscription, transport=transport)
+        module = mcp_event_delivery_module()
+        row = _delivery_row(subscription)
+        expired_instant = _NOW + timedelta(hours=2)
+        monkeypatch.setattr(
+            module,
+            "read_server_time",
+            _recorder(log, "server_clock", returns=expired_instant),
+        )
+        settlements: list[Any] = []
+
+        def _settling(_row: Any, state: str, due_at: Any) -> None:
+            settlements.append((_row, state, due_at))
+
+        monkeypatch.setattr(engine, "_settle", _settling)
+
+        engine._deliver(row)
+
+        assert transport.bodies == []
+        assert settlements == [(row, STATE_ABANDONED, None)]
+
+    def test_the_final_admission_fences_the_deadline_and_lease(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The deadline fence lives in the final admission's durable
+        # predicate: a claim taken while the deadline permitted an attempt
+        # cannot admit one after a scheduling delay pushed the clock past
+        # the delivery's original window.
+        from openorc.persistence import mcp_event_deliveries as deliveries_module
+
+        captured: list[str] = []
+
+        class _Conn:
+            def execute(self, sql: str, params: Any = None) -> Any:
+                captured.append(sql)
+
+                class _Cursor:
+                    rowcount = 0
+
+                    def fetchone(self) -> None:
+                        return None
+
+                    def fetchall(self) -> list[Any]:
+                        return []
+
+                return _Cursor()
+
+        @contextlib.contextmanager
+        def _scripted(_pool: Any) -> Any:
+            yield _Conn()
+
+        monkeypatch.setattr(deliveries_module, "transaction", _scripted)
+
+        assert not deliveries_module.refresh_claim_admission(
+            cast(Any, object()),
+            subscription_id=uuid4(),
+            activation_generation=uuid4(),
+            workflow_event_id=uuid4(),
+            claim_token=uuid4(),
+            revision_evidence=0,
+        )
+        statement = captured[0]
+        assert "retry_deadline > now()" in statement
+        assert "claim_lease_expires_at > now()" in statement
+
+    def test_a_restored_claim_fences_on_the_live_lease(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from openorc.persistence import mcp_event_deliveries as deliveries_module
+
+        captured: list[str] = []
+
+        class _Conn:
+            def execute(self, sql: str, params: Any = None) -> Any:
+                captured.append(sql)
+
+                class _Cursor:
+                    rowcount = 0
+
+                    def fetchone(self) -> None:
+                        return None
+
+                return _Cursor()
+
+        @contextlib.contextmanager
+        def _scripted(_pool: Any) -> Any:
+            yield _Conn()
+
+        monkeypatch.setattr(deliveries_module, "transaction", _scripted)
+
+        assert not deliveries_module.reclaim_unsent_claim(
+            cast(Any, object()),
+            subscription_id=uuid4(),
+            activation_generation=uuid4(),
+            workflow_event_id=uuid4(),
+            claim_token=uuid4(),
+        )
+        statement = captured[0]
+        assert "attempts = greatest(attempts - 1, 0)" in statement
+        assert "claim_lease_expires_at > now()" in statement

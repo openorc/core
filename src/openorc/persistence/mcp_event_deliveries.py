@@ -57,6 +57,7 @@ __all__ = [
     "count_retained_deliveries",
     "destination_admission_key",
     "get_delivery_record",
+    "reclaim_unsent_claim",
     "recover_expired_claims",
     "retained_admission_key",
     "settle_claim",
@@ -373,17 +374,23 @@ def refresh_claim_admission(
     """Durably admit one outbound attempt on a still-owned claim.
 
     Called inside the caller's composed send-admission transaction, with the
-    delivery row locked: the claim must still be owned (token, state, lease)
-    for the exact delivery key, and the send-admission's authoritative
-    re-proofs run in the same composition before this commits. On success the
-    row carries the subscription revision the attempt linearized with."""
+    delivery row locked: the claim must still be owned (token, state, and a
+    lease that is still live against the authoritative DB clock) for the
+    exact delivery key, and the delivery's absolute retry deadline must
+    still permit the attempt against the same authoritative clock — a valid
+    earlier claim can never produce a request outside its permitted window,
+    however long the admission itself was delayed. The send-admission's
+    authoritative re-proofs run in the same composition before this
+    commits. On success the row carries the subscription revision the
+    attempt linearized with."""
     with transaction(pool) as conn:
         cursor = conn.execute(
             "update openorc.mcp_event_deliveries set "
             "revision_evidence = %s, updated_at = now() "
             "where subscription_id = %s and activation_generation = %s "
             "and workflow_event_id = %s and claim_token = %s "
-            "and state = 'claimed' and claim_lease_expires_at > now()",
+            "and state = 'claimed' and claim_lease_expires_at > now() "
+            "and retry_deadline > now()",
             (
                 revision_evidence,
                 subscription_id,
@@ -425,6 +432,41 @@ def settle_claim(
             (
                 state,
                 due_at,
+                subscription_id,
+                activation_generation,
+                workflow_event_id,
+                claim_token,
+            ),
+        )
+        return cursor.rowcount > 0
+
+
+def reclaim_unsent_claim(
+    pool: DatabasePool,
+    *,
+    subscription_id: UUID,
+    activation_generation: UUID,
+    workflow_event_id: UUID,
+    claim_token: UUID,
+) -> bool:
+    """Return one locally-collided claim to the due state, attempt restored.
+
+    A claim bounced by THIS process's own admission gates (a busy
+    destination host or full send capacity) never began an effect: the
+    attempt the claim consumed at claim time is restored, so ordinary
+    local contention cannot exhaust the durable retry budget. Crashed or
+    uncertain claims keep their consumed budget — that is
+    :func:`recover_expired_claims`'s contract, never this one. The still-
+    live lease fences the reclaim exactly like a settlement."""
+    with transaction(pool) as conn:
+        cursor = conn.execute(
+            "update openorc.mcp_event_deliveries set "
+            "state = 'pending', attempts = greatest(attempts - 1, 0), "
+            "claim_token = null, claim_lease_expires_at = null, updated_at = now() "
+            "where subscription_id = %s and activation_generation = %s "
+            "and workflow_event_id = %s and claim_token = %s and state = 'claimed' "
+            "and claim_lease_expires_at > now()",
+            (
                 subscription_id,
                 activation_generation,
                 workflow_event_id,

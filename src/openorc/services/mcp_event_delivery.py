@@ -109,6 +109,7 @@ from openorc.persistence.mcp_event_deliveries import (
     admit_delivery_atomically,
     claim_due_deliveries,
     cleanup_retained_deliveries,
+    reclaim_unsent_claim,
     recover_expired_claims,
     refresh_claim_admission,
     settle_claim,
@@ -139,6 +140,7 @@ from openorc.services.mcp_event_subscriptions import (
     get_subscription_for_update,
     list_eligible_subscriptions_for_event,
     lock_profile_for_subscription_mutation,
+    read_server_time,
     read_subscription_grant_state,
     require_current_session_grant,
     resolve_delivery_signing_secrets,
@@ -224,7 +226,6 @@ _MESSAGE_ID_PREFIX: Final[str] = "msg_"
 _TERMINATED_MESSAGE_ID_PREFIX: Final[str] = "msg_terminated_"
 _WORKER_JOIN_SECONDS: Final[float] = 10.0
 _COORDINATOR_TICK_SECONDS: Final[float] = 0.5
-_BUSY_HOST_RETRY: Final[timedelta] = timedelta(seconds=2)
 
 #: The bounded local due-work queue capacity, aligned with the dispatch
 #: capacity: claims are taken only when local capacity is free, so no claimed
@@ -381,6 +382,7 @@ class _HandoffHint:
     loss."""
 
     generation: int
+    seq: int
     hint: WorkflowEventNotification
 
 
@@ -545,17 +547,28 @@ class McpEventDeliveryEngine:
         self._coordinator: threading.Thread | None = None
         self._maintenance: threading.Thread | None = None
         self._in_flight_hosts: set[str] = set()
+        # The count of this process's outbound effects currently admitted
+        # (ordinary sends and control notices alike) — the dispatch
+        # capacity the coordinator claims against.
+        self._in_flight_sends: int = 0
         # The shared process-wide outbound capacity (issue #529): every
         # outbound effect — ordinary sends and the maintenance termination
         # notice alike — composes through this bounded semaphore.
         self._send_capacity = threading.BoundedSemaphore(self._max_concurrent_sends)
-        # The engine's observed listener generation facts (issue #529): the
-        # newest generation a delivery/readiness signal named, and the
-        # newest generation a loss signal invalidated. A queued hint is
+        # The engine's observed listener facts (issue #529): the newest
+        # generation any signal named, a monotonically increasing signal
+        # sequence, and the per-generation validation and invalidation
+        # epochs the readiness and loss signals installed. A queued hint is
         # current only while its generation is still the newest observed
-        # one and no loss invalidated it.
+        # one and the newest readiness/loss fact about its generation
+        # predates the hint's own delivery — a loss followed by a readiness
+        # for the same fresh generation revalidates it (the listener's
+        # documented overflow/reconnect contract), while hints delivered
+        # before the loss stay discarded.
         self._listener_generation: int = 0
-        self._lost_through: int = 0
+        self._signal_seq: int = 0
+        self._epochs: dict[int, int] = {}
+        self._invalidations: dict[int, int] = {}
         self._revalidation_cursor: tuple[datetime, UUID] | None = None
         # Contained-failure counters (sanitized evidence only — no subject,
         # destination, or payload material).
@@ -581,6 +594,7 @@ class McpEventDeliveryEngine:
         self._registration = self._listener.register_consumer(self.on_listener_event)
         with self._state_lock:
             self._listener_generation = self._registration.generation
+            self._epochs[self._registration.generation] = 0
         workers = [
             threading.Thread(
                 target=self._run_worker,
@@ -644,20 +658,42 @@ class McpEventDeliveryEngine:
             if not isinstance(message, WorkflowEventNotification):
                 return
             with self._state_lock:
+                self._signal_seq += 1
+                seq = self._signal_seq
                 self._listener_generation = max(self._listener_generation, event.generation)
+                self._prune_generation_facts()
             try:
-                self._handoff.put_nowait(_HandoffHint(generation=event.generation, hint=message))
+                self._handoff.put_nowait(
+                    _HandoffHint(generation=event.generation, seq=seq, hint=message)
+                )
             except queue.Full:
                 with self._state_lock:
                     self.hints_dropped += 1
         elif isinstance(event, NotificationDeliveryLost):
             with self._state_lock:
                 self.loss_signals_observed += 1
-                self._lost_through = max(self._lost_through, event.generation)
+                self._signal_seq += 1
+                self._invalidations[event.generation] = self._signal_seq
                 self._listener_generation = max(self._listener_generation, event.generation)
+                self._prune_generation_facts()
         elif isinstance(event, NotificationDeliveryReady):
             with self._state_lock:
+                self._signal_seq += 1
+                self._epochs[event.generation] = self._signal_seq
                 self._listener_generation = max(self._listener_generation, event.generation)
+                self._prune_generation_facts()
+
+    def _prune_generation_facts(self) -> None:
+        """Drop generation facts older than the newest observed generation.
+
+        Called under the state lock. Facts about superseded generations are
+        never consulted — a hint of a superseded generation is stale by the
+        newest-generation check alone — so their records are reclaimed."""
+        latest = self._listener_generation
+        for generation in [g for g in self._epochs if g < latest]:
+            del self._epochs[generation]
+        for generation in [g for g in self._invalidations if g < latest]:
+            del self._invalidations[generation]
 
     # -- hint acceptance (coordinator thread) -----------------------------------------
 
@@ -675,9 +711,19 @@ class McpEventDeliveryEngine:
         acceptance commits, and only then is the occurrence
         inserted-or-ignored under its exact generation key."""
         with self._state_lock:
-            current_generation = self._listener_generation
-            lost_through = self._lost_through
-        if entry.generation != current_generation or entry.generation <= lost_through:
+            latest_generation = self._listener_generation
+            invalidation_seq = self._invalidations.get(entry.generation)
+            epoch_seq = self._epochs.get(entry.generation)
+        if (
+            entry.generation != latest_generation
+            or (invalidation_seq is not None and entry.seq < invalidation_seq)
+            or (epoch_seq is not None and entry.seq < epoch_seq)
+        ):
+            # Superseded generation, or the newest loss/readiness fact about
+            # this generation postdates the hint's delivery: stale, never
+            # delivery authority. A readiness for the SAME fresh generation
+            # revalidates it — only hints delivered before the loss or
+            # before that readiness stay discarded.
             with self._state_lock:
                 self.hints_discarded_stale += 1
             return
@@ -842,16 +888,28 @@ class McpEventDeliveryEngine:
                 logger.warning("the acceptance of one live hint failed (%s)", type(error).__name__)
 
     def _claim_and_enqueue_due_work(self) -> None:
-        """Claim due work boundedly, aligned with actual dispatch capacity.
+        """Claim due work aligned with actual dispatch capacity.
 
-        Claims are taken only when local capacity is free (the bounded
-        queue's free capacity), never more than the bounded batch, and
-        never for a destination host this process is already sending to —
-        so no claimed row ever waits out its lease in a local queue, and no
-        attempt is durably consumed for work that could not start."""
+        Claims are taken only against the dispatch capacity this process can
+        actually use right now — free send slots beyond the in-flight sends
+        and the already-claimed-but-unsent queue depth — never more than the
+        bounded batch, never for a destination host this process is already
+        sending to or has claimed unsent, and at most one row per
+        destination host per batch: a colliding extra claim is returned with
+        its consumed attempt restored, so ordinary local contention can
+        never exhaust the durable retry budget. Crashed or uncertain claims
+        keep their consumed budget (lease recovery), never this path."""
         with self._state_lock:
-            capacity = self._work.maxsize - self._work.qsize()
-            busy_hosts = sorted(self._in_flight_hosts)
+            free_slots = self._max_concurrent_sends - self._in_flight_sends
+            queue_depth = self._work.qsize()
+            busy_hosts = set(self._in_flight_hosts)
+        for queued in list(self._work.queue):
+            busy_hosts.add(queued.destination_key)
+        capacity = min(
+            CLAIM_BATCH,
+            free_slots - queue_depth,
+            self._work.maxsize - queue_depth,
+        )
         if capacity <= 0:
             return
         now = self._clock()
@@ -860,18 +918,47 @@ class McpEventDeliveryEngine:
                 self._pool,
                 now=now,
                 lease_expires_at=now + CLAIM_LEASE,
-                limit=min(CLAIM_BATCH, capacity),
+                limit=capacity,
                 max_attempts=1 + MAX_ADDITIONAL_ATTEMPTS,
-                exclude_destination_keys=busy_hosts,
+                exclude_destination_keys=sorted(busy_hosts),
             )
         except psycopg.Error as error:
             logger.warning("the due-work claim pass failed (%s)", type(error).__name__)
             return
+        seen_hosts: set[str] = set()
         for row in claimed:
+            if row.destination_key in seen_hosts:
+                # One send per destination host per batch: the colliding
+                # extra claim is restored, never its attempt consumed.
+                self._yield_claim(row)
+                continue
+            seen_hosts.add(row.destination_key)
             try:
                 self._work.put_nowait(row)
             except queue.Full:
+                self._yield_claim(row)
                 break
+
+    def _yield_claim(self, row: DeliveryRecordRow) -> None:
+        """Return one locally-collided claim to the due state, restored.
+
+        The claim was bounced by this process's own admission gates before
+        any effect: the attempt the claim consumed is restored (contained;
+        an unrestored claim recovers through its lease without
+        replenishing the consumed attempt budget)."""
+        token = _claim_token(row)
+        if token is None:
+            return
+        try:
+            reclaim_unsent_claim(
+                self._pool,
+                subscription_id=row.subscription_id,
+                activation_generation=row.activation_generation,
+                workflow_event_id=row.workflow_event_id,
+                claim_token=token,
+            )
+        except psycopg.Error as error:
+            logger.warning("a collided claim could not be restored (%s)", type(error).__name__)
 
     def _run_worker(self) -> None:
         """Run one bounded send worker: admit, send, settle — contained."""
@@ -951,18 +1038,20 @@ class McpEventDeliveryEngine:
             return
         host_key = row.destination_key
         if not self._acquire_host(host_key):
-            # Another worker of this process is already sending to that host:
-            # yield the claim back to the due state with a short not-before.
-            self._settle(row, STATE_PENDING, self._clock() + _BUSY_HOST_RETRY)
+            # Another worker of this process is already sending to that
+            # host: yield the claim back with its consumed attempt restored
+            # — local contention never burns the durable budget.
+            self._yield_claim(row)
             return
         if not self._send_capacity.acquire(blocking=False):
             self._release_host(host_key)
-            self._settle(row, STATE_PENDING, self._clock() + _BUSY_HOST_RETRY)
+            self._yield_claim(row)
             return
+        with self._state_lock:
+            self._in_flight_sends += 1
         try:
-            now = self._clock()
             try:
-                admission = self._admit_send(row, token, now)
+                admission = self._admit_send(row, token)
             except _ConfirmedLoss as loss:
                 # The attempt's own bounded outbound admission (per-host
                 # single-flight and the shared send capacity) is already
@@ -1009,10 +1098,12 @@ class McpEventDeliveryEngine:
             )
             self._settle(row, outcome.state, outcome.due_at)
         finally:
+            with self._state_lock:
+                self._in_flight_sends -= 1
             self._send_capacity.release()
             self._release_host(host_key)
 
-    def _admit_send(self, row: DeliveryRecordRow, claim_token: UUID, now: datetime) -> _Admission:
+    def _admit_send(self, row: DeliveryRecordRow, claim_token: UUID) -> _Admission:
         """Durably admit one outbound attempt, or raise the typed refusal.
 
         The send-admission composition: the row's Profile is read first, and
@@ -1052,7 +1143,12 @@ class McpEventDeliveryEngine:
             )
             if current is None or current.activation_generation != row.activation_generation:
                 raise _AdmissionSuperseded()
-            if current.expires_at <= now:
+            # The fresh authoritative admission time: the grant's expiry is
+            # judged under the lock against the authoritative DB clock —
+            # never against a timestamp captured before the locks were
+            # acquired (issue #529 review).
+            server_now = read_server_time(transaction_pool)
+            if current.expires_at <= server_now:
                 raise _AdmissionExpired()
             if not self._provenance_matches(current):
                 raise _ConfirmedLoss(current, "unsupported")
@@ -1236,6 +1332,7 @@ class McpEventDeliveryEngine:
             subscription_id=row.id,
             activation_generation=current.activation_generation,
             revision=current.revision,
+            now=now,
         )
         destination = None if not secrets else self._validated_destination(current)
         if not removed or destination is None:
@@ -1258,6 +1355,19 @@ class McpEventDeliveryEngine:
                 with self._state_lock:
                     self.termination_notices_omitted += 1
                 return
+        # The final control-message admission point (issue #529): the
+        # removal committed above — and the former grant's expiry was
+        # re-proven under its row lock — so a replacement generation now
+        # installed under the same deterministic subscription id refuses
+        # the one notice here. The former grant cannot be re-read (it is
+        # gone); the snapshot's destination and signing material are
+        # already in trusted memory and no database transaction is held
+        # across the send.
+        replacement = read_subscription_grant_state(self._pool, subscription_id=row.id)
+        if replacement is not None:
+            with self._state_lock:
+                self.termination_notices_omitted += 1
+            return
         envelope = {
             "type": "terminated",
             "error": {"code": _TERMINATION_ERROR_CODES[code], "message": message},
