@@ -78,6 +78,9 @@ from tests.integration.test_mcp_event_subscription_persistence import (
 pytestmark = pytest.mark.integration
 
 _MAX_ATTEMPTS = 1 + MAX_ADDITIONAL_ATTEMPTS
+# clock_timestamp() advances during the test's execution; the authoritative-
+# clock instant assertions tolerate only that execution distance.
+_CLOCK_SLACK = timedelta(seconds=5)
 
 
 def _db_now(conn: Connection[Any]) -> Any:
@@ -235,9 +238,10 @@ class TestAcceptanceUniqueness:
         after = _row(pool, before.id)
 
         assert after.activation_generation != before.activation_generation
-        # The fresh authoritative mutation time (the request's scripted
-        # timestamp is never the decision clock).
-        assert after.activation_instant == _db_now(conn)
+        # The fresh authoritative mutation time (clock_timestamp at the
+        # authoritative mutation — at or after the transaction clock read,
+        # and never the request's scripted timestamp).
+        assert _db_now(conn) <= after.activation_instant < _db_now(conn) + _CLOCK_SLACK
         stale = get_delivery_record(
             pool,
             subscription_id=after.id,
@@ -283,9 +287,10 @@ class TestActivationGenerationLifecycle:
         _subscribe(pool, conn, principal=principal, arguments=arguments)
         reactivated = _row(pool, created.id)
         assert reactivated.activation_generation != created.activation_generation
-        # The fresh authoritative mutation time (the request's scripted
-        # timestamp is never the decision clock).
-        assert reactivated.activation_instant == _db_now(conn)
+        # The fresh authoritative mutation time (clock_timestamp at the
+        # authoritative mutation — at or after the transaction clock read,
+        # and never the request's scripted timestamp).
+        assert _db_now(conn) <= reactivated.activation_instant < _db_now(conn) + _CLOCK_SLACK
         assert reactivated.revision == 2
 
 
