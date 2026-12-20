@@ -232,7 +232,9 @@ class TestAcceptanceUniqueness:
         after = _row(pool, before.id)
 
         assert after.activation_generation != before.activation_generation
-        assert after.activation_instant > before.activation_instant
+        # The fresh authoritative mutation time (the request's scripted
+        # timestamp is never the decision clock).
+        assert after.activation_instant == _db_now(conn)
         stale = get_delivery_record(
             pool,
             subscription_id=after.id,
@@ -278,7 +280,9 @@ class TestActivationGenerationLifecycle:
         _subscribe(pool, conn, principal=principal, arguments=arguments)
         reactivated = _row(pool, created.id)
         assert reactivated.activation_generation != created.activation_generation
-        assert reactivated.activation_instant > refreshed.activation_instant
+        # The fresh authoritative mutation time (the request's scripted
+        # timestamp is never the decision clock).
+        assert reactivated.activation_instant == _db_now(conn)
         assert reactivated.revision == 2
 
 
@@ -439,16 +443,20 @@ class TestClaimFencingAndRecovery:
         assert [row.workflow_event_id for row in claimed] == [fresh_event]
 
         # An exhausted budget is never claimed again and is terminalized.
-        exhausted = claimed[0]
+        # Each cycle advances past the current claim's finite lease.
         for index in range(1, _MAX_ATTEMPTS):
+            lease_offset = 60 * index
             recovered = recover_expired_claims(
-                pool, now=now + timedelta(seconds=61 + index), limit=8, max_attempts=_MAX_ATTEMPTS
+                pool,
+                now=now + timedelta(seconds=lease_offset + 1),
+                limit=8,
+                max_attempts=_MAX_ATTEMPTS,
             )
             assert recovered == 1
             reclaims = claim_due_deliveries(
                 pool,
-                now=now + timedelta(seconds=61 + index),
-                lease_expires_at=now + timedelta(seconds=121 + index),
+                now=now + timedelta(seconds=lease_offset + 1),
+                lease_expires_at=now + timedelta(seconds=lease_offset + 60),
                 limit=8,
                 max_attempts=_MAX_ATTEMPTS,
             )
@@ -718,7 +726,13 @@ class TestRetentionAndOwnershipCleanup:
         fresh_event = _insert_committed_event(conn, workspace_id, occurred_at=now)
         _accept(pool, subscription, old_event, now=now - timedelta(hours=2))
         _accept(pool, subscription, fresh_event, now=now)
-        _settled_delivered(pool, subscription, old_event, now=now)
+        # The old occurrence's absolute deadline is long past, so the
+        # maintenance pass terminalizes it (never claimed again); the fresh
+        # row is claimed and settled under an owned claim.
+        assert (
+            abandon_inadmissible_deliveries(pool, now=now, limit=128, max_attempts=_MAX_ATTEMPTS)
+            == 1
+        )
         _settled_delivered(pool, subscription, fresh_event, now=now)
 
         cutoffs = now - LIVE_HINT_MAX_AGE
