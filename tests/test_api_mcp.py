@@ -52,12 +52,34 @@ class FakeNotificationListener:
     def __init__(self) -> None:
         self.start_calls = 0
         self.stop_calls = 0
+        self.consumer_callbacks: list[Any] = []
 
     def start(self) -> None:
         self.start_calls += 1
 
     def stop(self) -> None:
         self.stop_calls += 1
+
+    def register_consumer(self, callback: Any) -> Any:
+        self.consumer_callbacks.append(callback)
+        return (len(self.consumer_callbacks), 0)
+
+    def unregister_consumer(self, registration: Any) -> None:
+        return None
+
+
+class FakeDeliveryEngine:
+    """The deterministic delivery-engine lifespan seam (issue #529)."""
+
+    def __init__(self) -> None:
+        self.start_calls = 0
+        self.dispose_calls = 0
+
+    def start(self) -> None:
+        self.start_calls += 1
+
+    def dispose(self) -> None:
+        self.dispose_calls += 1
 
 
 class FakeSessionAuthority:
@@ -143,6 +165,13 @@ def _install_seams(
     monkeypatch.setattr(admission, "ensure_profile", bootstrap)
     listener = FakeNotificationListener()
     monkeypatch.setattr(app_module, "_build_notification_listener", lambda settings: listener)
+    # The delivery engine (issue #529) is a startup dependency too: bound
+    # deterministically so no engine threads or database pool are started.
+    monkeypatch.setattr(
+        app_module,
+        "_build_mcp_event_delivery_engine",
+        lambda settings, listener: FakeDeliveryEngine(),
+    )
     # The lifespan's startup dependencies (issue #257/#316 recovery passes)
     # are bound deterministically: without this the startup recovery would
     # acquire a real pool connection against unavailable infrastructure.

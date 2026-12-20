@@ -62,7 +62,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Final
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import psycopg
 
@@ -600,6 +600,7 @@ def subscribe_mcp_event_webhook(
                 secret_fingerprint=fingerprint,
                 url_verified_at=url_verified_at,
                 expires_at=expires_at,
+                activation_instant=now,
             )
             return SubscriptionGrant(
                 subscription_id=str(subscription_id), refresh_before=expires_at
@@ -618,6 +619,13 @@ def subscribe_mcp_event_webhook(
             profile_id=principal.profile_id,
             now=now,
         )
+        # A still-live key's refresh keeps its activation generation and its
+        # already accepted occurrences; an expired key's reactivation moves
+        # the row to a fresh generation decided from the current server
+        # time at this authoritative mutation — old delivery bookkeeping can
+        # never attach to the reactivated key (issue #529).
+        reactivating = current.expires_at <= now
+        new_generation, new_instant = (uuid4(), now) if reactivating else (None, None)
         update_subscription_grant(
             transaction_pool,
             subscription_id=subscription_id,
@@ -627,6 +635,8 @@ def subscribe_mcp_event_webhook(
             previous_secret_expires_at=previous_expiry,
             secret_fingerprint=fingerprint,
             url_verified_at=url_verified_at,
+            new_activation_generation=new_generation,
+            new_activation_instant=new_instant,
         )
         return SubscriptionGrant(subscription_id=str(subscription_id), refresh_before=expires_at)
 
@@ -820,6 +830,60 @@ def read_subscription_grant_state(
     return get_subscription(pool, subscription_id=subscription_id)
 
 
+def require_current_session_grant(pool: DatabasePool, *, row: McpEventSubscriptionRow) -> None:
+    """Re-prove the row's current live OAuth session grant (issue #529).
+
+    The C6 send-boundary re-proof: the exact grant-bound principal of the
+    row — never a caller-selected identity — is checked against the live
+    Supabase Auth session lookup. Confirmed loss raises the typed Forbidden
+    vocabulary; authority unavailability keeps the external-operation
+    vocabulary and is never a revocation claim."""
+    _require_live_session(
+        pool,
+        McpEventPrincipal(
+            profile_id=row.profile_id,
+            oauth_client_id=row.oauth_client_id,
+            session_id=row.session_id,
+            resource_scope=row.resource_scope,
+            issuer=row.issuer,
+            admission_mode=row.admission_mode,
+        ),
+    )
+
+
+def deactivate_subscription(
+    pool: DatabasePool,
+    *,
+    subscription_id: UUID,
+    activation_generation: UUID,
+    revision: int,
+) -> bool:
+    """Terminate one subscription under generation/revision conditioning.
+
+    The C6 server-initiated termination seam for confirmed lost
+    authorization, subject loss or event-contract removal on a still-live,
+    verified subscription: the exact still-current generation and revision
+    are re-proven under the row lock, and only then are the row and both of
+    its owned Vault references removed atomically — the delivery
+    bookkeeping rows cascade with the row, so queued work is discarded with
+    the removal commit.
+
+    Returns whether the removal happened. A superseded subscription (a
+    replacement generation installed during the challenge, or a revision
+    advanced by a concurrent refresh) is deliberately left untouched: the
+    caller omits the termination signal rather than racing a live grant."""
+    with composed_transaction(pool) as transaction_pool:
+        row = get_subscription_for_update(transaction_pool, subscription_id=subscription_id)
+        if row is None:
+            return False
+        if row.activation_generation != activation_generation or row.revision != revision:
+            return False
+        _delete_secret_reference(transaction_pool, row.secret_reference)
+        _delete_secret_reference(transaction_pool, row.previous_secret_reference)
+        delete_subscription(transaction_pool, subscription_id=subscription_id)
+    return True
+
+
 def resolve_delivery_signing_secrets(
     pool: DatabasePool, *, row: McpEventSubscriptionRow, now: datetime
 ) -> tuple[WebhookSigningSecret, ...]:
@@ -856,22 +920,6 @@ def _resolve_row_secret(pool: DatabasePool, reference: str) -> WebhookSigningSec
             "the subscription's signing secret reference does not point at an existing secret"
         )
     return parse_webhook_signing_secret(material)
-
-
-def deactivate_subscription(pool: DatabasePool, *, subscription_id: UUID) -> bool:
-    """Terminate one subscription and delete its owned secrets atomically.
-
-    The C6 handoff's termination seam for confirmed lost authorization or
-    server-initiated termination: the row and both of its references go in
-    one composition. Returns whether the subscription existed."""
-    with composed_transaction(pool) as transaction_pool:
-        row = get_subscription_for_update(transaction_pool, subscription_id=subscription_id)
-        if row is None:
-            return False
-        _delete_secret_reference(transaction_pool, row.secret_reference)
-        _delete_secret_reference(transaction_pool, row.previous_secret_reference)
-        delete_subscription(transaction_pool, subscription_id=subscription_id)
-    return True
 
 
 def bounded_subscription_cleanup_pass(pool: DatabasePool, *, now: datetime) -> int:

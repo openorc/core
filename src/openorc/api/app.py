@@ -16,6 +16,11 @@ from openorc.adapters.cline import (
     resolve_connection_control_endpoint,
 )
 from openorc.adapters.cline.hub_observation import ClineHubTurnObservationSource
+from openorc.adapters.mcp_webhooks import (
+    DEFAULT_ATTEMPT_DEADLINE_SECONDS,
+    OutboundWebhookClient,
+)
+from openorc.adapters.supabase.auth import AUTH_ISSUER_PATH
 from openorc.api.dependencies.application_errors import application_error_response
 from openorc.api.mcp import McpSurface, build_mcp_surface
 from openorc.api.rate_limiting import ProfileRequestRateLimiter
@@ -57,9 +62,18 @@ from openorc.notifications.listener import (
     build_db_notification_listener,
 )
 from openorc.observability import ObservabilitySurface, initialize_observability
+from openorc.persistence.mcp_event_subscriptions import (
+    ADMISSION_MODE_COMPATIBILITY,
+    ADMISSION_MODE_STRICT,
+)
+from openorc.persistence.pool import get_database_pool
 from openorc.services.cline_attachment import dispatch_cost_limit_interrupt
 from openorc.services.connection_credentials import resolve_connection_runtime_credential
 from openorc.services.errors import ApplicationError
+from openorc.services.mcp_event_delivery import (
+    McpEventDeliveryEngine,
+    McpEventDeliveryProvenance,
+)
 from openorc.services.task_detached_turn_observation import DetachedTurnObservationHost
 from openorc.workers.invocation import (
     OperationDependencies,
@@ -338,6 +352,34 @@ def _build_notification_listener(settings: Settings) -> PostgresNotificationList
     return build_db_notification_listener(settings)
 
 
+def _build_mcp_event_delivery_engine(
+    settings: Settings, listener: PostgresNotificationListener
+) -> McpEventDeliveryEngine:
+    """Build the serving process's MCP event delivery engine (issue #529).
+
+    Module-level seam mirroring ``_build_notification_listener`` so
+    lifespan tests can inject a deterministic fake; production resolves
+    the deployment's admission provenance from configuration (never from
+    hints), the shared #551 outbound signed POST boundary, and the
+    process's own database pool.
+    """
+    provenance = McpEventDeliveryProvenance(
+        resource_scope=settings.mcp_resource_url or "",
+        issuer=(settings.supabase_url or "").rstrip("/") + AUTH_ISSUER_PATH,
+        admission_mode=(
+            ADMISSION_MODE_COMPATIBILITY
+            if settings.mcp_supabase_compat_profile_id is not None
+            else ADMISSION_MODE_STRICT
+        ),
+    )
+    return McpEventDeliveryEngine(
+        pool=get_database_pool(settings),
+        listener=listener,
+        provenance=provenance,
+        transport=OutboundWebhookClient(deadline_seconds=DEFAULT_ATTEMPT_DEADLINE_SECONDS),
+    )
+
+
 def _serving_lifespan(
     settings: Settings,
     mcp_surface: McpSurface | None = None,
@@ -383,6 +425,15 @@ def _serving_lifespan(
     browser connection, and its entire started lifetime is enclosed by a
     cleanup boundary: a startup failure after ``start()`` or a raising
     teardown step still reaches the clean stop.
+
+    When the MCP transport is enabled, the same lifespan additionally owns
+    exactly one MCP event delivery engine (issue #529) — the additional
+    nonblocking notification consumer and the bounded outbound signed
+    delivery workers — started right after the listener and disposed FIRST
+    in teardown, before the MCP session manager stops inside the exit stack
+    and the listener stops last. The engine never runs at import, in an RQ
+    job or workhorse, or per request, and its entire started lifetime is
+    enclosed by the same cleanup boundary.
     """
 
     @asynccontextmanager
@@ -397,6 +448,14 @@ def _serving_lifespan(
         # resolved from settings.
         listener = _build_notification_listener(settings)
         listener.start()
+        # The MCP event delivery engine (issue #529): exactly one per
+        # serving process, and only when the MCP transport is enabled —
+        # composed here, inside the serving process, beside the other
+        # process-owned infrastructure, never at import, in an RQ job, or
+        # per request. Its registration is the additional nonblocking
+        # notification consumer; accepted durable work survives a restart
+        # in Postgres, so disposal never waits on in-flight sends.
+        delivery_engine: McpEventDeliveryEngine | None = None
         # The MCP session manager's lifecycle (issue #525), entered through
         # an exit stack so a startup failure after it started — or a raising
         # teardown step below — still reaches its clean stop before the
@@ -407,6 +466,8 @@ def _serving_lifespan(
         # teardown step still reaches the clean stop below, which runs last.
         try:
             if mcp_surface is not None:
+                delivery_engine = _build_mcp_event_delivery_engine(settings, listener)
+                delivery_engine.start()
                 if mcp_surface.compat_profile_id is not None:
                     # Safe startup diagnostics (issue #525): the operator's
                     # explicit compatibility opt-in is an intentional,
@@ -505,6 +566,7 @@ def _serving_lifespan(
             app.state.detached_turn_observer = observer
             app.state.operation_submitter = submitter
             app.state.notification_listener = listener
+            app.state.mcp_event_delivery_engine = delivery_engine
             try:
                 yield
             finally:
@@ -513,12 +575,16 @@ def _serving_lifespan(
                 if observer is not None:
                     observer.dispose()
         finally:
-            # The listener stops last (issue #397): after the executor
-            # drained and the observer was disposed in the happy path —
-            # and still on any startup or teardown failure, because the
-            # entire started lifetime is enclosed by this cleanup boundary.
-            # The MCP session manager's own lifecycle (issue #525) stops
-            # first, inside the exit stack, before the listener does.
+            # The delivery engine disposes first (issue #529): its consumer
+            # is unregistered and its bounded joins finish before the MCP
+            # session manager's own lifecycle (issue #525) stops inside the
+            # exit stack and the listener stops last (issue #397), after the
+            # executor drained and the observer was disposed in the happy
+            # path — and still on any startup or teardown failure, because
+            # the entire started lifetime is enclosed by this cleanup
+            # boundary.
+            if delivery_engine is not None:
+                delivery_engine.dispose()
             await exits.aclose()
             listener.stop()
 

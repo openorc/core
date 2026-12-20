@@ -57,6 +57,8 @@ __all__ = [
     "list_for_profile",
     "list_for_task",
     "list_for_workspace",
+    "list_live_subscriptions_page",
+    "list_prunable_previous_secrets",
     "newest_verification_evidence",
     "update_subscription_grant",
 ]
@@ -69,7 +71,8 @@ _COLUMNS: Final[str] = (
     "id, profile_id, workspace_id, task_id, oauth_client_id, session_id, "
     "resource_scope, issuer, admission_mode, event_name, arguments, callback_url, "
     "secret_reference, previous_secret_reference, previous_secret_expires_at, "
-    "secret_fingerprint, url_verified_at, expires_at, revision, created_at, updated_at"
+    "secret_fingerprint, url_verified_at, expires_at, revision, created_at, updated_at, "
+    "activation_generation, activation_instant"
 )
 
 # The canonical key-member separator: a byte no key member can contain (the
@@ -109,6 +112,10 @@ class McpEventSubscriptionRow:
     revision: int
     created_at: datetime
     updated_at: datetime
+    # Internal delivery plumbing (issue #529): never part of the compound
+    # key, never protocol-visible.
+    activation_generation: UUID
+    activation_instant: datetime
 
 
 def compute_subscription_id(
@@ -181,6 +188,8 @@ def _subscription_from_row(row: Sequence[Any]) -> McpEventSubscriptionRow:
         revision=row[18],
         created_at=row[19],
         updated_at=row[20],
+        activation_generation=row[21],
+        activation_instant=row[22],
     )
 
 
@@ -297,16 +306,20 @@ def insert_subscription(
     secret_fingerprint: str,
     url_verified_at: datetime,
     expires_at: datetime,
+    activation_instant: datetime,
 ) -> McpEventSubscriptionRow:
     """Insert one fresh subscription row; the key id is the upsert identity.
 
     Called inside the caller's composed transaction so the referenced Vault
-    secret creation and the row install commit atomically."""
+    secret creation and the row install commit atomically. A fresh row
+    receives a fresh internal activation generation (the column default) and
+    the caller's activation instant — the conservative start-from-now cutoff
+    for its delivery hints (issue #529)."""
     with transaction(pool) as conn:
         row = conn.execute(
             f"insert into openorc.mcp_event_subscriptions ({_COLUMNS}) values ("
             "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, null, null, "
-            "%s, %s, %s, 0, now(), now()) returning " + _COLUMNS,
+            "%s, %s, %s, 0, now(), now(), gen_random_uuid(), %s) returning " + _COLUMNS,
             (
                 subscription_id,
                 profile_id,
@@ -324,6 +337,7 @@ def insert_subscription(
                 secret_fingerprint,
                 url_verified_at,
                 expires_at,
+                activation_instant,
             ),
         ).fetchone()
     assert row is not None, "the inserted subscription row is returned"
@@ -340,19 +354,31 @@ def update_subscription_grant(
     previous_secret_expires_at: datetime | None,
     secret_fingerprint: str,
     url_verified_at: datetime,
+    new_activation_generation: UUID | None = None,
+    new_activation_instant: datetime | None = None,
 ) -> McpEventSubscriptionRow:
     """Apply one refresh/rotation grant to the locked row; advance revision.
 
     Called inside the caller's composed transaction with the row lock held,
     so the losing racing operation cannot alter another caller's key. The
     secret references and the bounded previous-reference overlap move
-    together with the new expiry."""
+    together with the new expiry.
+
+    A refresh of a still-live key retains its activation generation; when
+    the caller passes a fresh generation and activation instant (the expired
+    key's reactivation path, decided from current server time at the
+    authoritative mutation), the row moves to that generation atomically —
+    old delivery bookkeeping can never attach to the reactivated key
+    (issue #529)."""
     with transaction(pool) as conn:
         row = conn.execute(
             f"update openorc.mcp_event_subscriptions set expires_at = %s, "
             "secret_reference = %s, previous_secret_reference = %s, "
             "previous_secret_expires_at = %s, secret_fingerprint = %s, "
-            "url_verified_at = %s, revision = revision + 1, updated_at = now() "
+            "url_verified_at = %s, "
+            "activation_generation = coalesce(%s::uuid, activation_generation), "
+            "activation_instant = coalesce(%s::timestamptz, activation_instant), "
+            "revision = revision + 1, updated_at = now() "
             f"where id = %s returning {_COLUMNS}",
             (
                 expires_at,
@@ -361,6 +387,8 @@ def update_subscription_grant(
                 previous_secret_expires_at,
                 secret_fingerprint,
                 url_verified_at,
+                new_activation_generation,
+                new_activation_instant,
                 subscription_id,
             ),
         ).fetchone()
@@ -482,6 +510,32 @@ def list_prunable_previous_secrets(
             (now, limit),
         ).fetchall()
     return [(row[0], row[1]) for row in rows]
+
+
+def list_live_subscriptions_page(
+    pool: DatabasePool,
+    *,
+    now: datetime,
+    after_created_at: datetime,
+    after_id: UUID,
+    limit: int,
+) -> list[McpEventSubscriptionRow]:
+    """Read one fair, bounded page of live (unexpired) subscriptions.
+
+    The C6 maintenance revalidation pass's pagination seam: rows strictly
+    after the (created_at, id) cursor key, ordered by the same key, so every
+    pass resumes exactly where the last one stopped — no permanently
+    starved later rows across passes. Locking is deliberately absent: the
+    revalidation pass only observes; any authoritative mutation re-locks the
+    exact row inside its own composition."""
+    with transaction(pool) as conn:
+        rows = conn.execute(
+            f"select {_COLUMNS} from openorc.mcp_event_subscriptions "
+            "where expires_at > %s and (created_at, id) > (%s, %s) "
+            "order by created_at, id limit %s",
+            (now, after_created_at, after_id, limit),
+        ).fetchall()
+    return [_subscription_from_row(row) for row in rows]
 
 
 def clear_previous_secret(pool: DatabasePool, *, subscription_id: UUID) -> None:
