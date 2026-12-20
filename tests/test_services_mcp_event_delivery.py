@@ -908,6 +908,34 @@ class TestListenerGenerationCurrentness:
         assert engine.hints_discarded_stale == 1
         assert log[-1] == "accept"
 
+    def test_listener_loss_during_acceptance_never_accepts_the_hint(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log: list[str] = []
+        subscription = _subscription_row()
+        engine = _composed_engine(monkeypatch, log, subscription)
+        module = mcp_event_delivery_module()
+        hint = _wire_acceptance_inputs(monkeypatch, subscription)
+
+        def _losing_read(_pool: Any, **kwargs: Any) -> Any:
+            _ = kwargs
+            # Listener loss occurs during the candidate authorization.
+            engine.on_listener_event(NotificationDeliveryLost(generation=1))
+            return SimpleNamespace(created_at=_NOW, task_id=None)
+
+        monkeypatch.setattr(module, "read_workflow_event_for_owner", _losing_read)
+        monkeypatch.setattr(
+            module, "admit_delivery_atomically", _raising(AssertionError("never accepted"))
+        )
+        engine.on_listener_event(NotificationDelivery(generation=1, message=hint))
+
+        engine._drain_hints()
+
+        # The acceptance-boundary revalidation discarded the obsolete hint:
+        # no durable work was created.
+        assert engine.hints_discarded_stale == 1
+        assert engine._work.qsize() == 0
+
     def test_already_accepted_durable_work_is_unaffected_by_listener_loss(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -933,6 +961,7 @@ class TestServerInitiatedTermination:
         current: Any,
         transport: _ScriptedTransport,
         post_removal: Any = None,
+        clock: Any = None,
     ) -> McpEventDeliveryEngine:
         module = mcp_event_delivery_module()
         reads = {"count": 0}
@@ -958,7 +987,7 @@ class TestServerInitiatedTermination:
             listener=cast(Any, _FakeListener()),
             provenance=_PROVENANCE,
             transport=cast(Any, _LoggingTransport(transport, log)),
-            clock=lambda: _NOW,
+            clock=clock or (lambda: _NOW),
         )
 
     @pytest.mark.parametrize(
@@ -1024,6 +1053,70 @@ class TestServerInitiatedTermination:
         assert "deactivate" in log
         assert transport.bodies == []
         assert engine.termination_notices_omitted == 1
+        # The bounded outbound admission is fully released — repeated
+        # refusals can never disable outbound delivery.
+        for _ in range(MAX_CONCURRENT_SENDS):
+            assert engine._send_capacity.acquire(blocking=False)
+            engine._send_capacity.release()
+        assert engine._in_flight_hosts == set()
+
+    def test_a_failure_during_the_final_admission_read_still_releases(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log: list[str] = []
+        transport = _ScriptedTransport()
+        subscription = _subscription_row()
+        engine = self._wired_termination(monkeypatch, log, subscription, transport)
+        module = mcp_event_delivery_module()
+        reads = {"count": 0}
+
+        def _failing_read(_pool: Any, *, subscription_id: Any) -> Any:
+            _ = subscription_id
+            reads["count"] += 1
+            if reads["count"] > 1:
+                raise RuntimeError("final admission read failed")
+            return subscription
+
+        monkeypatch.setattr(module, "read_subscription_grant_state", _failing_read)
+
+        with pytest.raises(RuntimeError):
+            engine._terminate_for_confirmed_loss(subscription, "forbidden")
+
+        # The failure inside the bounded outbound admission's scope still
+        # released the host slot and the capacity permit.
+        for _ in range(MAX_CONCURRENT_SENDS):
+            assert engine._send_capacity.acquire(blocking=False)
+            engine._send_capacity.release()
+        assert engine._in_flight_hosts == set()
+
+    def test_the_final_admission_refuses_an_expired_former_grant(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log: list[str] = []
+        transport = _ScriptedTransport()
+        # The former grant expires between the initial read and the final
+        # control-message admission: the fresh clock at the final point
+        # refuses the notice.
+        expiring = _subscription_row(expires_at=_NOW + timedelta(seconds=1))
+        instants = [_NOW, _NOW, _NOW + timedelta(hours=2)]
+        consumed = {"i": 0}
+
+        def _clock() -> Any:
+            instant = instants[min(consumed["i"], len(instants) - 1)]
+            consumed["i"] += 1
+            return instant
+
+        engine = self._wired_termination(monkeypatch, log, expiring, transport, clock=_clock)
+
+        engine._terminate_for_confirmed_loss(expiring, "forbidden")
+
+        assert "deactivate" in log
+        assert transport.bodies == []
+        assert engine.termination_notices_omitted == 1
+        for _ in range(MAX_CONCURRENT_SENDS):
+            assert engine._send_capacity.acquire(blocking=False)
+            engine._send_capacity.release()
+        assert engine._in_flight_hosts == set()
 
     def test_an_expired_grant_omits_the_signal(self, monkeypatch: pytest.MonkeyPatch) -> None:
         log: list[str] = []
@@ -1381,8 +1474,38 @@ class TestAdmissionRefusals:
             revision_evidence=0,
         )
         statement = captured[0]
-        assert "retry_deadline > now()" in statement
-        assert "claim_lease_expires_at > now()" in statement
+        assert "retry_deadline > clock_timestamp()" in statement
+        assert "claim_lease_expires_at > clock_timestamp()" in statement
+
+    def test_the_admission_boundary_reads_the_fresh_clock(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # read_server_time reads clock_timestamp(): the transaction-start
+        # timestamp would predate lock acquisition and authorization, so an
+        # admission that waits across a boundary would be judged stale.
+        from openorc.persistence import mcp_event_subscriptions as subscriptions_module
+
+        captured: list[str] = []
+
+        class _Conn:
+            def execute(self, sql: str, params: Any = None) -> Any:
+                captured.append(sql)
+
+                class _Cursor:
+                    def fetchone(self) -> tuple[Any]:
+                        return (_NOW,)
+
+                return _Cursor()
+
+        @contextlib.contextmanager
+        def _scripted(_pool: Any) -> Any:
+            yield _Conn()
+
+        monkeypatch.setattr(subscriptions_module, "transaction", _scripted)
+
+        instant = subscriptions_module.read_server_time(cast(Any, object()))
+        assert instant == _NOW
+        assert captured == ["select clock_timestamp()"]
 
     def test_a_restored_claim_fences_on_the_live_lease(
         self, monkeypatch: pytest.MonkeyPatch

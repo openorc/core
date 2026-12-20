@@ -697,6 +697,26 @@ class McpEventDeliveryEngine:
 
     # -- hint acceptance (coordinator thread) -----------------------------------------
 
+    def _hint_is_stale(self, entry: _HandoffHint) -> bool:
+        """Whether a queued hint's generation evidence is stale.
+
+        The listener's authoritative current-generation accessor is
+        preferred when available; the engine's observed validation and
+        invalidation epochs complete the check (the listener's documented
+        Lost/Ready contract included). Used both before the acceptance's
+        initial lookup and again at the durable acceptance boundary."""
+        with self._state_lock:
+            tracked = self._listener_generation
+            invalidation_seq = self._invalidations.get(entry.generation)
+            epoch_seq = self._epochs.get(entry.generation)
+        accessor = getattr(self._listener, "generation", None)
+        latest = tracked if accessor is None else accessor
+        return (
+            entry.generation != latest
+            or (invalidation_seq is not None and entry.seq < invalidation_seq)
+            or (epoch_seq is not None and entry.seq < epoch_seq)
+        )
+
     def _accept_hint(self, entry: _HandoffHint) -> None:
         """Resolve one live hint into authorized durable acceptances.
 
@@ -710,15 +730,7 @@ class McpEventDeliveryEngine:
         current authorization under the row lock BEFORE the durable
         acceptance commits, and only then is the occurrence
         inserted-or-ignored under its exact generation key."""
-        with self._state_lock:
-            latest_generation = self._listener_generation
-            invalidation_seq = self._invalidations.get(entry.generation)
-            epoch_seq = self._epochs.get(entry.generation)
-        if (
-            entry.generation != latest_generation
-            or (invalidation_seq is not None and entry.seq < invalidation_seq)
-            or (epoch_seq is not None and entry.seq < epoch_seq)
-        ):
+        if self._hint_is_stale(entry):
             # Superseded generation, or the newest loss/readiness fact about
             # this generation postdates the hint's delivery: stale, never
             # delivery authority. A readiness for the SAME fresh generation
@@ -753,7 +765,9 @@ class McpEventDeliveryEngine:
         )
         for candidate in candidates:
             try:
-                self._accept_for_subscription(candidate, workflow_event_id=hint.workflow_event_id)
+                self._accept_for_subscription(
+                    candidate, workflow_event_id=hint.workflow_event_id, entry=entry
+                )
             except ApplicationError as error:
                 # Contained per candidate: the candidate's authorization or
                 # provenance facts changed concurrently (or the authority is
@@ -767,7 +781,11 @@ class McpEventDeliveryEngine:
                     self.acceptances_refused += 1
 
     def _accept_for_subscription(
-        self, candidate: McpEventSubscriptionRow, *, workflow_event_id: UUID
+        self,
+        candidate: McpEventSubscriptionRow,
+        *,
+        workflow_event_id: UUID,
+        entry: _HandoffHint,
     ) -> None:
         """Establish current authorization for one candidate, then accept.
 
@@ -825,6 +843,15 @@ class McpEventDeliveryEngine:
             # candidate — it is never fabricated or converted unchecked.
             project_occurrence(public)
             if row.task_id is not None and public.task_id != row.task_id:
+                return
+            # The hint's generation evidence is revalidated at the durable
+            # acceptance boundary itself: listener loss during the lookup or
+            # the candidate authorization above can never turn an obsolete
+            # hint into newly accepted durable work. Already accepted
+            # durable work is never affected.
+            if self._hint_is_stale(entry):
+                with self._state_lock:
+                    self.hints_discarded_stale += 1
                 return
             # The durable acceptance cutoffs (issue #529): a newly activated
             # or reactivated subscription never receives a pre-activation
@@ -1327,12 +1354,15 @@ class McpEventDeliveryEngine:
             secrets = resolve_delivery_signing_secrets(self._pool, row=current, now=now)
         except ConflictError:
             secrets = ()
+        # The removal's authoritative time is captured at the call — after
+        # the signing snapshot resolution and taken under the removal's own
+        # row lock — never the timestamp captured at the function's start.
         removed = deactivate_subscription(
             self._pool,
             subscription_id=row.id,
             activation_generation=current.activation_generation,
             revision=current.revision,
-            now=now,
+            now=self._clock(),
         )
         destination = None if not secrets else self._validated_destination(current)
         if not removed or destination is None:
@@ -1355,26 +1385,32 @@ class McpEventDeliveryEngine:
                 with self._state_lock:
                     self.termination_notices_omitted += 1
                 return
-        # The final control-message admission point (issue #529): the
-        # removal committed above — and the former grant's expiry was
-        # re-proven under its row lock — so a replacement generation now
-        # installed under the same deterministic subscription id refuses
-        # the one notice here. The former grant cannot be re-read (it is
-        # gone); the snapshot's destination and signing material are
-        # already in trusted memory and no database transaction is held
-        # across the send.
-        replacement = read_subscription_grant_state(self._pool, subscription_id=row.id)
-        if replacement is not None:
-            with self._state_lock:
-                self.termination_notices_omitted += 1
-            return
-        envelope = {
-            "type": "terminated",
-            "error": {"code": _TERMINATION_ERROR_CODES[code], "message": message},
-        }
-        body = json.dumps(envelope, separators=(",", ":")).encode("utf-8")
-        message_id = _TERMINATED_MESSAGE_ID_PREFIX + token_secrets.token_hex(16)
         try:
+            # The final control-message admission point (issue #529), run
+            # INSIDE the bounded outbound admission's cleanup scope so a
+            # refusal or a failure here can never leak the host slot or the
+            # capacity permit: the former grant's expiry is rechecked
+            # against fresh time, and a replacement generation now
+            # installed under the same deterministic subscription id
+            # refuses the one notice. The former grant cannot be re-read
+            # (it is gone); the snapshot's destination and signing
+            # material are already in trusted memory and no database
+            # transaction is held across the send.
+            if current.expires_at <= self._clock():
+                with self._state_lock:
+                    self.termination_notices_omitted += 1
+                return
+            replacement = read_subscription_grant_state(self._pool, subscription_id=row.id)
+            if replacement is not None:
+                with self._state_lock:
+                    self.termination_notices_omitted += 1
+                return
+            envelope = {
+                "type": "terminated",
+                "error": {"code": _TERMINATION_ERROR_CODES[code], "message": message},
+            }
+            body = json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+            message_id = _TERMINATED_MESSAGE_ID_PREFIX + token_secrets.token_hex(16)
             try:
                 self._transport.post(
                     destination,

@@ -377,8 +377,11 @@ def refresh_claim_admission(
     delivery row locked: the claim must still be owned (token, state, and a
     lease that is still live against the authoritative DB clock) for the
     exact delivery key, and the delivery's absolute retry deadline must
-    still permit the attempt against the same authoritative clock — a valid
-    earlier claim can never produce a request outside its permitted window,
+    still permit the attempt against the fresh authoritative clock
+    (``clock_timestamp()`` — the transaction-start timestamp predates the
+    locks and the authorization checks, so an admission that waits across
+    the deadline would otherwise still be admitted) — a valid earlier
+    claim can never produce a request outside its permitted window,
     however long the admission itself was delayed. The send-admission's
     authoritative re-proofs run in the same composition before this
     commits. On success the row carries the subscription revision the
@@ -389,8 +392,8 @@ def refresh_claim_admission(
             "revision_evidence = %s, updated_at = now() "
             "where subscription_id = %s and activation_generation = %s "
             "and workflow_event_id = %s and claim_token = %s "
-            "and state = 'claimed' and claim_lease_expires_at > now() "
-            "and retry_deadline > now()",
+            "and state = 'claimed' and claim_lease_expires_at > clock_timestamp() "
+            "and retry_deadline > clock_timestamp()",
             (
                 revision_evidence,
                 subscription_id,

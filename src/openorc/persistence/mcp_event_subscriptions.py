@@ -212,10 +212,14 @@ def read_server_time(pool: DatabasePool) -> datetime:
 
     Called inside the caller's composed transaction, this is the fresh
     authoritative mutation time the expiry/reactivation decisions are
-    evaluated against — never a request's earlier timestamp."""
+    evaluated against — never a request's earlier timestamp.
+    ``clock_timestamp()`` is deliberately read instead of ``now()``: the
+    transaction-start timestamp predates lock acquisition and subsequent
+    authorization checks, so an admission that waits across a boundary
+    would otherwise be judged against a stale instant."""
     with transaction(pool) as conn:
-        row = conn.execute("select now()").fetchone()
-    assert row is not None, "select now() always returns one row"
+        row = conn.execute("select clock_timestamp()").fetchone()
+    assert row is not None, "select clock_timestamp() always returns one row"
     return normalize_utc(row[0])
 
 
