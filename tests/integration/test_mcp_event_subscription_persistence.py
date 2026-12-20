@@ -84,6 +84,9 @@ create table if not exists {schema}.sessions (
 """
 
 _NOW = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+# Two authoritative-clock reads inside one test never drift materially; the
+# clock-relative assertions tolerate the read distance only.
+_CLOCK_SLACK = timedelta(seconds=5)
 _RESOURCE_SCOPE = "https://mcp.example.com/mcp"
 _ISSUER = "https://issuer.example.com/auth/v1"
 _CALLBACK_URL = "https://receiver.example.com/hooks/mcp"
@@ -254,6 +257,13 @@ def _secret_exists(pool: DatabasePool, reference: str) -> bool:
     return webhook_signing_secret_exists(pool, secret_id=parse_webhook_secret_reference(reference))
 
 
+def _db_now(conn: Connection[Any]) -> datetime:
+    """The authoritative Postgres clock instant the fixtures decide against."""
+    row = conn.execute("select now()").fetchone()
+    assert row is not None
+    return row[0]
+
+
 def _row(pool: DatabasePool, subscription_id: uuid.UUID) -> subscriptions.McpEventSubscriptionRow:
     from openorc.persistence.mcp_event_subscriptions import get_subscription
 
@@ -287,7 +297,8 @@ class TestAuthorizedSubscriptionLifecycle:
         )
 
         assert grant.subscription_id
-        assert grant.refresh_before == _NOW + timedelta(hours=24)
+        granted = grant.refresh_before - _db_now(conn)
+        assert timedelta(hours=24) - _CLOCK_SLACK < granted < timedelta(hours=24) + _CLOCK_SLACK
         assert len(verifier_calls) == 1  # the not-yet-verified pair proves intent
         row = _row(pool, uuid.UUID(grant.subscription_id))
         assert row.profile_id == profile_id
@@ -324,7 +335,8 @@ class TestAuthorizedSubscriptionLifecycle:
         )
 
         assert second.subscription_id == first.subscription_id
-        assert second.refresh_before == _NOW + timedelta(minutes=1) + timedelta(hours=24)
+        granted = second.refresh_before - _db_now(conn)
+        assert timedelta(hours=24) - _CLOCK_SLACK < granted < timedelta(hours=24) + _CLOCK_SLACK
         assert len(verifier_calls) == 1  # bounded evidence reused, no second challenge
         row = _row(pool, uuid.UUID(first.subscription_id))
         assert row.revision == 1
@@ -357,8 +369,9 @@ class TestAuthorizedSubscriptionLifecycle:
         assert row.secret_reference != old_reference
         assert row.previous_secret_reference == old_reference
         assert row.previous_secret_expires_at is not None
+        grace = row.previous_secret_expires_at - _db_now(conn)
         assert (
-            row.previous_secret_expires_at == _NOW + timedelta(minutes=1) + SECRET_ROTATION_OVERLAP
+            SECRET_ROTATION_OVERLAP - _CLOCK_SLACK < grace < SECRET_ROTATION_OVERLAP + _CLOCK_SLACK
         )
         assert _secret_exists(pool, row.secret_reference)
         assert _secret_exists(pool, old_reference)
@@ -366,7 +379,8 @@ class TestAuthorizedSubscriptionLifecycle:
         # After the bounded overlap the cleanup pass prunes the prior
         # reference and deletes its secret, never the current one.
         reclaimed = bounded_subscription_cleanup_pass(
-            pool, now=_NOW + timedelta(minutes=1) + SECRET_ROTATION_OVERLAP + timedelta(seconds=1)
+            pool,
+            now=_db_now(conn) + SECRET_ROTATION_OVERLAP + timedelta(seconds=1),
         )
         assert reclaimed >= 1
         pruned = _row(pool, uuid.UUID(first.subscription_id))
@@ -608,7 +622,7 @@ class TestAuthorizationAndBounds:
                 "secret_fingerprint, url_verified_at, expires_at) "
                 "values (%s, %s, %s, %s, %s, %s, %s, 'strict', 'task_created', %s::jsonb, %s, "
                 "'openorc:mcp-webhook-subscription:v1:vault:00000000-0000-0000-0000-000000000001', "
-                "'fp', %s, %s)",
+                "'fp', now(), now() + interval '1 hour')",
                 (
                     uuid.uuid4(),
                     profile_id,
@@ -619,8 +633,6 @@ class TestAuthorizationAndBounds:
                     _ISSUER,
                     '{"workspace_id":"00000000-0000-0000-0000-000000000009"}',
                     f"https://filler-{index}.example.com/hooks",
-                    _NOW,
-                    _NOW + timedelta(hours=1),
                 ),
             )
         with pytest.raises(SubscriptionQuotaExceededError) as excinfo:
@@ -659,7 +671,7 @@ class TestAuthorizationAndBounds:
                 "secret_fingerprint, url_verified_at, expires_at) "
                 "values (%s, %s, %s, %s, %s, %s, %s, 'strict', 'task_created', %s::jsonb, %s, "
                 "'openorc:mcp-webhook-subscription:v1:vault:00000000-0000-0000-0000-000000000001', "
-                "'fp', %s, %s)",
+                "'fp', now(), now() + interval '1 hour')",
                 (
                     uuid.uuid4(),
                     profile_id,
@@ -670,12 +682,16 @@ class TestAuthorizationAndBounds:
                     _ISSUER,
                     '{"workspace_id":"00000000-0000-0000-0000-000000000009"}',
                     f"https://filler-{index}.example.com/hooks",
-                    _NOW,
-                    _NOW + timedelta(hours=1),
                 ),
             )
-        # The expired key's refresh is a reactivation: it consumes a new
-        # live slot and is denied at the full quota.
+        # The expired key's refresh is a reactivation: the key's grant is
+        # expired against the authoritative clock, so the refresh consumes
+        # a new live slot and is denied at the full quota.
+        conn.execute(
+            "update openorc.mcp_event_subscriptions set expires_at = now() - interval '1 second' "
+            "where id = %s",
+            (uuid.UUID(expiring.subscription_id),),
+        )
         with pytest.raises(SubscriptionQuotaExceededError):
             _subscribe(
                 pool,
@@ -835,7 +851,7 @@ class TestExpiryReclaimAndMatching:
         )
         expiring_reference = _row(pool, uuid.UUID(expiring.subscription_id)).secret_reference
 
-        reclaimed = bounded_subscription_cleanup_pass(pool, now=_NOW + timedelta(hours=1))
+        reclaimed = bounded_subscription_cleanup_pass(pool, now=_db_now(conn) + timedelta(hours=1))
         assert reclaimed >= 1
         assert _row_count(conn, "id = %s", (uuid.UUID(expiring.subscription_id),)) == 0
         assert not _secret_exists(pool, expiring_reference)

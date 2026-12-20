@@ -102,14 +102,33 @@ class WebhookPostEvidence:
     representations. The bounded response bytes are an internal channel for
     the in-package challenge verification seam only; callers of the
     boundary classify and discard.
-    """
 
-    __slots__ = ("_category", "_response_body", "_status")
+    ``retry_after_delay`` is the C6 (issue #529) narrow extension: when the
+    receiver supplied a well-formed ``Retry-After`` header, the evidence
+    yields only a validated, bounded non-negative delay in seconds — a
+    delta-seconds value or an HTTP-date relative to the attempt. Malformed,
+    negative, or unbounded guidance yields ``None``; the raw header value is
+    never represented, and the delay never widens the attempt deadline or
+    weakens the signature, DNS, or TLS guarantees."""
 
-    def __init__(self, category: str, status: int | None, response_body: bytes = b"") -> None:
+    __slots__ = ("_category", "_response_body", "_retry_after_seconds", "_status")
+
+    #: The pinned sanity bound on an accepted receiver delay: a larger
+    #: ``Retry-After`` is ignored (the caller falls back to base backoff).
+    MAX_RETRY_AFTER_SECONDS = 86400.0
+
+    def __init__(
+        self,
+        category: str,
+        status: int | None,
+        response_body: bytes = b"",
+        *,
+        retry_after_seconds: float | None = None,
+    ) -> None:
         self._category = category
         self._status = status
         self._response_body = response_body
+        self._retry_after_seconds = retry_after_seconds
 
     def category(self) -> str:
         """Return the fixed safe transport category."""
@@ -125,6 +144,14 @@ class WebhookPostEvidence:
             self._status is not None and 200 <= self._status < 300
         )
 
+    def retry_after_delay(self) -> float | None:
+        """The validated bounded ``Retry-After`` delay in seconds, or None.
+
+        Only a well-formed receiver-supplied delay yields a value; it is
+        advisory scheduling guidance for a retryable outcome, never an
+        authorization, and never observed beyond the pinned bound."""
+        return self._retry_after_seconds
+
     def response_body_for_challenge_verification(self) -> bytes:
         """The bounded response body, reserved for the in-package challenge seam.
 
@@ -139,6 +166,33 @@ class WebhookPostEvidence:
 
     def __str__(self) -> str:
         return repr(self)
+
+
+def _parse_retry_after(value: str | None, now: float) -> float | None:
+    """Validate one received ``Retry-After`` value into a bounded delay.
+
+    Delta-seconds values are honored directly (clamped to the pinned sane
+    maximum); HTTP-date values are converted to a delay relative to the
+    attempt's clock reading. Missing, malformed, or non-finite guidance —
+    and any negative or over-the-bound result — yields ``None``. The raw
+    header value is never represented anywhere."""
+    if value is None:
+        return None
+    try:
+        if value.isdigit():
+            delay = float(value)
+        else:
+            from email.utils import parsedate_to_datetime
+
+            parsed = parsedate_to_datetime(value)
+            if parsed is None:
+                return None
+            delay = parsed.timestamp() - now
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if delay <= 0 or delay > WebhookPostEvidence.MAX_RETRY_AFTER_SECONDS:
+        return None
+    return delay
 
 
 class HostResolver(Protocol):
@@ -411,9 +465,14 @@ class OutboundWebhookClient:
         deadline watchdog still enforcing the absolute bound. Body bytes
         beyond the response cap are read only as a bounded excess check and
         discarded — nothing arbitrary is buffered or surfaced.
+
+        The received ``Retry-After`` header — when one exists — is validated
+        once here into the bounded typed delay the evidence yields; the raw
+        value is never represented or surfaced (issue #529).
         """
+        retry_delay = self._validated_retry_after(response)
         if not read_response_body:
-            return WebhookPostEvidence(CATEGORY_DELIVERED, status)
+            return WebhookPostEvidence(CATEGORY_DELIVERED, status, retry_after_seconds=retry_delay)
         chunks = bytearray()
         response_oversized = False
         while True:
@@ -464,5 +523,20 @@ class OutboundWebhookClient:
             # A response beyond the pinned cap is an other-safe-transport
             # failure; the bounded prefix is retained only for the challenge
             # seam and never surfaced by callers.
-            return WebhookPostEvidence(CATEGORY_TRANSPORT_FAILURE, status)
-        return WebhookPostEvidence(CATEGORY_DELIVERED, status, bytes(chunks))
+            return WebhookPostEvidence(
+                CATEGORY_TRANSPORT_FAILURE, status, retry_after_seconds=retry_delay
+            )
+        return WebhookPostEvidence(
+            CATEGORY_DELIVERED, status, bytes(chunks), retry_after_seconds=retry_delay
+        )
+
+    def _validated_retry_after(self, response: http.client.HTTPResponse) -> float | None:
+        """Validate one received ``Retry-After`` header defensively.
+
+        Only a complete, well-formed header value yields a bounded typed
+        delay; any failure of the header read itself yields None. The raw
+        value never escapes this boundary."""
+        try:
+            return _parse_retry_after(response.headers.get("Retry-After"), time.time())
+        except (http.client.HTTPException, OSError, ValueError):  # pragma: no cover
+            return None

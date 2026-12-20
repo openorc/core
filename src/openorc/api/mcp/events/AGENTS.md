@@ -22,5 +22,8 @@ seam — never an SDK patch, never a handwritten protocol layer.
   URL, body, secret, signature or nonce material enters any error, data
   payload or log.
 - The approved 44-tool catalog is untouched; this extension is additive
-  transport infrastructure, and the delivery/retry/scheduling side belongs
-  entirely to C6 (issue #529).
+  transport infrastructure. The delivery/retry/scheduling side is C6's
+  (issue #529) `services/mcp_event_delivery.py` engine, composed by the
+  serving lifespan — this package composes none of it and holds none of
+  its state; handlers only subscribe and unsubscribe through the
+  subscription service's seams.

@@ -18,26 +18,32 @@ protocol surface and the later asynchronous delivery leaf (issue #529):
   ``cursor: null``) with the exact allowlisted payload fields per event.
 
 This module is pure: no I/O, no SDK import, and only the locked domain
-event vocabulary — no service, persistence, or transport import. Everything
-unprojectable fails closed —
+event vocabulary — no service, persistence, or transport import. The
+occurrence projection (issue #529) consumes exactly the authorized
+``PublicWorkflowEvent`` shape the focused Owner event read
+(``services/event_reads.read_workflow_event_for_owner``) returns — typed
+structurally so the pure module never imports the read machinery while
+pyright still proves the alignment. Everything unprojectable fails closed —
 required scope, subject pair, or outcome evidence that a producer did not
 record is never fabricated, filled, or guessed.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC
-from typing import Final
+from datetime import UTC, datetime
+from typing import Final, Protocol
 from uuid import UUID
 
 from jsonschema import Draft202012Validator
 
-from openorc.domain.events import WorkflowEvent, WorkflowEventType
+from openorc.domain.events import WorkflowEventType
 
 __all__ = [
     "APPROVED_EVENT_COUNT",
     "EventDescriptor",
+    "ProjectableEvent",
     "UnprojectableEventError",
     "describe_catalog",
     "event_descriptor",
@@ -68,6 +74,40 @@ class UnprojectableEventError(Exception):
     fabricates identifiers, never null-fills, and never widens the payload.
     The exception carries no event content.
     """
+
+
+class ProjectableEvent(Protocol):
+    """The exact authorized public event shape the projector consumes.
+
+    Structurally ``services.event_reads.PublicWorkflowEvent`` — the safe
+    public projection of one committed WorkflowEvent as returned by the
+    focused Owner read. The event type is the locked string vocabulary
+    (never the domain enum), so an unprojectable or unknown type fails
+    closed instead of being converted unchecked."""
+
+    @property
+    def id(self) -> UUID: ...
+
+    @property
+    def workspace_id(self) -> UUID: ...
+
+    @property
+    def task_id(self) -> UUID | None: ...
+
+    @property
+    def event_type(self) -> str: ...
+
+    @property
+    def subject_type(self) -> str | None: ...
+
+    @property
+    def subject_id(self) -> UUID | None: ...
+
+    @property
+    def context(self) -> Mapping[str, object]: ...
+
+    @property
+    def created_at(self) -> datetime: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,20 +406,28 @@ def validate_and_canonicalize_arguments(
     return canonical
 
 
-def project_occurrence_data(event: WorkflowEvent) -> dict[str, object]:
+def project_occurrence_data(event: ProjectableEvent) -> dict[str, object]:
     """Project one committed WorkflowEvent onto its allowlisted payload.
 
-    The one projection boundary for the approved catalog: the workspace and
-    Task scope come from the event's own durable scope, each subject field
-    comes from the actual modeled typed subject pair, and the gate outcome
-    comes from the safe committed context vocabulary. Anything the producer
-    did not record — a missing Task scope, an absent or mistyped subject
-    pair, an outcome outside the safe vocabulary — fails closed through
+    The one projection boundary for the approved catalog, consuming exactly
+    the authorized public event shape the focused Owner read returns: the
+    workspace and Task scope come from the event's own durable scope, each
+    subject field comes from the actual modeled typed subject pair, and the
+    gate outcome comes from the safe committed context vocabulary. Anything
+    the producer did not record — a missing Task scope, an absent or
+    mistyped subject pair, an outcome outside the safe vocabulary, or a
+    locked event type outside the approved catalog — fails closed through
     :class:`UnprojectableEventError`. No actor identity, plan text, gate
     notes, secrets, state tokens, costs, messages, telemetry, or action
     instructions are ever projected.
     """
-    fields = _PAYLOAD_FIELDS.get(event.event_type)
+    try:
+        event_type = WorkflowEventType(event.event_type)
+    except ValueError as error:
+        raise UnprojectableEventError(
+            "the event type is not in the approved events catalog"
+        ) from error
+    fields = _PAYLOAD_FIELDS.get(event_type)
     if fields is None:
         raise UnprojectableEventError("the event type is not in the approved events catalog")
     data: dict[str, object] = {"workspace_id": str(event.workspace_id)}
@@ -408,7 +456,7 @@ def project_occurrence_data(event: WorkflowEvent) -> dict[str, object]:
     return data
 
 
-def project_occurrence(event: WorkflowEvent) -> dict[str, object]:
+def project_occurrence(event: ProjectableEvent) -> dict[str, object]:
     """Project one committed WorkflowEvent into the pinned occurrence shape.
 
     ``{eventId: <WorkflowEvent.id>, name: <event_type>, timestamp:
@@ -418,7 +466,7 @@ def project_occurrence(event: WorkflowEvent) -> dict[str, object]:
     """
     return {
         "eventId": str(event.id),
-        "name": event.event_type.value,
+        "name": event.event_type,
         "timestamp": event.created_at.astimezone(UTC).isoformat(),
         "data": project_occurrence_data(event),
         "cursor": None,

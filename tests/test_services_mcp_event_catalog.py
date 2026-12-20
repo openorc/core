@@ -15,7 +15,8 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from openorc.domain.events import WorkflowEvent, WorkflowEventActor, WorkflowEventType
+from openorc.domain.events import WorkflowEventType
+from openorc.services.event_reads import PublicWorkflowEvent
 from openorc.services.mcp_event_catalog import (
     APPROVED_EVENT_COUNT,
     EventDescriptor,
@@ -33,15 +34,16 @@ _SUBJECT_ID = uuid4()
 _OBSERVED = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
 
 
-def _event(event_type: WorkflowEventType, **overrides: Any) -> WorkflowEvent:
+def _event(event_type: WorkflowEventType, **overrides: Any) -> PublicWorkflowEvent:
+    """One authorized public event exactly as the focused Owner read returns it."""
     values: dict[str, Any] = {
         "id": uuid4(),
         "workspace_id": _WORKSPACE_ID,
         "task_id": _TASK_ID
         if event_type is not WorkflowEventType.WORKSPACE_CONFIGURATION_CHANGED
         else None,
-        "event_type": event_type,
-        "actor_type": WorkflowEventActor.OPENORC,
+        "event_type": event_type.value,
+        "actor_type": "openorc",
         "actor_id": None,
         "subject_type": None,
         "subject_id": None,
@@ -49,7 +51,7 @@ def _event(event_type: WorkflowEventType, **overrides: Any) -> WorkflowEvent:
         "created_at": _OBSERVED,
     }
     values.update(overrides)
-    return WorkflowEvent(**values)
+    return PublicWorkflowEvent(**values)
 
 
 def _catalog() -> list[dict[str, Any]]:

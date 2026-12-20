@@ -15,6 +15,7 @@ import ssl
 import threading
 import time
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 
@@ -29,8 +30,9 @@ from openorc.adapters.mcp_webhooks import (
     parse_webhook_destination_url,
     resolution,
 )
-from openorc.adapters.mcp_webhooks.transport import _dial
+from openorc.adapters.mcp_webhooks.transport import _dial, _parse_retry_after
 from tests.fakes.mcp_webhook_receiver import (
+    Behavior,
     McpWebhookReceiver,
     fixed_response,
     stall,
@@ -607,3 +609,113 @@ def test_ordinary_delivery_classifies_the_status_without_reading_the_body(
     # The receiver body is not buffered for ordinary delivery; only the
     # in-package challenge seam reads it (read_response_body=True).
     assert evidence._response_body == b""
+
+
+# --- C6 (issue #529): the bounded validated Retry-After extension ---------------
+
+
+def _retry_after_behavior(status: int, header: str | None) -> Behavior:
+    """Answer one fixed status with an optional Retry-After header."""
+
+    def behavior(handler: Any, _request: Any) -> None:
+        handler.send_response(status)
+        if header is not None:
+            handler.send_header("Retry-After", header)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    return behavior
+
+
+def test_a_well_formed_retry_after_yields_the_bounded_typed_delay(
+    receiver: McpWebhookReceiver,
+    loopback_policy: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    receiver.set_behavior(_retry_after_behavior(503, "7"))
+    resolver = ScriptedResolver([["127.0.0.1"]])
+    client = _fixture_trusted_client(receiver, monkeypatch, resolver=resolver)
+
+    evidence = _post(client, receiver, BODY)
+
+    assert evidence.category() == CATEGORY_DELIVERED
+    assert evidence.status() == 503
+    assert not evidence.delivered()
+    assert evidence.retry_after_delay() == 7.0
+    # The raw header value never enters any representation.
+    assert "7" not in repr(evidence)
+    assert "7" not in str(evidence)
+
+
+def test_a_retry_after_http_date_is_validated_relative_to_the_attempt(
+    receiver: McpWebhookReceiver,
+    loopback_policy: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+    from email.utils import format_datetime
+
+    receiver.set_behavior(
+        _retry_after_behavior(429, format_datetime(datetime.now(UTC) + timedelta(seconds=30)))
+    )
+    resolver = ScriptedResolver([["127.0.0.1"]])
+    client = _fixture_trusted_client(receiver, monkeypatch, resolver=resolver)
+
+    evidence = _post(client, receiver, BODY)
+
+    assert evidence.category() == CATEGORY_DELIVERED
+    assert evidence.status() == 429
+    delay = evidence.retry_after_delay()
+    assert delay is not None
+    assert 0 < delay <= 30 + 60  # bounded, never the raw date
+
+
+def test_an_absent_retry_after_yields_no_guidance(
+    receiver: McpWebhookReceiver,
+    loopback_policy: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    receiver.set_behavior(_retry_after_behavior(503, None))
+    resolver = ScriptedResolver([["127.0.0.1"]])
+    client = _fixture_trusted_client(receiver, monkeypatch, resolver=resolver)
+
+    evidence = _post(client, receiver, BODY)
+
+    assert evidence.category() == CATEGORY_DELIVERED
+    assert evidence.status() == 503
+    assert evidence.retry_after_delay() is None
+
+
+class TestParseRetryAfterUnit:
+    """The validator's own contract (delta-seconds, HTTP-date, rejections)."""
+
+    def test_a_delta_value_is_honored(self) -> None:
+        assert _parse_retry_after("120", 1000.0) == 120.0
+
+    def test_a_future_http_date_yields_the_relative_delay(self) -> None:
+        from datetime import UTC, datetime, timedelta
+        from email.utils import format_datetime
+
+        now = 1_000_000.0
+        instant = datetime.fromtimestamp(now, tz=UTC) + timedelta(seconds=45)
+        assert _parse_retry_after(format_datetime(instant), now) == pytest.approx(45.0)
+
+    @pytest.mark.parametrize(
+        "value",
+        [None, "", "soon", "1.5.5", "-5", "0", "86400.1", "1e400", "NaN"],
+    )
+    def test_missing_malformed_negative_zero_and_over_bound_yield_none(
+        self, value: str | None
+    ) -> None:
+        assert _parse_retry_after(value, 1000.0) is None
+
+    def test_a_past_http_date_yields_none(self) -> None:
+        from datetime import UTC, datetime, timedelta
+        from email.utils import format_datetime
+
+        now = 1_000_000.0
+        instant = datetime.fromtimestamp(now, tz=UTC) - timedelta(seconds=45)
+        assert _parse_retry_after(format_datetime(instant), now) is None
+
+    def test_the_maximum_bound_is_honored_inclusively(self) -> None:
+        assert _parse_retry_after("86400", 1000.0) == 86400.0
