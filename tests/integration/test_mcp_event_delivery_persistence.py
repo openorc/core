@@ -844,7 +844,9 @@ class TestFinalAdmissionAndContention:
         # clock has since passed (simulated here against the frozen
         # transaction clock) can never admit a request outside it.
         conn.execute(
-            "update openorc.mcp_event_deliveries set retry_deadline = now() - interval '1 second' "
+            "update openorc.mcp_event_deliveries "
+            "set retry_deadline = now() - interval '1 second', "
+            "due_at = now() - interval '1 second' "
             "where subscription_id = %s and workflow_event_id = %s",
             (subscription.id, event_id),
         )
