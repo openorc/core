@@ -371,6 +371,7 @@ def _build_mcp_event_delivery_engine(
             if settings.mcp_supabase_compat_profile_id is not None
             else ADMISSION_MODE_STRICT
         ),
+        compat_profile_id=settings.mcp_supabase_compat_profile_id,
     )
     return McpEventDeliveryEngine(
         pool=get_database_pool(settings),

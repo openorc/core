@@ -2,9 +2,9 @@
 
 The transport-owned persistence boundary for the delivery leaf: accepted
 occurrences, durable attempt counting, atomic claims with fencing tokens and
-finite leases, fenced classified outcome settlement, stale-claim recovery and
-bounded retention. Postgres owns every durable delivery fact; the serving
-process owns none.
+finite leases, fenced classified outcome settlement, stale-claim recovery,
+inadmissible-work terminalization and bounded retention. Postgres owns every
+durable delivery fact; the serving process owns none.
 
 The logical identity is exactly one occurrence per subscription generation —
 the primary key ``(subscription_id, activation_generation, workflow_event_id)``
@@ -20,13 +20,18 @@ a callback URL.
 Concurrency discipline: claims are taken with ``FOR UPDATE SKIP LOCKED`` over
 a fresh fencing token and a finite lease so competing dispatchers across
 processes can never start a new request on another claimant's attempt; every
-settlement is fenced on the claim token; stale leases are recovered without
-replenishing the consumed attempt budget; and the subscription foreign key
-cascades, so subscription removal discards queued work immediately.
+settlement is fenced on the claim token and the still-live lease; stale
+leases are recovered without replenishing the consumed attempt budget;
+expired, exhausted and superseded-generation work is terminalized, never
+redispatched; the shared durable admission bounds are enforced under
+transaction-scoped advisory keys inside the acceptance transaction; and the
+subscription foreign key cascades, so subscription removal discards queued
+work immediately.
 """
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -42,13 +47,18 @@ __all__ = [
     "STATE_DELIVERED",
     "STATE_PENDING",
     "DeliveryRecordRow",
+    "abandon_inadmissible_deliveries",
     "accept_delivery",
+    "admit_delivery_atomically",
     "claim_due_deliveries",
+    "delete_superseded_generation_deliveries",
     "cleanup_retained_deliveries",
     "count_outstanding_for_destination",
     "count_retained_deliveries",
+    "destination_admission_key",
     "get_delivery_record",
     "recover_expired_claims",
+    "retained_admission_key",
     "settle_claim",
 ]
 
@@ -63,6 +73,27 @@ _COLUMNS: Final[str] = (
     "state, attempts, claim_token, claim_lease_expires_at, revision_evidence, "
     "created_at, updated_at"
 )
+
+# The advisory admission keyspace of the composed durable acceptance
+# (issue #529): both shared bounds are (classid, objid) pairs in this single
+# xact-lock keyspace. The shared retained-table key (objid 0) always precedes
+# the destination key, so every competing admission follows the same order and
+# no deadlock is possible among the admission keys themselves.
+_ADMIT_KEYSPACE: Final[int] = 529_000_000
+
+
+def retained_admission_key() -> tuple[int, int]:
+    """The shared transaction-scoped advisory key of the retained bound."""
+    return (_ADMIT_KEYSPACE, 0)
+
+
+def destination_admission_key(destination_key: str) -> tuple[int, int]:
+    """The transaction-scoped advisory key of one destination host's bound.
+
+    A one-way digest over the grouping key (which is itself a one-way digest
+    over the normalized destination host) — never the destination itself."""
+    digest = hashlib.sha256(destination_key.encode("utf-8")).digest()
+    return (_ADMIT_KEYSPACE, int.from_bytes(digest[:4], "big") & 0x7FFFFFFF)
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,7 +154,9 @@ def count_outstanding_for_destination(pool: DatabasePool, *, destination_key: st
 
     The per-destination-host admission bound, enforced across competing
     serving processes through the shared table. The key is the one-way
-    destination digest — never a URL."""
+    destination digest — never a URL. Prefer
+    :func:`admit_delivery_atomically` for the concurrency-safe composed
+    admission that enforces these bounds under advisory keys."""
     with transaction(pool) as conn:
         row = conn.execute(
             "select count(*) from openorc.mcp_event_deliveries "
@@ -152,7 +185,10 @@ def accept_delivery(
 
     Returns whether this call created the row. A losing duplicate hint
     creates nothing and resets nothing: the durable acceptance is the
-    authority for attempt counts, identity and deadlines."""
+    authority for attempt counts, identity and deadlines. The concurrency-
+    safe composed admission that also enforces the shared bounds is
+    :func:`admit_delivery_atomically`; this function is the bare
+    insert-or-ignore primitive used where the bounds are not in play."""
     with transaction(pool) as conn:
         cursor = conn.execute(
             "insert into openorc.mcp_event_deliveries ("
@@ -178,18 +214,102 @@ def accept_delivery(
         return cursor.fetchone() is not None
 
 
+def admit_delivery_atomically(
+    pool: DatabasePool,
+    *,
+    subscription_id: UUID,
+    activation_generation: UUID,
+    workflow_event_id: UUID,
+    workspace_id: UUID,
+    destination_key: str,
+    message_id: str,
+    occurred_at: datetime,
+    accepted_at: datetime,
+    retry_deadline: datetime,
+    due_at: datetime,
+    max_retained_rows: int,
+    max_outstanding_per_destination: int,
+) -> bool:
+    """Concurrency-safely enforce both admission bounds, then accept.
+
+    The bounds are enforced across competing serving processes through
+    transaction-scoped advisory locks taken INSIDE the caller's composed
+    acceptance transaction: the shared retained-table key
+    (:func:`retained_admission_key`) serializes the table count, the
+    destination-host key (:func:`destination_admission_key`) serializes the
+    per-host count — so concurrent acceptances of different subscriptions
+    can never both pass a count-then-insert race and exceed a shared limit.
+    The keys are taken last, after the caller's profile/row locks, so every
+    composition follows the same order; the shared key always precedes the
+    destination key, so no deadlock is possible among them.
+
+    On success the acceptance inserts under the exact composite key with the
+    same insert-or-ignore semantics as :func:`accept_delivery`: a losing
+    duplicate hint creates nothing and resets nothing. Returns False on
+    pressure refusal — the table never grows past either shared bound and
+    no in-window dedupe record is ever evicted."""
+    with transaction(pool) as conn:
+        conn.execute("select pg_advisory_xact_lock(%s, %s)", retained_admission_key())
+        retained = conn.execute("select count(*) from openorc.mcp_event_deliveries").fetchone()
+        assert retained is not None, "count(*) always returns one row"
+        if int(retained[0]) >= max_retained_rows:
+            return False
+        conn.execute(
+            "select pg_advisory_xact_lock(%s, %s)",
+            destination_admission_key(destination_key),
+        )
+        outstanding = conn.execute(
+            "select count(*) from openorc.mcp_event_deliveries "
+            "where destination_key = %s and state in ('pending', 'claimed')",
+            (destination_key,),
+        ).fetchone()
+        assert outstanding is not None, "count(*) always returns one row"
+        if int(outstanding[0]) >= max_outstanding_per_destination:
+            return False
+        cursor = conn.execute(
+            "insert into openorc.mcp_event_deliveries ("
+            "subscription_id, activation_generation, workflow_event_id, workspace_id, "
+            "destination_key, message_id, occurred_at, accepted_at, retry_deadline, "
+            "due_at, state, attempts) values ("
+            "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', 0) "
+            "on conflict (subscription_id, activation_generation, workflow_event_id) "
+            "do nothing returning subscription_id",
+            (
+                subscription_id,
+                activation_generation,
+                workflow_event_id,
+                workspace_id,
+                destination_key,
+                message_id,
+                occurred_at,
+                accepted_at,
+                retry_deadline,
+                due_at,
+            ),
+        )
+        return cursor.fetchone() is not None
+
+
 def claim_due_deliveries(
-    pool: DatabasePool, *, now: datetime, lease_expires_at: datetime, limit: int
+    pool: DatabasePool,
+    *,
+    now: datetime,
+    lease_expires_at: datetime,
+    limit: int,
+    max_attempts: int,
+    exclude_destination_keys: Sequence[str] = (),
 ) -> list[DeliveryRecordRow]:
     """Atomically claim one bounded batch of due deliveries.
 
     Competing dispatchers serialize through ``FOR UPDATE SKIP LOCKED``: each
     claimed row durably consumes one attempt (``attempts + 1``) before any
     effect, receives a fresh fencing token and a finite lease, and is taken
-    only while its subscription row is still live under the exact accepted
-    generation. Rows whose subscription generation no longer matches (or
-    whose grant expired) are never claimed — the aggregate cleanup or a
-    later pass owns them."""
+    only while its absolute retry deadline and attempt budget still permit a
+    next attempt, its subscription row is still live under the exact accepted
+    generation, and its destination host is not excluded by this claimant.
+    Rows whose deadline passed, whose budget is exhausted, whose subscription
+    generation no longer matches (or whose grant expired) are never claimed —
+    the aggregate maintenance or a later pass owns them."""
     with transaction(pool) as conn:
         rows = conn.execute(
             "update openorc.mcp_event_deliveries d set "
@@ -200,6 +320,8 @@ def claim_due_deliveries(
             "  select k.subscription_id, k.activation_generation, k.workflow_event_id "
             "  from openorc.mcp_event_deliveries k "
             "  where k.state = 'pending' and k.due_at <= %s "
+            "    and k.retry_deadline > %s and k.attempts < %s "
+            "    and not (k.destination_key = any(%s)) "
             "    and exists ("
             "      select 1 from openorc.mcp_event_subscriptions s "
             "      where s.id = k.subscription_id "
@@ -208,7 +330,15 @@ def claim_due_deliveries(
             "  order by k.due_at, k.subscription_id, k.workflow_event_id "
             "  limit %s for update skip locked) "
             f"returning {_COLUMNS}",
-            (lease_expires_at, now, now, limit),
+            (
+                lease_expires_at,
+                now,
+                now,
+                max_attempts,
+                list(exclude_destination_keys),
+                now,
+                limit,
+            ),
         ).fetchall()
     return [_row_from(row) for row in rows]
 
@@ -278,10 +408,10 @@ def settle_claim(
     """Settle one attempt's classified outcome under claim fencing.
 
     Only the claimant whose fencing token still owns the row settles it: a
-    losing or expired claimant (its lease reclaimed by another) settles
-    nothing and starts no new request. A retry settlement installs the new
-    durable not-before; acknowledged and terminal settlements close the
-    row."""
+    losing or expired claimant (its lease reclaimed by another, or simply
+    past its finite lease) settles nothing and starts no new request. A
+    retry settlement installs the new durable not-before; acknowledged and
+    terminal settlements close the row."""
     if state not in (STATE_PENDING, STATE_DELIVERED, STATE_ABANDONED):
         raise ValueError("settlement state must be a classified outcome")
     with transaction(pool) as conn:
@@ -290,7 +420,8 @@ def settle_claim(
             "state = %s, due_at = coalesce(%s, due_at), "
             "claim_token = null, claim_lease_expires_at = null, updated_at = now() "
             "where subscription_id = %s and activation_generation = %s "
-            "and workflow_event_id = %s and claim_token = %s and state = 'claimed'",
+            "and workflow_event_id = %s and claim_token = %s and state = 'claimed' "
+            "and claim_lease_expires_at > now()",
             (
                 state,
                 due_at,
@@ -303,22 +434,83 @@ def settle_claim(
         return cursor.rowcount > 0
 
 
-def recover_expired_claims(pool: DatabasePool, *, now: datetime, limit: int) -> int:
+def recover_expired_claims(
+    pool: DatabasePool, *, now: datetime, limit: int, max_attempts: int
+) -> int:
     """Return expired leases' work to the due state without replenishment.
 
     A crashed or uncertain claimed attempt keeps its durably consumed
     attempt budget: recovery reclaims only the lease, preserving the
-    original message id, identity, deadline and attempt count."""
+    original message id, identity, deadline and attempt count. A claim whose
+    deadline has passed or whose budget is exhausted is terminalized
+    ``abandoned`` instead of returned to the due state — it can never be
+    dispatched again."""
     with transaction(pool) as conn:
         cursor = conn.execute(
-            "update openorc.mcp_event_deliveries set "
-            "state = 'pending', claim_token = null, claim_lease_expires_at = null, "
+            "update openorc.mcp_event_deliveries d set "
+            "state = case "
+            "  when d.retry_deadline <= %s or d.attempts >= %s then 'abandoned' "
+            "  else 'pending' end, "
+            "claim_token = null, claim_lease_expires_at = null, "
             "updated_at = now() "
-            "where id in ("
-            "  select id from openorc.mcp_event_deliveries "
-            "  where state = 'claimed' and claim_lease_expires_at <= %s "
-            "  order by claim_lease_expires_at limit %s for update skip locked)",
-            (now, limit),
+            "where (d.subscription_id, d.activation_generation, d.workflow_event_id) in ("
+            "  select k.subscription_id, k.activation_generation, k.workflow_event_id "
+            "  from openorc.mcp_event_deliveries k "
+            "  where k.state = 'claimed' and k.claim_lease_expires_at <= %s "
+            "  order by k.claim_lease_expires_at limit %s for update skip locked)",
+            (now, max_attempts, now, limit),
+        )
+        return cursor.rowcount
+
+
+def delete_superseded_generation_deliveries(
+    pool: DatabasePool, *, subscription_id: UUID, activation_generation: UUID
+) -> int:
+    """Delete one subscription's delivery rows of superseded generations.
+
+    Called when an expired key is reactivated under a fresh activation
+    generation: the old generations' bookkeeping can never attach to the
+    newly live key and is reclaimed with the authoritative mutation instead
+    of lingering unclaimable. Rows of the exact new generation are never
+    touched."""
+    with transaction(pool) as conn:
+        cursor = conn.execute(
+            "delete from openorc.mcp_event_deliveries "
+            "where subscription_id = %s and activation_generation <> %s",
+            (subscription_id, activation_generation),
+        )
+        return cursor.rowcount
+
+
+def abandon_inadmissible_deliveries(
+    pool: DatabasePool, *, now: datetime, limit: int, max_attempts: int
+) -> int:
+    """Terminalize one bounded batch of work that can never be dispatched.
+
+    Pending rows past the absolute retry deadline or beyond their consumed
+    attempt budget, and rows whose subscription's activation generation no
+    longer matches the row's accepted generation (a replacement generation
+    or reactivation owns the key now), are settled ``abandoned`` — they can
+    never be claimed again, so stale-generation bookkeeping never lingers
+    and no expired or exhausted work is ever redispatched outside its
+    authorized budget. The subscription foreign key cascade already removes
+    the rows of removed subscriptions."""
+    with transaction(pool) as conn:
+        cursor = conn.execute(
+            "update openorc.mcp_event_deliveries d set "
+            "state = 'abandoned', claim_token = null, "
+            "claim_lease_expires_at = null, updated_at = now() "
+            "where (d.subscription_id, d.activation_generation, d.workflow_event_id) in ("
+            "  select k.subscription_id, k.activation_generation, k.workflow_event_id "
+            "  from openorc.mcp_event_deliveries k "
+            "  where k.state = 'pending' "
+            "    and (k.retry_deadline <= %s or k.attempts >= %s "
+            "         or not exists ("
+            "           select 1 from openorc.mcp_event_subscriptions s "
+            "           where s.id = k.subscription_id "
+            "             and s.activation_generation = k.activation_generation)) "
+            "  order by k.due_at limit %s for update skip locked)",
+            (now, max_attempts, limit),
         )
         return cursor.rowcount
 
@@ -340,11 +532,13 @@ def cleanup_retained_deliveries(
     instants; this query never recomputes policy."""
     with transaction(pool) as conn:
         cursor = conn.execute(
-            "delete from openorc.mcp_event_deliveries where id in ("
-            "  select id from openorc.mcp_event_deliveries "
-            "  where state in ('delivered', 'abandoned') "
-            "    and retry_deadline <= %s and accepted_at <= %s "
-            "  order by retry_deadline limit %s for update skip locked)",
+            "delete from openorc.mcp_event_deliveries d where "
+            "(d.subscription_id, d.activation_generation, d.workflow_event_id) in ("
+            "  select k.subscription_id, k.activation_generation, k.workflow_event_id "
+            "  from openorc.mcp_event_deliveries k "
+            "  where k.state in ('delivered', 'abandoned') "
+            "    and k.retry_deadline <= %s and k.accepted_at <= %s "
+            "  order by k.retry_deadline limit %s for update skip locked)",
             (retry_cutoff, accepted_cutoff, limit),
         )
         return cursor.rowcount

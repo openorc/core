@@ -39,6 +39,7 @@ from typing import Any, Final
 from uuid import UUID
 
 from openorc.persistence.pool import DatabasePool
+from openorc.persistence.time import normalize_utc
 from openorc.persistence.transactions import transaction
 
 __all__ = [
@@ -60,6 +61,7 @@ __all__ = [
     "list_live_subscriptions_page",
     "list_prunable_previous_secrets",
     "newest_verification_evidence",
+    "read_server_time",
     "update_subscription_grant",
 ]
 
@@ -203,6 +205,18 @@ def get_subscription(
             (subscription_id,),
         ).fetchone()
     return None if row is None else _subscription_from_row(row)
+
+
+def read_server_time(pool: DatabasePool) -> datetime:
+    """The authoritative Postgres clock instant for one durable mutation.
+
+    Called inside the caller's composed transaction, this is the fresh
+    authoritative mutation time the expiry/reactivation decisions are
+    evaluated against — never a request's earlier timestamp."""
+    with transaction(pool) as conn:
+        row = conn.execute("select now()").fetchone()
+    assert row is not None, "select now() always returns one row"
+    return normalize_utc(row[0])
 
 
 def get_subscription_for_update(

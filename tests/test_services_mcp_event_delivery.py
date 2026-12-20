@@ -10,7 +10,11 @@ matrix by the #551 suite.
 
 from __future__ import annotations
 
+import contextlib
+import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, cast
 from uuid import uuid4
 
@@ -40,6 +44,7 @@ from openorc.persistence.mcp_event_deliveries import (
     STATE_ABANDONED,
     STATE_DELIVERED,
     STATE_PENDING,
+    DeliveryRecordRow,
 )
 from openorc.services.mcp_event_delivery import (
     HINT_CAPACITY,
@@ -51,6 +56,7 @@ from openorc.services.mcp_event_delivery import (
     MAX_SENDS_PER_DESTINATION_HOST,
     RETRY_BACKOFF_SECONDS,
     RETRY_WINDOW,
+    WORK_CAPACITY,
     McpEventDeliveryEngine,
     McpEventDeliveryProvenance,
     classify_attempt_outcome,
@@ -58,6 +64,7 @@ from openorc.services.mcp_event_delivery import (
     new_message_id,
     next_retry_due,
 )
+from openorc.services.mcp_event_subscriptions import McpEventSubscriptionRow
 
 _NOW = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
 _DEADLINE = _NOW + RETRY_WINDOW
@@ -65,6 +72,7 @@ _PROVENANCE = McpEventDeliveryProvenance(
     resource_scope="https://mcp.example.com/mcp",
     issuer="https://issuer.example.com/auth/v1",
     admission_mode="strict",
+    compat_profile_id=None,
 )
 
 
@@ -132,15 +140,31 @@ class TestClassifyAttemptOutcome:
         assert outcome.state == STATE_PENDING
         assert outcome.due_at == _NOW + timedelta(seconds=45.0)
 
-    def test_a_receiver_delay_is_capped_at_the_backoff_bound(self) -> None:
+    def test_a_receiver_delay_is_honored_as_is_within_the_window(self) -> None:
+        # Valid guidance is never clamped or truncated to the backoff
+        # ladder: the receiver's requested delay is the durable not-before
+        # whenever a permissible next attempt lands inside the window.
+        outcome = classify_attempt_outcome(
+            _evidence(CATEGORY_DELIVERED, 503, retry_after=500.0),
+            now=_NOW,
+            attempts=1,
+            retry_deadline=_DEADLINE,
+        )
+        assert outcome.state == STATE_PENDING
+        assert outcome.due_at == _NOW + timedelta(seconds=500.0)
+
+    def test_a_receiver_delay_beyond_the_window_abandons(self) -> None:
+        # Guidance requesting a delay that falls outside the delivery
+        # deadline permits no next attempt: the delivery is abandoned, not
+        # retried before the receiver's requested time.
         outcome = classify_attempt_outcome(
             _evidence(CATEGORY_DELIVERED, 503, retry_after=100_000.0),
             now=_NOW,
             attempts=1,
             retry_deadline=_DEADLINE,
         )
-        assert outcome.state == STATE_PENDING
-        assert outcome.due_at == _NOW + timedelta(seconds=max(RETRY_BACKOFF_SECONDS))
+        assert outcome.state == STATE_ABANDONED
+        assert outcome.due_at is None
 
     def test_guidance_without_room_in_the_window_abandons(self) -> None:
         outcome = classify_attempt_outcome(
@@ -200,13 +224,24 @@ class TestNextRetryDue:
             is None
         )
 
-    def test_receiver_guidance_is_capped_and_never_extends_the_window(self) -> None:
+    def test_receiver_guidance_is_honored_within_the_remaining_window(self) -> None:
         assert next_retry_due(
             now=_NOW,
             attempts=1,
-            retry_deadline=_DEADLINE,
-            receiver_delay_seconds=10_000.0,
-        ) == _NOW + timedelta(seconds=max(RETRY_BACKOFF_SECONDS))
+            retry_deadline=_NOW + timedelta(seconds=1200),
+            receiver_delay_seconds=1000.0,
+        ) == _NOW + timedelta(seconds=1000.0)
+
+    def test_receiver_guidance_outside_the_window_permits_no_retry(self) -> None:
+        assert (
+            next_retry_due(
+                now=_NOW,
+                attempts=1,
+                retry_deadline=_DEADLINE,
+                receiver_delay_seconds=10_000.0,
+            )
+            is None
+        )
         assert (
             next_retry_due(
                 now=_NOW,
@@ -254,6 +289,7 @@ class TestInternalV1Bounds:
         assert timedelta(minutes=15) == RETRY_WINDOW
         assert MAX_ADDITIONAL_ATTEMPTS == 4
         assert RETRY_BACKOFF_SECONDS == (10.0, 30.0, 90.0, 270.0)
+        assert WORK_CAPACITY == 16
 
 
 class _FakeListener:
@@ -297,6 +333,7 @@ class _ScriptedTransport:
         self.evidence = evidence
         self.message_ids: list[str] = []
         self.hosts: list[str] = []
+        self.bodies: list[bytes] = []
 
     def post(
         self,
@@ -309,6 +346,7 @@ class _ScriptedTransport:
     ) -> WebhookPostEvidence:
         self.message_ids.append(message_id)
         self.hosts.append(destination.hostname())
+        self.bodies.append(body)
         assert self.evidence is not None, "no scripted evidence for this test"
         return self.evidence
 
@@ -430,6 +468,7 @@ class TestEngineLifecycle:
             return None
 
         monkeypatch.setattr(delivery_module, "get_workflow_event", absent_lookup)
+        engine._listener_generation = 1
         engine.on_listener_event(NotificationDelivery(generation=1, message=_hint()))
         engine._drain_hints()
 
@@ -452,3 +491,644 @@ class TestEngineLifecycle:
         engine.start()
         engine.dispose()
         assert len(listener.unregistered) == 1
+
+
+# --- the composed delivery engine over scripted dependencies -------------------------
+#
+# The composed acceptance-to-signed-send path and the authority, generation,
+# termination and retry-recovery seams over monkeypatched service-level
+# functions and a scripted transport (no database, no network). The durable
+# mechanics behind the fakes are proven by the real-Postgres integration
+# suite.
+
+_PROFILE_ID = uuid4()
+_GENERATION = uuid4()
+_CALLBACK_URL = "https://receiver.example.com/hooks/mcp"
+
+
+def mcp_event_delivery_module() -> Any:
+    from openorc.services import mcp_event_delivery as delivery_module
+
+    return delivery_module
+
+
+def _subscription_row(**overrides: Any) -> Any:
+    row = McpEventSubscriptionRow(
+        id=uuid4(),
+        profile_id=_PROFILE_ID,
+        workspace_id=uuid4(),
+        task_id=None,
+        oauth_client_id=uuid4(),
+        session_id=uuid4(),
+        resource_scope="https://mcp.example.com/mcp",
+        issuer="https://issuer.example.com/auth/v1",
+        admission_mode="strict",
+        event_name="task_created",
+        arguments="{}",
+        callback_url=_CALLBACK_URL,
+        secret_reference="v1:mcp:test",
+        previous_secret_reference=None,
+        previous_secret_expires_at=None,
+        secret_fingerprint="fingerprint",
+        url_verified_at=_NOW,
+        expires_at=_NOW + timedelta(hours=1),
+        revision=3,
+        created_at=_NOW,
+        updated_at=_NOW,
+        activation_generation=_GENERATION,
+        activation_instant=_NOW - timedelta(minutes=1),
+    )
+    if overrides:
+        row = replace(row, **overrides)
+    return row
+
+
+def _delivery_row(subscription: Any, **overrides: Any) -> Any:
+    destination = parse_webhook_destination_url(_CALLBACK_URL)
+    row = DeliveryRecordRow(
+        subscription_id=subscription.id,
+        activation_generation=subscription.activation_generation,
+        workflow_event_id=uuid4(),
+        workspace_id=subscription.workspace_id,
+        destination_key=destination_key_for(destination),
+        message_id="msg_" + "ab" * 24,
+        occurred_at=_NOW,
+        accepted_at=_NOW,
+        retry_deadline=_NOW + RETRY_WINDOW,
+        due_at=_NOW,
+        state="claimed",
+        attempts=1,
+        claim_token=uuid4(),
+        claim_lease_expires_at=_NOW + timedelta(seconds=60),
+        revision_evidence=0,
+        created_at=_NOW,
+        updated_at=_NOW,
+    )
+    if overrides:
+        row = replace(row, **overrides)
+    return row
+
+
+def _recorder(log: list[str], name: str, returns: Any = None) -> Any:
+    def _fake(*args: Any, **kwargs: Any) -> Any:
+        log.append(name)
+        return returns
+
+    return _fake
+
+
+def _raising(error: Exception) -> Any:
+    def _fake(*args: Any, **kwargs: Any) -> Any:
+        raise error
+
+    return _fake
+
+
+class _LoggingTransport:
+    """Appends the composition-order fact ('post') to the shared log."""
+
+    def __init__(self, inner: Any, log: list[str]) -> None:
+        self._inner = inner
+        self._log = log
+
+    def post(self, destination: Any, body: bytes, **kwargs: Any) -> Any:
+        self._log.append("post")
+        return self._inner.post(destination, body, **kwargs)
+
+
+def _wire_composition(
+    monkeypatch: pytest.MonkeyPatch,
+    log: list[str],
+    subscription: Any,
+) -> None:
+    """Point the delivery module's composition fakes at the shared log."""
+    module = mcp_event_delivery_module()
+
+    @contextlib.contextmanager
+    def _composed(_pool: Any) -> Any:
+        log.append("composed")
+        yield object()
+
+    monkeypatch.setattr(module, "composed_transaction", _composed)
+    monkeypatch.setattr(
+        module, "lock_profile_for_subscription_mutation", _recorder(log, "lock_profile")
+    )
+    monkeypatch.setattr(module, "require_account_operational", _recorder(log, "account_barrier"))
+    monkeypatch.setattr(
+        module, "get_subscription_for_update", _recorder(log, "row_lock", returns=subscription)
+    )
+    monkeypatch.setattr(module, "require_current_session_grant", _recorder(log, "session_grant"))
+    monkeypatch.setattr(module, "require_profile_workspace", _recorder(log, "workspace"))
+    monkeypatch.setattr(module, "require_workspace_task", _recorder(log, "task"))
+    monkeypatch.setattr(
+        module,
+        "read_workflow_event_for_owner",
+        _recorder(log, "event_read", returns=SimpleNamespace(created_at=_NOW, task_id=None)),
+    )
+    monkeypatch.setattr(
+        module, "project_occurrence", _recorder(log, "project", returns={"eventId": "evt_1"})
+    )
+    monkeypatch.setattr(module, "admit_delivery_atomically", _recorder(log, "accept", returns=True))
+    monkeypatch.setattr(
+        module, "get_subscription", _recorder(log, "plain_row", returns=subscription)
+    )
+    monkeypatch.setattr(
+        module,
+        "event_descriptor",
+        _recorder(log, "descriptor", returns=SimpleNamespace(name="task_created")),
+    )
+    monkeypatch.setattr(
+        module,
+        "resolve_delivery_signing_secrets",
+        _recorder(log, "resolve_signing", returns=(object(),)),
+    )
+    monkeypatch.setattr(
+        module, "refresh_claim_admission", _recorder(log, "claim_admission", returns=True)
+    )
+    monkeypatch.setattr(module, "settle_claim", _recorder(log, "settle", returns=True))
+
+
+def _composed_engine(
+    monkeypatch: pytest.MonkeyPatch,
+    log: list[str],
+    subscription: Any,
+    *,
+    transport: _ScriptedTransport | None = None,
+    provenance: McpEventDeliveryProvenance | None = None,
+) -> McpEventDeliveryEngine:
+    _wire_composition(monkeypatch, log, subscription)
+    engine = McpEventDeliveryEngine(
+        pool=cast(Any, _UnavailablePool()),
+        listener=cast(Any, _FakeListener()),
+        provenance=provenance or _PROVENANCE,
+        transport=cast(Any, _LoggingTransport(transport or _ScriptedTransport(), log)),
+        clock=lambda: _NOW,
+    )
+    engine._listener_generation = 1
+    return engine
+
+
+def _wire_acceptance_inputs(
+    monkeypatch: pytest.MonkeyPatch, subscription: Any, *, occurred_at: datetime = _NOW
+) -> WorkflowEventNotification:
+    module = mcp_event_delivery_module()
+    hint = WorkflowEventNotification(
+        workspace_id=subscription.workspace_id, workflow_event_id=uuid4()
+    )
+    monkeypatch.setattr(
+        module,
+        "get_workflow_event",
+        lambda *a, **k: SimpleNamespace(
+            workspace_id=hint.workspace_id,
+            task_id=None,
+            created_at=occurred_at,
+            event_type=SimpleNamespace(value="task_created"),
+        ),
+    )
+    monkeypatch.setattr(
+        module,
+        "list_eligible_subscriptions_for_event",
+        lambda *a, **k: [subscription],
+    )
+    return hint
+
+
+class TestComposedAcceptanceToSend:
+    """One committed hint reaches exactly one authorized signed send."""
+
+    def test_acceptance_composes_authority_before_the_durable_insert(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log: list[str] = []
+        subscription = _subscription_row()
+        engine = _composed_engine(monkeypatch, log, subscription)
+        hint = _wire_acceptance_inputs(monkeypatch, subscription)
+
+        engine.on_listener_event(NotificationDelivery(generation=1, message=hint))
+        engine._drain_hints()
+
+        assert log == [
+            "composed",
+            "lock_profile",
+            "account_barrier",
+            "row_lock",
+            "session_grant",
+            "workspace",
+            "event_read",
+            "project",
+            "accept",
+        ]
+        # The Profile-first lock order precedes the account-deletion barrier
+        # and the subscription row lock (issue #529 review).
+        assert log.index("lock_profile") < log.index("account_barrier") < log.index("row_lock")
+
+    def test_the_send_phase_is_admitted_signed_and_settled_in_order(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        transport = _ScriptedTransport(_evidence(CATEGORY_DELIVERED, 200))
+        log: list[str] = []
+        subscription = _subscription_row()
+        engine = _composed_engine(monkeypatch, log, subscription, transport=transport)
+        row = _delivery_row(subscription)
+
+        engine._deliver(row)
+
+        assert transport.message_ids == [row.message_id]
+        assert transport.hosts == ["receiver.example.com"]
+        assert log.index("plain_row") == 0
+        assert log.index("lock_profile") < log.index("account_barrier") < log.index("row_lock")
+        # The CURRENT signing material resolves inside the final locked
+        # admission, the fenced claim admission commits before the send,
+        # and the classified settlement follows the send.
+        assert log.index("descriptor") < log.index("resolve_signing")
+        assert log.index("resolve_signing") < log.index("claim_admission")
+        assert log.index("claim_admission") < log.index("post")
+        assert log[-1] == "settle"
+
+
+class TestProvenanceAuthority:
+    """The deployment's current provenance — compatibility identity included."""
+
+    def test_a_compatibility_row_of_another_profile_is_never_accepted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        compat = McpEventDeliveryProvenance(
+            resource_scope="https://mcp.example.com/mcp",
+            issuer="https://issuer.example.com/auth/v1",
+            admission_mode="compatibility",
+            compat_profile_id=uuid4(),
+        )
+        log: list[str] = []
+        foreign = _subscription_row()
+        engine = _composed_engine(monkeypatch, log, foreign, provenance=compat)
+        module = mcp_event_delivery_module()
+        assert engine._provenance_matches(foreign) is False
+        monkeypatch.setattr(
+            module, "admit_delivery_atomically", _raising(AssertionError("never accepted"))
+        )
+        hint = _wire_acceptance_inputs(monkeypatch, foreign)
+
+        engine.on_listener_event(NotificationDelivery(generation=1, message=hint))
+        engine._drain_hints()
+
+        assert engine._work.qsize() == 0
+
+    def test_the_current_compatibility_identity_is_still_accepted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        compat = McpEventDeliveryProvenance(
+            resource_scope="https://mcp.example.com/mcp",
+            issuer="https://issuer.example.com/auth/v1",
+            admission_mode="compatibility",
+            compat_profile_id=_PROFILE_ID,
+        )
+        log: list[str] = []
+        subscription = _subscription_row(admission_mode="compatibility")
+        engine = _composed_engine(monkeypatch, log, subscription, provenance=compat)
+
+        assert engine._provenance_matches(subscription) is True
+
+    def test_a_compatibility_provenance_without_identity_fails_closed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        broken = McpEventDeliveryProvenance(
+            resource_scope="https://mcp.example.com/mcp",
+            issuer="https://issuer.example.com/auth/v1",
+            admission_mode="compatibility",
+            compat_profile_id=None,
+        )
+        log: list[str] = []
+        subscription = _subscription_row()
+        engine = _composed_engine(monkeypatch, log, subscription, provenance=broken)
+
+        assert engine._provenance_matches(subscription) is False
+
+
+class TestAcceptanceCutoffs:
+    """The activation and live-hint age cutoffs bind at durable acceptance."""
+
+    def test_a_pre_activation_occurrence_is_never_accepted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log: list[str] = []
+        subscription = _subscription_row()
+        engine = _composed_engine(monkeypatch, log, subscription)
+        module = mcp_event_delivery_module()
+        monkeypatch.setattr(
+            module,
+            "admit_delivery_atomically",
+            _raising(AssertionError("never accepted")),
+        )
+        hint = _wire_acceptance_inputs(
+            monkeypatch, subscription, occurred_at=_NOW - timedelta(hours=1)
+        )
+
+        engine.on_listener_event(NotificationDelivery(generation=1, message=hint))
+        engine._drain_hints()
+
+        assert engine.occurrences_discarded_out_of_window == 1
+        assert engine.acceptances_refused == 0
+
+    def test_an_occurrence_older_than_the_live_hint_window_is_never_accepted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log: list[str] = []
+        subscription = _subscription_row(activation_instant=_NOW - timedelta(hours=2))
+        engine = _composed_engine(monkeypatch, log, subscription)
+        module = mcp_event_delivery_module()
+        monkeypatch.setattr(
+            module, "admit_delivery_atomically", _raising(AssertionError("never accepted"))
+        )
+        hint = _wire_acceptance_inputs(
+            monkeypatch, subscription, occurred_at=_NOW - LIVE_HINT_MAX_AGE - timedelta(minutes=1)
+        )
+
+        engine.on_listener_event(NotificationDelivery(generation=1, message=hint))
+        engine._drain_hints()
+
+        assert engine.occurrences_discarded_out_of_window == 1
+
+
+class TestListenerGenerationCurrentness:
+    """Queued stale-generation hints are never accepted after listener loss."""
+
+    def test_a_hint_invalidated_by_a_loss_signal_is_discarded_without_reads(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log: list[str] = []
+        engine = _composed_engine(monkeypatch, log, _subscription_row())
+        module = mcp_event_delivery_module()
+        monkeypatch.setattr(
+            module, "get_workflow_event", _raising(AssertionError("no read for a stale hint"))
+        )
+        engine.on_listener_event(NotificationDelivery(generation=1, message=_hint()))
+        engine.on_listener_event(NotificationDeliveryLost(generation=1))
+
+        engine._drain_hints()
+
+        assert engine.hints_discarded_stale == 1
+        assert log == []
+
+    def test_a_hint_of_a_newer_generation_is_current_again(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log: list[str] = []
+        subscription = _subscription_row()
+        engine = _composed_engine(monkeypatch, log, subscription)
+        hint = _wire_acceptance_inputs(monkeypatch, subscription)
+        engine.on_listener_event(NotificationDelivery(generation=1, message=hint))
+        engine.on_listener_event(NotificationDeliveryLost(generation=1))
+        engine.on_listener_event(NotificationDelivery(generation=2, message=hint))
+
+        engine._drain_hints()
+
+        assert engine.hints_discarded_stale == 1
+        assert log[-1] == "accept"
+
+    def test_already_accepted_durable_work_is_unaffected_by_listener_loss(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log: list[str] = []
+        subscription = _subscription_row()
+        engine = _composed_engine(monkeypatch, log, subscription)
+        row = _delivery_row(subscription)
+        engine._work.put(row)
+
+        engine.on_listener_event(NotificationDeliveryLost(generation=1))
+
+        assert engine._work.qsize() == 1
+        assert engine._work.get_nowait() is row
+
+
+class TestServerInitiatedTermination:
+    """The pinned integer-coded terminated envelope, conditioned and bounded."""
+
+    @staticmethod
+    def _wired_termination(
+        monkeypatch: pytest.MonkeyPatch,
+        log: list[str],
+        current: Any,
+        transport: _ScriptedTransport,
+    ) -> McpEventDeliveryEngine:
+        module = mcp_event_delivery_module()
+        monkeypatch.setattr(
+            module, "read_subscription_grant_state", _recorder(log, "grant_state", returns=current)
+        )
+        monkeypatch.setattr(
+            module,
+            "deactivate_subscription",
+            _recorder(log, "deactivate", returns=True),
+        )
+        monkeypatch.setattr(
+            module,
+            "resolve_delivery_signing_secrets",
+            _recorder(log, "resolve_signing", returns=(object(),)),
+        )
+        return McpEventDeliveryEngine(
+            pool=cast(Any, _UnavailablePool()),
+            listener=cast(Any, _FakeListener()),
+            provenance=_PROVENANCE,
+            transport=cast(Any, _LoggingTransport(transport, log)),
+            clock=lambda: _NOW,
+        )
+
+    @pytest.mark.parametrize(
+        ("code", "expected"),
+        [("forbidden", -32024), ("not_found", -32023), ("unsupported", -32026)],
+    )
+    def test_the_notice_carries_the_pinned_integer_code(
+        self, monkeypatch: pytest.MonkeyPatch, code: str, expected: int
+    ) -> None:
+        log: list[str] = []
+        transport = _ScriptedTransport(_evidence(CATEGORY_DELIVERED, 200))
+        subscription = _subscription_row()
+        engine = self._wired_termination(monkeypatch, log, subscription, transport)
+
+        engine._terminate_for_confirmed_loss(subscription, code)
+
+        assert log.index("deactivate") < log.index("post")
+        envelope = json.loads(transport.bodies[0])
+        assert envelope["type"] == "terminated"
+        assert envelope["error"]["code"] == expected
+        assert isinstance(envelope["error"]["code"], int)
+        assert transport.message_ids[0].startswith("msg_terminated_")
+        assert engine.termination_notices_sent == 1
+
+    def test_an_expired_grant_omits_the_signal(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        log: list[str] = []
+        transport = _ScriptedTransport()
+        expired = _subscription_row(expires_at=_NOW)
+        engine = self._wired_termination(monkeypatch, log, expired, transport)
+
+        engine._terminate_for_confirmed_loss(_subscription_row(), "forbidden")
+
+        assert "deactivate" not in log
+        assert transport.bodies == []
+        assert engine.termination_notices_omitted == 1
+
+    def test_a_replacement_generation_omits_the_signal(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log: list[str] = []
+        transport = _ScriptedTransport()
+        replacement = _subscription_row(activation_generation=uuid4())
+        engine = self._wired_termination(monkeypatch, log, replacement, transport)
+
+        engine._terminate_for_confirmed_loss(_subscription_row(), "unsupported")
+
+        assert "deactivate" not in log
+        assert engine.termination_notices_omitted == 1
+
+    def test_an_advanced_revision_omits_the_signal(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        log: list[str] = []
+        transport = _ScriptedTransport()
+        refreshed = _subscription_row(revision=4)
+        engine = self._wired_termination(monkeypatch, log, refreshed, transport)
+
+        engine._terminate_for_confirmed_loss(_subscription_row(), "forbidden")
+
+        assert "deactivate" not in log
+        assert engine.termination_notices_omitted == 1
+
+    def test_a_busy_destination_host_omits_the_signal(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log: list[str] = []
+        transport = _ScriptedTransport()
+        subscription = _subscription_row()
+        engine = self._wired_termination(monkeypatch, log, subscription, transport)
+        destination = parse_webhook_destination_url(_CALLBACK_URL)
+        engine._in_flight_hosts.add(destination_key_for(destination))
+
+        engine._terminate_for_confirmed_loss(subscription, "forbidden")
+
+        assert "deactivate" in log  # the removal still happened
+        assert transport.bodies == []
+        assert engine.termination_notices_omitted == 1
+
+    def test_unavailable_send_capacity_omits_the_signal(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log: list[str] = []
+        transport = _ScriptedTransport()
+        subscription = _subscription_row()
+        engine = self._wired_termination(monkeypatch, log, subscription, transport)
+        for _ in range(MAX_CONCURRENT_SENDS):
+            engine._send_capacity.acquire()
+
+        engine._terminate_for_confirmed_loss(subscription, "forbidden")
+
+        assert "deactivate" in log
+        assert transport.bodies == []
+        assert engine.termination_notices_omitted == 1
+
+    def test_an_unprojectable_fact_abandons_the_delivery_never_the_subscription(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from openorc.services.mcp_event_catalog import UnprojectableEventError
+
+        log: list[str] = []
+        subscription = _subscription_row()
+        transport = _ScriptedTransport()
+        engine = _composed_engine(monkeypatch, log, subscription, transport=transport)
+        module = mcp_event_delivery_module()
+        row = _delivery_row(subscription)
+        settlements: list[Any] = []
+
+        def _settling(_row: Any, state: str, due_at: Any) -> None:
+            settlements.append((_row, state, due_at))
+
+        monkeypatch.setattr(module, "project_occurrence", _raising(UnprojectableEventError("no")))
+        monkeypatch.setattr(engine, "_settle", _settling)
+
+        engine._deliver(row)
+
+        assert settlements == [(row, STATE_ABANDONED, None)]
+        assert engine.occurrences_discarded_unprojectable == 1
+        assert "deactivate" not in log
+        assert transport.bodies == []
+
+    def test_a_removed_event_contract_terminates_the_subscription(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log: list[str] = []
+        subscription = _subscription_row()
+        transport = _ScriptedTransport(_evidence(CATEGORY_DELIVERED, 200))
+        engine = _composed_engine(monkeypatch, log, subscription, transport=transport)
+        module = mcp_event_delivery_module()
+        row = _delivery_row(subscription)
+        monkeypatch.setattr(module, "event_descriptor", _recorder(log, "descriptor", returns=None))
+        monkeypatch.setattr(
+            module,
+            "read_subscription_grant_state",
+            _recorder(log, "grant_state", returns=subscription),
+        )
+        monkeypatch.setattr(
+            module, "deactivate_subscription", _recorder(log, "deactivate", returns=True)
+        )
+        settlements: list[Any] = []
+
+        def _settling(_row: Any, state: str, due_at: Any) -> None:
+            settlements.append((_row, state, due_at))
+
+        monkeypatch.setattr(engine, "_settle", _settling)
+
+        engine._deliver(row)
+
+        assert settlements == []
+        assert "deactivate" in log
+        envelope = json.loads(transport.bodies[0])
+        assert envelope["error"]["code"] == -32026
+
+
+class TestBoundedClaiming:
+    """Claims align with actual local dispatch capacity."""
+
+    @staticmethod
+    def _claiming_engine(monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]]) -> Any:
+        module = mcp_event_delivery_module()
+
+        def _claiming(pool: Any, **kwargs: Any) -> list[Any]:
+            calls.append(kwargs)
+            return []
+
+        monkeypatch.setattr(module, "claim_due_deliveries", _claiming)
+        return McpEventDeliveryEngine(
+            pool=cast(Any, _UnavailablePool()),
+            listener=cast(Any, _FakeListener()),
+            provenance=_PROVENANCE,
+            transport=cast(Any, _ScriptedTransport()),
+            clock=lambda: _NOW,
+        )
+
+    def test_claims_are_limited_to_free_local_capacity(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[dict[str, Any]] = []
+        engine = self._claiming_engine(monkeypatch, calls)
+        for _ in range(WORK_CAPACITY - 1):
+            engine._work.put(object())
+
+        engine._claim_and_enqueue_due_work()
+
+        assert len(calls) == 1
+        assert calls[0]["limit"] == 1
+        assert calls[0]["max_attempts"] == 1 + MAX_ADDITIONAL_ATTEMPTS
+
+    def test_no_claims_beyond_capacity_or_for_in_flight_hosts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[dict[str, Any]] = []
+        engine = self._claiming_engine(monkeypatch, calls)
+        for _ in range(WORK_CAPACITY):
+            engine._work.put(object())
+
+        engine._claim_and_enqueue_due_work()
+        assert calls == []
+
+        engine._work.get_nowait()
+        destination = parse_webhook_destination_url(_CALLBACK_URL)
+        engine._in_flight_hosts.add(destination_key_for(destination))
+        engine._claim_and_enqueue_due_work()
+        assert len(calls) == 1
+        assert calls[0]["exclude_destination_keys"] == [destination_key_for(destination)]

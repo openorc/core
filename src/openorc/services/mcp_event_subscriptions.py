@@ -81,6 +81,9 @@ from openorc.adapters.mcp_webhooks import (
     parse_webhook_signing_secret,
 )
 from openorc.persistence.auth_sessions import SupabaseOAuthSessionLookup, lookup_live_oauth_session
+from openorc.persistence.mcp_event_deliveries import (
+    delete_superseded_generation_deliveries,
+)
 from openorc.persistence.mcp_event_secrets import (
     McpWebhookSecretReferenceError,
     create_webhook_signing_secret,
@@ -110,6 +113,7 @@ from openorc.persistence.mcp_event_subscriptions import (
     list_prunable_previous_secrets,
     lock_profile_for_subscription_mutation,
     newest_verification_evidence,
+    read_server_time,
     update_subscription_grant,
 )
 from openorc.persistence.pool import DatabasePool
@@ -510,6 +514,12 @@ def subscribe_mcp_event_webhook(
     # the challenge is never silently recreated.
     existing = get_subscription(pool, subscription_id=subscription_id)
     observed_existing = existing is not None
+    # The pre-check also remembers the row's observed activation generation
+    # (issue #529): a refresh must find the SAME generation under the final
+    # lock — a subscription removed and recreated with the same
+    # deterministic id during the challenge installs a replacement
+    # generation the stale refresh may never mutate.
+    observed_generation = existing.activation_generation if existing is not None else None
     reused = newest_verification_evidence(
         pool,
         principal=(
@@ -550,6 +560,13 @@ def subscribe_mcp_event_webhook(
                 task_id=task_id,
             )
 
+        # The fresh authoritative mutation time: the expiry/reactivation
+        # decisions and the granted finite TTL are evaluated from the
+        # authoritative server clock under the lock, never from the
+        # request's earlier timestamp (issue #529).
+        server_now = read_server_time(transaction_pool)
+        expires_at = _grant_expiry(ttl_suggestion_ms, server_now)
+
         current = get_subscription_for_update(transaction_pool, subscription_id=subscription_id)
         if current is None and observed_existing:
             # Stale refresh: the pre-check observed this exact key and it is
@@ -557,16 +574,27 @@ def subscribe_mcp_event_webhook(
             # equivalent removal) won the race. The stale refresh recreates
             # nothing; the uniform not-found outcome applies with no effect.
             raise SubscriptionKeyNotFoundError("no subscription matches this key")
+        if (
+            current is not None
+            and observed_existing
+            and current.activation_generation != observed_generation
+        ):
+            # A replacement generation: the pre-check observed this key and
+            # a concurrent removal plus same-key reactivation replaced it
+            # with a fresh generation during the challenge. The stale
+            # refresh mutates nothing; the uniform not-found outcome
+            # applies with no effect (issue #529).
+            raise SubscriptionKeyNotFoundError("no subscription matches this key")
         # A fresh key — or an expired key's reactivation — consumes a live
         # slot: the quota counts every live row except the row being
         # reactivated (its expired self no longer counts and must not mask
         # the decision). A refresh of an already-live key consumes nothing.
-        needs_slot = current is None or current.expires_at <= now
+        needs_slot = current is None or current.expires_at <= server_now
         if needs_slot:
             live = count_live_subscriptions(
                 transaction_pool,
                 profile_id=principal.profile_id,
-                now=now,
+                now=server_now,
                 exclude_id=subscription_id,
             )
             if live >= MAX_SUBSCRIPTIONS_PER_PROFILE:
@@ -600,7 +628,7 @@ def subscribe_mcp_event_webhook(
                 secret_fingerprint=fingerprint,
                 url_verified_at=url_verified_at,
                 expires_at=expires_at,
-                activation_instant=now,
+                activation_instant=server_now,
             )
             return SubscriptionGrant(
                 subscription_id=str(subscription_id), refresh_before=expires_at
@@ -617,15 +645,15 @@ def subscribe_mcp_event_webhook(
             fingerprint=fingerprint,
             subscription_id=subscription_id,
             profile_id=principal.profile_id,
-            now=now,
+            now=server_now,
         )
         # A still-live key's refresh keeps its activation generation and its
         # already accepted occurrences; an expired key's reactivation moves
         # the row to a fresh generation decided from the current server
         # time at this authoritative mutation — old delivery bookkeeping can
         # never attach to the reactivated key (issue #529).
-        reactivating = current.expires_at <= now
-        new_generation, new_instant = (uuid4(), now) if reactivating else (None, None)
+        reactivating = current.expires_at <= server_now
+        new_generation, new_instant = (uuid4(), server_now) if reactivating else (None, None)
         update_subscription_grant(
             transaction_pool,
             subscription_id=subscription_id,
@@ -638,6 +666,15 @@ def subscribe_mcp_event_webhook(
             new_activation_generation=new_generation,
             new_activation_instant=new_instant,
         )
+        if new_generation is not None:
+            # The reactivated key's superseded generations' delivery
+            # bookkeeping can never attach to the newly live key: it is
+            # reclaimed with the authoritative mutation (issue #529).
+            delete_superseded_generation_deliveries(
+                transaction_pool,
+                subscription_id=subscription_id,
+                activation_generation=new_generation,
+            )
         return SubscriptionGrant(subscription_id=str(subscription_id), refresh_before=expires_at)
 
 

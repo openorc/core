@@ -85,6 +85,7 @@ from openorc.adapters.mcp_webhooks import (
     CATEGORY_TLS_ERROR,
     WebhookDestination,
     WebhookDestinationError,
+    WebhookSigningSecret,
     parse_webhook_destination_url,
 )
 from openorc.notifications.contract import (
@@ -95,6 +96,7 @@ from openorc.notifications.listener import (
     NotificationConsumerRegistration,
     NotificationDelivery,
     NotificationDeliveryLost,
+    NotificationDeliveryReady,
     PostgresNotificationListener,
 )
 from openorc.persistence.events import get_workflow_event
@@ -103,16 +105,18 @@ from openorc.persistence.mcp_event_deliveries import (
     STATE_DELIVERED,
     STATE_PENDING,
     DeliveryRecordRow,
-    accept_delivery,
+    abandon_inadmissible_deliveries,
+    admit_delivery_atomically,
     claim_due_deliveries,
     cleanup_retained_deliveries,
-    count_outstanding_for_destination,
-    count_retained_deliveries,
     recover_expired_claims,
     refresh_claim_admission,
     settle_claim,
 )
-from openorc.persistence.mcp_event_subscriptions import list_live_subscriptions_page
+from openorc.persistence.mcp_event_subscriptions import (
+    ADMISSION_MODE_COMPATIBILITY,
+    list_live_subscriptions_page,
+)
 from openorc.persistence.pool import DatabasePool
 from openorc.services.errors import (
     ApplicationError,
@@ -131,8 +135,10 @@ from openorc.services.mcp_event_subscriptions import (
     SubscriptionForbiddenError,
     bounded_subscription_cleanup_pass,
     deactivate_subscription,
+    get_subscription,
     get_subscription_for_update,
     list_eligible_subscriptions_for_event,
+    lock_profile_for_subscription_mutation,
     read_subscription_grant_state,
     require_current_session_grant,
     resolve_delivery_signing_secrets,
@@ -157,6 +163,7 @@ __all__ = [
     "MAX_SENDS_PER_DESTINATION_HOST",
     "RETRY_BACKOFF_SECONDS",
     "RETRY_WINDOW",
+    "WORK_CAPACITY",
     "McpEventDeliveryEngine",
     "McpEventDeliveryProvenance",
     "SendTransport",
@@ -219,6 +226,11 @@ _WORKER_JOIN_SECONDS: Final[float] = 10.0
 _COORDINATOR_TICK_SECONDS: Final[float] = 0.5
 _BUSY_HOST_RETRY: Final[timedelta] = timedelta(seconds=2)
 
+#: The bounded local due-work queue capacity, aligned with the dispatch
+#: capacity: claims are taken only when local capacity is free, so no claimed
+#: work ever waits out its lease in an unbounded local queue.
+WORK_CAPACITY: Final[int] = 4 * MAX_CONCURRENT_SENDS
+
 
 # --- deployment provenance and transport seams -------------------------------------
 
@@ -228,14 +240,18 @@ class McpEventDeliveryProvenance:
     """The deployment's admission provenance the engine re-proves against.
 
     Resolved from deployment configuration at composition time (never from
-    hints): the configured MCP resource scope, the Supabase Auth issuer, and
-    the current admission-policy mode. A subscription row whose stored
-    provenance differs is confirmed contract/provenance loss — the current
-    single-Profile compatibility restriction's retirement included."""
+    hints): the configured MCP resource scope, the Supabase Auth issuer, the
+    current admission-policy mode, and the deployment's single-Profile
+    compatibility identity. A subscription row whose stored provenance
+    differs is confirmed contract/provenance loss — the current single-
+    Profile compatibility restriction's retirement included: a previously
+    subscribed Profile cannot remain accepted after the configured
+    compatibility identity changes."""
 
     resource_scope: str
     issuer: str
     admission_mode: str
+    compat_profile_id: UUID | None
 
 
 class SendTransport(Protocol):
@@ -321,26 +337,24 @@ def next_retry_due(
     The retry budget is one initial attempt plus at most
     :data:`MAX_ADDITIONAL_ATTEMPTS` further attempts within the absolute
     window. ``attempts`` is the durably consumed count (the attempt just
-    classified included). A receiver delay is honored only when it is
-    well-formed, bounded, and lands a permissible next attempt inside the
-    original window — never replenishing the budget; otherwise the backoff
-    ladder applies; and no permissible next attempt abandons the delivery."""
+    classified included). The receiver's well-formed ``Retry-After``
+    guidance (validated and bounded by the adapter) is honored as-is
+    whenever it lands a permissible next attempt inside the remaining
+    original window — it is never clamped or truncated to the backoff
+    ladder, and it never extends the window; absent guidance follows the
+    bounded exponential backoff ladder. A receiver delay that would fall
+    outside the delivery deadline permits no next attempt, and any outcome
+    without one abandons the delivery."""
     if attempts >= 1 + MAX_ADDITIONAL_ATTEMPTS:
         return None
     if receiver_delay_seconds is not None:
-        delay = min(receiver_delay_seconds, _RECEIVER_DELAY_CAP)
+        due_at = now + timedelta(seconds=receiver_delay_seconds)
     else:
         index = min(max(attempts - 1, 0), len(RETRY_BACKOFF_SECONDS) - 1)
-        delay = RETRY_BACKOFF_SECONDS[index]
-    due_at = now + timedelta(seconds=delay)
+        due_at = now + timedelta(seconds=RETRY_BACKOFF_SECONDS[index])
     if due_at > retry_deadline:
         return None
     return due_at
-
-
-#: The receiver guidance cap the service applies on top of the adapter's
-#: validated bound: guidance can defer a retry, never extend the window.
-_RECEIVER_DELAY_CAP: Final[float] = max(RETRY_BACKOFF_SECONDS)
 
 
 def destination_key_for(destination: WebhookDestination) -> str:
@@ -353,6 +367,21 @@ def new_message_id() -> str:
     """One independently generated high-entropy header-safe message id,
     created once at acceptance and reused for every attempt."""
     return _MESSAGE_ID_PREFIX + token_secrets.token_hex(24)
+
+
+@dataclass(frozen=True, slots=True)
+class _HandoffHint:
+    """One generation-bearing live hint in the bounded local handoff.
+
+    The listener delivery's generation is preserved with the hint so the
+    coordinator can revalidate currentness at acceptance time: a hint read
+    before a listener-generation change (or before a loss signal for its
+    generation) is stale and is discarded — it is never delivery authority.
+    Already accepted durable deliveries are never affected by listener
+    loss."""
+
+    generation: int
+    hint: WorkflowEventNotification
 
 
 # --- internal delivery decisions ---------------------------------------------------
@@ -420,22 +449,32 @@ class _Admission:
 
     Carries the locked current subscription row the admission linearized
     with, the projected occurrence (the exact standard occurrence object
-    body), and the re-validated destination. Everything here is derived
-    inside the committed admission transaction; nothing is cached across
-    attempts.
+    body), the re-validated destination, and the redacted signing holders
+    resolved INSIDE the committed admission transaction. Everything here is
+    derived inside the committed admission transaction; nothing is cached
+    across attempts and nothing is re-resolved after the commit.
     """
 
     row: McpEventSubscriptionRow
     occurrence: dict[str, object]
     destination: WebhookDestination
+    secrets: tuple[WebhookSigningSecret, ...]
 
 
 # The safe generic termination-reason messages (never subject, destination,
-# payload, or error-detail material).
+# payload, or error-detail material), and their pinned integer wire codes
+# from the pinned snapshot's Error Handling table (NotFound -32023,
+# Forbidden -32024, Unsupported -32026): the ``terminated`` control
+# envelope's ``error.code`` is an integer, never a string.
 _TERMINATION_MESSAGES: Final[dict[str, str]] = {
     "forbidden": "the subscription grant is no longer authorized for delivery",
     "not_found": "the subscription's delivery subject is no longer available",
     "unsupported": "the subscription's event contract is no longer supported here",
+}
+_TERMINATION_ERROR_CODES: Final[dict[str, int]] = {
+    "forbidden": -32024,
+    "not_found": -32023,
+    "unsupported": -32026,
 }
 
 # The fair revalidation scan begins before any possible durable row.
@@ -497,10 +536,8 @@ class McpEventDeliveryEngine:
         self._clock = clock or _utc_now
         self._maintenance_interval = maintenance_interval
         self._max_concurrent_sends = max_concurrent_sends
-        self._handoff: queue.Queue[WorkflowEventNotification] = queue.Queue(
-            maxsize=handoff_capacity
-        )
-        self._work: queue.Queue[DeliveryRecordRow] = queue.Queue()
+        self._handoff: queue.Queue[_HandoffHint] = queue.Queue(maxsize=handoff_capacity)
+        self._work: queue.Queue[DeliveryRecordRow] = queue.Queue(maxsize=WORK_CAPACITY)
         self._stop = threading.Event()
         self._state_lock = threading.Lock()
         self._registration: NotificationConsumerRegistration | None = None
@@ -508,6 +545,17 @@ class McpEventDeliveryEngine:
         self._coordinator: threading.Thread | None = None
         self._maintenance: threading.Thread | None = None
         self._in_flight_hosts: set[str] = set()
+        # The shared process-wide outbound capacity (issue #529): every
+        # outbound effect — ordinary sends and the maintenance termination
+        # notice alike — composes through this bounded semaphore.
+        self._send_capacity = threading.BoundedSemaphore(self._max_concurrent_sends)
+        # The engine's observed listener generation facts (issue #529): the
+        # newest generation a delivery/readiness signal named, and the
+        # newest generation a loss signal invalidated. A queued hint is
+        # current only while its generation is still the newest observed
+        # one and no loss invalidated it.
+        self._listener_generation: int = 0
+        self._lost_through: int = 0
         self._revalidation_cursor: tuple[datetime, UUID] | None = None
         # Contained-failure counters (sanitized evidence only — no subject,
         # destination, or payload material).
@@ -531,6 +579,8 @@ class McpEventDeliveryEngine:
         if self._registration is not None or self._stop.is_set():
             return
         self._registration = self._listener.register_consumer(self.on_listener_event)
+        with self._state_lock:
+            self._listener_generation = self._registration.generation
         workers = [
             threading.Thread(
                 target=self._run_worker,
@@ -582,35 +632,56 @@ class McpEventDeliveryEngine:
     def on_listener_event(self, event: NotificationConsumerEvent) -> None:
         """The registered consumer: a bounded local handoff and nothing else.
 
-        Only ``WorkflowEventNotification`` hints are enqueued; browser
-        ``data_changed`` hints, loss signals, and readiness signals are
-        observed and counted but never interpreted as delivery authority.
-        This callback never reads the database, never fans out, never waits
-        for capacity, and never performs network I/O."""
+        Only ``WorkflowEventNotification`` hints are enqueued, together with
+        the listener delivery's generation so currentness can be
+        revalidated at acceptance; browser ``data_changed`` hints, loss
+        signals, and readiness signals are observed and counted but never
+        interpreted as delivery authority. This callback never reads the
+        database, never fans out, never waits for capacity, and never
+        performs network I/O."""
         if isinstance(event, NotificationDelivery):
             message = event.message
             if not isinstance(message, WorkflowEventNotification):
                 return
+            with self._state_lock:
+                self._listener_generation = max(self._listener_generation, event.generation)
             try:
-                self._handoff.put_nowait(message)
+                self._handoff.put_nowait(_HandoffHint(generation=event.generation, hint=message))
             except queue.Full:
                 with self._state_lock:
                     self.hints_dropped += 1
         elif isinstance(event, NotificationDeliveryLost):
             with self._state_lock:
                 self.loss_signals_observed += 1
+                self._lost_through = max(self._lost_through, event.generation)
+                self._listener_generation = max(self._listener_generation, event.generation)
+        elif isinstance(event, NotificationDeliveryReady):
+            with self._state_lock:
+                self._listener_generation = max(self._listener_generation, event.generation)
 
     # -- hint acceptance (coordinator thread) -----------------------------------------
 
-    def _accept_hint(self, hint: WorkflowEventNotification) -> None:
+    def _accept_hint(self, entry: _HandoffHint) -> None:
         """Resolve one live hint into authorized durable acceptances.
 
-        The internal routing lookup is limited to the hinted Workspace/event
-        id and the minimum facts needed to select the event name and Task
-        scope — it is not authorization. Each candidate subscription then
-        establishes its current authorization under the row lock BEFORE the
-        durable acceptance commits, and only then is the occurrence
+        The hint's listener-generation currentness is revalidated first: a
+        hint read before a listener-generation change, or one whose
+        generation a loss signal invalidated, is stale and is discarded —
+        it is never delivery authority. The internal routing lookup is then
+        limited to the hinted Workspace/event id and the minimum facts
+        needed to select the event name and Task scope — it is not
+        authorization. Each candidate subscription then establishes its
+        current authorization under the row lock BEFORE the durable
+        acceptance commits, and only then is the occurrence
         inserted-or-ignored under its exact generation key."""
+        with self._state_lock:
+            current_generation = self._listener_generation
+            lost_through = self._lost_through
+        if entry.generation != current_generation or entry.generation <= lost_through:
+            with self._state_lock:
+                self.hints_discarded_stale += 1
+            return
+        hint = entry.hint
         now = self._clock()
         committed = get_workflow_event(self._pool, workflow_event_id=hint.workflow_event_id)
         if committed is None or committed.workspace_id != hint.workspace_id:
@@ -621,7 +692,8 @@ class McpEventDeliveryEngine:
         if occurred_at > now or now - occurred_at > LIVE_HINT_MAX_AGE:
             # Pre-activation and excessively old hints are discarded rather
             # than guessed into continuity; a late commit with an earlier
-            # occurrence time may be omitted.
+            # occurrence time may be omitted. The same cutoffs are enforced
+            # again at the durable acceptance below, under the lock.
             with self._state_lock:
                 self.occurrences_discarded_out_of_window += 1
             return
@@ -655,15 +727,25 @@ class McpEventDeliveryEngine:
 
         The current subscription and subject authorization is established
         BEFORE the durable delivery acceptance — never only before the
-        outbound attempt — under the row lock inside one short transaction:
-        the exact activation generation, expiry, deployment admission
-        provenance, account-deletion barrier, live OAuth session grant, and
-        Profile/Workspace/Task ownership. The occurrence is then projected
-        through the focused authorized read's public event and the one
-        canonical allowlisted projector, and only the bounded insert-or-ignore
-        of the delivery key commits."""
+        outbound attempt — inside one short transaction, in the
+        established Profile-first lock order: the Profile root lock
+        serializes before the account-deletion barrier and the subscription
+        row lock, so acceptance can never deadlock with account deletion.
+        The exact activation generation, expiry, deployment admission
+        provenance (the configured compatibility identity included), live
+        OAuth session grant, and Profile/Workspace/Task ownership are
+        re-proved; the occurrence is then projected through the focused
+        authorized read's public event and the one canonical allowlisted
+        projector; the activation and live-hint age cutoffs are enforced at
+        the durable acceptance; and only the bounded, concurrency-safe
+        insert-or-ignore of the delivery key commits."""
         now = self._clock()
         with composed_transaction(self._pool) as transaction_pool:
+            # The established Profile-first lock order (issue #544).
+            lock_profile_for_subscription_mutation(
+                transaction_pool, profile_id=candidate.profile_id
+            )
+            require_account_operational(transaction_pool, profile_id=candidate.profile_id)
             row = get_subscription_for_update(transaction_pool, subscription_id=candidate.id)
             if row is None or row.activation_generation != candidate.activation_generation:
                 # A concurrent unsubscribe/deactivation or generation
@@ -673,7 +755,6 @@ class McpEventDeliveryEngine:
                 return
             if not self._provenance_matches(row):
                 return
-            require_account_operational(transaction_pool, profile_id=row.profile_id)
             require_current_session_grant(transaction_pool, row=row)
             require_profile_workspace(
                 transaction_pool,
@@ -699,26 +780,23 @@ class McpEventDeliveryEngine:
             project_occurrence(public)
             if row.task_id is not None and public.task_id != row.task_id:
                 return
+            # The durable acceptance cutoffs (issue #529): a newly activated
+            # or reactivated subscription never receives a pre-activation
+            # occurrence, and a live hint is admitted only within its window
+            # from the committed fact's occurrence time.
+            occurred_at = public.created_at.astimezone(UTC)
+            if occurred_at < row.activation_instant or now - occurred_at > LIVE_HINT_MAX_AGE:
+                with self._state_lock:
+                    self.occurrences_discarded_out_of_window += 1
+                return
             destination = self._validated_destination(row)
             if destination is None:
                 return
             key = destination_key_for(destination)
-            retained = count_retained_deliveries(transaction_pool)
-            outstanding = count_outstanding_for_destination(transaction_pool, destination_key=key)
-            if retained >= MAX_RETAINED_DELIVERY_ROWS:
-                # Pressure refusal with sanitized evidence: never grow
-                # without bound and never evict an in-window dedupe record.
-                with self._state_lock:
-                    self.acceptances_refused += 1
-                return
-            if outstanding >= MAX_OUTSTANDING_PER_DESTINATION_HOST:
-                with self._state_lock:
-                    self.acceptances_refused += 1
-                return
             retry_deadline = min(now + RETRY_WINDOW, row.expires_at)
             if retry_deadline <= now:
                 return
-            accept_delivery(
+            accepted = admit_delivery_atomically(
                 transaction_pool,
                 subscription_id=row.id,
                 activation_generation=row.activation_generation,
@@ -726,11 +804,19 @@ class McpEventDeliveryEngine:
                 workspace_id=row.workspace_id,
                 destination_key=key,
                 message_id=new_message_id(),
-                occurred_at=public.created_at.astimezone(UTC),
+                occurred_at=occurred_at,
                 accepted_at=now,
                 retry_deadline=retry_deadline,
                 due_at=now,
+                max_retained_rows=MAX_RETAINED_DELIVERY_ROWS,
+                max_outstanding_per_destination=MAX_OUTSTANDING_PER_DESTINATION_HOST,
             )
+            if not accepted:
+                # Pressure refusal with sanitized evidence: the shared
+                # bounds are enforced concurrency-safely inside the same
+                # committed acceptance, so neither is ever exceeded.
+                with self._state_lock:
+                    self.acceptances_refused += 1
 
     # -- coordinator and worker threads ----------------------------------------------
 
@@ -756,19 +842,36 @@ class McpEventDeliveryEngine:
                 logger.warning("the acceptance of one live hint failed (%s)", type(error).__name__)
 
     def _claim_and_enqueue_due_work(self) -> None:
+        """Claim due work boundedly, aligned with actual dispatch capacity.
+
+        Claims are taken only when local capacity is free (the bounded
+        queue's free capacity), never more than the bounded batch, and
+        never for a destination host this process is already sending to —
+        so no claimed row ever waits out its lease in a local queue, and no
+        attempt is durably consumed for work that could not start."""
+        with self._state_lock:
+            capacity = self._work.maxsize - self._work.qsize()
+            busy_hosts = sorted(self._in_flight_hosts)
+        if capacity <= 0:
+            return
         now = self._clock()
         try:
             claimed = claim_due_deliveries(
                 self._pool,
                 now=now,
                 lease_expires_at=now + CLAIM_LEASE,
-                limit=CLAIM_BATCH,
+                limit=min(CLAIM_BATCH, capacity),
+                max_attempts=1 + MAX_ADDITIONAL_ATTEMPTS,
+                exclude_destination_keys=busy_hosts,
             )
         except psycopg.Error as error:
             logger.warning("the due-work claim pass failed (%s)", type(error).__name__)
             return
         for row in claimed:
-            self._work.put(row)
+            try:
+                self._work.put_nowait(row)
+            except queue.Full:
+                break
 
     def _run_worker(self) -> None:
         """Run one bounded send worker: admit, send, settle — contained."""
@@ -789,13 +892,23 @@ class McpEventDeliveryEngine:
 
     def _provenance_matches(self, row: McpEventSubscriptionRow) -> bool:
         """Whether the row's stored admission provenance still matches the
-        deployment's current configuration (the current single-Profile
-        compatibility restriction's retirement included)."""
-        return (
-            row.admission_mode == self._provenance.admission_mode
-            and row.resource_scope == self._provenance.resource_scope
-            and row.issuer == self._provenance.issuer
-        )
+        deployment's current configuration. The current single-Profile
+        compatibility restriction is carried and enforced: in compatibility
+        mode the row's Profile must be the deployment's currently configured
+        compatibility identity, so a previously subscribed Profile cannot
+        remain accepted after that identity changes."""
+        if (
+            row.admission_mode != self._provenance.admission_mode
+            or row.resource_scope != self._provenance.resource_scope
+            or row.issuer != self._provenance.issuer
+        ):
+            return False
+        if row.admission_mode == ADMISSION_MODE_COMPATIBILITY:
+            return (
+                self._provenance.compat_profile_id is not None
+                and row.profile_id == self._provenance.compat_profile_id
+            )
+        return True
 
     def _validated_destination(self, row: McpEventSubscriptionRow) -> WebhookDestination | None:
         """Re-validate the row's stored callback destination, failing closed."""
@@ -823,11 +936,14 @@ class McpEventDeliveryEngine:
 
         The durable claim (taken by the coordinator with its attempt already
         counted) is re-proven and all authority is re-established in the
-        send-admission composition BEFORE any request is admitted. Only the
-        classified outcomes settle the row; an unclassified internal failure
-        consumes nothing and is retried within the same bounded budget. The
-        per-host single-flight gate serializes sends inside this process; a
-        colliding worker returns its claim unharmed."""
+        send-admission composition BEFORE any request is admitted; the
+        current signing material is resolved inside that same composition.
+        Only the classified outcomes settle the row; an unclassified
+        internal failure consumes nothing and is retried within the same
+        bounded budget. The per-host single-flight gate and the shared
+        process-wide send capacity bound every outbound effect inside this
+        process; a colliding or capacity-blocked worker returns its claim
+        unharmed."""
         token = _claim_token(row)
         if token is None:
             # Only claimed rows are ever enqueued; a defensive refusal keeps
@@ -839,16 +955,28 @@ class McpEventDeliveryEngine:
             # yield the claim back to the due state with a short not-before.
             self._settle(row, STATE_PENDING, self._clock() + _BUSY_HOST_RETRY)
             return
+        if not self._send_capacity.acquire(blocking=False):
+            self._release_host(host_key)
+            self._settle(row, STATE_PENDING, self._clock() + _BUSY_HOST_RETRY)
+            return
         try:
             now = self._clock()
             try:
                 admission = self._admit_send(row, token, now)
             except _ConfirmedLoss as loss:
-                self._terminate_for_confirmed_loss(loss.row, loss.code)
+                # The attempt's own bounded outbound admission (per-host
+                # single-flight and the shared send capacity) is already
+                # held for this exact send.
+                self._terminate_for_confirmed_loss(loss.row, loss.code, holds_admission=True)
                 return
             except _ClaimLost:
                 return
             except (_AdmissionSuperseded, _AdmissionExpired, _EventLost):
+                self._settle(row, STATE_ABANDONED, None)
+                return
+            except ConflictError:
+                # No safe signing snapshot (dangling/malformed owned
+                # reference): the send is refused, never unsafely retried.
                 self._settle(row, STATE_ABANDONED, None)
                 return
             except ApplicationError:
@@ -866,14 +994,9 @@ class McpEventDeliveryEngine:
                 return
             try:
                 evidence = self._attempt_send(row, admission)
-            except ConflictError:
-                # No safe signing snapshot (dangling/malformed owned
-                # reference): the send is refused, never unsafely retried.
-                self._settle(row, STATE_ABANDONED, None)
-                return
             except psycopg.Error as error:
                 logger.warning(
-                    "a delivery signing resolution failed against the database (%s)",
+                    "a delivery send attempt failed against the database (%s)",
                     type(error).__name__,
                 )
                 self._settle_bounded_retry(row, self._clock())
@@ -886,23 +1009,44 @@ class McpEventDeliveryEngine:
             )
             self._settle(row, outcome.state, outcome.due_at)
         finally:
+            self._send_capacity.release()
             self._release_host(host_key)
 
     def _admit_send(self, row: DeliveryRecordRow, claim_token: UUID, now: datetime) -> _Admission:
         """Durably admit one outbound attempt, or raise the typed refusal.
 
-        The send-admission composition: under the subscription row lock, the
-        exact accepted activation generation, the unexpired grant, the
-        deployment admission provenance, the account-deletion barrier, the
-        live OAuth session grant, and the Profile/Workspace/Task ownership
-        are all re-proven; the occurrence is re-read through the focused
+        The send-admission composition: the row's Profile is read first, and
+        under the Profile root lock the account-deletion barrier runs BEFORE
+        the subscription row lock — the established Profile-first lock
+        order, so admission can never deadlock with account deletion. Under
+        the row lock, the exact accepted activation generation, the
+        unexpired grant, the deployment admission provenance (the configured
+        compatibility identity included), the live OAuth session grant, and
+        the Profile/Workspace/Task ownership are all re-proven; the
+        subscription's event contract is judged by the catalog descriptor
+        under the lock; the occurrence is re-read through the focused
         authorized read and re-projected through the one canonical
-        allowlisted projector; and only then does the claim's durable
-        admission commit (fenced on the claim token). No network request is
-        ever made before this has committed. A concurrent subscription
-        refresh within the same live generation linearizes here under the
-        fresh revision — never a stale secret or authority."""
+        allowlisted projector; the CURRENT signing material is resolved
+        inside this same transaction (never from an earlier snapshot, never
+        after the commit); and only then does the claim's durable admission
+        commit (fenced on the claim token). No network request is ever made
+        before this has committed. A concurrent subscription refresh within
+        the same live generation linearizes here under the fresh revision —
+        never a stale secret or authority."""
+        current_plain = get_subscription(self._pool, subscription_id=row.subscription_id)
+        if current_plain is None:
+            raise _AdmissionSuperseded()
         with composed_transaction(self._pool) as transaction_pool:
+            # The established Profile-first lock order (issue #544): the
+            # account-deletion barrier conflicts with deletion before any
+            # subscription row lock is taken.
+            lock_profile_for_subscription_mutation(
+                transaction_pool, profile_id=current_plain.profile_id
+            )
+            try:
+                require_account_operational(transaction_pool, profile_id=current_plain.profile_id)
+            except NotFoundError as error:
+                raise _ConfirmedLoss(current_plain, "not_found") from error
             current = get_subscription_for_update(
                 transaction_pool, subscription_id=row.subscription_id
             )
@@ -912,10 +1056,12 @@ class McpEventDeliveryEngine:
                 raise _AdmissionExpired()
             if not self._provenance_matches(current):
                 raise _ConfirmedLoss(current, "unsupported")
-            try:
-                require_account_operational(transaction_pool, profile_id=current.profile_id)
-            except NotFoundError as error:
-                raise _ConfirmedLoss(current, "not_found") from error
+            if event_descriptor(current.event_name) is None:
+                # The subscription's event contract itself is gone from the
+                # catalog: a confirmed contract loss for the exact
+                # generation. One unprojectable committed fact below is
+                # never this.
+                raise _ConfirmedLoss(current, "unsupported")
             try:
                 require_current_session_grant(transaction_pool, row=current)
             except SubscriptionForbiddenError as error:
@@ -947,9 +1093,13 @@ class McpEventDeliveryEngine:
             try:
                 occurrence = project_occurrence(public)
             except UnprojectableEventError as error:
-                # The event contract changed under a live subscription: a
-                # confirmed contract loss for the exact generation.
-                raise _ConfirmedLoss(current, "unsupported") from error
+                # One committed fact that cannot be projected through the
+                # one canonical allowlisted projector is THIS delivery's
+                # refusal — never the subscription's termination: the
+                # contract itself was already judged above under the lock.
+                with self._state_lock:
+                    self.occurrences_discarded_unprojectable += 1
+                raise _EventLost() from error
             if current.task_id is not None and public.task_id != current.task_id:
                 # Unreachable by the acceptance contract (defense in depth):
                 # the immutable occurrence's scope disagrees with the filter.
@@ -959,6 +1109,13 @@ class McpEventDeliveryEngine:
                 # The stored destination no longer parses: the delivery is
                 # refused, never unsafely retried.
                 raise _AdmissionSuperseded()
+            # The CURRENT signing material resolves inside the final locked
+            # admission transaction — never from an earlier snapshot and
+            # never after the commit; only the bounded outbound effect
+            # follows the committed admission.
+            secrets = resolve_delivery_signing_secrets(
+                transaction_pool, row=current, now=self._clock()
+            )
             if not refresh_claim_admission(
                 transaction_pool,
                 subscription_id=row.subscription_id,
@@ -968,25 +1125,30 @@ class McpEventDeliveryEngine:
                 revision_evidence=current.revision,
             ):
                 raise _ClaimLost()
-            return _Admission(row=current, occurrence=occurrence, destination=destination)
+            return _Admission(
+                row=current,
+                occurrence=occurrence,
+                destination=destination,
+                secrets=secrets,
+            )
 
     def _attempt_send(self, row: DeliveryRecordRow, admission: _Admission) -> object:
         """Issue one bounded signed POST through the shared #551 boundary.
 
-        The signing material is re-resolved at this trusted boundary with
-        fresh server time (never cached from the admission), the body is the
-        exact standard occurrence object, and the message id is the one
-        generated at acceptance — reused for every attempt and for ambiguous
+        The signing material is the redacted holders resolved inside the
+        committed admission transaction — never re-resolved after the
+        commit against a stale subscription snapshot; the body is the exact
+        standard occurrence object; and the message id is the one generated
+        at acceptance — reused for every attempt and for ambiguous
         outcomes. Nothing about the destination, body, or response is ever
         logged."""
-        secrets = resolve_delivery_signing_secrets(self._pool, row=admission.row, now=self._clock())
         body = json.dumps(admission.occurrence, separators=(",", ":")).encode("utf-8")
         return self._transport.post(
             admission.destination,
             body,
             subscription_id=str(row.subscription_id),
             message_id=row.message_id,
-            secrets=secrets,
+            secrets=admission.secrets,
         )
 
     def _settle(self, row: DeliveryRecordRow, state: str, due_at: datetime | None) -> None:
@@ -1024,59 +1186,104 @@ class McpEventDeliveryEngine:
 
     # -- server-initiated termination ---------------------------------------------------
 
-    def _terminate_for_confirmed_loss(self, row: McpEventSubscriptionRow, code: str) -> None:
+    def _terminate_for_confirmed_loss(
+        self, row: McpEventSubscriptionRow, code: str, *, holds_admission: bool = False
+    ) -> None:
         """Terminate one subscription after a confirmed loss, then notify once.
 
-        A narrow redacted signing snapshot is taken in trusted memory first
-        (a resolution conflict yields no snapshot and no signal); the exact
-        still-current generation is then removed atomically together with
-        its owned Vault references — the delivery bookkeeping cascades with
-        the removal, discarding its queued work. Only after the removal
-        commits is the one best-effort signed ``terminated`` control
-        envelope attempted, with a fresh high-entropy id. The attempt is
-        never retried and never blocks aggregate deletion; a superseding
-        refresh that won the race omits the signal instead."""
+        The current grant state is read first: the termination snapshot and
+        removal are conditioned on the CURRENT generation and revision, and
+        on the grant still being live — a superseding replacement, an
+        advanced revision, or a grant whose TTL has passed omits the signal
+        (TTL expiry is never a termination). A narrow redacted signing
+        snapshot is then taken in trusted memory (a resolution conflict
+        yields no snapshot and no signal); the exact still-current
+        generation is then removed atomically together with its owned Vault
+        references — the delivery bookkeeping cascades with the removal,
+        discarding its queued work. Only after the removal commits is the
+        one best-effort signed ``terminated`` control envelope attempted,
+        with a fresh high-entropy id, through the SAME shared process-wide
+        outbound admission limits as ordinary sends (per-host single-flight
+        and the bounded send capacity); an unavailable slot omits the
+        signal. The envelope's ``error.code`` is the pinned integer code for
+        the loss vocabulary. The attempt is never retried and never blocks
+        aggregate deletion. ``holds_admission`` marks the send-admission
+        invocation, whose bounded outbound admission (the exact host's
+        single-flight slot and one capacity permit) is already held for the
+        attempt the loss was proven on; the maintenance invocation takes
+        its own bounded admission for the one notice."""
         message = _TERMINATION_MESSAGES[code]
+        now = self._clock()
         current = read_subscription_grant_state(self._pool, subscription_id=row.id)
-        if current is None or current.activation_generation != row.activation_generation:
+        if (
+            current is None
+            or current.activation_generation != row.activation_generation
+            or current.revision != row.revision
+            or current.expires_at <= now
+        ):
+            # A replacement generation or revision exists, or the former
+            # grant expired: no stale termination send, and TTL expiry is
+            # never a termination.
+            with self._state_lock:
+                self.termination_notices_omitted += 1
             return
         try:
-            secrets = resolve_delivery_signing_secrets(self._pool, row=current, now=self._clock())
+            secrets = resolve_delivery_signing_secrets(self._pool, row=current, now=now)
         except ConflictError:
             secrets = ()
         removed = deactivate_subscription(
             self._pool,
             subscription_id=row.id,
-            activation_generation=row.activation_generation,
-            revision=row.revision,
+            activation_generation=current.activation_generation,
+            revision=current.revision,
         )
-        if not removed:
-            with self._state_lock:
-                self.termination_notices_omitted += 1
-            return
         destination = None if not secrets else self._validated_destination(current)
-        if destination is None:
+        if not removed or destination is None:
+            # The removal lost a race (a superseding refresh or an explicit
+            # unsubscribe won), or no safe signing/destination snapshot:
+            # omit the signal, record sanitized evidence, and stay
+            # terminated where authoritative storage is available.
             with self._state_lock:
                 self.termination_notices_omitted += 1
             return
-        envelope = {"type": "terminated", "error": {"code": code, "message": message}}
+        host_key: str | None = None
+        if not holds_admission:
+            host_key = destination_key_for(destination)
+            if not self._acquire_host(host_key):
+                with self._state_lock:
+                    self.termination_notices_omitted += 1
+                return
+            if not self._send_capacity.acquire(blocking=False):
+                self._release_host(host_key)
+                with self._state_lock:
+                    self.termination_notices_omitted += 1
+                return
+        envelope = {
+            "type": "terminated",
+            "error": {"code": _TERMINATION_ERROR_CODES[code], "message": message},
+        }
         body = json.dumps(envelope, separators=(",", ":")).encode("utf-8")
         message_id = _TERMINATED_MESSAGE_ID_PREFIX + token_secrets.token_hex(16)
         try:
-            self._transport.post(
-                destination,
-                body,
-                subscription_id=str(row.id),
-                message_id=message_id,
-                secrets=secrets,
-            )
-        except Exception as error:  # noqa: BLE001 - the one notice is never retried
-            logger.warning("the termination notice was omitted (%s)", type(error).__name__)
+            try:
+                self._transport.post(
+                    destination,
+                    body,
+                    subscription_id=str(row.id),
+                    message_id=message_id,
+                    secrets=secrets,
+                )
+            except Exception as error:  # noqa: BLE001 - the one notice is never retried
+                logger.warning("the termination notice was omitted (%s)", type(error).__name__)
+                with self._state_lock:
+                    self.termination_notices_omitted += 1
+                return
             with self._state_lock:
-                self.termination_notices_omitted += 1
-            return
-        with self._state_lock:
-            self.termination_notices_sent += 1
+                self.termination_notices_sent += 1
+        finally:
+            if host_key is not None:
+                self._send_capacity.release()
+                self._release_host(host_key)
 
     # -- bounded maintenance --------------------------------------------------------------
 
@@ -1092,16 +1299,29 @@ class McpEventDeliveryEngine:
     def _maintenance_pass(self) -> None:
         """One bounded maintenance pass while MCP is enabled.
 
-        Stale/expired claims return to the due state without replenishment,
-        terminal rows past both retention cutoffs are reclaimed boundedly,
-        the #544 lifecycle cleanup reclaims expired subscriptions and prior
-        references, and one fair revalidation page re-proves current grant,
-        subject, and contract facts even when subscriptions are quiet."""
+        Stale/expired claims return to the due state without replenishment
+        (past-deadline and exhausted claims terminalize instead), pending
+        work that can never be dispatched again — past its absolute
+        deadline, beyond its attempt budget, or bound to a superseded
+        generation — is terminalized, terminal rows past both retention
+        cutoffs are reclaimed boundedly, the #544 lifecycle cleanup
+        reclaims expired subscriptions and prior references, and one fair
+        revalidation page re-proves current grant, subject, and contract
+        facts even when subscriptions are quiet."""
         now = self._clock()
+        max_attempts = 1 + MAX_ADDITIONAL_ATTEMPTS
         try:
-            recover_expired_claims(self._pool, now=now, limit=RETENTION_BATCH)
+            recover_expired_claims(
+                self._pool, now=now, limit=RETENTION_BATCH, max_attempts=max_attempts
+            )
         except psycopg.Error as error:
             logger.warning("the delivery lease-recovery pass failed (%s)", type(error).__name__)
+        try:
+            abandon_inadmissible_deliveries(
+                self._pool, now=now, limit=RETENTION_BATCH, max_attempts=max_attempts
+            )
+        except psycopg.Error as error:
+            logger.warning("the delivery inadmissibility pass failed (%s)", type(error).__name__)
         try:
             cleanup_retained_deliveries(
                 self._pool,
