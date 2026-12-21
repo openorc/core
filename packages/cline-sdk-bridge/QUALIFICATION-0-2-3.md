@@ -9,7 +9,11 @@ release or tag of the new Core baseline is authorized before that acceptance
 and the explicit residual-risk disposition. Adapter-level surfaces are
 carried by the identical public declarations (below); no adapter source
 change was required. Evidence recorded 2026-12-21 against base `main`
-`d3babd3`.
+`d3babd3`. The D7 fixture subject lives in the public
+`openorc/d7-test-fixture` repository (deliberately unmerged PR #2,
+single changed file `fixture/d7-review-subject.md`), permanently
+separated from the private E2E fixture `openorc/runtime-test-fixture`
+by Owner decision during this leaf (test-only commit on this branch).
 
 ## Package pins and provenance
 
