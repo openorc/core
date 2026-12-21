@@ -7,7 +7,7 @@ head-movement rules stay deterministically testable in the ordinary suite
 I/O, imports pytest, or touches production code: callers fetch the public
 GitHub payloads and feed them to these functions.
 
-The prepared fixture is the repository ``openorc/runtime-test-fixture``'s
+The prepared fixture is the repository ``openorc/d7-test-fixture``'s
 deliberately unmerged PR #2 whose sole changed file is
 ``fixture/d7-review-subject.md``. The head SHA is NOT fixed: each run
 resolves the current head from GitHub and pins it for the review
@@ -22,7 +22,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Final
 
-FIXTURE_REPOSITORY: Final = "openorc/runtime-test-fixture"
+FIXTURE_REPOSITORY: Final = "openorc/d7-test-fixture"
 FIXTURE_PR_NUMBER: Final = 2
 FIXTURE_CHANGED_PATH: Final = "fixture/d7-review-subject.md"
 FIXTURE_BASE_BRANCH: Final = "main"

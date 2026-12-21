@@ -10,7 +10,7 @@ Python ClineAdapter
 → internal backend contract (D2)
 → long-lived local Node subprocess (this package)
 → JSON-RPC 2.0 over stdin/stdout
-→ official @cline/sdk / ClineCore (pinned 0.2.1, backendMode "remote")
+→ official @cline/sdk / ClineCore (pinned 0.2.3, backendMode "remote")
 → remote Cline Hub
 ```
 
@@ -91,7 +91,7 @@ session ownership. See `AGENTS.md` for the binding boundary rules.
   identity as the `ClineCore` attachment, reused for the attachment
   lifetime, and disposed with it. The pinned SDK's declaration file cannot
   re-export the class through `@cline/sdk` under this package's NodeNext
-  resolution (still true of the pinned 0.2.1 root declaration), so
+  resolution (still true of the pinned 0.2.3 root declaration), so
   `sdk-client.ts` extracts the public constructor, URL normalizer, and
   per-command options through the package namespace with one documented
   boundary cast; no new dependency, no private shape, and no tsconfig change.
@@ -164,13 +164,15 @@ infrastructure:
 
 ## Version policy
 
-`@cline/sdk` is pinned to the SDK1/SDK2a-qualified `0.2.1` exactly (matched to
-the CLI 3.0.75 Hub; openorc/cloud#57, core issue #407). Dependabot surfaces
-newer stable releases (including `0.0.x`) as individual, never-auto-merged
-compatibility-signal PRs; adopting one is a separate documented qualification
-decision, not a routine bump. The qualification record — static pinned-source
-findings, the deterministic controlled-transport tests, and the live ClineBox
-probe evidence — lives in [QUALIFICATION-0-2-1.md](QUALIFICATION-0-2-1.md).
+`@cline/sdk` is pinned to the SDK-qualified `0.2.3` exactly (matched to the
+CLI 3.0.77 Hub; core issue #557). Dependabot surfaces newer stable releases
+(including `0.0.x`) as individual, never-auto-merged compatibility-signal
+PRs; adopting one is a separate documented qualification decision, not a
+routine bump. The qualification record — static pinned-source findings, the
+deterministic controlled-transport tests, and the remaining Owner live-probe
+steps — lives in [QUALIFICATION-0-2-3.md](QUALIFICATION-0-2-3.md). The
+retired 0.2.1 record ([QUALIFICATION-0-2-1.md](QUALIFICATION-0-2-1.md))
+remains as historical evidence.
 
 Consequential-dispatch discipline (issue #407): every effectful Hub command
 the bridge issues passes `retryAfterDispatch: false`; read-only queries keep
