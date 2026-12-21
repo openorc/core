@@ -626,7 +626,7 @@ class _Live:
                     workspace_id,
                     1_000_000_001,
                     "openorc",
-                    "runtime-test-fixture",
+                    "d7-test-fixture",
                     f"https://github.com/{FIXTURE_REPOSITORY}",
                     False,
                     "main",
