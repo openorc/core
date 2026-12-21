@@ -1,13 +1,13 @@
 # SDK 0.2.3 qualification — `@cline/sdk` 0.2.3 bridge (core issue #557)
 
-Status: **deterministically qualified** at the bridge scope. The deliberate
-0.2.3 checkout is the supported bridge baseline for the coordinated runtime
-trio **CLI 3.0.77 / `@cline/core` 0.2.3 / `@cline/sdk` 0.2.3**. Live D7
-acceptance is **pending Owner execution** against the isolated ready
-MicroCline 1.2.0 candidate (see "Remaining Owner steps"); no production
-release or tag of the new Core baseline is authorized before that acceptance
-and the explicit residual-risk disposition. Adapter-level surfaces are
-carried by the identical public declarations (below); no adapter source
+Status: **qualified at the bridge scope (deterministic + live)**. The
+deliberate 0.2.3 checkout is the supported bridge baseline for the
+coordinated runtime trio **CLI 3.0.77 / `@cline/core` 0.2.3 / `@cline/sdk`
+0.2.3**. The live D7 half was satisfied by the Owner-executed run recorded
+below (8/8 scenarios passed). No production release or tag of the new Core
+baseline is authorized before the explicit Owner residual-risk disposition
+of the retained upstream dependency audit findings. Adapter-level surfaces
+are carried by the identical public declarations (below); no adapter source
 change was required. Evidence recorded 2026-12-21 against base `main`
 `d3babd3`. The D7 fixture subject lives in the public
 `openorc/d7-test-fixture` repository (deliberately unmerged PR #2,
@@ -113,20 +113,69 @@ event/status shapes, usage projection inputs, transport failure
 classification inputs, and every documented cast's justification. Changed:
 only the package pin and the transitive lockfile resolution described above.
 
+## Live D7 evidence (Owner-executed, 2026-12-21)
+
+Owner-executed `./do-microcline.sh --test` against the retained isolated
+MicroCline 1.2.0 candidate (workspace `1cce7997-da1d-48a8-9973-2c4094d3a20f`,
+staged digest `sha256:88b710c1…41cb3d`) from the exact built candidate Core
+checkout at this branch's qualification head. Result: **8 passed, 0 failed,
+exit 0**; the `devserver.sh --testdb` ephemeral Supabase stack was destroyed
+on exit. The runner proved the candidate's observed runtime versions before
+attesting; the recorded attestation is the live-observed trio. Evidence
+summary verbatim (safe identifiers only; the test-scoped durable rows were
+removed through the Auth-root cascade at teardown):
+
+```json
+{
+  "attested_versions": "cline@3.0.77 core@0.2.3 sdk@0.2.3",
+  "connection_id": "441fffe9-4102-461f-a3d8-d915b554df7d",
+  "fixture_pr_head": "68e687819885776b29ed0c035dc43d63c69899fe",
+  "fixture_pr_number": 2,
+  "fixture_repository": "openorc/d7-test-fixture",
+  "producer_session_id": "1797824291227_s1ipi",
+  "reviewer_session_id": "1797824295295_qreaz",
+  "scenarios": {
+    "A attachment/initialization/binding": "EXECUTED: fresh Producer (ACT at admitted base) and fresh Reviewer (PLAN at the neutral directory) established READY through the production attachment path; distinct external session IDs; bound reattachment reconciled and continued without reinitialization",
+    "B producer workspace lifecycle": "EXECUTED: PREPARE/PLAN/IMPLEMENT realized through the production path; checkout verification: OPERATOR-CHECKED; the originally pinned base survived a test-scoped Connection configuration edit (restored)",
+    "C reviewer exact-subject review": "EXECUTED: typed review_result released through the exact-subject formal path (outcome ACCEPTED); subject head 68e687819885776b29ed0c035dc43d63c69899fe unchanged after the review turn",
+    "D1 adapter-local uncertain-send guard": "EXECUTED: a real transport interruption latched the send-kind uncertain effect; same-ID reconstruction was refused and the settlement attestation gate held on the same adapter instance (no settlement was fabricated)",
+    "D2 cross-attachment continuity": "EXECUTED: a fresh BOUND attachment (new adapter, no local guards) reconciled the exact session through public reads and continued it without reinitialization; the empty local guard set is recorded as NOT settlement evidence for the interrupted send",
+    "D2 reconciliation observation": "OBSERVED: continuity=accessible; transcript_count=28; beyond_checkpoint=4",
+    "D3 credential rotation": "EXECUTED: current Hub credential refreshed through the trusted Vault rotation service",
+    "D3 hub-restart recovery": "EXECUTED: current-credential reattachment, transcript survival (pre 30 / post 30 messages), surviving conversation identity preserved=True (prefix projection count 30), native same-ID recover_session with a post-recovery continuation turn, effective ACT construction at the checkout verified Box-side (scratch directory created=OPERATOR-CHECKED), aggregate usage pre [aggregate=cost_nonzero root=cost_nonzero] / post [aggregate=cost_nonzero root=cost_nonzero] (honest per-scope observation; a reset or absence is recorded as such, never as spend or loss)",
+    "E observational activity/usage": "EXECUTED: session-scoped typed observations observed (kinds: ['commentary', 'iteration_ended', 'iteration_started', 'runtime_status', 'thinking_ended', 'thinking_started', 'tool_completed', 'tool_progress', 'tool_started', 'turn_finished', 'usage_observed']); usage scopes optional and content-safe; prompt material absent from non-commentary projections",
+    "cleanup": "EXECUTED: CLEANUP_WORKSPACE realized through the production path; checkout removal: OPERATOR-CHECKED; original base intact: OPERATOR-CHECKED; the prepared fixture PR stays untouched",
+    "state": "CLEANED: test-scoped durable rows removed through the Auth-root cascade"
+  },
+  "suite": "D7 live Cline runtime validation (issue #149)",
+  "task_id": "f0d60e70-711e-4dbc-804c-9d2682e960fa",
+  "workspace_id": "757ff346-e2c1-411b-952e-8447bd270389"
+}
+```
+
+Interpretation: every scenario is EXECUTED (the single OBSERVED line is the
+bounded D2 reconciliation observation the suite records as such — honest
+observation, not a gap); nothing failed or was skipped, so no scope
+exception exists. D3 could not pass vacuously: the runner's controlled
+restart hook executed, with the post-restart credential refresh through the
+tested Vault rotation path. The exact-subject review ran against the public
+`openorc/d7-test-fixture` PR #2 head `68e6878…`, which remained unchanged
+after the turn.
+
 ## Remaining Owner steps
 
-1. Run the maintained D7 suite from the exact built candidate Core checkout
-   against the isolated, ready MicroCline 1.2.0 candidate runtime
-   (CLI 3.0.77 / core 0.2.3 / sdk 0.2.3, digest-qualified in the Cloud
-   qualification catalog) with the verified attestation
+1. DONE (2026-12-21): the Owner ran the maintained D7 suite from the exact
+   built candidate Core checkout against the isolated MicroCline 1.2.0
+   candidate with the live-observed attestation
    `cline@3.0.77 core@0.2.3 sdk@0.2.3` and the explicit role pair
-   `openrouter` / `z-ai/glm-5.3-flash` for both Producer and Reviewer;
-   scenarios A, B, C, D1/D2, E, D3 and cleanup, with the fixture PR and
-   real Box-check contract preserved. Record the `D7 LIVE EVIDENCE SUMMARY`
-   on the PR.
+   `openrouter` / `z-ai/glm-5.3-flash` for both roles; 8/8 scenarios passed
+   (recorded above). The fixture PR stays deliberately unmerged for future
+   runs.
 2. Explicit residual-risk disposition of the retained upstream dependency
-   audit findings above before any production release/tag of the new Core
-   baseline.
+   audit findings above — the only remaining Owner step before any
+   production release/tag of the new Core baseline. (Cloud-side catalog
+   entry and promotion of the already-qualified MicroCline candidate belong
+   to the consuming deployment and are outside this Core leaf.)
 
 Failed or skipped required scenarios do not prove compatibility. The
 retired 0.2.1 evidence ([QUALIFICATION-0-2-1.md](QUALIFICATION-0-2-1.md),
