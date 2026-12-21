@@ -5,8 +5,9 @@ What this module is
 -------------------
 
 One small, explicitly Owner-operated live validation suite for the frozen
-supported trio ``cline 3.0.75`` / ``@cline/core 0.2.1`` / ``@cline/sdk
-0.2.1`` (SDK1/SDK2a qualification, openorc/cloud#57 and core issue #407). It
+supported trio ``cline 3.0.77`` / ``@cline/core 0.2.3`` / ``@cline/sdk
+0.2.3`` (SDK 0.2.3 qualification, core issue #557; the retired 0.2.1
+baseline evidence remains in the qualification records). It
 drives the production path end to end —
 ``attach_cline_runtime`` (#190) with the real ``ClineBridgeProcessBackend``
 (#73) over the local Node D3 bridge, the durable D8a construction-context
@@ -169,13 +170,13 @@ _BRIDGE_PACKAGE_DIR = _REPO_ROOT / "packages" / "cline-sdk-bridge"
 _BRIDGE_ENTRYPOINT = _BRIDGE_PACKAGE_DIR / "dist" / "cli.js"
 _BRIDGE_PACKAGE_JSON = _BRIDGE_PACKAGE_DIR / "package.json"
 
-# The frozen supported runtime trio (issues #149, #407: the SDK2a-qualified
-# CLI 3.0.75 / Core+SDK 0.2.1 baseline). A mismatch blocks the qualification
+# The frozen supported runtime trio (issues #149, #407, #557: the qualified
+# CLI 3.0.77 / Core+SDK 0.2.3 baseline). A mismatch blocks the qualification
 # instead of silently changing a pin: changing a version is a separate
 # identify/requalify decision, never a D7 fix.
-_PINNED_CLINE_VERSION = "3.0.75"
-_PINNED_CORE_VERSION = "0.2.1"
-_PINNED_SDK_VERSION = "0.2.1"
+_PINNED_CLINE_VERSION = "3.0.77"
+_PINNED_CORE_VERSION = "0.2.3"
+_PINNED_SDK_VERSION = "0.2.3"
 
 # The prepared, deliberately unmerged review fixture identity (repository,
 # PR number, and sole changed file) lives in
@@ -249,7 +250,7 @@ def _check_attested_remote_versions() -> str:
             "preflight: OPENORC_CLINE_LIVE_ATTESTED_VERSIONS is required; first "
             "verify the live Box's actual runtime versions with the Owner-operated "
             "cline-box verification flow or recorded Box facts, then attest them "
-            "here (format: 'cline@3.0.75 core@0.2.1 sdk@0.2.1')"
+            "here (format: 'cline@3.0.77 core@0.2.3 sdk@0.2.3')"
         )
     attested: dict[str, str] = {}
     for token in raw.split():

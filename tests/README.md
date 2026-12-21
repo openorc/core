@@ -81,19 +81,19 @@ OPENORC_TEST_DATABASE_URL=<supplied non-production Supabase branch database URL>
 
 ### D7 live Cline runtime validation (opt-in, Owner-operated)
 
-`tests/integration/test_cline_live_runtime.py` (issues #149, #407) drives the assembled production Cline path — `attach_cline_runtime` with the real `ClineBridgeProcessBackend` and Node D3 bridge, the durable construction-context resolver, and the `ClineAdapter` — against a ready managed ClineBox. It is a bounded compatibility/integration check for the frozen supported trio `cline 3.0.75` / `@cline/core 0.2.1` / `@cline/sdk 0.2.1` (the SDK1/SDK2a-qualified baseline, openorc/cloud#57), not a certification framework; it is never part of CI and never runs in the ordinary deterministic baseline.
+`tests/integration/test_cline_live_runtime.py` (issues #149, #407) drives the assembled production Cline path — `attach_cline_runtime` with the real `ClineBridgeProcessBackend` and Node D3 bridge, the durable construction-context resolver, and the `ClineAdapter` — against a ready managed ClineBox. It is a bounded compatibility/integration check for the frozen supported trio `cline 3.0.77` / `@cline/core 0.2.3` / `@cline/sdk 0.2.3` (the SDK 0.2.3-qualified baseline, core issue #557), not a certification framework; it is never part of CI and never runs in the ordinary deterministic baseline.
 
 Owner run command (the Box must already be READY and reachable; `devserver.sh` provisions the disposable local database):
 
 ```bash
 OPENORC_CLINE_LIVE=1 \
-OPENORC_CLINE_LIVE_ATTESTED_VERSIONS='cline@3.0.75 core@0.2.1 sdk@0.2.1' \
+OPENORC_CLINE_LIVE_ATTESTED_VERSIONS='cline@3.0.77 core@0.2.3 sdk@0.2.3' \
 OPENORC_CLINE_LIVE_CONTROL_ENDPOINT='<ws(s):// host:port path of the Box Hub>' \
 OPENORC_CLINE_LIVE_HUB_TOKEN='<current Hub attach credential — secret; never logged>' \
 OPENORC_CLINE_LIVE_PRODUCER_PROVIDER='openrouter' \
-OPENORC_CLINE_LIVE_PRODUCER_MODEL='~z-ai/glm-flash-latest' \
-OPENORC_CLINE_LIVE_REVIEWER_PROVIDER='cline' \
-OPENORC_CLINE_LIVE_REVIEWER_MODEL='~openai/gpt-sol-latest' \
+OPENORC_CLINE_LIVE_PRODUCER_MODEL='z-ai/glm-5.3-flash' \
+OPENORC_CLINE_LIVE_REVIEWER_PROVIDER='openrouter' \
+OPENORC_CLINE_LIVE_REVIEWER_MODEL='z-ai/glm-5.3-flash' \
 OPENORC_CLINE_LIVE_REPOSITORY_BASE='<Box-side scratch repository base>' \
 OPENORC_CLINE_LIVE_REVIEWER_DIRECTORY='<Box-side neutral non-repository directory>' \
 OPENORC_CLINE_LIVE_BOX_CHECK_COMMAND='<Owner-approved operator check, e.g. ssh <box> test -d {path}' \
@@ -118,8 +118,8 @@ Environment variables:
 | `OPENORC_CLINE_LIVE_ATTESTED_VERSIONS` | Owner-attested actual Box runtime trio (required) |
 | `OPENORC_CLINE_LIVE_CONTROL_ENDPOINT` | non-secret `safe_config.control_endpoint` for the test Connection |
 | `OPENORC_CLINE_LIVE_HUB_TOKEN` | Hub attach credential for the INITIAL seeding; stored through the #55 trusted credential service (Vault), never logged. A restart helper cannot update this process environment after start, so the post-restart refresh never re-reads this value — it uses the credential-supplier command instead |
-| `OPENORC_CLINE_LIVE_PRODUCER_PROVIDER` / `OPENORC_CLINE_LIVE_PRODUCER_MODEL` | opaque Producer role-binding provider/model configuration (Cloud dogfood defaults: `openrouter` / `~z-ai/glm-flash-latest`) |
-| `OPENORC_CLINE_LIVE_REVIEWER_PROVIDER` / `OPENORC_CLINE_LIVE_REVIEWER_MODEL` | opaque Reviewer role-binding provider/model configuration (Cloud dogfood defaults: `cline` / `~openai/gpt-sol-latest`); each role's configuration is applied only to its own binding |
+| `OPENORC_CLINE_LIVE_PRODUCER_PROVIDER` / `OPENORC_CLINE_LIVE_PRODUCER_MODEL` | opaque Producer role-binding provider/model configuration (issue #557 qualification pair: `openrouter` / `z-ai/glm-5.3-flash`) |
+| `OPENORC_CLINE_LIVE_REVIEWER_PROVIDER` / `OPENORC_CLINE_LIVE_REVIEWER_MODEL` | opaque Reviewer role-binding provider/model configuration (issue #557 qualification pair: `openrouter` / `z-ai/glm-5.3-flash`, same for both roles); each role's configuration is applied only to its own binding, and independently supplied role overrides are preserved |
 | `OPENORC_CLINE_LIVE_REPOSITORY_BASE` / `OPENORC_CLINE_LIVE_REVIEWER_DIRECTORY` | Box-side Producer base and neutral Reviewer directory |
 | `OPENORC_CLINE_LIVE_BOX_CHECK_COMMAND` | required Owner-approved operator-check command template (`{path}` placeholder) used to genuinely verify the Task checkout and its cleanup on the actual Box. Outcome contract: exit 0 = path exists, exit 1 = path absent, ANY other exit status = verification failure (never absence/cleanup evidence); autonomous execution requires this — unperformed Owner attestation is not accepted |
 | `OPENORC_CLINE_LIVE_RESTART_COMMAND` | Owner-approved controlled Hub-restart hook for scenario D3 (supplying it authorizes execution; only with no unrelated active work on the Box) |
