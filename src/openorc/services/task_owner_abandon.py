@@ -61,7 +61,6 @@ from openorc.domain.tasks import Task, TaskStatus, TaskTerminalizationOrigin
 from openorc.observability import annotate_span, application_span
 from openorc.persistence import executions as execution_records
 from openorc.persistence import gates as gate_records
-from openorc.persistence import intents as intent_records
 from openorc.persistence import operational_failures as failure_records
 from openorc.persistence import reviews as review_records
 from openorc.persistence import send_claims as send_claim_records
@@ -83,12 +82,19 @@ from openorc.services.errors import (
     StaleOperationError,
 )
 from openorc.services.profile_lifecycle_guard import require_account_operational
+from openorc.services.task_cancellation import (
+    _require_runtime_work_accounted,
+    _send_claim_subject_superseded,
+)
 from openorc.services.task_subject_guards import (
     require_current_owner_gate,
     require_current_task,
     require_owner_gate_unresolved_block_subject,
 )
-from openorc.services.task_terminal_finalization import arrange_task_terminal_finalization
+from openorc.services.task_terminal_finalization import (
+    TaskQueueWakeSubmission,
+    arrange_task_terminal_finalization,
+)
 from openorc.services.transaction_composition import composed_transaction
 from openorc.services.workspace_authorization import require_workspace_task
 
@@ -233,11 +239,18 @@ def _require_stranded_planning_revision_shape(
             "the blocking composition's failure episode is not the escalated "
             "planning_revise_dispatch send-claim episode; abandonment is refused"
         )
-    if intent_records.list_unsettled_task_interrupt_intents(transaction_pool, task_id=task.id):
-        raise ConflictError(
-            "an owner activity interruption is outstanding; it must be settled or "
-            "reconciled through the abort command, not abandoned"
-        )
+    for attempt in failure_records.list_operational_failure_attempts(
+        transaction_pool, episode_id=episode.id
+    ):
+        # Zero outstanding authorized retries: the escalated episode consumed
+        # its authorization, so every attempt row must carry its set-once
+        # consumption stamp. An unconsumed authorized attempt is outstanding
+        # bounded-retry work the existing machinery owns — never abandoned.
+        if attempt.consumed_at is None:
+            raise ConflictError(
+                "the escalated failure episode carries an unconsumed authorized "
+                "retry attempt; abandonment is refused"
+            )
     if get_task_pull_request_for_task(transaction_pool, task_id=task.id) is not None:
         raise ConflictError("the task carries a canonical pull request; abandonment is refused")
     for execution in execution_records.list_task_executions(transaction_pool, task_id=task.id):
@@ -278,6 +291,13 @@ def _require_stranded_planning_revision_shape(
             "the blocking composition's failure episode is not the escalated "
             "planning_revise_dispatch send-claim episode; abandonment is refused"
         )
+    if _send_claim_subject_superseded(transaction_pool, task=task, claim=claim, pull_request=None):
+        # The claimed planning revision's subject truthfully moved on: it is
+        # superseded history the existing machinery owns, never abandoned.
+        raise ConflictError(
+            "the claimed planning revision no longer addresses the task's current "
+            "subject; abandonment is refused"
+        )
     receipts = [
         receipt
         for receipt in list_task_detached_turn_receipts_for_original_attempt(
@@ -310,6 +330,14 @@ def _require_stranded_planning_revision_shape(
             "the correlated receipt carries staged completion evidence; the existing "
             "settlement machinery owns it and abandonment is refused"
         )
+    # The shared accounting safeguards (issue #575, reused verbatim from the
+    # unified Cancel guard): every interruption intent positively settled,
+    # no open Resume record, no pending RuntimeRequest, every OTHER claimed
+    # send claim accounted, the bootstrap and review-dispatch families
+    # accounted, and no unresolved publication effect — with the one
+    # surgical exemption for exactly the claim and receipt this command
+    # proved above.
+    _require_runtime_work_accounted(transaction_pool, task=task, exempt_send_claim_id=claim.id)
     return claim, receipt
 
 
@@ -386,25 +414,32 @@ def abandon_task(
     task_id: UUID,
     expected_state_token: UUID,
     acknowledge_uncertain_delivery: bool,
+    queue_wake: TaskQueueWakeSubmission | None = None,
 ) -> TaskAbandonOutcome:
     """Abandon the stranded Task under the Owner's controlled decision (#575).
 
-    Phase A — the bounded inspection, strictly outside any database
-    transaction: both exact bound sessions are consulted through the
-    status-only Hub ``run.list`` seam, and any active or queued run, failed
-    consultation, or unclassifiable verdict refuses the abandonment
-    fail-closed. Phase B — one short composed transaction in the canonical
-    Task row → send claim → receipt lock order: the account-operational
-    barrier and exact Owner scope, the Task row lock and currentness
-    re-proof under the exact state token, the full stranded-shape
-    eligibility re-proof, the exact claim and its correlated receipt locked
-    and re-verified, the pending current ``BLOCK_RESOLUTION`` gate resolved
-    with truthful Owner provenance, the open ReviewLoops closed, the
-    ``CANCELLED`` terminalization commitment, and the ``task_abandoned``
-    audit — atomically. The claim and receipt are never written. Phase C —
-    the archive-only final finalization strictly after the commit: no
-    checkout cleanup is dispatched for the abandoned attempt, and the
-    mandatory archival releases the issue and capacity for fresh intake.
+    Phase A0 — authorization and currentness strictly BEFORE any runtime
+    I/O: the account-operational barrier, the exact authenticated Owner
+    Workspace/Task scope, and the addressed Task's token currentness (a
+    foreign or missing subject is the uniform not-found outcome before any
+    session binding is read or any session is consulted — never a runtime
+    activity oracle). Phase A — the bounded inspection, strictly outside
+    any database transaction: both exact bound sessions are consulted
+    through the status-only Hub ``run.list`` seam, and any active or queued
+    run, failed consultation, or unclassifiable verdict refuses the
+    abandonment fail-closed. Phase B — one short composed transaction in
+    the canonical Task row → send claim → receipt lock order: the
+    authorization and currentness re-proofs under the Task row lock, the
+    full stranded-shape eligibility re-proof, the exact claim and its
+    correlated receipt locked and re-verified, the pending current
+    ``BLOCK_RESOLUTION`` gate resolved with truthful Owner provenance, the
+    open ReviewLoops closed, the ``CANCELLED`` terminalization commitment,
+    and the ``task_abandoned`` audit — atomically. The claim and receipt
+    are never written. Phase C — the archive-only final finalization
+    strictly after the commit: no checkout cleanup is dispatched for the
+    abandoned attempt, and the mandatory archival releases the issue and
+    capacity for fresh intake, with the FIFO queue-wake invitation wired
+    through the optional seam exactly when the archival releases occupancy.
     """
     _require_uuid_command(profile_id, "profile_id")
     _require_uuid_command(workspace_id, "workspace_id")
@@ -423,6 +458,25 @@ def abandon_task(
             workspace_id=str(workspace_id),
             task_id=str(task_id),
         )
+        # --- Phase A0: authorization and currentness before any runtime I/O ---
+        with composed_transaction(pool) as transaction_pool:
+            require_account_operational(transaction_pool, profile_id=profile_id)
+            require_workspace_task(
+                transaction_pool,
+                profile_id=profile_id,
+                workspace_id=workspace_id,
+                task_id=task_id,
+            )
+            # The advisory pre-lock currentness check: the exact token must
+            # address a current, uncommitted Task before any session is
+            # read or consulted; Phase B re-proves everything under the
+            # Task row lock.
+            require_current_task(
+                transaction_pool,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                expected_state_token=expected_state_token,
+            )
         # --- Phase A: the bounded run-activity inspection (no transaction) ---
         _inspect_bound_sessions(
             pool,
@@ -436,6 +490,7 @@ def abandon_task(
             workspace_id=workspace_id,
             task_id=task_id,
             expected_state_token=expected_state_token,
+            queue_wake=queue_wake,
         )
 
 
@@ -446,6 +501,7 @@ def _abandon_decision_composition(
     workspace_id: UUID,
     task_id: UUID,
     expected_state_token: UUID,
+    queue_wake: TaskQueueWakeSubmission | None = None,
 ) -> TaskAbandonOutcome:
     """The one shared short decision transaction (Phase B) and its follow-up.
 
@@ -562,7 +618,16 @@ def _abandon_decision_composition(
                 "the task's terminalization could not be committed; the abandonment is stale"
             )
     # --- Phase C: the archive-only final finalization, strictly after ---
-    arrange_task_terminal_finalization(pool, None, workspace_id=workspace_id, task_id=task_id)
+    # Deliberately no cleanup submission seam; the FIFO queue-wake invitation
+    # is wired through the optional seam and fires only when the archival
+    # actually releases capacity.
+    arrange_task_terminal_finalization(
+        pool,
+        None,
+        workspace_id=workspace_id,
+        task_id=task_id,
+        queue_wake=queue_wake,
+    )
     return TaskAbandonOutcome(
         kind=TaskAbandonOutcomeKind.ABANDONED,
         task=committed,

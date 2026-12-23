@@ -1546,6 +1546,7 @@ async def _abandon_task(call: Any, arguments: dict[str, object]) -> dict[str, ob
         task_id=task_id,
         expected_state_token=uuid_argument(arguments, "state_token"),
         acknowledge_uncertain_delivery=bool(arguments["acknowledge_uncertain_delivery"]),
+        queue_wake=F1TaskQueueWakeSubmission(_submitter(call.request)),
     )
     return {
         "kind": outcome.kind.value,

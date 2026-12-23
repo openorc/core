@@ -61,6 +61,7 @@ from openorc.services.task_cancellation import (
 from openorc.services.task_owner_abandon import TaskAbandonOutcome, TaskAbandonOutcomeKind
 from openorc.workers.invocation import SubmissionResult
 from openorc.workers.task_cleanup_operations import F1TerminalFinalizationSubmission
+from openorc.workers.task_queue_operations import F1TaskQueueWakeSubmission
 
 _OBSERVED = datetime(2026, 11, 25, 12, 0, 0, tzinfo=UTC)
 _WORKSPACE_ID = uuid4()
@@ -562,6 +563,7 @@ def abandon_seam(monkeypatch: pytest.MonkeyPatch):
         task_id: UUID,
         expected_state_token: UUID,
         acknowledge_uncertain_delivery: bool,
+        queue_wake: Any = None,
     ) -> TaskAbandonOutcome:
         calls.append(
             {
@@ -572,6 +574,7 @@ def abandon_seam(monkeypatch: pytest.MonkeyPatch):
                 "task_id": task_id,
                 "expected_state_token": expected_state_token,
                 "acknowledge_uncertain_delivery": acknowledge_uncertain_delivery,
+                "queue_wake": queue_wake,
             }
         )
         return _abandon_outcome()
@@ -615,6 +618,9 @@ def test_the_abandon_command_projects_the_committed_terminalization_truthfully(
     assert call["acknowledge_uncertain_delivery"] is True
     assert call["profile_id"] == owner_profile.id
     assert call["inspection_source"] is inspection_sentinel
+    # The FIFO queue-wake seam is composed: the archival's capacity release
+    # wakes the Workspace admission exactly when it releases occupancy.
+    assert isinstance(call["queue_wake"], F1TaskQueueWakeSubmission)
 
 
 @pytest.mark.parametrize(

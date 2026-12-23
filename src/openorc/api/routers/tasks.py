@@ -188,6 +188,7 @@ from openorc.workers.invocation import (
     WorkflowRoleRef,
 )
 from openorc.workers.task_cleanup_operations import F1TerminalFinalizationSubmission
+from openorc.workers.task_queue_operations import F1TaskQueueWakeSubmission
 from openorc.workers.task_workflow import (
     F1AuthorizedRetrySubmission,
     submit_authorized_implementation_after_approval,
@@ -1043,6 +1044,7 @@ def abandon_task(
     """
     settings: Settings = request.app.state.settings
     observer = getattr(request.app.state, "detached_turn_observer", None)
+    submitter: OperationSubmitter = request.app.state.operation_submitter
     outcome = task_owner_abandon.abandon_task(
         get_database_pool(settings),
         observer,
@@ -1051,6 +1053,7 @@ def abandon_task(
         task_id=task_id,
         expected_state_token=command.state_token,
         acknowledge_uncertain_delivery=command.acknowledge_uncertain_delivery,
+        queue_wake=F1TaskQueueWakeSubmission(submitter),
     )
     return TaskAbandonOutcomeRead(
         kind=outcome.kind.value,

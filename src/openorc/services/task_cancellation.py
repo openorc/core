@@ -447,7 +447,10 @@ def _require_cancel_eligible_status(task: Task) -> None:
 
 
 def _require_runtime_work_accounted(
-    transaction_pool: DatabasePool, *, task: Task
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    exempt_send_claim_id: UUID | None = None,
 ) -> tuple[Execution, ...]:
     """Veto cancellation while any durable runtime work fact is outstanding.
 
@@ -490,6 +493,15 @@ def _require_runtime_work_accounted(
     PR-creation effect — an uncertain create or a confirmed-but-unreconciled
     creation — vetoes Cancel on its own, while a block that positively
     accounts a non-creation does not.
+
+    The optional ``exempt_send_claim_id`` (issue #575) is the controlled
+    abandonment's surgical exemption: exactly one claim the abandonment
+    command owns — the single claimed ``planning_revise_dispatch`` send
+    claim whose correlated receipt the eligibility predicate positively
+    proved claimed with no acknowledged admission and no staged evidence.
+    Only that one claim is exempted from the send-claim veto; every other
+    outstanding-work family applies unchanged. No ordinary Cancel caller
+    supplies it.
 
     Returns the accounted open Executions — the interrupted attempts the
     Owner Cancel is authorized to finalize terminal ``CANCELLED`` in the
@@ -580,7 +592,11 @@ def _require_runtime_work_accounted(
                 "the task has a pending runtime request; a runtime turn is unaccounted"
             )
     _require_send_claims_accounted(
-        transaction_pool, task=task, pull_request=pull_request, intents=intents
+        transaction_pool,
+        task=task,
+        pull_request=pull_request,
+        intents=intents,
+        exempt_claim_id=exempt_send_claim_id,
     )
     _require_bootstrap_accounted(transaction_pool, task=task, intents=intents)
     _require_review_dispatches_accounted(
@@ -673,6 +689,7 @@ def _require_send_claims_accounted(
     task: Task,
     pull_request: TaskPullRequest | None,
     intents: Sequence[TaskInterruptIntent],
+    exempt_claim_id: UUID | None = None,
 ) -> None:
     """Veto while an F2 send claim is conservatively claimed on its subject.
 
@@ -682,12 +699,17 @@ def _require_send_claims_accounted(
     forms. A claimed claim whose exact subject truthfully moved on is
     superseded history and never vetoes; a claim whose exact turn a settled
     current-episode stop positively interrupted is accounted work (issue
-    #510); anything else cannot be safely accounted for.
+    #510); anything else cannot be safely accounted for. The optional
+    ``exempt_claim_id`` is the issue #575 controlled abandonment's surgical
+    exemption for the single claim it owns — every other claimed claim
+    vetoes unchanged.
     """
     for claim in send_claim_records.list_task_runtime_send_claims(
         transaction_pool, task_id=task.id
     ):
         if claim.status is not TaskRuntimeSendClaimStatus.CLAIMED:
+            continue
+        if exempt_claim_id is not None and claim.id == exempt_claim_id:
             continue
         if _send_claim_subject_superseded(
             transaction_pool, task=task, claim=claim, pull_request=pull_request

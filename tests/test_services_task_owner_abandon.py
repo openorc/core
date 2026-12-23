@@ -24,9 +24,11 @@ from openorc.services import task_owner_abandon
 from openorc.services.errors import (
     ConflictError,
     InvalidCommandError,
+    NotFoundError,
     StaleOperationError,
 )
 from openorc.services.task_owner_abandon import abandon_task
+from tests.fakes.task_rows import task_row as _fake_task_row
 from tests.test_services_task_abort import _intent_row
 from tests.test_services_task_detached_turn_correlation import (
     _execution_row,
@@ -89,6 +91,20 @@ _GATE_READ = _sql_has("from openorc.owner_gates where id = %s")
 _BLOCK_READ = _sql_has("from openorc.task_blocks where id = %s")
 _EPISODE_READ = _sql_has("from openorc.operational_failure_episodes where id = %s")
 _INTENTS_LIST = _sql_has("from openorc.task_interrupt_intents")
+_RESUME_OPEN_LIST = _sql_has(
+    "from openorc.task_resume_intents", "status in ('authorized', 'dispatched')"
+)
+_RESUME_ALL_LIST = _sql_lacks(_sql_has("from openorc.task_resume_intents"), "status in")
+_RUNTIME_REQUESTS_LIST = _sql_has("from openorc.runtime_requests", "where task_id = %s order by")
+_ATTEMPTS_LIST = _sql_has(
+    "from openorc.operational_failure_attempts", "where episode_id = %s order by"
+)
+_BOOTSTRAP_EVIDENCE_READ = _sql_has(
+    "select planning_bootstrap_claim_token", "from openorc.tasks where id = %s"
+)
+_CURRENT_BLOCKS_LIST = _sql_has("from openorc.task_blocks", "resolved_at is null order by")
+_REVIEW_ITERATION_READ = _sql_has("from openorc.review_iterations where id = %s")
+_LOOP_ITERATIONS_READ = _sql_has("from openorc.review_iterations where review_loop_id = %s")
 _PR_READ = _sql_has("from openorc.task_pull_requests", "where task_id = %s")
 _EXECUTIONS_LIST = _sql_has("from openorc.executions")
 _CLAIMS_LIST = _sql_has("from openorc.task_runtime_send_claims", "where task_id = %s order by")
@@ -230,6 +246,15 @@ class _FakeInspectionSource:
         return self._verdicts.get(external_session_id, SessionRunActivityVerdict.NO_KNOWN_ACTIVITY)
 
 
+def _script_phase_a0(conn: ScriptedConnection, *, task_row: Any = _BLOCKED_TASK_ROW) -> None:
+    """Script the Phase-A0 authorization pass (before any runtime I/O)."""
+    conn.on(_ACCOUNT_BARRIER, _ACCOUNT_OPERATIONAL_ROW)
+    conn.on(_WORKSPACE_READ, _ws_row())
+    # require_workspace_task's task read plus require_current_task's re-read.
+    conn.on(_TASK_READ, task_row)
+    conn.on(_TASK_READ, task_row)
+
+
 def _script_phase_a(conn: ScriptedConnection) -> None:
     """Script both role bindings' read-only Phase-A resolution reads."""
     producer, reviewer = (
@@ -247,7 +272,10 @@ def _script_stranded_decision(
     gate_row: Any = _GATE_ROW,
     block_row: Any = _BLOCK_ROW,
     episode_row: Any = _EPISODE_ROW,
+    attempts: Any = None,
     intents: Any = None,
+    resume_intents: Any = None,
+    runtime_requests: Any = None,
     pull_request: Any = None,
     executions: Any = None,
     claims: Any = None,
@@ -256,12 +284,24 @@ def _script_stranded_decision(
     receipt_row: Any = _RECEIPT_ROW,
     staged: Any = None,
     loops: Any = None,
+    current_blocks: Any = None,
     resolved_gate_row: Any = _RESOLVED_GATE_ROW,
     cleared_task_row: Any = _CLEARED_TASK_ROW,
     committed_task_row: Any = _COMMITTED_TASK_ROW,
 ) -> None:
-    """Script the one shared decision transaction's exact durable sequence."""
+    # The bootstrap-evidence read's SQL also satisfies the plain Task-read
+    # predicate, so its handler is registered first and outranks it.
+    conn.on(_BOOTSTRAP_EVIDENCE_READ, None)
+    """Script the full authorized command sequence, in consumption order:
+    the Phase-A0 authorization pass, the Phase-A session reads, and the one
+    shared decision transaction (the reused cancellation accounting guard's
+    reads included, with its publication and review-dispatch families)."""
+    # --- Phase A0: authorization and currentness before any runtime I/O ---
+    _script_phase_a0(conn, task_row=task_row)
+    # --- Phase A: both exact bound sessions' reads ---
+    # --- Phase A: both exact bound sessions' reads ---
     _script_phase_a(conn)
+    # --- Phase B: the one shared short decision transaction ---
     conn.on(_ACCOUNT_BARRIER, _ACCOUNT_OPERATIONAL_ROW)
     conn.on(_WORKSPACE_READ, _ws_row())
     conn.on_repeat(_TASK_READ, task_row)
@@ -269,7 +309,7 @@ def _script_stranded_decision(
     conn.on_repeat(_GATE_READ, gate_row)
     conn.on(_BLOCK_READ, block_row)
     conn.on(_EPISODE_READ, episode_row)
-    conn.on(_INTENTS_LIST, [] if intents is None else intents)
+    conn.on(_ATTEMPTS_LIST, [] if attempts is None else attempts)
     conn.on(_PR_READ, pull_request)
     conn.on(_EXECUTIONS_LIST, [] if executions is None else executions)
     producer_row, reviewer_row = (
@@ -280,9 +320,21 @@ def _script_stranded_decision(
     conn.on(_SESSION_READ, reviewer_row)
     conn.on(_CLAIMS_LIST, [claim_row] if claims is None else claims)
     conn.on(_RECEIPTS_LIST, [receipt_row] if receipts is None else receipts)
+    conn.on(_STAGED_PLAIN, staged)
+    # --- the reused cancellation accounting guard's reads ---
+    conn.on(_PR_READ, pull_request)
+    conn.on(_INTENTS_LIST, [] if intents is None else intents)
+    conn.on(_RESUME_OPEN_LIST, [] if resume_intents is None else resume_intents)
+    conn.on(_RESUME_ALL_LIST, [] if resume_intents is None else resume_intents)
+    conn.on(_EXECUTIONS_LIST, [] if executions is None else executions)
+    conn.on(_RUNTIME_REQUESTS_LIST, [] if runtime_requests is None else runtime_requests)
+    conn.on(_CLAIMS_LIST, [claim_row] if claims is None else claims)
+    conn.on(_BOOTSTRAP_EVIDENCE_READ, None)
+    conn.on(_LOOP_LIST, [] if loops is None else loops)
+    conn.on(_CURRENT_BLOCKS_LIST, [] if current_blocks is None else current_blocks)
+    # --- the locked claim/receipt re-verification ---
     conn.on(_CLAIM_LOCK, claim_row)
     conn.on(_RECEIPT_LOCK, receipt_row)
-    conn.on(_STAGED_PLAIN, staged)
     conn.on(_STAGED_LOCK, staged)
     conn.on(_GATE_RESOLVE, resolved_gate_row)
     conn.on(_GATE_TASK_CLEAR, cleared_task_row)
@@ -315,10 +367,12 @@ def _abandon(
 def test_the_controlled_abandonment_commits_and_finalizes_archive_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    arranged: list[tuple[str, Any]] = []
+    arranged: list[tuple[str, Any, Any | None]] = []
 
-    def _arrange(pool: DatabasePool, submission: Any, *, workspace_id: UUID, task_id: UUID) -> Any:
-        arranged.append((str(task_id), submission))
+    def _arrange(
+        pool: DatabasePool, submission: Any, *, workspace_id: UUID, task_id: UUID, **kwargs: Any
+    ) -> Any:
+        arranged.append((str(task_id), submission, kwargs.get("queue_wake")))
         return None
 
     monkeypatch.setattr(task_owner_abandon, "arrange_task_terminal_finalization", _arrange)
@@ -340,7 +394,7 @@ def test_the_controlled_abandonment_commits_and_finalizes_archive_only(
     assert not any("update openorc.task_runtime_send_claims" in sql for sql in executed)
     assert not any("update openorc.task_hub_run_receipts" in sql for sql in executed)
     # The final finalization is explicitly archive-only: no cleanup submission.
-    assert arranged == [(str(_TASK_ID), None)]
+    assert arranged == [(str(_TASK_ID), None, None)]
 
 
 def test_a_missing_or_false_acknowledgement_refuses_before_any_effect() -> None:
@@ -371,6 +425,7 @@ def test_a_stale_state_token_is_a_truthful_refusal(monkeypatch: pytest.MonkeyPat
 
 def test_an_active_or_queued_run_refuses_without_any_effect() -> None:
     conn = ScriptedConnection()
+    _script_phase_a0(conn)
     _script_phase_a(conn)
     source = _FakeInspectionSource(
         verdicts={_PRODUCER_EXTERNAL: SessionRunActivityVerdict.ACTIVE_OR_QUEUED_RUN}
@@ -384,6 +439,7 @@ def test_an_active_or_queued_run_refuses_without_any_effect() -> None:
 
 def test_an_inconclusive_inspection_refuses_fail_closed() -> None:
     conn = ScriptedConnection()
+    _script_phase_a0(conn)
     _script_phase_a(conn)
     source = _FakeInspectionSource(
         verdicts={_PRODUCER_EXTERNAL: SessionRunActivityVerdict.UNRESOLVED_ACTIVITY}
@@ -394,6 +450,7 @@ def test_an_inconclusive_inspection_refuses_fail_closed() -> None:
 
 def test_a_failed_consultation_refuses_fail_closed() -> None:
     conn = ScriptedConnection()
+    _script_phase_a0(conn)
     _script_phase_a(conn)
     source = _FakeInspectionSource(error=RuntimeError("transport down"))
     with pytest.raises(ConflictError, match="inspection failed"):
@@ -402,9 +459,10 @@ def test_a_failed_consultation_refuses_fail_closed() -> None:
 
 def test_an_unavailable_inspection_seam_refuses_fail_closed() -> None:
     conn = ScriptedConnection()
+    _script_phase_a0(conn)
     with pytest.raises(ConflictError, match="inspection seam is unavailable"):
         _abandon(conn, None)
-    assert conn.executed == []
+    assert not any("task_agent_sessions" in sql for sql, _ in conn.executed)
 
 
 # --- the stranded-shape eligibility negatives ------------------------------------
@@ -485,7 +543,9 @@ def test_an_escalation_episode_mismatch_refuses(monkeypatch: pytest.MonkeyPatch)
 
 def test_an_outstanding_owner_interrupt_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
     with _stranded_refusal(
-        monkeypatch, "owner activity interruption", intents=[_intent_row()]
+        monkeypatch,
+        "not settled",
+        intents=[_intent_row(status="unsettled")],
     ) as conn:
         _abandon(conn, _FakeInspectionSource())
 
@@ -573,3 +633,170 @@ def test_a_committed_terminalization_is_a_truthful_second_refusal(
         task_row=_COMMITTED_TASK_ROW,
     ) as conn:
         _abandon(conn, _FakeInspectionSource())
+
+
+# --- the reused accounting safeguards' representative regressions ---------------
+
+
+def test_an_unconsumed_authorized_retry_attempt_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _stranded_refusal(
+        monkeypatch,
+        "unconsumed authorized retry attempt",
+        attempts=[
+            (
+                uuid4(),
+                _WORKSPACE_ID,
+                _TASK_ID,
+                _EPISODE_ID,
+                2,
+                "prior_authorized",
+                _CLAIM_ID,
+                "runtime_delivery_uncertain",
+                _OBSERVED,
+                None,
+                None,
+                _OBSERVED,
+            )
+        ],
+    ) as conn:
+        _abandon(conn, _FakeInspectionSource())
+
+
+def test_an_open_resume_record_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _stranded_refusal(
+        monkeypatch,
+        "session-resume record",
+        resume_intents=[
+            (
+                uuid4(),
+                _WORKSPACE_ID,
+                _TASK_ID,
+                _PRODUCER_SESSION_ID,
+                _BLOCK_ID,
+                "producer",
+                _PRODUCER_EXTERNAL,
+                _OWNER_PROFILE_ID,
+                "authorized",
+                {},
+                {},
+                _OBSERVED,
+                _OBSERVED,
+            )
+        ],
+    ) as conn:
+        _abandon(conn, _FakeInspectionSource())
+
+
+def test_a_pending_runtime_request_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _stranded_refusal(
+        monkeypatch,
+        "pending runtime request",
+        runtime_requests=[
+            (
+                uuid4(),
+                _WORKSPACE_ID,
+                _TASK_ID,
+                _PRODUCER_SESSION_ID,
+                "action_approval",
+                "ext-approval-1",
+                "pending",
+                None,
+                None,
+                _OBSERVED,
+            )
+        ],
+    ) as conn:
+        _abandon(conn, _FakeInspectionSource())
+
+
+def test_another_claimed_send_claim_of_a_different_family_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = (
+        uuid4(),
+        _WORKSPACE_ID,
+        _TASK_ID,
+        "initial_plan_dispatch",
+        _PRODUCER_SESSION_ID,
+        None,
+        None,
+        None,
+        None,
+        "claimed",
+        {},
+        _OBSERVED,
+        None,
+        _OBSERVED,
+    )
+    with _stranded_refusal(
+        monkeypatch,
+        "unsettled runtime send claim",
+        claims=[_CLAIM_ROW, other],
+    ) as conn:
+        _abandon(conn, _FakeInspectionSource())
+
+
+def test_a_superseded_planning_revision_subject_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _stranded_refusal(
+        monkeypatch,
+        "no longer addresses the task's current subject",
+        task_row=_fake_task_row(
+            id=_TASK_ID,
+            workspace_id=_WORKSPACE_ID,
+            repository_id=uuid4(),
+            github_issue_id=503,
+            status="blocked",
+            state_token=_STATE_TOKEN,
+            current_owner_gate_id=_GATE_ID,
+            current_plan_revision_id=uuid4(),
+            source_requirements_fingerprint="a" * 64,
+            created_at=_OBSERVED,
+            updated_at=_OBSERVED,
+        ),
+    ) as conn:
+        conn.on(
+            _REVIEW_ITERATION_READ,
+            (
+                _REVIEW_ITERATION_ID,
+                _WORKSPACE_ID,
+                _TASK_ID,
+                uuid4(),
+                1,
+                uuid4(),
+                None,
+                None,
+                "changes_requested",
+                "revise please",
+                ["fix the stranded dispatch"],
+                _OBSERVED,
+                _OBSERVED,
+            ),
+        )
+        _abandon(conn, _FakeInspectionSource())
+
+
+# --- the authorization-first boundary -------------------------------------------
+
+
+def test_a_foreign_workspace_refuses_before_any_runtime_consultation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    arranged: list[Any] = []
+    monkeypatch.setattr(
+        task_owner_abandon,
+        "arrange_task_terminal_finalization",
+        lambda *a, **k: arranged.append(a),
+    )
+    conn = ScriptedConnection()
+    conn.on(_ACCOUNT_BARRIER, _ACCOUNT_OPERATIONAL_ROW)
+    conn.on(_WORKSPACE_READ, _ws_row(owner=uuid4()))
+    source = _FakeInspectionSource()
+    with pytest.raises(NotFoundError):
+        _abandon(conn, source)
+    assert source.consulted == []
+    assert not any("task_agent_sessions" in sql for sql, _ in conn.executed)
+    assert arranged == []
