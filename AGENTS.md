@@ -2,13 +2,13 @@
 
 ## Product and repository boundaries
 
-OpenOrc is a Cline-first, runtime-neutral control plane for governed GitHub-backed engineering. It coordinates work; it does not replace GitHub, CI, coding runtimes, models or observability systems.
+OpenOrc is a runtime-neutral control plane for governed GitHub-backed engineering, currently integrated with Cline. It is a component of the wider AI engineering factory: it coordinates work; it does not replace GitHub, CI, coding runtimes, models, external Planner/Operator clients or observability systems.
 
 Core is the complete ELv2 source-available headless product, including Supabase persistence/auth and the supported Cline adapter. Core owns shared identity, authorization, workflow and client-independent API contracts, not a first-party frontend. The proprietary Vue client and hosted extensions belong to Cloud. Self-hosters supply their own client and browser authentication/consent surfaces where needed. Cloud may depend on Core; Core must not depend on Cloud or assume hosted billing or infrastructure. Preserve the Node/TypeScript Cline SDK bridge independently of any frontend tooling.
 
 - GitHub owns engineering requirements, committed code, PRs, checks and merge policy/outcomes. Webhooks trigger authoritative reconciliation.
 - Postgres owns durable OpenOrc workflow and authority. Runtimes own conversations, private execution state and native credentials. Queue state, transcripts and telemetry are not workflow authority.
-- API and worker entrypoints are thin transports over shared services/domain. Any MCP transport must likewise project the existing services, not duplicate authority or proxy REST. Persistence owns durable representation; adapters own external mechanics and normalized evidence. Keep shared workflow runtime-neutral and independent of client presentation.
+- API and worker entrypoints are thin transports over shared services/domain. The MCP transport likewise projects the existing services; it must not duplicate authority or proxy REST. Persistence owns durable representation; adapters own external mechanics and normalized evidence. Keep shared workflow runtime-neutral and independent of client presentation.
 - Workspace isolation is a security boundary. Fail closed on unauthorized, stale or ambiguous authority. Never commit secrets, log sensitive content or store raw secrets in ordinary application tables. Credentials belong to their direct consumer.
 
 ## Workflow invariants
