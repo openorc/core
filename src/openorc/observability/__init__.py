@@ -8,6 +8,15 @@ attribute vocabulary, and API request correlation. See
 
 from __future__ import annotations
 
+from openorc.observability.admission import (
+    ADMISSION_REASON_ALLOWLIST,
+    ADMISSION_STAGE_ALLOWLIST,
+    SDK_ADMISSION_STAGES,
+    AdmissionDiagnosticContext,
+    admission_diagnostic_context,
+    admission_diagnostic_context_snapshot,
+    emit_runtime_admission_uncertain,
+)
 from openorc.observability.attributes import (
     CONNECTION_ID,
     EXECUTION_ID,
@@ -46,6 +55,9 @@ from openorc.observability.tracing import (
 )
 
 __all__ = [
+    "ADMISSION_REASON_ALLOWLIST",
+    "ADMISSION_STAGE_ALLOWLIST",
+    "AdmissionDiagnosticContext",
     "CONNECTION_ID",
     "EXECUTION_ID",
     "GITHUB_HEAD_SHA",
@@ -66,6 +78,9 @@ __all__ = [
     "ObservabilitySurface",
     "ObservabilityTerminalError",
     "REQUEST_ID_CONTEXT",
+    "SDK_ADMISSION_STAGES",
+    "admission_diagnostic_context",
+    "admission_diagnostic_context_snapshot",
     "annotate_span",
     "application_span",
     "application_tracer",
@@ -73,5 +88,6 @@ __all__ = [
     "injected_tracer_source",
     "observability_status",
     "request_log_enrichment_filter",
+    "emit_runtime_admission_uncertain",
     "shutdown_observability",
 ]

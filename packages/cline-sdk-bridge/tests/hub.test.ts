@@ -97,7 +97,10 @@ describe("hub run admission (enqueue)", () => {
     const bridge = await connectedBridge(fake);
     bridge.feed(`${requestLine(2, "enqueue", { session_id: "s1", prompt: "turn" })}\n`);
     await until(() => (bridge.frames.some((frame) => frame["id"] === 2) ? true : undefined));
-    expect(errorOf(bridge.frames, 2).data).toEqual({ kind: "uncertain_outcome" });
+    expect(errorOf(bridge.frames, 2).data).toEqual({
+      kind: "uncertain_outcome",
+      diagnostic: { stage: "unknown", reason: "command_timeout" },
+    });
     expect(fake.callsOf("enqueue").length).toBe(1);
   });
 
@@ -113,7 +116,10 @@ describe("hub run admission (enqueue)", () => {
     // dispatch, which is never proof of non-delivery or refusal.
     fake.deferred("parked-enqueue").reject(hubTransportError("hub_connection_closed", 1006));
     await until(() => (bridge.frames.some((frame) => frame["id"] === 2) ? true : undefined));
-    expect(errorOf(bridge.frames, 2).data).toEqual({ kind: "uncertain_outcome" });
+    expect(errorOf(bridge.frames, 2).data).toEqual({
+      kind: "uncertain_outcome",
+      diagnostic: { stage: "unknown", reason: "connection_closed" },
+    });
     expect(fake.callsOf("enqueue").length).toBe(1);
   });
 
@@ -131,8 +137,128 @@ describe("hub run admission (enqueue)", () => {
     for (let index = 0; index < malformedAcks.length; index += 1) {
       bridge.feed(`${requestLine(10 + index, "enqueue", { session_id: "s1", prompt: "turn" })}\n`);
       await until(() => (bridge.frames.some((frame) => frame["id"] === 10 + index) ? true : undefined));
-      expect(errorOf(bridge.frames, 10 + index).data).toEqual({ kind: "uncertain_outcome" });
+      expect(errorOf(bridge.frames, 10 + index).data).toEqual({
+        kind: "uncertain_outcome",
+        diagnostic: { stage: "reply_received", reason: "invalid_ack" },
+      });
     }
+  });
+
+  it("carries bounded stage/reason evidence on uncertain enqueue failures (issue #564)", async () => {
+    const cases: Array<{
+      name: string;
+      error: Error;
+      trackedStage: string;
+      diagnostic: { stage: string; reason: string };
+    }> = [
+      {
+        name: "dispatch timeout after the SDK dispatch callback",
+        error: hubCommandTimeoutError(),
+        trackedStage: "dispatch_callback",
+        diagnostic: { stage: "dispatch_callback", reason: "command_timeout" },
+      },
+      {
+        name: "connect timeout while acquiring the hub attachment",
+        error: hubTransportError("hub_connect_timeout"),
+        trackedStage: "hub_acquire",
+        diagnostic: { stage: "hub_acquire", reason: "connect_timeout" },
+      },
+      {
+        name: "connect failure while acquiring the hub attachment",
+        error: hubTransportError("hub_connect_failed"),
+        trackedStage: "hub_acquire",
+        diagnostic: { stage: "hub_acquire", reason: "connect_failed" },
+      },
+      {
+        name: "connection closed around the pending command",
+        error: hubTransportError("hub_connection_closed"),
+        trackedStage: "command_pending",
+        diagnostic: { stage: "command_pending", reason: "connection_closed" },
+      },
+      {
+        name: "connection not open at the command boundary",
+        error: hubTransportError("hub_connection_not_open"),
+        trackedStage: "reply_received",
+        diagnostic: { stage: "reply_received", reason: "connection_not_open" },
+      },
+    ];
+    for (const [index, testCase] of cases.entries()) {
+      const fake = new FakeClineCoreClient();
+      fake.enqueueTrackedStageOverride = testCase.trackedStage;
+      fake.script("enqueue", [{ error: testCase.error }]);
+      const bridge = await connectedBridge(fake);
+      bridge.feed(`${requestLine(20 + index, "enqueue", { session_id: "s1", prompt: "turn" })}\n`);
+      await until(() => (bridge.frames.some((frame) => frame["id"] === 20 + index) ? true : undefined));
+      expect(errorOf(bridge.frames, 20 + index).data).toEqual({
+        kind: "uncertain_outcome",
+        diagnostic: testCase.diagnostic,
+      });
+      expect(fake.callsOf("enqueue").length).toBe(1);
+    }
+  });
+
+  it("degrades unknown and malformed evidence to the closed vocabulary with no raw leakage (issue #564)", async () => {
+    const cases: Array<{
+      error: Error;
+      trackedStage: string | undefined;
+      reason: string;
+      expectedStage: string;
+    }> = [
+      {
+        error: hubCommandTimeoutError(),
+        trackedStage: "HUB_EVIL STAGE \u0007 with spaces",
+        reason: "command_timeout",
+        expectedStage: "unknown",
+      },
+      {
+        error: hubTransportError("hub_connection_closed"),
+        trackedStage: "not_a_real_stage",
+        reason: "connection_closed",
+        expectedStage: "unknown",
+      },
+      {
+        error: new Error("unrecognized failure shape"),
+        trackedStage: undefined,
+        reason: "unknown",
+        expectedStage: "unknown",
+      },
+      {
+        // A valid tracked value flows through the bounded boundary verbatim.
+        error: hubTransportError("hub_connect_failed"),
+        trackedStage: "hub_acquire",
+        reason: "connect_failed",
+        expectedStage: "hub_acquire",
+      },
+    ];
+    for (const [index, testCase] of cases.entries()) {
+      const fake = new FakeClineCoreClient();
+      if (testCase.trackedStage !== undefined) {
+        fake.enqueueTrackedStageOverride = testCase.trackedStage;
+      }
+      fake.script("enqueue", [{ error: testCase.error }]);
+      const bridge = await connectedBridge(fake);
+      bridge.feed(`${requestLine(40 + index, "enqueue", { session_id: "s1", prompt: "turn" })}\n`);
+      await until(() => (bridge.frames.some((frame) => frame["id"] === 40 + index) ? true : undefined));
+      const data = errorOf(bridge.frames, 40 + index).data as Record<string, unknown>;
+      // Exactly the bounded keys survive; raw junk never reaches the wire.
+      expect(data).toEqual({
+        kind: "uncertain_outcome",
+        diagnostic: { stage: testCase.expectedStage, reason: testCase.reason },
+      });
+    }
+  });
+
+  it("keeps explicit admission refusals free of admission diagnostics (issue #564)", async () => {
+    const fake = new FakeClineCoreClient();
+    fake.enqueueTrackedStageOverride = "command_pending";
+    fake.script("enqueue", [{ error: hubCommandRefusal("run_admission_rejected") }]);
+    const bridge = await connectedBridge(fake);
+    bridge.feed(`${requestLine(60, "enqueue", { session_id: "s1", prompt: "turn" })}\n`);
+    await until(() => (bridge.frames.some((frame) => frame["id"] === 60) ? true : undefined));
+    expect(errorOf(bridge.frames, 60).data).toEqual({
+      kind: "sdk_operation_rejected",
+      code: "run_admission_rejected",
+    });
   });
 
   it("rejects enqueue before an attachment exists as a wire protocol error", async () => {

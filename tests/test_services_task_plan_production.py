@@ -30,6 +30,7 @@ Postgres. No live GitHub, runtime, or Postgres access.
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -43,6 +44,12 @@ from openorc.adapters.agent_runtime.errors import (
     AgentRuntimeUnavailableError,
 )
 from openorc.adapters.agent_runtime.results import AgentSessionCreationRequest
+from openorc.adapters.cline import (
+    ClineAdapter,
+    ClineConstructionContext,
+    ClineConstructionContextResolver,
+    ClineSessionIdentity,
+)
 from openorc.adapters.github import (
     GitHubAppClient,
     GitHubAuthorizationRejectedError,
@@ -60,6 +67,7 @@ from openorc.domain.send_claims import (
 )
 from openorc.domain.sessions import TaskAgentSession
 from openorc.domain.tasks import Task, TaskStatus
+from openorc.observability import admission_diagnostic_context_snapshot
 from openorc.persistence.pool import DatabasePool
 from openorc.protocol.interaction import PlanInteraction
 from openorc.protocol.models import PlanResult
@@ -88,6 +96,12 @@ from tests.fakes.agent_runtime import (
     session_ready_candidate,
 )
 from tests.fakes.task_rows import task_row
+from tests.test_adapters_cline_bridge_process import (
+    _make_backend,
+    _recorded_calls,
+    _remote_config,
+    _scripted_child,
+)
 
 _OBSERVED = datetime(2026, 10, 19, 12, 0, 0, tzinfo=UTC)
 _WORKSPACE_ID = uuid.uuid4()
@@ -1005,7 +1019,7 @@ def _dispatch_initial_call(
 def _dispatch_revise_call(
     pool: DatabasePool,
     github: GitHubAppClient,
-    runtime: FakeAgentRuntimeAdapter,
+    runtime: Any,
     *,
     registrar: _RecordingRegistrar,
     handoff: _RecordingHandoff,
@@ -1347,6 +1361,127 @@ def test_detached_revise_dispatch_routes_the_persisted_findings_verbatim() -> No
     # The persisted findings were serialized verbatim as the admission.
     assert runtime.detached_admissions() == ((_PRODUCER_EXTERNAL_ID, _REVIEW_RESULT_SERIALIZED),)
     assert runtime.submitted_sends(_PRODUCER_EXTERNAL_ID) == ()
+    assert handoff.calls == []
+
+
+def test_an_uncertain_revise_admission_correlates_bounded_evidence_in_the_worker_log(
+    tmp_path: Any, caplog: Any
+) -> None:
+    """One uncertain REVISE admission through the real Cline adapter over a
+    scripted bridge emits exactly one searchable ``runtime_admission_uncertain``
+    warning on the calling thread (issue #564): the correct operation and the
+    committed claim/receipt IDs ride both the message and the structured
+    attributes, the scoped context is reset, the admission is attempted
+    exactly once, and the claim and receipt stay conservatively claimed with
+    no resend and no refusal."""
+    caplog.set_level(logging.WARNING)
+    script = {
+        "outcomes": {
+            "enqueue": [
+                {
+                    "error": {
+                        "kind": "uncertain_outcome",
+                        "diagnostic": {"stage": "command_pending", "reason": "command_timeout"},
+                    }
+                }
+            ]
+        }
+    }
+    command, child_env, record_path = _scripted_child(tmp_path, "revise-uncertain", script)
+    backend = _make_backend(command, child_env)
+    backend.connect(_remote_config())
+
+    class _BoundProducerResolver(ClineConstructionContextResolver):
+        """The one durable bound-Producer binding the dispatch addresses."""
+
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        def resolve_construction_context(
+            self, workspace_id: Any, task_id: Any, role: Any
+        ) -> ClineConstructionContext:  # pragma: no cover - never taken here
+            raise AssertionError("the revise dispatch admits an existing bound session")
+
+        def resolve_bound_session_context(self, session_id: str) -> ClineConstructionContext | None:
+            self.queries.append(session_id)
+            return ClineConstructionContext(
+                identity=ClineSessionIdentity(
+                    workspace_id=_WORKSPACE_ID,
+                    task_id=_TASK_ID,
+                    role=WorkflowRole.PRODUCER,
+                    connection_id=_CONNECTION_ID,
+                ),
+                runtime_config=None,
+                role_prompt_override=None,
+                cwd=None,
+                workspace_root=None,
+            )
+
+    adapter = ClineAdapter(backend, _BoundProducerResolver())
+    env = _Production()
+    current_row = _task_row(current_plan_revision_id=_REVISION_1_ID)
+    iteration_row = _iteration_row()
+    _script_revise_entry(
+        env.conn,
+        task_row=current_row,
+        revision_row=_revision_row(revision_id=_REVISION_1_ID, number=1),
+        iteration_row=iteration_row,
+        loop_row=_loop_row(),
+        producer_row=_production_ready_row(),
+    )
+    _script_claim_and_receipt(
+        env.conn,
+        task_row=current_row,
+        producer_row=_production_ready_row(),
+        claim_row=_claim_row(kind="planning_revise_dispatch", review_iteration_id=_ITERATION_ID),
+        receipt_row=_detached_receipt_row(operation="planning_revise_dispatch"),
+        iteration_row=iteration_row,
+    )
+    registrar = _RecordingRegistrar()
+    handoff = _RecordingHandoff()
+
+    with pytest.raises(ExternalOperationUncertainError):
+        _dispatch_revise_call(env.pool, env.github, adapter, registrar=registrar, handoff=handoff)
+
+    backend.dispose()
+
+    # Exactly one searchable warning with the committed attempt's safe
+    # identifiers, the last observed SDK step, the bounded reason, and the
+    # monotonic elapsed milliseconds — in the message and the attributes.
+    warnings = [
+        record for record in caplog.records if "runtime_admission_uncertain" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    record = warnings[0]
+    message = record.getMessage()
+    assert f"workspace_id={_WORKSPACE_ID}" in message
+    assert f"task_id={_TASK_ID}" in message
+    assert "operation=planning_revise_dispatch" in message
+    assert f"send_claim_id={_CLAIM_ID}" in message
+    assert f"receipt_id={_RECEIPT_ID}" in message
+    assert "stage=command_pending" in message
+    assert "reason=command_timeout" in message
+    elapsed = record.__dict__["openorc.runtime_admission_elapsed_ms"]
+    assert type(elapsed) is int and elapsed >= 0
+    assert record.__dict__["openorc.workspace_id"] == str(_WORKSPACE_ID)
+    assert record.__dict__["openorc.task_id"] == str(_TASK_ID)
+    assert record.__dict__["openorc.operation"] == "planning_revise_dispatch"
+    assert record.__dict__["openorc.send_claim_id"] == str(_CLAIM_ID)
+    assert record.__dict__["openorc.detached_turn_receipt_id"] == str(_RECEIPT_ID)
+    assert record.__dict__["openorc.runtime_admission_stage"] == "command_pending"
+    assert record.__dict__["openorc.runtime_admission_reason"] == "command_timeout"
+
+    # The scoped binding is always reset: the context does not leak past the
+    # failed dispatch.
+    assert admission_diagnostic_context_snapshot() is None
+
+    # One admission attempt, no resend, and the uncertain evidence stays
+    # conservatively claimed (no refusal, no known non-delivery).
+    enqueue_calls = [call for call in _recorded_calls(record_path) if call["method"] == "enqueue"]
+    assert len(enqueue_calls) == 1
+    assert enqueue_calls[0]["args"]["session_id"] == _PRODUCER_EXTERNAL_ID
+    assert not any(_RECEIPT_REFUSE(sql, None) for sql, _ in env.conn.executed)
+    assert not any(_known_nondelivery_update(sql, params) for sql, params in env.conn.executed)
     assert handoff.calls == []
 
 

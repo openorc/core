@@ -18,6 +18,7 @@ import type {
   SdkStartInput,
   SdkStartResult,
 } from "../../src/bridge.js";
+import { trackAdmissionStage } from "../../src/errors.js";
 import type { JsonObject } from "../../src/types.js";
 
 export interface ScriptedOutcome {
@@ -59,6 +60,12 @@ export class DeferredController {
 export class FakeClineCoreClient implements BridgeSdkClient {
   readonly calls: RecordedCall[] = [];
   disposeCount = 0;
+  /** Optional tracked-stage marker attached to thrown enqueue errors,
+   * standing in for the real client adapter's per-invocation tracker (issue
+   * #564). Valid values flow through the bounded boundary; arbitrary junk
+   * must degrade to `unknown` without raw leakage. The real tracker lives in
+   * `ClineCoreBridgeClient.enqueue`; `undefined` attaches nothing. */
+  enqueueTrackedStageOverride: string | undefined = undefined;
 
   private readonly scripts = new Map<string, ScriptedOutcome[]>();
   private readonly deferreds = new Map<string, DeferredController>();
@@ -236,6 +243,17 @@ export class FakeClineCoreClient implements BridgeSdkClient {
 
   async enqueue(input: { sessionId: string; prompt: string }): Promise<unknown> {
     this.record("enqueue", input);
+    try {
+      return await this.enqueueOutcome(input);
+    } catch (error) {
+      if (this.enqueueTrackedStageOverride !== undefined) {
+        trackAdmissionStage(error, this.enqueueTrackedStageOverride);
+      }
+      throw error;
+    }
+  }
+
+  private async enqueueOutcome(input: { sessionId: string; prompt: string }): Promise<unknown> {
     return await this.apply("enqueue", () => {
       this.requireKnown(input.sessionId);
       this.nextHubRunNumber += 1;

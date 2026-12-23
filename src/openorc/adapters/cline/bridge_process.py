@@ -50,6 +50,14 @@ identity. Admission is never delivery or execution; transport losses and
 dispatch timeouts resolve as uncertain outcomes, never as refusals, and
 never authorize a resend.
 
+Consequence tracking (issue #564): an uncertain enqueue admission carries
+bounded, sanitized evidence through the pending result — the last observed
+SDK step reported by the bridge, or the observed local bridge-process step
+when SDK progress is unavailable — and the calling thread emits one
+searchable ``runtime_admission_uncertain`` warning before backend failure
+normalization discards the evidence. Evidence is never delivery, refusal, or
+Hub-acceptance proof and never changes the outcome classification.
+
 Concurrency discipline: request frames are written atomically under a
 short write lock (never held while awaiting a reply), a dedicated reader
 thread matches replies to their exact per-generation request IDs as they
@@ -71,6 +79,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -100,7 +109,7 @@ from openorc.adapters.cline.values import (
     JsonObject,
     Subscription,
 )
-from openorc.observability import annotate_span, application_span
+from openorc.observability import annotate_span, application_span, emit_runtime_admission_uncertain
 
 __all__ = ["ClineBridgeProcessBackend"]
 
@@ -158,6 +167,32 @@ _NOT_ATTACHED_REASON = "not_attached"
 _MACHINE_CODE_PATTERN = re.compile(r"[a-z][a-z0-9_]*")
 _MAX_MACHINE_CODE_LENGTH = 64
 
+# Closed admission-diagnostic vocabularies (issue #564): the SDK-side steps
+# the bridge can report per enqueue (plus its ``unknown`` fallback) and the
+# bounded reason vocabulary mapped from qualified native evidence. Both are
+# validated independently when decoding enqueue errors; absent, malformed,
+# or unfamiliar values fall back to ``unknown`` and never change the outcome.
+_ADMISSION_STAGE_ALLOWLIST = frozenset(
+    {
+        "hub_acquire",
+        "command_pending",
+        "dispatch_callback",
+        "reply_received",
+        "unknown",
+    }
+)
+_ADMISSION_REASON_ALLOWLIST = frozenset(
+    {
+        "command_timeout",
+        "connect_timeout",
+        "connect_failed",
+        "connection_closed",
+        "connection_not_open",
+        "invalid_ack",
+        "unknown",
+    }
+)
+
 
 def _is_machine_identifier(value: object) -> bool:
     return (
@@ -169,15 +204,34 @@ def _is_machine_identifier(value: object) -> bool:
 
 @dataclass(frozen=True)
 class _Failure:
-    """Bounded, sanitized wire-failure classification; no payload content."""
+    """Bounded, sanitized wire-failure classification; no payload content.
+
+    ``admission_stage``/``admission_reason`` carry the optional bounded
+    enqueue-admission diagnostic evidence (issue #564): a bridge-reported
+    SDK-side observation, or the observed local bridge-process step when SDK
+    progress is unavailable. Absent values mean the evidence is unavailable;
+    they never change the outcome classification and never authorize
+    settlement, retry, redispatch, or release.
+    """
 
     kind: str
     reason: str | None = None
     code: str | None = None
     close_code: int | None = None
+    admission_stage: str | None = None
+    admission_reason: str | None = None
 
 
 _UNCERTAIN_FAILURE = _Failure(kind="uncertain_outcome")
+
+
+def _enqueue_local_failure(method: str, stage: str) -> _Failure:
+    """The conservative enqueue failure recording only the observed local
+    bridge-process step when SDK progress is unavailable (issue #564)."""
+    if method == "enqueue":
+        return _Failure(kind="uncertain_outcome", admission_stage=stage)
+    return _UNCERTAIN_FAILURE
+
 
 # Marker returned by result decoding when a reply violates the declared D2
 # Python shape for its operation. The stream is still aligned, so only the
@@ -189,12 +243,34 @@ class _RequestSerializationError(Exception):
     """A caller-supplied parameter object could not be serialized to wire JSON."""
 
 
-def _classify_error(error: Any) -> _Failure:
+def _decode_admission_diagnostic(data: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Decode the optional bounded enqueue-admission diagnostic evidence.
+
+    Stage and reason are validated independently against exact allowlists;
+    absent, malformed, or unfamiliar values fall back to ``unknown`` without
+    changing the outcome. A reply without any diagnostic object reports no
+    evidence at all (older bridge compatibility), which stays distinguishable
+    from an explicitly reported ``unknown``.
+    """
+    diagnostic = data.get("diagnostic")
+    if not isinstance(diagnostic, dict):
+        return None, None
+    stage = diagnostic.get("stage")
+    if stage not in _ADMISSION_STAGE_ALLOWLIST:
+        stage = "unknown"
+    reason = diagnostic.get("reason")
+    if reason not in _ADMISSION_REASON_ALLOWLIST:
+        reason = "unknown"
+    return stage, reason
+
+
+def _classify_error(error: Any, method: str | None = None) -> _Failure:
     """Map one wire ``error`` body onto the bounded failure classification.
 
     Unknown or malformed classifications resolve conservatively as an
     uncertain outcome; nothing received from the wire is ever embedded in a
-    raised error.
+    raised error. Uncertain enqueue errors additionally decode the bounded
+    admission diagnostic evidence (issue #564).
     """
     if not isinstance(error, dict):
         return _UNCERTAIN_FAILURE
@@ -208,6 +284,9 @@ def _classify_error(error: Any) -> _Failure:
         "uncertain_outcome",
         "session_not_found",
     ):
+        if kind == "uncertain_outcome" and method == "enqueue":
+            stage, admission_reason = _decode_admission_diagnostic(data)
+            return _Failure(kind=kind, admission_stage=stage, admission_reason=admission_reason)
         return _Failure(kind=kind)
     if kind == "sdk_operation_rejected":
         code = data.get("code")
@@ -445,13 +524,17 @@ class _SubscriptionEntry[EventT: (ClineSessionEvent, ClineHubEvent)]:
 class _PendingCall:
     """One in-flight request awaiting its exact reply (or a safe failure)."""
 
-    __slots__ = ("event", "method", "outcome", "request_id")
+    __slots__ = ("event", "method", "outcome", "request_id", "started")
 
     def __init__(self, request_id: str, method: str) -> None:
         self.request_id = request_id
         self.method = method
         self.event = threading.Event()
         self.outcome: tuple[bool, Any] | None = None
+        # Monotonic clock of the admission attempt (issue #564): measured
+        # from the pending-call creation through resolution, never a wall
+        # clock, never workflow authority.
+        self.started = time.monotonic()
 
 
 class _BridgeAttachment:
@@ -540,11 +623,23 @@ class _BridgeAttachment:
         have taken effect, so further use requires an explicit reconnect.
         The timed-out entry is removed, so its late reply can never satisfy
         any other call (IDs are unique per process generation).
+
+        For an enqueue call, the bounded admission evidence of the resolved
+        failure (issue #564) is emitted as one searchable warning on this
+        calling thread before backend failure normalization discards it —
+        exactly once per call, never as delivery or refusal evidence, and
+        never as authority for settlement, retry, or redispatch.
         """
         if not pending.event.wait(self._request_timeout):
             with self._lock:
                 if pending.outcome is None:
-                    pending.outcome = (False, _UNCERTAIN_FAILURE)
+                    if pending.method == "enqueue":
+                        pending.outcome = (
+                            False,
+                            _Failure(kind="uncertain_outcome", admission_stage="bridge_timeout"),
+                        )
+                    else:
+                        pending.outcome = (False, _UNCERTAIN_FAILURE)
                     self._pending.pop(pending.request_id, None)
                     pending.event.set()
             self.invalidate()
@@ -554,6 +649,14 @@ class _BridgeAttachment:
         if ok:
             return outcome
         if isinstance(outcome, _Failure):
+            if outcome.kind == "uncertain_outcome" and (
+                outcome.admission_stage is not None or outcome.admission_reason is not None
+            ):
+                emit_runtime_admission_uncertain(
+                    stage=outcome.admission_stage,
+                    reason=outcome.admission_reason,
+                    elapsed_ms=(time.monotonic() - pending.started) * 1000.0,
+                )
             raise _failure_to_error(outcome)
         raise ClineBackendUncertainOutcomeError()
 
@@ -567,13 +670,23 @@ class _BridgeAttachment:
             pending.event.set()
 
     def fail_pending(self) -> None:
-        """Resolve every outstanding call conservatively; idempotent."""
+        """Resolve every outstanding call conservatively; idempotent.
+
+        Outstanding enqueue calls record the observed local attachment-loss
+        step (issue #564); other operations keep the plain uncertainty.
+        """
         with self._lock:
             outstanding = list(self._pending.values())
             self._pending.clear()
         for pending in outstanding:
             if pending.outcome is None:
-                pending.outcome = (False, _UNCERTAIN_FAILURE)
+                if pending.method == "enqueue":
+                    pending.outcome = (
+                        False,
+                        _Failure(kind="uncertain_outcome", admission_stage="bridge_lost"),
+                    )
+                else:
+                    pending.outcome = (False, _UNCERTAIN_FAILURE)
                 pending.event.set()
 
     def register_subscription(self, entry: _SubscriptionEntry) -> None:
@@ -687,19 +800,25 @@ class _BridgeAttachment:
             # A matched response must carry exactly one of result or error;
             # anything else is malformed wire output after the operation may
             # have taken effect: the call stays an uncertain outcome and the
-            # transport is invalidated.
-            self.resolve(pending, (False, _UNCERTAIN_FAILURE))
+            # transport is invalidated. An enqueue call records the observed
+            # local step (issue #564).
+            self.resolve(
+                pending, (False, _enqueue_local_failure(pending.method, "invalid_rpc_response"))
+            )
             self.invalidate()
             return True
         if has_error:
-            self.resolve(pending, (False, _classify_error(frame["error"])))
+            self.resolve(pending, (False, _classify_error(frame["error"], pending.method)))
             return True
         decoded = _decode_result(pending.method, frame["result"])
         if decoded is _INVALID_RESULT:
             # The reply violated the declared shape after the operation may
             # have taken effect: the call stays an uncertain outcome and the
-            # transport is invalidated; further use requires a reconnect.
-            self.resolve(pending, (False, _UNCERTAIN_FAILURE))
+            # transport is invalidated; further use requires a reconnect. An
+            # enqueue call records the observed local step (issue #564).
+            self.resolve(
+                pending, (False, _enqueue_local_failure(pending.method, "invalid_rpc_result"))
+            )
             self.invalidate()
             return True
         self.resolve(pending, (True, decoded))
@@ -1001,6 +1120,7 @@ class ClineBridgeProcessBackend:
         conservatively as an uncertain outcome and invalidates the
         attachment.
         """
+        started = time.monotonic()
         try:
             pending = attachment.dispatch(method, params)
         except _RequestSerializationError:
@@ -1009,6 +1129,15 @@ class ClineBridgeProcessBackend:
             )
         except (OSError, ValueError):
             self._attachment_died(attachment)
+            if method == "enqueue":
+                # The frame was not reliably delivered: the observed local
+                # step is the write failure (issue #564). One bounded warning
+                # on this calling thread; never delivery or refusal evidence.
+                emit_runtime_admission_uncertain(
+                    stage="bridge_write_failed",
+                    reason=None,
+                    elapsed_ms=(time.monotonic() - started) * 1000.0,
+                )
             serialization_failed = ClineBackendUncertainOutcomeError()
         else:
             serialization_failed = None
