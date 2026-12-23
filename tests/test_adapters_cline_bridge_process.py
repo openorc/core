@@ -1631,6 +1631,64 @@ def test_enqueue_diagnostic_unfamiliar_values_degrade_without_leakage(
         assert sentinel not in str(raised.value)
 
 
+def test_enqueue_malformed_diagnostic_shapes_degrade_independently_without_reader_loss(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Malformed diagnostic values — unhashable JSON arrays and objects among
+    them — degrade stage and reason independently to ``unknown`` on the reader
+    thread without raising, and the attachment stays fully usable afterwards
+    (issue #564 PR review)."""
+    caplog.set_level(logging.WARNING)
+    script = {
+        "outcomes": {
+            "enqueue": [
+                {
+                    "error": {
+                        "kind": "uncertain_outcome",
+                        "diagnostic": {"stage": ["hub_acquire"], "reason": "command_timeout"},
+                    }
+                },
+                {
+                    "error": {
+                        "kind": "uncertain_outcome",
+                        "diagnostic": {"stage": "command_pending", "reason": {"deep": "junk"}},
+                    }
+                },
+                # A healthy scripted reply on the same attachment proves the
+                # reader survived and a new dispatch is served.
+                {"ok": {"run_id": "hub-run-9", "accepted_at": 1794712612935, "queue_position": 2}},
+            ]
+        }
+    }
+    command, child_env, record_path = _scripted_child(tmp_path, "enqueue-shapes", script)
+    backend = _make_backend(command, child_env)
+    backend.connect(_remote_config())
+    backend.start(_start_request())
+    with pytest.raises(ClineBackendUncertainOutcomeError):
+        backend.enqueue("sess-1", "first turn")
+    with pytest.raises(ClineBackendUncertainOutcomeError):
+        backend.enqueue("sess-1", "second turn")
+    # The same attachment still serves a successful admission: the malformed
+    # evidence never invalidated the transport and never disturbed unrelated
+    # pending calls or subscriptions.
+    admission = backend.enqueue("sess-1", "third turn")
+    assert admission == ClineRunAdmission(
+        run_id="hub-run-9", accepted_at=1794712612935, queue_position=2
+    )
+    backend.dispose()
+
+    warnings = _uncertain_admission_warnings(caplog)
+    assert len(warnings) == 2
+    first = warnings[0].getMessage()
+    second = warnings[1].getMessage()
+    assert "stage=unknown" in first and "reason=command_timeout" in first
+    assert "stage=command_pending" in second and "reason=unknown" in second
+    # Exactly three enqueue dispatches on one attachment generation: no
+    # reader death, no resend of either uncertain admission.
+    enqueue_calls = [call for call in _recorded_calls(record_path) if call["method"] == "enqueue"]
+    assert len(enqueue_calls) == 3
+
+
 def test_enqueue_error_without_diagnostic_keeps_older_bridge_compatibility(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

@@ -28,6 +28,7 @@ import type { RawData, WebSocket as StubSocket } from "ws";
 import { WebSocketServer } from "ws";
 import * as ClineSdk from "@cline/sdk";
 import type { ClineCore } from "@cline/sdk";
+import { observedAdmissionStage } from "../src/errors.js";
 import { ClineCoreBridgeClient } from "../src/sdk-client.js";
 import type { SdkHubEvent } from "../src/bridge.js";
 import type { WireRemoteConfig } from "../src/types.js";
@@ -379,11 +380,19 @@ describe("admission reuse after connection loss (issue #564)", () => {
 
     // Losing the reply of a possibly-dispatched consequential command never
     // authorizes a retransmission: exactly one frame for the third admission
-    // even though the transport died after dispatch.
+    // even though the transport died after dispatch. The tracked stage on the
+    // real pinned client's thrown failure is direct evidence that the SDK
+    // actually invoked the diagnostic dispatch callback before writing the
+    // frame (complementing the mocked-boundary coverage in
+    // sdk-client-options.test.ts).
     hub.state.scenario = "drop-after-dispatch";
-    await expect(adapter.enqueue({ sessionId: SESSION, prompt: "third turn" })).rejects.toMatchObject({
-      code: "hub_connection_closed",
-    });
+    const thrown: unknown = await adapter.enqueue({ sessionId: SESSION, prompt: "third turn" }).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(thrown).toBeInstanceOf(Error);
+    expect(thrown).toMatchObject({ code: "hub_connection_closed" });
+    expect(observedAdmissionStage(thrown)).toBe("dispatch_callback");
     expect(hub.state.enqueueFrames).toHaveLength(3);
   });
 });

@@ -157,8 +157,12 @@ def emit_runtime_admission_uncertain(
     text can pass. Exactly one warning is emitted per admission failure
     carrying evidence; callers are responsible for that one-shot discipline.
     """
-    safe_stage = stage if stage in ADMISSION_STAGE_ALLOWLIST else "unknown"
-    safe_reason = reason if reason in ADMISSION_REASON_ALLOWLIST else "unknown"
+    safe_stage = (
+        stage if isinstance(stage, str) and stage in ADMISSION_STAGE_ALLOWLIST else "unknown"
+    )
+    safe_reason = (
+        reason if isinstance(reason, str) and reason in ADMISSION_REASON_ALLOWLIST else "unknown"
+    )
     elapsed = int(round(max(0.0, float(elapsed_ms))))
     context = _ADMISSION_DIAGNOSTIC_CONTEXT.get()
     fields = [

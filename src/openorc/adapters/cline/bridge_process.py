@@ -250,16 +250,18 @@ def _decode_admission_diagnostic(data: dict[str, Any]) -> tuple[str | None, str 
     absent, malformed, or unfamiliar values fall back to ``unknown`` without
     changing the outcome. A reply without any diagnostic object reports no
     evidence at all (older bridge compatibility), which stays distinguishable
-    from an explicitly reported ``unknown``.
+    from an explicitly reported ``unknown``. Values are type-checked before
+    the membership test — malformed JSON shapes (arrays, objects, numbers)
+    degrade to ``unknown`` on the reader thread and can never raise.
     """
     diagnostic = data.get("diagnostic")
     if not isinstance(diagnostic, dict):
         return None, None
     stage = diagnostic.get("stage")
-    if stage not in _ADMISSION_STAGE_ALLOWLIST:
+    if not isinstance(stage, str) or stage not in _ADMISSION_STAGE_ALLOWLIST:
         stage = "unknown"
     reason = diagnostic.get("reason")
-    if reason not in _ADMISSION_REASON_ALLOWLIST:
+    if not isinstance(reason, str) or reason not in _ADMISSION_REASON_ALLOWLIST:
         reason = "unknown"
     return stage, reason
 

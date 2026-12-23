@@ -90,16 +90,19 @@ def test_unfamiliar_stage_and_reason_degrade_to_unknown(caplog: pytest.LogCaptur
     emit_runtime_admission_uncertain(
         stage="HUB-EVIL-STAGE with spaces", reason="EVIL-REASON-SENTINEL", elapsed_ms=-3.0
     )
+    # Non-string values (malformed JSON shapes) degrade without raising.
+    emit_runtime_admission_uncertain(stage=["hub_acquire"], reason={"deep": "junk"}, elapsed_ms=1.0)  # type: ignore[arg-type]
 
     warnings = _uncertain_warnings(caplog)
-    assert len(warnings) == 1
-    message = warnings[0].getMessage()
-    assert "stage=unknown" in message
-    assert "reason=unknown" in message
-    assert "elapsed_ms=0" in message
-    for sentinel in ("HUB-EVIL-STAGE", "EVIL-REASON-SENTINEL"):
-        assert sentinel not in message
-        assert sentinel not in str(warnings[0].__dict__)
+    assert len(warnings) == 2
+    for record in warnings:
+        message = record.getMessage()
+        assert "stage=unknown" in message
+        assert "reason=unknown" in message
+        for sentinel in ("HUB-EVIL-STAGE", "EVIL-REASON-SENTINEL", "hub_acquire", "deep"):
+            assert sentinel not in str(record.__dict__)
+    assert "elapsed_ms=0" in warnings[0].getMessage()
+    assert "elapsed_ms=1" in warnings[1].getMessage()
 
 
 def test_an_unbound_context_reports_unknown_identifiers_without_leaking(
