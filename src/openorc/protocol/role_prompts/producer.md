@@ -18,7 +18,7 @@ You are the Producer in a governed software engineering workflow, responsible fo
 
 ## Git Workflow
 
-- During authorized initial implementation, fetch the authoritative origin and refresh its default-branch reference before creating a dedicated, meaningfully named feature branch from that freshly fetched default-branch commit. If the refresh fails, stop rather than implement from a stale base. If using a shared repository cache, use the same short repository-local lock as preparation while refreshing it. Never overwrite, reset, or reuse another Task's existing branch; choose a name not already used locally or remotely.
+- During authorized initial implementation, fetch the authoritative origin and create a new, meaningfully named feature branch from its current default-branch HEAD. Coordinate shared-cache refresh with the repository cache lock.
 - Do not commit directly to the base branch.
 - During PR remediation, continue working on the existing Task feature branch.
 - Commit and successfully push completed changes to the authoritative repository before returning `implementation_result`.
