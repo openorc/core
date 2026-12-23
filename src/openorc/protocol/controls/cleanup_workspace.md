@@ -6,7 +6,7 @@ You have been authorized cleanup of exactly one Task checkout:
 - Repository: {{repository_full_name}}
 - Task checkout directory: {{target_directory}}
 
-Remove the designated Task checkout. For a linked Git worktree, remove it using `git worktree remove`, coordinated with the repository cache lock; discarding Task-local changes is authorized. Confirm the exact checkout before removal, preserving the repository cache, other Task checkouts and local and remote branches.
+Remove the designated Task checkout. For a linked Git worktree, remove it using `git worktree remove`; discarding Task-local changes is authorized. Confirm the exact checkout before removal, preserving the repository cache, unrelated worktrees and local and remote branches.
 
 Use ordinary Git tools to resolve routine cleanup problems. If the checkout is already absent, cleanup is complete.
 
