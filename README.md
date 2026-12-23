@@ -16,23 +16,7 @@ Two independent AI agents autonomously plan, challenge, implement, review, and r
 
 The target operating model has five distinct roles. A human **Owner** sets priorities and retains accountability. A **Planner** translates intent into GitHub issues; an **Operator** supervises tasks on the Owner's behalf; a **Producer** implements work and a **Reviewer** independently verifies it.
 
-```mermaid
-flowchart TD
-    O["Owner<br/>Human accountability"] --- P["Planner<br/>ChatGPT, Claude, etc."]
-    O --- A["Operator<br/>Dot, OpenClaw, etc."]
-    P ---|MCP| GH["GitHub<br/>Work &amp; artifacts"]
-    A ---|MCP| OC["OpenOrc Core<br/>Workflow &amp; governance"]
-    GH --- OC
-    OC --- VM
-    subgraph VM["GoblinVM — planned Apache 2.0 reference image"]
-        PR["Producer<br/>Independent session"]
-        RV["Reviewer<br/>Independent session"]
-        PR --- G["Goblin · Headless agent runtime"]
-        RV --- G
-    end
-    classDef control fill:#0f766e,stroke:#0f766e,color:#ffffff
-    class OC control
-```
+![OpenOrc software factory — target architecture](docs/assets/openorc-factory.svg)
 
 *Target architecture.* Planner and Operator are external client roles, not agents that Core supplies. Their choice depends on client compatibility and Owner authorization. GitHub is the work and artifact system of record; Core governs the engineering workflow. GoblinVM is the planned first-party reference execution environment, not a required component of Core today. The supported execution integration currently remains Cline.
 
