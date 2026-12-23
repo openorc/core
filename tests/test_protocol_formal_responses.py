@@ -2,10 +2,17 @@
 
 Ordinary deterministic tests: no database, no network. These prove the
 canonical v1 formal-response contract: typed results per response family,
-canonical-schema enforcement (closed fields, required/non-empty values, exact
-type/version, findings coherence), deterministic failure classification, and
-formal-object extraction that tolerates harmless presentation without ever
-inferring or repairing semantics.
+canonical-schema enforcement (required/non-empty values, exact type/version,
+findings coherence for ``CHANGES_REQUESTED``), deterministic failure
+classification, and formal-object extraction that tolerates harmless
+presentation without ever inferring or repairing semantics.
+
+Issue #565 additions: unknown extra properties are tolerated and projected
+away across all formal response families; an explicit ``ACCEPTED`` review
+outcome ignores any supplied ``findings`` value completely; and one bounded,
+expected-family-gated syntax normalization recovers a v1 ``plan_result`` whose
+plan string contains only unescaped paired double quotes around Markdown
+inline-code identifiers (optionally with a lone trailing comma).
 """
 
 from __future__ import annotations
@@ -381,11 +388,11 @@ def test_workspace_result_expected_family_mismatch_fails():
             {
                 "type": "review_result",
                 "schema_version": 1,
-                "outcome": "ACCEPTED",
-                "summary": "Implementation matches the plan.",
-                "findings": [{"summary": "S", "details": "D"}],
+                "outcome": "CHANGES_REQUESTED",
+                "summary": "Needs work.",
+                "findings": [],
             },
-            id="accepted-with-findings",
+            id="changes-requested-without-findings",
         ),
         pytest.param(
             REVIEW_RESULT_FAMILY,
@@ -394,9 +401,19 @@ def test_workspace_result_expected_family_mismatch_fails():
                 "schema_version": 1,
                 "outcome": "CHANGES_REQUESTED",
                 "summary": "Needs work.",
-                "findings": [],
             },
-            id="changes-requested-without-findings",
+            id="changes-requested-findings-omitted",
+        ),
+        pytest.param(
+            REVIEW_RESULT_FAMILY,
+            {
+                "type": "review_result",
+                "schema_version": 1,
+                "outcome": "CHANGES_REQUESTED",
+                "summary": "Needs work.",
+                "findings": None,
+            },
+            id="changes-requested-findings-null",
         ),
         pytest.param(
             REVIEW_RESULT_FAMILY,
@@ -434,11 +451,6 @@ def test_workspace_result_expected_family_mismatch_fails():
             {**_valid_payload(WORKSPACE_RESULT_FAMILY), "summary": ""},
             id="empty-summary",
         ),
-        pytest.param(
-            WORKSPACE_RESULT_FAMILY,
-            {**_valid_payload(WORKSPACE_RESULT_FAMILY), "checkout_path": "/agent/invented"},
-            id="extra-agent-supplied-path",
-        ),
     ],
 )
 def test_canonical_schema_validation_is_enforced(family: str, payload: dict[str, Any]):
@@ -446,14 +458,116 @@ def test_canonical_schema_validation_is_enforced(family: str, payload: dict[str,
         parsing.parse_formal_response(payload)
 
 
-def test_extra_provenance_field_fails_closed():
-    payload = {**_valid_payload(PLAN_RESULT_FAMILY), "provenance": "agent-claims"}
-    with pytest.raises(SchemaInvalidPayloadError):
-        parsing.parse_formal_response(payload)
+# --- unknown extra properties are tolerated and projected away (issue #565) ----------
+
+
+@pytest.mark.parametrize(
+    "family",
+    [
+        SESSION_READY_FAMILY,
+        PLAN_RESULT_FAMILY,
+        REVIEW_RESULT_FAMILY,
+        IMPLEMENTATION_RESULT_FAMILY,
+        PR_RESULT_FAMILY,
+        WORKSPACE_RESULT_FAMILY,
+    ],
+)
+def test_unknown_extra_fields_are_projected_away_identically(family: str):
+    payload = _valid_payload(family)
+    payload["provenance"] = "agent-claims"
+    payload["commit_sha"] = "0123456789abcdef0123456789abcdef01234567"
+    payload["authorized"] = True
+    expected = parsing.parse_formal_response(_json(_valid_payload(family)))
+    result = parsing.parse_formal_response(_json(payload))
+    assert result == expected
+
+
+def test_observed_plan_result_with_extra_null_notes_property_parses():
+    payload = {**_valid_payload(PLAN_RESULT_FAMILY), "notes": None}
+    result = parsing.parse_formal_response(_json(payload))
+    assert isinstance(result, PlanResult)
+    assert result.plan == _valid_payload(PLAN_RESULT_FAMILY)["plan"]
+
+
+def test_extra_fields_on_changes_requested_findings_are_projected_away():
+    payload = _changes_requested_payload()
+    payload["findings"] = [
+        {
+            "summary": "Missing tests.",
+            "details": "Add deterministic tests for the parser boundary.",
+            "severity": "high",
+            "file": "invented/path.py",
+        }
+    ]
+    result = parsing.parse_formal_response(_json(payload))
+    assert isinstance(result, ReviewResult)
+    assert result.findings == (
+        ReviewFinding(
+            summary="Missing tests.",
+            details="Add deterministic tests for the parser boundary.",
+        ),
+    )
+
+
+def test_extra_workspace_path_field_is_ignored_not_consumed():
+    payload = {**_valid_payload(WORKSPACE_RESULT_FAMILY), "checkout_path": "/agent/invented"}
+    result = parsing.parse_formal_response(_json(payload))
+    assert isinstance(result, WorkspaceResult)
+    assert result.operation == WORKSPACE_OPERATION_PREPARE
+    assert result.status == "COMPLETED"
+
+
+# --- ACCEPTED reviews ignore findings completely (issue #565) ------------------------
+
+
+_OMITTED_FINDINGS = object()
+
+
+@pytest.mark.parametrize(
+    "findings",
+    [
+        pytest.param(_OMITTED_FINDINGS, id="omitted"),
+        pytest.param(None, id="null"),
+        pytest.param([], id="empty"),
+        pytest.param([{"summary": "S", "details": "D"}], id="nonempty"),
+        pytest.param([{"summary": "Contradicts acceptance.", "details": "D"}], id="contradictory"),
+        pytest.param("not-an-array", id="wrong-shape-string"),
+        pytest.param({"unexpected": True}, id="wrong-shape-object"),
+        pytest.param([42], id="wrong-shape-items"),
+    ],
+)
+def test_accepted_review_ignores_any_findings_value(findings: Any):
+    payload = {
+        "type": "review_result",
+        "schema_version": 1,
+        "outcome": "ACCEPTED",
+        "summary": "Implementation matches the plan.",
+    }
+    if findings is not _OMITTED_FINDINGS:
+        payload["findings"] = findings
+    result = parsing.parse_formal_response(_json(payload))
+    assert isinstance(result, ReviewResult)
+    assert result.outcome == "ACCEPTED"
+    assert result.summary == "Implementation matches the plan."
+    assert result.findings == ()
+
+
+def test_accepted_review_with_findings_is_now_a_valid_protocol_result():
+    payload = {
+        "type": "review_result",
+        "schema_version": 1,
+        "outcome": "ACCEPTED",
+        "summary": "Implementation matches the plan.",
+        "findings": [{"summary": "S", "details": "D"}],
+    }
+    result = parsing.parse_formal_response(_json(payload))
+    assert isinstance(result, ReviewResult)
+    assert result.findings == ()
 
 
 def test_schema_invalid_error_does_not_echo_payload_values():
-    payload = {**_valid_payload(PLAN_RESULT_FAMILY), "provenance": _RAW_PAYLOAD_MARKER}
+    payload = _changes_requested_payload()
+    payload["findings"] = [{"summary": _RAW_PAYLOAD_MARKER}]
     with pytest.raises(SchemaInvalidPayloadError) as exc_info:
         parsing.parse_formal_response(payload)
     assert _RAW_PAYLOAD_MARKER not in str(exc_info.value)
@@ -492,3 +606,152 @@ def test_protocol_failure_taxonomy_is_typed():
         ResponseCoherenceError,
     ):
         assert issubclass(error_type, ProtocolError)
+
+
+# --- bounded plan_result syntax normalization (issue #565) ----------------------------
+
+# The exact malformed Producer response shape from issue #565: unescaped paired
+# double quotes around Markdown inline-code identifiers inside the plan string,
+# alongside an already-escaped quoted identifier and an escaped newline.
+_ISSUE_565_MALFORMED_PLAN_JSON = (
+    '{"type":"plan_result","schema_version":1,'
+    '"plan":"Use `"description"` and `"plan"`; retain \\"notes\\".\\nNext line."}'
+)
+_ISSUE_565_DECODED_PLAN = 'Use `"description"` and `"plan"`; retain "notes".\nNext line.'
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_plan"),
+    [
+        pytest.param(_ISSUE_565_MALFORMED_PLAN_JSON, _ISSUE_565_DECODED_PLAN, id="bare"),
+        pytest.param(
+            f"```json\n{_ISSUE_565_MALFORMED_PLAN_JSON}\n```",
+            _ISSUE_565_DECODED_PLAN,
+            id="json-fenced",
+        ),
+        pytest.param(
+            f"```\n{_ISSUE_565_MALFORMED_PLAN_JSON}\n```",
+            _ISSUE_565_DECODED_PLAN,
+            id="plain-fenced",
+        ),
+        pytest.param(
+            f"{_ISSUE_565_MALFORMED_PLAN_JSON}\n",
+            _ISSUE_565_DECODED_PLAN,
+            id="surrounding-whitespace",
+        ),
+        pytest.param(
+            '{"type":"plan_result","schema_version":1,"plan":"Use `"a"`",}',
+            'Use `"a"`',
+            id="lone-trailing-comma",
+        ),
+        pytest.param(
+            '{"type":"plan_result","schema_version":1,"plan":"Use `"a"` {ok."}',
+            'Use `"a"` {ok.',
+            id="quote-brace-confusion-recovers-complete-object",
+        ),
+    ],
+)
+def test_malformed_plan_result_syntax_is_deterministically_normalized(
+    text: str, expected_plan: str
+):
+    result = parsing.parse_formal_response(text, expected_family=PLAN_RESULT_FAMILY)
+    assert isinstance(result, PlanResult)
+    assert result.plan == expected_plan
+
+
+def test_normalized_plan_result_still_passes_schema_validation():
+    with pytest.raises(SchemaInvalidPayloadError):
+        parsing.parse_formal_response(
+            '{"type":"plan_result","schema_version":1,"plan":"",}',
+            expected_family=PLAN_RESULT_FAMILY,
+        )
+
+
+def test_valid_json_never_takes_the_normalization_path():
+    # Field order is irrelevant for valid JSON: the ordinary parser handles it.
+    result = parsing.parse_formal_response(
+        '{"schema_version":1,"type":"plan_result","plan":"# Plan"}',
+        expected_family=PLAN_RESULT_FAMILY,
+    )
+    assert isinstance(result, PlanResult)
+    assert result.plan == "# Plan"
+
+
+def test_schema_invalid_but_syntactically_valid_plan_result_is_not_repaired():
+    with pytest.raises(SchemaInvalidPayloadError):
+        parsing.parse_formal_response(
+            '{"type":"plan_result","schema_version":1}',
+            expected_family=PLAN_RESULT_FAMILY,
+        )
+
+
+@pytest.mark.parametrize(
+    "expected_family",
+    [
+        pytest.param(None, id="no-expected-family"),
+        pytest.param(REVIEW_RESULT_FAMILY, id="review-result-expected"),
+        pytest.param(IMPLEMENTATION_RESULT_FAMILY, id="implementation-result-expected"),
+        pytest.param(PR_RESULT_FAMILY, id="pr-result-expected"),
+        pytest.param(SESSION_READY_FAMILY, id="session-ready-expected"),
+        pytest.param(WORKSPACE_RESULT_FAMILY, id="workspace-result-expected"),
+    ],
+)
+def test_normalization_is_reached_only_with_an_explicitly_expected_plan_result(
+    expected_family: str | None,
+):
+    with pytest.raises(MalformedFormalObjectError):
+        parsing.parse_formal_response(
+            _ISSUE_565_MALFORMED_PLAN_JSON, expected_family=expected_family
+        )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param(
+            '{"type":"plan_result","schema_version":1,"plan":"Use `"a"`","plan":"Use `"b"`"}',
+            id="duplicate-structural-key",
+        ),
+        pytest.param(
+            '{"type":"plan_result","schema_version":1,"plan":"Use `"a"`","extra":"Use `"b"`"}',
+            id="extra-structural-field",
+        ),
+        pytest.param(
+            f"prose {_ISSUE_565_MALFORMED_PLAN_JSON} prose",
+            id="surrounding-prose",
+        ),
+        pytest.param(
+            '{"type":"plan_result","schema_version":1,"plan":"line\nbreak"}',
+            id="literal-newline-in-plan",
+        ),
+        pytest.param(
+            '{"type":"plan_result","schema_version":1,"plan":"trunc',
+            id="truncated-object",
+        ),
+        pytest.param(
+            '{"schema_version":1,"plan":"Use `"a"`","type":"plan_result"}',
+            id="reordered-malformed-fields",
+        ),
+        pytest.param(
+            '{"type":"plan_result","schema_version":2,"plan":"Use `"a"`"}',
+            id="malformed-wrong-version",
+        ),
+        pytest.param(
+            '{"type":"implementation_result","schema_version":1,"status":"COMPLETED",'
+            '"branch":"feat/x","summary":"use `"f"`","changes":[],"validation":[]}',
+            id="damaged-non-plan-family",
+        ),
+        pytest.param(
+            '{"type":"plan_result","schema_version":1,"plan":"Code {"x"} inline."}',
+            id="non-code-span-quote-pairs",
+        ),
+        pytest.param(
+            '{"type":"plan_result","schema_version":1,"plan":"Use `"a"`"}\n'
+            '{"type":"plan_result","schema_version":1,"plan":"Use `"b"`"}',
+            id="two-malformed-objects",
+        ),
+    ],
+)
+def test_other_syntax_damage_never_becomes_accepted_through_normalization(text: str):
+    with pytest.raises((MalformedFormalObjectError, FormalObjectNotFoundError)):
+        parsing.parse_formal_response(text, expected_family=PLAN_RESULT_FAMILY)

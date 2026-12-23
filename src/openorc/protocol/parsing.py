@@ -10,7 +10,10 @@ Harmless presentation tolerance only:
 
 - surrounding whitespace;
 - a single Markdown code fence around an otherwise valid JSON object;
-- exactly one independently parseable JSON object amid non-JSON prose.
+- exactly one independently parseable JSON object amid non-JSON prose;
+- unknown extra properties in the formal object itself (issue #565), which are
+  projected away: only the schema-defined fields reach the typed result, and
+  extra values are never semantic input or trusted evidence.
 
 Extraction is defined on JSON-object candidates, not raw brace-balanced text:
 a brace-balanced span is a candidate if and only if it parses as a complete
@@ -22,10 +25,25 @@ out of malformed outer spans.
 The surrounding prose is never semantic input: it cannot supply, repair,
 override, or disambiguate any field of the formal object.
 
+One bounded syntax-normalization exception exists (issue #565): when ordinary
+extraction fails syntactically on a response the caller explicitly expects to
+be a v1 ``plan_result`` (``expected_family=PLAN_RESULT_FAMILY``), a single
+complete standalone JSON object — bare or within one JSON fence — whose plan
+string contains only unescaped paired double quotes around Markdown
+inline-code identifiers, optionally followed by a lone trailing comma, is
+deterministically normalized and decoded. The entire decoded plan body must
+be one valid JSON string; every other corruption, incomplete object, extra or
+duplicate structural field, surrounding prose, or multiple-object response is
+rejected. No schema-invalid but syntactically valid response is repaired, and
+no other response family, runtime envelope, or discussion surface reaches the
+fallback. There is no retry, replay, or authority inference.
+
 Classification precedence is deterministic: unknown ``type``, then unsupported
 ``schema_version``, then expected-family mismatch, then canonical-schema
 validation. A Reviewer ``CHANGES_REQUESTED`` outcome is a valid protocol
-result, never a protocol failure.
+result, never a protocol failure. An explicit ``ACCEPTED`` review outcome
+ignores any supplied ``findings`` value completely and yields the typed result
+with an empty findings collection.
 
 Runtime/provider-specific outer envelopes are not handled here: an Agent
 Runtime adapter strips its own transport wrapper before invoking this parser
@@ -35,6 +53,7 @@ Runtime adapter strips its own transport wrapper before invoking this parser
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from jsonschema import Draft202012Validator
@@ -53,6 +72,7 @@ from openorc.protocol.models import (
     FORMAL_RESPONSE_FAMILIES,
     IMPLEMENTATION_RESULT_FAMILY,
     PLAN_RESULT_FAMILY,
+    REVIEW_OUTCOME_ACCEPTED,
     REVIEW_RESULT_FAMILY,
     SCHEMA_VERSION,
     SESSION_READY_FAMILY,
@@ -82,7 +102,24 @@ def parse_formal_response(
     the error is a protocol failure for the caller to handle, never a semantic
     outcome.
     """
-    payload: dict[str, Any] = raw if isinstance(raw, dict) else _extract_formal_object(raw)
+    if isinstance(raw, dict):
+        payload = raw
+    else:
+        try:
+            payload = _extract_formal_object(raw)
+        except (MalformedFormalObjectError, FormalObjectNotFoundError) as extraction_failure:
+            # Bounded deterministic normalization (issue #565): only a
+            # completed, explicitly expected formal v1 plan_result is eligible,
+            # and only for the observed narrow syntax damage. Any other
+            # expected family — or no explicit expectation — keeps the
+            # original failure; the fallback's own standalone-object fullmatch
+            # is the only repair gate.
+            if expected_family != PLAN_RESULT_FAMILY:
+                raise
+            try:
+                payload = _normalized_plan_result_payload(raw)
+            except MalformedFormalObjectError:
+                raise extraction_failure from None
     family = _response_family(payload)
     _response_schema_version(payload)
     if expected_family is not None and family != expected_family:
@@ -165,6 +202,59 @@ def _top_level_object_spans(text: str) -> list[str]:
     return spans
 
 
+# --- bounded plan_result syntax normalization (issue #565) ----------------------------
+
+# Exactly one complete standalone JSON candidate: the whole stripped response
+# is either the bare object or a single fenced code block with nothing outside.
+_FENCED_PLAN_CANDIDATE_PATTERN = re.compile(
+    r"\A```(?:json)?[ \t]*\r?\n(?P<body>.*?)\r?\n?```\Z",
+    re.DOTALL,
+)
+
+# The exact complete three-field plan_result envelope in canonical field order.
+# Greedy plan-body capture binds to the final closing quote, so duplicate or
+# extra structural fields never match. The body itself must stay on one line:
+# a JSON string cannot contain a literal newline.
+_PLAN_RESULT_ENVELOPE_PATTERN = re.compile(
+    r'\{\s*"type"\s*:\s*"plan_result"\s*,\s*"schema_version"\s*:\s*1'
+    r'\s*,\s*"plan"\s*:\s*"(?P<plan>[^\n]*)"\s*,?\s*\}',
+)
+
+# Unescaped paired double quotes around a Markdown inline-code identifier: a
+# quote pair immediately inside backticks. Already-escaped quotes never match,
+# so existing valid escapes are preserved verbatim.
+_INLINE_CODE_QUOTED_IDENTIFIER_PATTERN = re.compile(r'(?<=`)"([^"`\n]*)"(?=`)')
+
+
+def _normalized_plan_result_payload(raw: str) -> dict[str, Any]:
+    """Normalize the one observed plan_result syntax damage, or re-raise.
+
+    The only accepted shape is a single complete standalone JSON object — bare
+    or within one JSON fence — with the explicit ``plan_result`` type, schema
+    version 1, and one ``plan`` string in canonical field order, whose only
+    damage is unescaped paired double quotes around Markdown inline-code
+    identifiers inside the plan string (plus an optional lone trailing comma
+    before the closing brace). Everything else re-raises the ordinary
+    malformed-object failure; the fallback never widens.
+    """
+    stripped = raw.strip()
+    fenced = _FENCED_PLAN_CANDIDATE_PATTERN.match(stripped)
+    candidate = fenced.group("body") if fenced is not None else stripped
+    envelope = _PLAN_RESULT_ENVELOPE_PATTERN.fullmatch(candidate)
+    if envelope is None:
+        raise MalformedFormalObjectError("the isolated JSON-object payload is not valid JSON")
+    plan_body = _INLINE_CODE_QUOTED_IDENTIFIER_PATTERN.sub(r'\\"\1\\"', envelope.group("plan"))
+    try:
+        plan = json.loads(f'"{plan_body}"')
+    except ValueError:
+        raise MalformedFormalObjectError(
+            "the isolated JSON-object payload is not valid JSON"
+        ) from None
+    if not isinstance(plan, str):
+        raise MalformedFormalObjectError("the isolated JSON-object payload is not valid JSON")
+    return {"type": PLAN_RESULT_FAMILY, "schema_version": SCHEMA_VERSION, "plan": plan}
+
+
 def _response_family(payload: dict[str, Any]) -> str:
     family = payload.get("type")
     if not isinstance(family, str) or family not in FORMAL_RESPONSE_FAMILIES:
@@ -206,6 +296,12 @@ def _build_result(family: str, payload: dict[str, Any]) -> FormalResponse:
     if family == PLAN_RESULT_FAMILY:
         return PlanResult(plan=payload["plan"])
     if family == REVIEW_RESULT_FAMILY:
+        if payload["outcome"] == REVIEW_OUTCOME_ACCEPTED:
+            # An explicit ACCEPTED outcome ignores any supplied findings value
+            # completely (issue #565): absent, null, empty, populated, or
+            # wrong-shaped findings are never inspected, validated, or
+            # persisted.
+            return ReviewResult(outcome=payload["outcome"], summary=payload["summary"], findings=())
         findings = tuple(
             ReviewFinding(summary=finding["summary"], details=finding["details"])
             for finding in payload["findings"]

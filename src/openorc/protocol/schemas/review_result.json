@@ -1,13 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "additionalProperties": false,
   "required": [
     "type",
     "schema_version",
     "outcome",
-    "summary",
-    "findings"
+    "summary"
   ],
   "properties": {
     "type": {
@@ -26,45 +24,9 @@
       "type": "string",
       "minLength": 1
     },
-    "findings": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "summary",
-          "details"
-        ],
-        "properties": {
-          "summary": {
-            "type": "string",
-            "minLength": 1
-          },
-          "details": {
-            "type": "string",
-            "minLength": 1
-          }
-        }
-      }
-    }
+    "findings": {}
   },
   "allOf": [
-    {
-      "if": {
-        "properties": {
-          "outcome": {
-            "const": "ACCEPTED"
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "findings": {
-            "maxItems": 0
-          }
-        }
-      }
-    },
     {
       "if": {
         "properties": {
@@ -74,9 +36,30 @@
         }
       },
       "then": {
+        "required": [
+          "findings"
+        ],
         "properties": {
           "findings": {
-            "minItems": 1
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": [
+                "summary",
+                "details"
+              ],
+              "properties": {
+                "summary": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "details": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
           }
         }
       }

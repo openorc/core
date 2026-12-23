@@ -33,8 +33,13 @@ class AmbiguousFormalResponseError(ProtocolError):
 class MalformedFormalObjectError(ProtocolError):
     """An isolated JSON-object payload is not valid JSON.
 
-    Malformed JSON is never repaired, and valid-looking nested objects inside
-    a malformed span are never salvaged.
+    Malformed JSON is never repaired, with one bounded exception (issue #565):
+    when the caller explicitly expects a v1 ``plan_result``, the single
+    observed syntax damage — unescaped paired double quotes around Markdown
+    inline-code identifiers inside the plan string of one complete standalone
+    object, optionally with a lone trailing comma — is deterministically
+    normalized. Valid-looking nested objects inside a malformed span are never
+    salvaged, and no other damage, family, or surface is ever repaired.
     """
 
 
