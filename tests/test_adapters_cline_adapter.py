@@ -425,6 +425,18 @@ def test_reviewer_reconstruction_keeps_the_intentional_native_workspace_omission
     assert rebuild.workspace_root is None
 
 
+def test_default_producer_role_prompt_states_the_acceptance_trigger() -> None:
+    # Issue #565: the default Producer role prompt must state that the
+    # delivered ACCEPTED planning-review envelope is the implementation
+    # trigger, replacing the ambiguous "only when authorized" wording.
+    prompt = _packaged_role_prompt("producer")
+    assert (
+        "When OpenOrc sends you a `review_result` with outcome `ACCEPTED`, "
+        "begin implementing the accepted plan."
+    ) in prompt
+    assert "Implement the reviewed plan only when authorized." not in prompt
+
+
 def test_role_prompt_override_passes_verbatim_including_empty() -> None:
     for override in ("Owner verbatim role Markdown.", ""):
         backend = FakeClineSdkBackend()

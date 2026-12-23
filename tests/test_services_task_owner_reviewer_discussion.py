@@ -966,6 +966,21 @@ def _changes_requested_text(summary: str = "Needs another pass") -> str:
     )
 
 
+def test_a_malformed_plan_result_is_never_a_formal_review_trigger() -> None:
+    # Issue #565: the bounded plan_result syntax normalization is gated on an
+    # explicitly expected plan_result family, so Owner–Reviewer discussion —
+    # which recognizes only standalone review_result responses — can never
+    # reach it, not even for a standalone fenced plan_result candidate.
+    from openorc.services.task_owner_reviewer_discussion import _recognize_formal_review_result
+
+    malformed_plan = (
+        '{"type":"plan_result","schema_version":1,'
+        '"plan":"Use `"description"` and `"plan"`; retain \\"notes\\".\\nNext line."}'
+    )
+    assert _recognize_formal_review_result(malformed_plan) is None
+    assert _recognize_formal_review_result(f"```json\n{malformed_plan}\n```") is None
+
+
 def _settle_script(
     conn: ScriptedConnection,
     *,

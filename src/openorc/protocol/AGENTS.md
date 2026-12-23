@@ -11,7 +11,7 @@ Own runtime-independent versioned formal response schemas, typed models, envelop
 
 ## Validation and authority
 
-- Adapters strip native envelopes and use shared parsing; harmless presentation normalization allowed, never repair missing fields or infer semantic outcome from prose. Malformed formal output is typed protocol failure.
+- Adapters strip native envelopes and use shared parsing; harmless presentation normalization allowed, never repair missing fields or infer semantic outcome from prose. Malformed formal output is typed protocol failure, with one bounded exception: when a v1 plan_result is explicitly expected, one complete standalone object whose only syntax damage is unescaped paired quotes around Markdown inline-code identifiers inside the plan string (plus an optional lone trailing comma) is deterministically normalized before ordinary validation.
 - OpenOrc retains authoritative Task, plan, PR/head, gate and session identities; agent echo is not proof. Models carry only agent-owned semantic fields.
 - Valid result is not workflow advancement. Services/domain own exact-subject acceptance, review budget, retry/recovery and persistence effects. Domain owns entity validation, not formal wire validation.
 - Runtime adapters depend on protocol; protocol imports no concrete adapters, services, domain, persistence, API, workers or runtime-specific packages. Non-runtime adapters need no protocol dependency.
