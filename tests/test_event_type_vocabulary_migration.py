@@ -23,6 +23,7 @@ MIGRATIONS_DIR = REPO_ROOT / "supabase" / "migrations"
 EXTENSION_MIGRATION_SUFFIXES = (
     "_add_execution_cancelled_event_type.sql",
     "_add_task_started_event_type.sql",
+    "_add_task_abandoned_event_type.sql",
 )
 
 # The vocabulary values later extension migrations appended after each one:
@@ -30,8 +31,9 @@ EXTENSION_MIGRATION_SUFFIXES = (
 # (the same live-lock-at-authoring-time rule the removal migration's test
 # applies to the original historical vocabulary).
 _LATER_EXTENSION_VALUES: dict[str, frozenset[str]] = {
-    "_add_execution_cancelled_event_type.sql": frozenset({"task_started"}),
-    "_add_task_started_event_type.sql": frozenset(),
+    "_add_execution_cancelled_event_type.sql": frozenset({"task_started", "task_abandoned"}),
+    "_add_task_started_event_type.sql": frozenset({"task_abandoned"}),
+    "_add_task_abandoned_event_type.sql": frozenset(),
 }
 
 
@@ -72,6 +74,7 @@ def test_the_extended_check_matches_the_live_vocabulary_exactly(
     [
         ("_add_execution_cancelled_event_type.sql", "execution_cancelled"),
         ("_add_task_started_event_type.sql", "task_started"),
+        ("_add_task_abandoned_event_type.sql", "task_abandoned"),
     ],
 )
 def test_each_extension_carries_its_demonstrated_value(

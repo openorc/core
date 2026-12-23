@@ -438,6 +438,21 @@ def _script_outstanding_receipt(
     conn: ScriptedConnection, row: Any, *, repeat: bool = False
 ) -> None:
     register = conn.on_repeat if repeat else conn.on
+    # The settlement entry locks the exact Task row before the outstanding
+    # receipt (issue #575 terminal-subject re-proof); the entry-level read
+    # consumes this default current-Task handler first, and any later
+    # routing-level task read still matches the test's own registration.
+    register(
+        _sql_has("from openorc.tasks where id = %s for update"),
+        task_row(
+            id=_TASK_ID,
+            workspace_id=_WORKSPACE_ID,
+            status="implementing",
+            state_token=_STATE_TOKEN,
+            source_requirements_fingerprint="a" * 64,
+            current_plan_revision_id=_REVISION_ID,
+        ),
+    )
     register(
         _sql_has("from openorc.task_hub_run_receipts", "status in ('claimed', 'admitted')"),
         row,
@@ -445,6 +460,21 @@ def _script_outstanding_receipt(
 
 
 def _script_receipt_for_update(conn: ScriptedConnection, row: Any) -> None:
+    # The attach/settlement entry locks the exact Task row before the
+    # receipt (issue #575 terminal-subject re-proof); the entry-level read
+    # consumes this default current-Task handler first, and any later
+    # routing-level task read still matches the test's own registration.
+    conn.on(
+        _sql_has("from openorc.tasks where id = %s for update"),
+        task_row(
+            id=_TASK_ID,
+            workspace_id=_WORKSPACE_ID,
+            status="implementing",
+            state_token=_STATE_TOKEN,
+            source_requirements_fingerprint="a" * 64,
+            current_plan_revision_id=_REVISION_ID,
+        ),
+    )
     conn.on(
         _sql_has("from openorc.task_hub_run_receipts", "where id = %s for update"),
         row,
@@ -4813,11 +4843,16 @@ def _cleanup_settled_row(label: str) -> tuple[Any, ...]:
     return _cleanup_receipt_row(status="settled", outcome=outcome)
 
 
-def _script_committed_cleanup_subject(conn: ScriptedConnection, *, settled: bool = False) -> None:
+def _script_committed_cleanup_subject(
+    conn: ScriptedConnection, *, settled: bool = False, repeat: bool = False
+) -> None:
     """Script the terminalization-exception subject reproof read: a committed
     terminalization with a present, unsettled one-shot cleanup claim (the
-    Task carries no ordinary currentness gate)."""
-    conn.on(
+    Task carries no ordinary currentness gate). Registered repeating, it
+    serves both the settlement entry's canonical Task-row lock (issue #575)
+    and the routing's own subject reproof."""
+    register = conn.on_repeat if repeat else conn.on
+    register(
         _sql_has("from openorc.tasks where id = %s for update"),
         task_row(
             id=_TASK_ID,
@@ -4867,10 +4902,10 @@ def test_a_validated_cleanup_result_settles_the_claim_and_receipt_once_without_a
     finalization's atomic archival."""
     conn = ScriptedConnection()
     _script_binding_lookup(conn)
+    _script_committed_cleanup_subject(conn, repeat=True)
     _script_outstanding_receipt(conn, _cleanup_receipt_row())
     _script_receipt_for_update(conn, _cleanup_receipt_row())
     _script_last_consumed_sequence(conn, None)
-    _script_committed_cleanup_subject(conn)
     _script_claim_settle(conn)
     _script_settle(conn, _cleanup_settled_row(SETTLEMENT_VALIDATED_RESULT))
 
@@ -4910,10 +4945,10 @@ def test_a_moved_on_cleanup_subject_settles_result_not_applied(
     terminal truth, or undo an archival."""
     conn = ScriptedConnection()
     _script_binding_lookup(conn)
+    _script_committed_cleanup_subject(conn, settled=True, repeat=True)
     _script_outstanding_receipt(conn, _cleanup_receipt_row())
     _script_receipt_for_update(conn, _cleanup_receipt_row())
     _script_last_consumed_sequence(conn, None)
-    _script_committed_cleanup_subject(conn, settled=True)
     _script_settle(conn, _cleanup_settled_row(SETTLEMENT_RESULT_NOT_APPLIED))
 
     outcome = settle_observed_turn_completion(
@@ -4946,10 +4981,10 @@ def test_an_observed_cleanup_failure_settles_truthfully_without_any_report(
     archival, which accepts the stale checkout without any redispatch."""
     conn = ScriptedConnection()
     _script_binding_lookup(conn)
+    _script_committed_cleanup_subject(conn, repeat=True)
     _script_outstanding_receipt(conn, _cleanup_receipt_row())
     _script_receipt_for_update(conn, _cleanup_receipt_row())
     _script_last_consumed_sequence(conn, None)
-    _script_committed_cleanup_subject(conn)
     _script_claim_settle(conn)
     _script_settle(conn, _cleanup_settled_row(SETTLEMENT_OBSERVED_FAILURE))
 
@@ -4982,10 +5017,10 @@ def test_an_unusable_cleanup_result_settles_the_failure_and_never_re_sends(
     decision of its own; the handoff family routes the archival."""
     conn = ScriptedConnection()
     _script_binding_lookup(conn)
+    _script_committed_cleanup_subject(conn, repeat=True)
     _script_outstanding_receipt(conn, _cleanup_receipt_row())
     _script_receipt_for_update(conn, _cleanup_receipt_row())
     _script_last_consumed_sequence(conn, None)
-    _script_committed_cleanup_subject(conn)
     _script_claim_settle(conn)
     _script_settle(conn, _cleanup_settled_row(SETTLEMENT_OBSERVED_FAILURE))
 
@@ -5015,10 +5050,10 @@ def test_attach_consumes_a_staged_cleanup_result_through_the_new_routing(
     settle atomically there (issue #345) and the handoff family is named, so
     the dispatching invocation's post-commit handoff owns the archival."""
     conn = ScriptedConnection()
+    _script_committed_cleanup_subject(conn, repeat=True)
     _script_receipt_for_update(conn, _cleanup_receipt_row(status="claimed"))
     _script_attach(conn, _cleanup_receipt_row())
     _script_staged(conn, _staged_row(candidate=_workspace_result_candidate("CLEANUP")))
-    _script_committed_cleanup_subject(conn)
     _script_claim_settle(conn)
     _script_settle(conn, _cleanup_settled_row(SETTLEMENT_VALIDATED_RESULT))
     _script_consume(conn)
@@ -5037,3 +5072,79 @@ def test_attach_consumes_a_staged_cleanup_result_through_the_new_routing(
     assert outcome.handoff_operation is PendingTaskRuntimeInteractionOperation.TERMINAL_CLEANUP
     assert triage.calls == []
     assert any("cleanup_send_settled_at = now()" in sql for sql, _ in conn.executed)
+
+
+# --- the terminal-subject re-proof boundaries (issue #575) -----------------------
+
+
+def _terminalized_task_row() -> Any:
+    return task_row(
+        id=_TASK_ID,
+        workspace_id=_WORKSPACE_ID,
+        status="waiting_for_owner",
+        state_token=_STATE_TOKEN,
+        source_requirements_fingerprint="a" * 64,
+        terminalization_outcome="cancelled",
+        terminalization_origin="owner_cancelled",
+        terminalization_established_at=_OBSERVED,
+    )
+
+
+def _script_terminal_task_lock(conn: ScriptedConnection) -> None:
+    conn.on(
+        _sql_has("from openorc.tasks where id = %s for update"),
+        _terminalized_task_row(),
+    )
+
+
+def test_a_terminalized_subject_refuses_the_ordinary_acknowledgement_attach() -> None:
+    """The issue #575 terminal-subject re-proof: an ordinary workflow family's
+    acknowledgement attach on a terminalized or archived subject refuses
+    truthfully — the superseded interaction can never restore workflow
+    authority, the receipt stays claimed, and any staged evidence is retained
+    rather than consumed."""
+    conn = ScriptedConnection()
+    _script_terminal_task_lock(conn)
+    _script_receipt_for_update(conn, _receipt_row())
+    _script_staged(conn, _staged_row())
+    with pytest.raises(StaleOperationError, match="terminal outcome"):
+        attach_acknowledged_turn(
+            _pool(conn),
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            receipt_id=_RECEIPT_ID,
+            admitted_turn_reference=_TURN_REFERENCE,
+        )
+    executed = [" ".join(sql.split()) for sql, _ in conn.executed]
+    assert not any("set status = 'admitted'" in sql for sql in executed)
+    assert not any(
+        sql.startswith("delete from openorc.task_hub_run_early_completions") for sql in executed
+    )
+
+
+def test_a_terminalized_subject_leaves_a_superseded_observation_unstaged(
+    triage: _RecordingTriage,
+) -> None:
+    """The issue #575 terminal-subject re-proof at the CLAIMED staging
+    boundary: an ordinary workflow family's late terminal observation on a
+    terminalized subject stages nothing and stays truthful non-authoritative
+    accounting — it can never settle the claim as delivered."""
+    conn = ScriptedConnection()
+    _script_binding_lookup(conn)
+    _script_terminal_task_lock(conn)
+    _script_outstanding_receipt(conn, _receipt_row())
+    _script_last_consumed_sequence(conn, None)
+    outcome = settle_observed_turn_completion(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        connection_id=_CONNECTION_ID,
+        classifier=_CLASSIFIER,
+        evidence=_terminal_evidence(marker=41, candidate=None),
+    )
+    assert outcome.kind is TurnSettlementKind.LEFT_UNRESOLVED
+    executed = [" ".join(sql.split()) for sql, _ in conn.executed]
+    assert not any(
+        sql.startswith("insert into openorc.task_hub_run_early_completions") for sql in executed
+    )
+    assert not any("set status = 'settled'" in sql for sql in executed)
+    assert triage.calls == []

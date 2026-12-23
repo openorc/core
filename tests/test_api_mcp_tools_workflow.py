@@ -1884,3 +1884,51 @@ def test_ignore_github_source_change_represents_the_re_approval_boundary(
     assert presented_wire["verified_head_sha"] == "abc123"
     assert json.loads(result["content"][0]["text"]) == structured
     _assert_tool_conforms(result, "ignore_github_source_change")
+
+
+def test_abandon_task_projects_the_committed_terminalization_and_resolved_gate(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The controlled abandonment is one destructive one-shot command: the
+    committed CANCELLED terminalization and the resolved gate are projected
+    verbatim, and the tool schema conformance holds."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(workspace_id, status=TaskStatus.BLOCKED)
+    gate = _pending_gate(workspace_id, task.id)
+    outcome = SimpleNamespace(
+        kind=_enum("abandoned"),
+        task=task,
+        owner_gate=gate,
+        closed_loops=(),
+    )
+    seen: dict[str, Any] = {}
+
+    def _abandon(pool: Any, observer: Any, **kwargs: Any) -> Any:
+        seen.update(kwargs, observer=observer, pool=pool)
+        return outcome
+
+    monkeypatch.setattr("openorc.services.task_owner_abandon.abandon_task", _abandon)
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "abandon_task",
+                {
+                    "workspace_id": str(workspace_id),
+                    "task_id": str(task.id),
+                    "state_token": str(task.state_token),
+                    "acknowledge_uncertain_delivery": True,
+                },
+            )
+        )
+    structured = result["structuredContent"]
+    assert structured["kind"] == "abandoned"
+    assert structured["owner_gate"]["status"] == "pending"
+    _assert_tool_conforms(result, "abandon_task")
+    assert seen["acknowledge_uncertain_delivery"] is True
+    assert seen["expected_state_token"] == task.state_token

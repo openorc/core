@@ -22,12 +22,14 @@ from openorc.adapters.cline import (
     HubRunClassificationError,
     classify_hub_run_start,
     classify_hub_run_statuses,
+    classify_session_run_activity,
     classify_terminal_hub_run,
     hub_evidence_family,
 )
 from openorc.adapters.cline.values import ClineHubEvent, JsonObject
 from openorc.domain.detached_turns import (
     DetachedTurnObservationKind,
+    SessionRunActivityVerdict,
     TurnAttribution,
     TurnEvidenceFamily,
     TurnFreshness,
@@ -398,3 +400,32 @@ def test_a_native_fixture_variation_normalizes_locally_to_the_same_verdicts() ->
         )
         is TurnStatusEvidenceVerdict.COMPLETION_WITHOUT_RESULT_EVIDENCE
     )
+
+
+def test_the_session_run_activity_inspection_refuses_to_fabricate_inactivity() -> None:
+    """The issue #575 bounded session-level inspection: only the pinned
+    terminal state tokens establish a finished run; an empty record set is
+    the positive no-activity verdict, and every other shape refuses to prove
+    inactivity."""
+    assert (
+        classify_session_run_activity(
+            [
+                {"runId": "run-1", "state": "failed"},
+                {"runId": "run-2", "state": "completed"},
+            ]
+        )
+        is SessionRunActivityVerdict.NO_KNOWN_ACTIVITY
+    )
+    assert classify_session_run_activity([]) is SessionRunActivityVerdict.NO_KNOWN_ACTIVITY
+    assert (
+        classify_session_run_activity([{"runId": "run-1", "state": "queued"}])
+        is SessionRunActivityVerdict.UNRESOLVED_ACTIVITY
+    )
+    assert (
+        classify_session_run_activity([{"runId": "run-1", "state": "running"}])
+        is SessionRunActivityVerdict.UNRESOLVED_ACTIVITY
+    )
+    with pytest.raises(HubRunClassificationError):
+        classify_session_run_activity([{"runId": "run-1"}])
+    with pytest.raises(HubRunClassificationError):
+        classify_session_run_activity(cast(list[JsonObject], ["not-a-record"]))

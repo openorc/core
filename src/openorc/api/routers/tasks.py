@@ -118,6 +118,8 @@ from openorc.api.schemas.tasks import (
     PresentedApprovalGateRead,
     ReviewerConversationMessageRead,
     ReviewerConversationRead,
+    TaskAbandonCommand,
+    TaskAbandonOutcomeRead,
     TaskAbortCommand,
     TaskAbortInterruptOutcomeRead,
     TaskAbortOutcomeRead,
@@ -145,6 +147,7 @@ from openorc.services import (
     task_cancellation,
     task_implementation_authorization,
     task_merge_lifecycle,
+    task_owner_abandon,
     task_owner_cost_continue,
     task_owner_resume,
     task_pr_authorization,
@@ -999,6 +1002,72 @@ def cancel_task(
                 status=outcome.close_intent.status.value,
             )
         ),
+    )
+
+
+@router.post(
+    "/workspaces/{workspace_id}/tasks/{task_id}/abandon",
+    response_model=TaskAbandonOutcomeRead,
+    operation_id="abandon_task",
+    responses=_GATE_COMMAND_RESPONSES,
+)
+def abandon_task(
+    workspace_id: UUID,
+    task_id: UUID,
+    command: TaskAbandonCommand,
+    request: Request,
+    profile: AuthenticatedProfile,
+) -> TaskAbandonOutcomeRead:
+    """Abandon the stranded planning Task under the Owner's decision (issue #575).
+
+    One synchronous Owner-accountable command for exactly the stranded
+    pre-implementation planning-revision shape: the Task's current
+    ``BLOCK_RESOLUTION`` gate is bound to the ``runtime_delivery_uncertain``
+    planning-revision block whose claimed send claim and correlated claimed
+    receipt carry no acknowledged admission and no ordinary exit. The
+    bounded run-activity inspection of both exact bound sessions (the
+    status-only Hub ``run.list`` seam) is the release condition — an active
+    or queued run, a failed consultation, or an inconclusive verdict refuses
+    the abandonment without mutation. The explicit
+    ``acknowledge_uncertain_delivery`` decision accepts the residual native
+    execution and token-consumption risk without proving non-delivery and
+    authorizes permanent workflow abandonment only: the guarded
+    terminalization commits atomically (the exact current gate resolved with
+    truthful OWNER provenance, the open ReviewLoops closed, the
+    ``CANCELLED`` commitment) and the archive-only final finalization
+    follows strictly after the commit — no checkout cleanup is dispatched
+    for the abandoned attempt. The stranded claim, receipt, uncertainty, and
+    costs are never re-statused and stay durable and auditable; subsequent
+    state comes from the Task reads, and a fresh Task can start on the same
+    issue after the archival releases it.
+    """
+    settings: Settings = request.app.state.settings
+    observer = getattr(request.app.state, "detached_turn_observer", None)
+    outcome = task_owner_abandon.abandon_task(
+        get_database_pool(settings),
+        observer,
+        profile_id=profile.id,
+        workspace_id=workspace_id,
+        task_id=task_id,
+        expected_state_token=command.state_token,
+        acknowledge_uncertain_delivery=command.acknowledge_uncertain_delivery,
+    )
+    return TaskAbandonOutcomeRead(
+        kind=outcome.kind.value,
+        task=_decision_snapshot_to_wire(outcome.task),
+        terminalization=_terminalization_to_wire(outcome.task),
+        owner_gate=(
+            None if outcome.owner_gate is None else _gate_resolution_to_wire(outcome.owner_gate)
+        ),
+        closed_loops=[
+            TaskClosedReviewLoopRead(
+                id=loop.id,
+                purpose=loop.purpose.value,
+                status=loop.status.value,
+                closed_at=loop.closed_at,
+            )
+            for loop in outcome.closed_loops
+        ],
     )
 
 

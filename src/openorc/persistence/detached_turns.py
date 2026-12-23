@@ -81,6 +81,7 @@ __all__ = [
     "get_outstanding_task_detached_turn_receipt",
     "get_outstanding_task_detached_turn_receipt_for_update",
     "get_task_detached_turn_early_completion_for_update",
+    "get_task_detached_turn_early_completion",
     "list_outstanding_turn_observation_candidates",
     "get_task_detached_turn_receipt",
     "get_task_detached_turn_receipt_for_update",
@@ -914,6 +915,26 @@ def get_task_detached_turn_early_completion_for_update(
         row = conn.execute(
             f"select {_EARLY_COMPLETION_COLUMNS} from openorc.task_hub_run_early_completions "
             "where task_hub_run_receipt_id = %s for update",
+            (receipt_id,),
+        ).fetchone()
+    return None if row is None else _early_completion_from_row(row)
+
+
+def get_task_detached_turn_early_completion(
+    pool: DatabasePool, *, receipt_id: UUID
+) -> TaskDetachedTurnEarlyCompletion | None:
+    """Read the receipt's staged early completion without a row lock.
+
+    The read-only companion of the for-update read, for eligibility
+    derivations and projections that must observe staged completion evidence
+    without serializing writers. The attach path's exactly-once consumption
+    stays serialized by :func:`get_task_detached_turn_early_completion_for_update`.
+    """
+    _require_uuid(receipt_id, "receipt_id")
+    with transaction(pool) as conn:
+        row = conn.execute(
+            f"select {_EARLY_COMPLETION_COLUMNS} from openorc.task_hub_run_early_completions "
+            "where task_hub_run_receipt_id = %s",
             (receipt_id,),
         ).fetchone()
     return None if row is None else _early_completion_from_row(row)

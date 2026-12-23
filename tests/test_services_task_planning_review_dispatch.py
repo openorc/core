@@ -818,8 +818,11 @@ def _receipt_insert_params(conn: ScriptedConnection) -> tuple[Any, ...]:
     raise AssertionError("no detached-turn receipt insert executed")
 
 
-def _script_attach(conn: ScriptedConnection) -> None:
+def _script_attach(conn: ScriptedConnection, *, task_row: Any | None = None) -> None:
     """The acknowledgement attach (claimed → admitted, no staged completion)."""
+    # The attach entry locks the exact Task row before the receipt (issue
+    # #575 terminal-subject re-proof).
+    conn.on(_TASK_READ_LOCKED, task_row if task_row is not None else _task_row())
     conn.on(_RECEIPT_FOR_UPDATE, _detached_receipt_row())
     conn.on(
         _RECEIPT_ATTACH,

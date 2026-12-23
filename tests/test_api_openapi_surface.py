@@ -59,6 +59,7 @@ _TASK_HISTORY_PATH = _TASK_PATH + "/history"
 _TASK_START_PATH = _TASK_PATH + "/start"
 _TASK_ABORT_PATH = _TASK_PATH + "/abort"
 _TASK_CANCEL_PATH = _TASK_PATH + "/cancel"
+_TASK_ABANDON_PATH = _TASK_PATH + "/abandon"
 _GATE_PATH = _TASK_PATH + "/owner-gates/{owner_gate_id}"
 _APPROVE_IMPL_PATH = _GATE_PATH + "/approve-implementation-authorization"
 _APPROVE_PR_PATH = _GATE_PATH + "/approve-pr-authorization"
@@ -130,6 +131,7 @@ _PUBLIC_V1_OPERATIONS: dict[tuple[str, str], str] = {
     (_TASK_START_PATH, "post"): "start_task",
     (_TASK_ABORT_PATH, "post"): "abort_task",
     (_TASK_CANCEL_PATH, "post"): "cancel_task",
+    (_TASK_ABANDON_PATH, "post"): "abandon_task",
     (_APPROVE_IMPL_PATH, "post"): "approve_implementation_authorization",
     (_APPROVE_PR_PATH, "post"): "approve_pr_authorization",
     (_APPROVE_MERGE_PATH, "post"): "approve_merge_decision",
@@ -198,6 +200,7 @@ _OPERATION_TAGS: dict[tuple[str, str], str] = {
     (_TASK_START_PATH, "post"): "tasks",
     (_TASK_ABORT_PATH, "post"): "tasks",
     (_TASK_CANCEL_PATH, "post"): "tasks",
+    (_TASK_ABANDON_PATH, "post"): "tasks",
     (_APPROVE_IMPL_PATH, "post"): "tasks",
     (_APPROVE_PR_PATH, "post"): "tasks",
     (_APPROVE_MERGE_PATH, "post"): "tasks",

@@ -126,7 +126,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Final, Protocol
+from typing import Final, Protocol, cast
 from uuid import UUID
 
 from openorc.adapters.agent_runtime.telemetry import (
@@ -143,6 +143,7 @@ from openorc.domain.detached_turns import (
     ObservationLease,
     ObservedTurnEvidence,
     OutstandingTurnObservationCandidate,
+    SessionRunActivityVerdict,
     SessionUsageReading,
     TaskDetachedTurnReceiptStatus,
     TurnEvidenceFamily,
@@ -898,6 +899,42 @@ class DetachedTurnObservationHost:
                     "the detached-turn observation host has been disposed and cannot restart"
                 )
             self._started = True
+
+    def consult_session_run_activity(
+        self, *, workspace_id: UUID, connection_id: UUID, external_session_id: str
+    ) -> SessionRunActivityVerdict:
+        """Read one bounded session run-activity consultation (issue #575).
+
+        The bounded status-only run-record inspection of the exact external
+        session — the whole record set classified against the pinned
+        terminal state tokens alone — through the connection's live
+        attachment, freshly attached through the same trusted resolution the
+        registrations use when absent. This is SDK I/O: the caller keeps no
+        database transaction open across it and treats every refusal,
+        failure, or unclassifiable verdict as the inconclusive inspection
+        its release condition must refuse on, never as inactivity. An
+        integration without the session run-activity capability, or a host
+        that is not running, is a typed refusal — never a fabricated
+        no-activity verdict.
+        """
+        with self._lock:
+            if self._disposed or not self._started:
+                raise ConflictError(
+                    "the detached-turn observation host is not running; the session "
+                    "run-activity inspection is unavailable"
+                )
+        inspection = getattr(self._source, "consult_session_run_activity", None)
+        if not callable(inspection):
+            raise ConflictError(
+                "the observation source carries no session run-activity "
+                "consultation capability; the inspection is unavailable"
+            )
+        with self._connection_attach_lock(connection_id):
+            self._ensure_attachment(workspace_id=workspace_id, connection_id=connection_id)
+        return cast(
+            SessionRunActivityVerdict,
+            inspection(connection_id=connection_id, external_session_id=external_session_id),
+        )
 
     def dispose(self) -> None:
         """Release every observation resource; idempotent and terminal.

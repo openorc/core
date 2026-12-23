@@ -1108,6 +1108,10 @@ def _script_claim_and_receipt(
 
 def _script_attach(conn: ScriptedConnection, *, staged: Any = None) -> None:
     """The acknowledgement attach (claimed → admitted, staged or plain)."""
+    # The attach entry locks the exact Task row before the receipt (issue
+    # #575 terminal-subject re-proof): the dispatch flow's Task is current
+    # and planning-phase at this boundary.
+    conn.on(_TASK_READ_LOCKED, _task_row())
     conn.on(_RECEIPT_FOR_UPDATE, _detached_receipt_row())
     conn.on(
         _RECEIPT_ATTACH,

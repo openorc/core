@@ -2463,7 +2463,9 @@ def _dispatch_results(
     if receipt_row is not None:
         results.append(receipt_row)  # the provisional receipt insert
     if attach_receipt_rows is not None:
-        # The acknowledgement attach: lock, runId attach, staged read.
+        # The acknowledgement attach: the entry Task-row lock (issue #575),
+        # the for-update lock, the runId attach, and the staged read.
+        results.append(_task_row(workspace_id))
         results.extend(attach_receipt_rows)
         results.append(None)  # no staged early completion
     if final_binding_row is not None:

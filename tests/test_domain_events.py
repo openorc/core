@@ -42,12 +42,15 @@ def _event(**overrides: Any) -> WorkflowEvent:
     return WorkflowEvent(**values)
 
 
-def test_event_type_vocabulary_is_exactly_the_locked_35() -> None:
+def test_event_type_vocabulary_is_exactly_the_locked_36() -> None:
     locked = {
         "task_created",
         # The G2c vocabulary extension (issue #377): the Owner-attributed
         # queue-first Start authorization.
         "task_started",
+        # The issue #575 vocabulary extension: the Owner-attributed
+        # controlled abandonment decision of a stranded Task.
+        "task_abandoned",
         "agent_session_created",
         "agent_session_bound",
         "agent_session_lost",
@@ -87,7 +90,7 @@ def test_event_type_vocabulary_is_exactly_the_locked_35() -> None:
         "workspace_configuration_changed",
     }
     assert {member.value for member in WorkflowEventType} == locked
-    assert len(WorkflowEventType) == 35
+    assert len(WorkflowEventType) == 36
 
 
 def test_excluded_crud_event_types_do_not_exist() -> None:

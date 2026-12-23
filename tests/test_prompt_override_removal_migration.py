@@ -89,6 +89,7 @@ def test_the_narrowed_event_type_check_matches_the_live_vocabulary_exactly() -> 
         "workspace_configuration_changed",
         "execution_cancelled",
         "task_started",
+        "task_abandoned",
     }
     assert values == [
         member.value for member in WorkflowEventType if member.value not in later_extension_values

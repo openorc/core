@@ -743,6 +743,18 @@ def attach_acknowledged_turn(
             task_id=str(task_id),
         )
         with composed_transaction(pool) as transaction_pool:
+            # The canonical lock order (Task row → detached-turn receipt) with
+            # the terminal-subject re-proof (issue #575): a task that has
+            # reached a terminal outcome refuses every ordinary workflow
+            # family's acknowledgement — superseded work can never restore
+            # workflow authority — while the authorized ``TERMINAL_CLEANUP``
+            # family keeps its established between-terminalization-and-archival
+            # attach behavior unchanged.
+            locked_task = task_records.get_task_for_update(transaction_pool, task_id)
+            if locked_task is None or locked_task.workspace_id != workspace_id:
+                raise NotFoundError(
+                    "the addressed detached-turn receipt is not available in this task"
+                )
             receipt = turn_records.get_task_detached_turn_receipt_for_update(
                 transaction_pool, receipt_id=receipt_id
             )
@@ -753,6 +765,14 @@ def attach_acknowledged_turn(
             ):
                 raise NotFoundError(
                     "the addressed detached-turn receipt is not available in this task"
+                )
+            if (
+                locked_task.terminalization_outcome is not None
+                or locked_task.archived_at is not None
+            ) and receipt.operation is not PendingTaskRuntimeInteractionOperation.TERMINAL_CLEANUP:
+                raise StaleOperationError(
+                    "the task has reached a terminal outcome; the superseded ordinary "
+                    "workflow acknowledgement is stale and cannot restore workflow authority"
                 )
             if receipt.status is not TaskDetachedTurnReceiptStatus.CLAIMED:
                 raise StaleOperationError(
@@ -3729,6 +3749,20 @@ def settle_observed_turn_completion(
                     kind=TurnSettlementKind.NO_OUTSTANDING_RUN, receipt=None
                 )
             with composed_transaction(pool) as transaction_pool:
+                # The canonical lock order (Task row → detached-turn receipt)
+                # with the terminal-subject re-proof (issue #575); the
+                # family-keyed refusal lives in the shared settlement seam.
+                locked_task = task_records.get_task_for_update(
+                    transaction_pool, task_id=initialization_receipt.task_id
+                )
+                if locked_task is None or locked_task.workspace_id != workspace_id:
+                    logger.info(
+                        "the observed initialization completion's task is not available "
+                        "in this workspace scope; the observation is unowned"
+                    )
+                    return TurnSettlementOutcome(
+                        kind=TurnSettlementKind.NO_OUTSTANDING_RUN, receipt=None
+                    )
                 locked = turn_records.get_task_detached_turn_receipt_for_update(
                     transaction_pool, receipt_id=initialization_receipt.id
                 )
@@ -3756,10 +3790,25 @@ def settle_observed_turn_completion(
                     task_agent_session_id=locked.task_agent_session_id,
                     receipt=locked,
                     evidence=evidence,
+                    locked_task=locked_task,
                 )
             _arrange_authorized_retry_after_settlement(pool, retry_submission, outcome)
             return outcome
         with composed_transaction(pool) as transaction_pool:
+            # The canonical lock order (Task row → detached-turn receipt) with
+            # the terminal-subject re-proof (issue #575); the family-keyed
+            # refusal lives in the shared settlement seam.
+            locked_task = task_records.get_task_for_update(
+                transaction_pool, task_id=binding.task_id
+            )
+            if locked_task is None or locked_task.workspace_id != workspace_id:
+                logger.info(
+                    "the observed terminal completion's task is not available in this "
+                    "workspace scope; the observation is unowned"
+                )
+                return TurnSettlementOutcome(
+                    kind=TurnSettlementKind.NO_OUTSTANDING_RUN, receipt=None
+                )
             receipt = turn_records.get_outstanding_task_detached_turn_receipt_for_update(
                 transaction_pool, task_agent_session_id=binding.id
             )
@@ -3779,6 +3828,7 @@ def settle_observed_turn_completion(
                 task_agent_session_id=binding.id,
                 receipt=receipt,
                 evidence=evidence,
+                locked_task=locked_task,
             )
         _arrange_authorized_retry_after_settlement(pool, retry_submission, outcome)
         return outcome
@@ -3853,6 +3903,7 @@ def _settle_locked_receipt(
     task_agent_session_id: UUID,
     receipt: TaskDetachedTurnReceipt,
     evidence: ObservedTurnEvidence,
+    locked_task: Task,
 ) -> TurnSettlementOutcome:
     """Settle one locked outstanding receipt against one terminal observation.
 
@@ -3864,6 +3915,17 @@ def _settle_locked_receipt(
     rejected replay, a claimed receipt stages the observation for its
     acknowledgement attach, and an admitted receipt routes through the
     owning services and settles.
+
+    The caller locks the exact Task row BEFORE the receipt (the canonical
+    Task row → receipt order, issue #575), and this seam keys its
+    terminal-subject re-proof on the receipt's operation family: an ordinary
+    workflow family's claimed receipt on a terminalized or archived subject
+    stages nothing — the superseded observation is retained as truthful
+    non-authoritative accounting and can never restore workflow authority —
+    while the authorized ``TERMINAL_CLEANUP`` family keeps its established
+    between-terminalization-and-archival staging behavior unchanged. The
+    ADMITTED routing path is untouched: its owning services re-prove current
+    subjects themselves.
     """
     # The stale-replay safeguard: the integration's ordering verdict against
     # the binding's consumed ordering markers proves an already-consumed or
@@ -3884,6 +3946,16 @@ def _settle_locked_receipt(
         )
         return TurnSettlementOutcome(kind=TurnSettlementKind.REJECTED_STALE, receipt=receipt)
     if receipt.status is TaskDetachedTurnReceiptStatus.CLAIMED:
+        if (
+            locked_task.terminalization_outcome is not None or locked_task.archived_at is not None
+        ) and receipt.operation is not PendingTaskRuntimeInteractionOperation.TERMINAL_CLEANUP:
+            logger.info(
+                "the observed terminal completion for task session %s arrived after "
+                "its task reached a terminal outcome; the superseded ordinary "
+                "workflow observation is retained as accounting only and stages nothing",
+                task_agent_session_id,
+            )
+            return TurnSettlementOutcome(kind=TurnSettlementKind.LEFT_UNRESOLVED, receipt=receipt)
         try:
             turn_records.stage_task_detached_turn_early_completion(
                 transaction_pool,

@@ -1186,6 +1186,47 @@ class TaskCancelCommand(BaseModel):
     state_token: UUID
 
 
+class TaskAbandonCommand(BaseModel):
+    """The Task-level Owner abandon command body (issue #575).
+
+    The optimistic-concurrency ``state_token`` is the token the guarded
+    terminalization is conditional on. ``acknowledge_uncertain_delivery`` is
+    the explicit, current Owner decision: it accepts the residual native
+    execution and token-consumption risk of the stranded uncertain-delivery
+    dispatch WITHOUT proving the original send was never delivered, and
+    authorizes permanent workflow abandonment only — the archival, the
+    fresh-intake capacity release, and never any replay or settlement of
+    the original claim. The bounded run-activity inspection of both exact
+    bound sessions is the command's release condition; a failed or
+    inconclusive inspection refuses the abandonment.
+    """
+
+    state_token: UUID
+    acknowledge_uncertain_delivery: bool
+
+
+class TaskAbandonOutcomeRead(BaseModel):
+    """The classified outcome of one Task-level Owner abandon command.
+
+    ``kind`` is ``abandoned`` — the exact-Task ``CANCELLED`` terminalization
+    committed through the resolved pending gate with truthful OWNER
+    provenance (the ``terminalization`` facts projected from the returned
+    Task; the mandatory archival is the terminal finalizer's follow-up, so a
+    committed terminalization can truthfully coexist with a still ``null``
+    ``task.archived_at``). The stranded claim, its receipt, the uncertainty,
+    and the costs are never re-statused and stay durable and auditable;
+    ``owner_gate`` is the exact resolved gate, ``closed_loops`` the
+    ReviewLoops closed as actually present. Subsequent state comes from the
+    Task reads.
+    """
+
+    kind: StrictStr
+    task: OwnerGateDecisionSnapshotRead
+    terminalization: OpenOrcTaskTerminalizationRead | None
+    owner_gate: OwnerGateResolutionRead | None
+    closed_loops: list[TaskClosedReviewLoopRead]
+
+
 class TaskClosedReviewLoopRead(BaseModel):
     """One ReviewLoop the Cancel command closed, as the service returned it."""
 

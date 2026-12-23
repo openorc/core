@@ -63,6 +63,7 @@ from openorc.adapters.cline.hub_projection import (
     HubRunClassificationError,
     classify_hub_run_start,
     classify_hub_run_statuses,
+    classify_session_run_activity,
     classify_terminal_hub_run,
     hub_evidence_family,
 )
@@ -155,6 +156,7 @@ __all__ = [
     "parse_control_endpoint_url",
     "classify_hub_run_start",
     "classify_hub_run_statuses",
+    "classify_session_run_activity",
     "classify_terminal_hub_run",
     "hub_evidence_family",
     "project_session_event",

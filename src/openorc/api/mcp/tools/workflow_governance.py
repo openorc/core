@@ -90,6 +90,7 @@ from openorc.services import (
     task_implementation_authorization,
     task_intake,
     task_merge_lifecycle,
+    task_owner_abandon,
     task_owner_cost_continue,
     task_owner_resume,
     task_owner_reviewer_discussion,
@@ -1526,6 +1527,45 @@ async def _cancel_task(call: Any, arguments: dict[str, object]) -> dict[str, obj
     }
 
 
+async def _abandon_task(call: Any, arguments: dict[str, object]) -> dict[str, object]:
+    """The controlled abandonment of the exact stranded planning Task (#575).
+
+    The serving process's own detached-turn observation host is the bounded
+    run-activity inspection seam; an unwired or unstarted host is the typed
+    unavailable-inspection refusal, never a fabricated no-activity verdict.
+    """
+    workspace_id = uuid_argument(arguments, "workspace_id")
+    task_id = uuid_argument(arguments, "task_id")
+    observer = getattr(call.request.app.state, "detached_turn_observer", None)
+    outcome = await asyncio.to_thread(
+        task_owner_abandon.abandon_task,
+        call.pool,
+        observer,
+        profile_id=call.profile_id,
+        workspace_id=workspace_id,
+        task_id=task_id,
+        expected_state_token=uuid_argument(arguments, "state_token"),
+        acknowledge_uncertain_delivery=bool(arguments["acknowledge_uncertain_delivery"]),
+    )
+    return {
+        "kind": outcome.kind.value,
+        "task": _decision_snapshot(outcome.task),
+        "terminalization": _terminalization_wire(outcome.task),
+        "owner_gate": (
+            None if outcome.owner_gate is None else _gate_resolution(outcome.owner_gate)
+        ),
+        "closed_loops": [
+            {
+                "id": str(loop.id),
+                "purpose": loop.purpose.value,
+                "status": loop.status.value,
+                "closed_at": optional_iso(loop.closed_at),
+            }
+            for loop in outcome.closed_loops
+        ],
+    }
+
+
 async def _resume_task(call: Any, arguments: dict[str, object]) -> dict[str, object]:
     """The guarded authorization and its required post-commit continuation
     submission run inside ONE off-event-loop callable, exactly like the
@@ -1863,6 +1903,7 @@ _HANDLERS: dict[str, ToolHandler] = {
     "start_task": _start_task,
     "abort_task": _abort_task,
     "cancel_task": _cancel_task,
+    "abandon_task": _abandon_task,
     "resume_task": _resume_task,
     "continue_task_after_cost_limit": _continue_task_after_cost_limit,
     "authorize_implementation": _authorize_implementation,

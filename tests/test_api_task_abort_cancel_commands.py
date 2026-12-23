@@ -41,7 +41,7 @@ from openorc.domain.ownership import Profile
 from openorc.domain.pull_requests import TaskPullRequest, TaskPullRequestState
 from openorc.domain.reviews import ReviewLoop, ReviewLoopPurpose, ReviewLoopStatus
 from openorc.domain.tasks import Task, TaskStatus, TaskTerminalizationOrigin
-from openorc.services import task_abort, task_cancellation
+from openorc.services import task_abort, task_cancellation, task_owner_abandon
 from openorc.services.errors import (
     ConflictError,
     IntegrationNotConfiguredError,
@@ -58,6 +58,7 @@ from openorc.services.task_cancellation import (
     TaskCancellationOutcome,
     TaskCancellationOutcomeKind,
 )
+from openorc.services.task_owner_abandon import TaskAbandonOutcome, TaskAbandonOutcomeKind
 from openorc.workers.invocation import SubmissionResult
 from openorc.workers.task_cleanup_operations import F1TerminalFinalizationSubmission
 
@@ -81,6 +82,7 @@ _FINGERPRINT = "a" * 64
 
 _TASK_ABORT_PATH = f"/api/v1/workspaces/{_WORKSPACE_ID}/tasks/{_TASK_ID}/abort"
 _TASK_CANCEL_PATH = f"/api/v1/workspaces/{_WORKSPACE_ID}/tasks/{_TASK_ID}/cancel"
+_TASK_ABANDON_PATH = f"/api/v1/workspaces/{_WORKSPACE_ID}/tasks/{_TASK_ID}/abandon"
 _COMMAND_BODY = {"state_token": str(_STATE_TOKEN)}
 
 
@@ -526,6 +528,131 @@ def test_a_malformed_cancel_body_is_the_framework_validation_error(
     client = _client(settings_factory(), owner_profile, _RecordingSubmitter())
 
     response = client.post(_TASK_CANCEL_PATH, json={})
+
+    assert response.status_code == 422
+
+
+# --- The controlled abandonment command (issue #575) ----------------------------
+
+
+def _abandon_outcome() -> TaskAbandonOutcome:
+    return TaskAbandonOutcome(
+        kind=TaskAbandonOutcomeKind.ABANDONED,
+        task=_task(
+            status=TaskStatus.BLOCKED,
+            terminalization_outcome=TaskStatus.CANCELLED,
+        ),
+        owner_gate=_gate(),
+        closed_loops=(_loop(),),
+    )
+
+
+@pytest.fixture
+def abandon_seam(monkeypatch: pytest.MonkeyPatch):
+    """Patch the router's controlled-abandonment service boundary."""
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(tasks_router, "get_database_pool", lambda _settings: object())
+
+    def _abandon(
+        pool: Any,
+        inspection_source: Any,
+        *,
+        profile_id: UUID,
+        workspace_id: UUID,
+        task_id: UUID,
+        expected_state_token: UUID,
+        acknowledge_uncertain_delivery: bool,
+    ) -> TaskAbandonOutcome:
+        calls.append(
+            {
+                "pool": pool,
+                "inspection_source": inspection_source,
+                "profile_id": profile_id,
+                "workspace_id": workspace_id,
+                "task_id": task_id,
+                "expected_state_token": expected_state_token,
+                "acknowledge_uncertain_delivery": acknowledge_uncertain_delivery,
+            }
+        )
+        return _abandon_outcome()
+
+    monkeypatch.setattr(task_owner_abandon, "abandon_task", _abandon)
+    return calls
+
+
+def test_the_abandon_command_projects_the_committed_terminalization_truthfully(
+    abandon_seam, settings_factory, owner_profile
+) -> None:
+    inspection_sentinel = object()
+    seam = abandon_seam
+    app = create_app(settings_factory())
+    app.dependency_overrides[authentication_dependency.authenticated_profile] = lambda: (
+        owner_profile
+    )
+    app.state.operation_submitter = _RecordingSubmitter()
+    app.state.detached_turn_observer = inspection_sentinel
+    client = TestClient(app)
+
+    response = client.post(
+        _TASK_ABANDON_PATH,
+        json={"state_token": str(_STATE_TOKEN), "acknowledge_uncertain_delivery": True},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["kind"] == "abandoned"
+    # A committed terminalization never implies archived or capacity-released
+    # status: the mandatory final archival is the terminal finalizer's
+    # follow-up, explicitly archive-only for the abandoned attempt.
+    assert body["task"]["status"] == "blocked"
+    assert body["task"]["archived_at"] is None
+    assert body["terminalization"]["outcome"] == "cancelled"
+    assert body["terminalization"]["origin"] == "owner_cancelled"
+    assert body["owner_gate"]["id"] == str(_GATE_ID)
+    assert body["closed_loops"][0]["id"] == str(_LOOP_ID)
+    (call,) = seam
+    assert call["expected_state_token"] == _STATE_TOKEN
+    assert call["acknowledge_uncertain_delivery"] is True
+    assert call["profile_id"] == owner_profile.id
+    assert call["inspection_source"] is inspection_sentinel
+
+
+@pytest.mark.parametrize(
+    ("seam_error", "expected_status"),
+    [
+        (ConflictError("the bounded inspection is inconclusive"), 409),
+        (StaleOperationError("the abandonment is stale"), 409),
+        (NotFoundError("uniform not-found"), 404),
+    ],
+)
+def test_the_abandon_command_maps_the_typed_error_vocabulary(
+    abandon_seam, settings_factory, owner_profile, monkeypatch, seam_error, expected_status
+) -> None:
+    # An unavailable or inconclusive inspection, a stale token, and a
+    # foreign/missing subject are the typed HTTP outcomes.
+    from openorc.services import task_owner_abandon as _service
+
+    def _raise(*args: Any, **kwargs: Any) -> Any:
+        raise seam_error
+
+    monkeypatch.setattr(_service, "abandon_task", _raise)
+    client = _client(settings_factory(), owner_profile, _RecordingSubmitter())
+
+    response = client.post(
+        _TASK_ABANDON_PATH,
+        json={"state_token": str(_STATE_TOKEN), "acknowledge_uncertain_delivery": True},
+    )
+
+    assert response.status_code == expected_status
+
+
+def test_a_malformed_abandon_body_is_the_framework_validation_error(
+    abandon_seam, settings_factory, owner_profile
+) -> None:
+    assert abandon_seam == []
+    client = _client(settings_factory(), owner_profile, _RecordingSubmitter())
+
+    response = client.post(_TASK_ABANDON_PATH, json={"state_token": str(_STATE_TOKEN)})
 
     assert response.status_code == 422
 
