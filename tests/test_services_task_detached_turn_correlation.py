@@ -569,12 +569,20 @@ def _script_implementation_subject(conn: ScriptedConnection, *, gate_count: int 
     )
 
 
-def _script_remediation_subject(conn: ScriptedConnection, *, head_sha: str) -> None:
+def _script_remediation_subject(
+    conn: ScriptedConnection,
+    *,
+    head_sha: str,
+    pr_id: UUID = _PR_ID,
+    loop_iterations: list[tuple[Any, ...]] | None = None,
+) -> None:
     """``head_sha`` is the canonical PR's CURRENT reconciled head; the claimed
     iteration always reviews ``_HEAD_SHA``, so a moved head is scriptable."""
     """Script the E9 remediation-subject reproof reads: the claimed
     iteration, its open PR-review loop, the loop's iterations, and the
-    canonical TaskPullRequest with its reconciled head."""
+    canonical TaskPullRequest with its reconciled head. ``pr_id`` and
+    ``loop_iterations`` let a test present a wrong PR identity or a
+    superseding later iteration."""
     conn.on(
         _sql_has("from openorc.review_iterations where id = %s"),
         (
@@ -624,12 +632,13 @@ def _script_remediation_subject(conn: ScriptedConnection, *, head_sha: str) -> N
                 _OBSERVED,
                 _OBSERVED,
             )
-        ],
+        ]
+        + (loop_iterations or []),
     )
     conn.on(
         _sql_has("from openorc.task_pull_requests where task_id = %s"),
         (
-            _PR_ID,
+            pr_id,
             _WORKSPACE_ID,
             _TASK_ID,
             uuid4(),
@@ -2234,9 +2243,36 @@ def test_start_identity_records_the_contradiction_marker() -> None:
 # --- the family authorization-subject reproof ----------------------------------------
 
 
-def test_settlement_leaves_a_moved_remediation_head_a_truthful_no_op(
+def _superseding_remediation_iteration_row() -> tuple[Any, ...]:
+    """A later-numbered finalized CHANGES_REQUESTED iteration on the reconciled
+    head: the addressed iteration is superseded even though the head it
+    reviewed is no longer current (issue #579's refusal boundary)."""
+    return (
+        uuid4(),
+        _WORKSPACE_ID,
+        _TASK_ID,
+        _LOOP_ID,
+        2,
+        None,
+        _PR_ID,
+        "c" * 40,
+        ReviewOutcome.CHANGES_REQUESTED.value,
+        "summary",
+        [{"summary": "finding", "details": "details"}],
+        _OBSERVED,
+        _OBSERVED,
+    )
+
+
+def test_settlement_settles_a_current_remediation_result_whose_head_reconciled_early(
     triage: _RecordingTriage,
 ) -> None:
+    """Issue #579: the Producer's expected push advanced the canonical PR head
+    through reconciliation before the settlement, while the addressed review
+    still sits on its historical head. The admitted remediation still settles
+    its validated result — the post-admission subject is the unchanged
+    canonical PR identity and the open loop, never the mutable current head —
+    and the historical review identity is preserved untouched."""
     conn = ScriptedConnection()
     _script_binding_lookup(conn)
     _script_outstanding_receipt(conn, _remediation_admitted_row())
@@ -2245,6 +2281,51 @@ def test_settlement_leaves_a_moved_remediation_head_a_truthful_no_op(
     _script_task_lock(conn, status="reviewing")
     _script_execution_lock(conn, _execution_row(review_iteration_id=_ITERATION_ID))
     _script_remediation_subject(conn, head_sha="c" * 40)
+    _script_complete_execution(conn)
+    _script_event_insert(conn, event_type=WorkflowEventType.EXECUTION_COMPLETED)
+    _script_settle(conn, _settled_row(SETTLEMENT_VALIDATED_RESULT))
+    outcome = settle_observed_turn_completion(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        connection_id=_CONNECTION_ID,
+        classifier=_CLASSIFIER,
+        evidence=_COMPLETION_EVIDENCE,
+    )
+    assert outcome.kind is TurnSettlementKind.SETTLED_VALIDATED_RESULT
+    assert isinstance(outcome.formal_result, ImplementationResult)
+    assert triage.calls == []
+    # The conditional completed Execution committed with its recorded result,
+    # and the completion event fired.
+    assert any(
+        "update openorc.executions" in sql and "set status = 'succeeded'" in sql
+        for sql, _ in conn.executed
+    )
+    assert any("insert into openorc.workflow_events" in sql for sql, _ in conn.executed)
+    # No result-not-applied/no-op settlement, and the historical review
+    # identity is never rewritten.
+    assert outcome.receipt is not None
+    assert outcome.receipt.outcome[SETTLEMENT_OUTCOME_LABEL_KEY] == SETTLEMENT_VALIDATED_RESULT
+    assert not any("update openorc.review_iterations" in sql for sql, _ in conn.executed)
+
+
+def test_settlement_refuses_a_superseded_remediation_even_with_a_moved_head(
+    triage: _RecordingTriage,
+) -> None:
+    """Removing the head-equality check (issue #579) does not enable a late or
+    unrelated result: a later-numbered iteration in the loop still supersedes
+    the addressed one, and the receipt settles truthfully as a no-op."""
+    conn = ScriptedConnection()
+    _script_binding_lookup(conn)
+    _script_outstanding_receipt(conn, _remediation_admitted_row())
+    _script_last_consumed_sequence(conn, None)
+    _script_execution_read(conn, _execution_row(review_iteration_id=_ITERATION_ID))
+    _script_task_lock(conn, status="reviewing")
+    _script_execution_lock(conn, _execution_row(review_iteration_id=_ITERATION_ID))
+    _script_remediation_subject(
+        conn,
+        head_sha="c" * 40,
+        loop_iterations=[_superseding_remediation_iteration_row()],
+    )
     _script_settle(conn, _settled_row("result_not_applied"))
     outcome = settle_observed_turn_completion(
         _pool(conn),
@@ -2260,9 +2341,68 @@ def test_settlement_leaves_a_moved_remediation_head_a_truthful_no_op(
     assert not any("update openorc.executions" in sql for sql, _ in conn.executed)
 
 
+def test_settlement_refuses_a_wrong_canonical_pr_identity_with_a_moved_head(
+    triage: _RecordingTriage,
+) -> None:
+    """A canonical PR row belonging to another pull request is lost authority
+    regardless of the head movement: the settled result never applies."""
+    conn = ScriptedConnection()
+    _script_binding_lookup(conn)
+    _script_outstanding_receipt(conn, _remediation_admitted_row())
+    _script_last_consumed_sequence(conn, None)
+    _script_execution_read(conn, _execution_row(review_iteration_id=_ITERATION_ID))
+    _script_task_lock(conn, status="reviewing")
+    _script_execution_lock(conn, _execution_row(review_iteration_id=_ITERATION_ID))
+    _script_remediation_subject(conn, head_sha="c" * 40, pr_id=uuid4())
+    _script_settle(conn, _settled_row("result_not_applied"))
+    outcome = settle_observed_turn_completion(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        connection_id=_CONNECTION_ID,
+        classifier=_CLASSIFIER,
+        evidence=_COMPLETION_EVIDENCE,
+    )
+    assert outcome.kind is TurnSettlementKind.SETTLED_RESULT_NOT_APPLIED
+    assert triage.calls == []
+    assert not any("update openorc.executions" in sql for sql, _ in conn.executed)
+
+
+def test_settlement_keeps_the_strict_remediation_subject_for_observed_failures(
+    triage: _RecordingTriage,
+) -> None:
+    """The head relaxation is success-only (issue #579): an observed failure
+    whose remediation subject moved on (the head reconciled to a new head)
+    still settles truthfully as a no-op — no ``failed_final`` is fabricated
+    against a moved-on subject whose Level 2 report verification would reject
+    it as stale, leaving the resolution to the existing recovery machinery."""
+    conn = ScriptedConnection()
+    _script_binding_lookup(conn)
+    _script_outstanding_receipt(conn, _remediation_admitted_row())
+    _script_last_consumed_sequence(conn, None)
+    _script_execution_read(conn, _execution_row(review_iteration_id=_ITERATION_ID))
+    _script_task_lock(conn, status="reviewing")
+    _script_execution_lock(conn, _execution_row(review_iteration_id=_ITERATION_ID))
+    _script_remediation_subject(conn, head_sha="c" * 40)
+    _script_settle(conn, _settled_row("result_not_applied"))
+    outcome = settle_observed_turn_completion(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        connection_id=_CONNECTION_ID,
+        classifier=_CLASSIFIER,
+        evidence=_terminal_evidence(
+            kind=DetachedTurnObservationKind.FAILED, marker=None, candidate=None
+        ),
+    )
+    assert outcome.kind is TurnSettlementKind.SETTLED_RESULT_NOT_APPLIED
+    assert triage.calls == []
+    assert not any("update openorc.executions" in sql for sql, _ in conn.executed)
+
+
 def test_settlement_settles_a_current_remediation_result(
     triage: _RecordingTriage,
 ) -> None:
+    """The unchanged-durable-head case: the canonical PR still carries exactly
+    the addressed iteration's reviewed head at settlement time."""
     conn = ScriptedConnection()
     _script_binding_lookup(conn)
     _script_outstanding_receipt(conn, _remediation_admitted_row())

@@ -555,8 +555,14 @@ def _verification_pool_setup(
     iteration_rows: list[Any],
     observed_head: str | None,
     update_row: Any = None,
+    durable_head: str = _HEAD_SHA,
 ) -> FakePool:
-    """Phase 1 subject set + (optionally) B7 reconciliation + post reads."""
+    """Phase 1 subject set + (optionally) B7 reconciliation + post reads.
+
+    ``durable_head`` is the canonical PR's head as durable state already
+    holds it before the verification runs; ``observed_head`` is what B7
+    reconciles from GitHub and writes.
+    """
     conn.on(_TASK_READ_LOCKED, _task_row())
     conn.on(_TASK_READ, _task_row())
     conn.on(_LOOPS_LIST, [_loop_row()])
@@ -566,13 +572,13 @@ def _verification_pool_setup(
         # B7's phase-1 reads, the phase-3 locked write phase, and the post
         # reads.
         conn.on(_TASK_READ, _task_row())
-        conn.on(_PR_READ, _pr_row())
+        conn.on(_PR_READ, _pr_row(head_sha=durable_head))
         conn.on(_REPOSITORY_ROW_READ, _repository_row())
         conn.on(_INSTALLATION_READ, _installation_row())
         conn.on(_WORKSPACE_READ, _ws_row())
         conn.on(_ACCOUNT_BARRIER, _ACCOUNT_OPERATIONAL_ROW)
         conn.on(_REPOSITORY_ROW_LOCKED, _repository_row())
-        conn.on(_PR_READ_LOCKED, _pr_row())
+        conn.on(_PR_READ_LOCKED, _pr_row(head_sha=durable_head))
         conn.on(_PR_UPDATE, update_row or _pr_row(head_sha=observed_head))
         conn.on(_TASK_READ, _task_row())
     return FakePool(conn)
@@ -610,12 +616,24 @@ def _verification_call(
     )
 
 
+@pytest.mark.parametrize(
+    "durable_head",
+    [_HEAD_SHA, _NEW_HEAD_SHA],
+    ids=["reconciled_after_settlement", "reconciled_before_settlement"],
+)
 def test_the_settled_remediation_verification_confirms_the_new_head(
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    durable_head: str,
 ) -> None:
     """A durably SUCCEEDED remediation Execution whose recorded branch claim
     names the canonical branch and whose B7 reconciliation confirms a NEW head
-    yields the exact continuation facts for the next typed review dispatch."""
+    yields the exact continuation facts for the next typed review dispatch —
+    whether B7 itself advances the durable head from the addressed head
+    (issue #579's reconcile-after-settlement ordering) or the head was already
+    reconciled durably before the verification runs and B7 confirms it with no
+    head change. Both orderings return the confirmed head for the SAME
+    canonical pull request and the historical addressed iteration."""
     conn = ScriptedConnection()
     execution_row = _execution_row(
         execution_number=2,
@@ -628,6 +646,7 @@ def test_the_settled_remediation_verification_confirms_the_new_head(
         execution_row=execution_row,
         iteration_rows=[_addressed_iteration_row()],
         observed_head=_NEW_HEAD_SHA,
+        durable_head=durable_head,
     )
     pool = _pool(conn)
     github = _GitHubClient(fake_pool, observed_head=_NEW_HEAD_SHA)
@@ -636,10 +655,17 @@ def test_the_settled_remediation_verification_confirms_the_new_head(
 
     assert isinstance(continuation, SettledPrRemediationVerification)
     assert continuation.new_head_sha == _NEW_HEAD_SHA
+    assert continuation.pull_request.id == _PR_ID
+    assert continuation.pull_request.head_sha == _NEW_HEAD_SHA
     assert continuation.addressed_iteration.id == _REVIEW_ITERATION_ID
+    assert continuation.addressed_iteration.reviewed_head_sha == _HEAD_SHA
     assert continuation.finalized_execution.status.value == "succeeded"
     assert continuation.task.state_token == _STATE_TOKEN
     assert _count(conn, _BLOCK_INSERT) == 0
+    # The reconcile-after-settlement ordering is exactly the moved-head case
+    # B7 itself reconciles; the pre-reconciled ordering performs no head
+    # change. Both leave the historical iteration untouched.
+    assert not any("update openorc.review_iterations" in sql for sql, _ in conn.executed)
 
 
 def test_a_wrong_branch_recorded_completion_installs_the_level_3_block(

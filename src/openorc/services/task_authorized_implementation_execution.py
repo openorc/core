@@ -1229,6 +1229,7 @@ def _resolve_settlement_subjects(
     task_id: UUID,
     execution_id: UUID,
     subject: ObservedExecutionSettlementSubject,
+    allow_moved_remediation_head: bool = False,
 ) -> tuple[Task, Execution] | None:
     """Re-prove the settlement subject set from durable state under the lock.
 
@@ -1241,6 +1242,11 @@ def _resolve_settlement_subjects(
     family's attempt shape. Any moved-on subject is a truthful ``None`` (the
     observation can no longer apply to current work), never an exception and
     never a rewritten history.
+
+    ``allow_moved_remediation_head`` selects the post-admission remediation
+    success proof (issue #579) — only the validated success settlement of an
+    already-admitted remediation passes it; the observed-failure settlement
+    keeps the exact pre-dispatch remediation subject.
     """
     if not isinstance(subject, ObservedExecutionSettlementSubject):
         raise InvalidCommandError(
@@ -1266,7 +1272,10 @@ def _resolve_settlement_subjects(
         return None
     if subject.remediation_attempt:
         if not _remediation_subject_still_current(
-            transaction_pool, task=locked, execution=execution
+            transaction_pool,
+            task=locked,
+            execution=execution,
+            allow_moved_remediation_head=allow_moved_remediation_head,
         ):
             return None
     elif not _implementation_subject_still_current(transaction_pool, task=locked):
@@ -1308,15 +1317,32 @@ def _remediation_subject_still_current(
     *,
     task: Task,
     execution: Execution,
+    allow_moved_remediation_head: bool = False,
 ) -> bool:
     """Re-prove the E9 remediation subject under the lock.
 
     The same subject contract the dispatch and the Level 2 verification
-    prove: the claimed CHANGES_REQUESTED iteration still sits in its
-    open PR-review loop with no later iteration, and the canonical
-    TaskPullRequest still carries exactly that iteration's reviewed head
-    with the iteration still the last finalized result on it. A moved PR
-    head or a superseded iteration can never settle a detached result.
+    prove: the claimed CHANGES_REQUESTED iteration still sits in its open
+    PR-review loop with no later iteration, and the canonical TaskPullRequest
+    is unchanged. Before any dispatch the canonical PR head must still be
+    exactly the iteration's reviewed head, with the iteration still the last
+    finalized result on that head; that exact pre-dispatch subject stays
+    enforced for the observed-failure settlement, whose Level 2 report
+    verification proves the same contract (a relaxed failure settlement
+    would finalize an attempt whose stale-rejected report strands the
+    Task without an actionable disposition).
+
+    The validated success settlement of an already-admitted remediation is
+    the one post-admission exception (issue #579): the Producer's authorized
+    work is exactly a push, so the canonical PR head advancing after
+    admission — through webhook reconciliation — is the expected effect of
+    the settled attempt, not lost authority. With
+    ``allow_moved_remediation_head`` the iteration's reviewed head is
+    immutable historical subject evidence: only the unchanged canonical PR
+    identity, the open loop and the no-later-iteration supersession guard
+    remain, and the current head is never compared against it. A moved PR
+    head or a superseded iteration can never otherwise settle a detached
+    result.
     """
     if execution.review_iteration_id is None:  # narrowed by the subject shape check
         return False
@@ -1351,9 +1377,17 @@ def _remediation_subject_still_current(
         pull_request is None
         or pull_request.workspace_id != task.workspace_id
         or pull_request.task_id != task.id
-        or pull_request.head_sha != iteration.reviewed_head_sha
         or pull_request.id != iteration.task_pull_request_id
     ):
+        return False
+    if allow_moved_remediation_head:
+        # The post-admission success proof (issue #579): the Producer's
+        # expected push advanced the reconciled head after admission, so the
+        # current head is not compared with the iteration's immutable
+        # reviewed head and the iteration is not required to be the latest
+        # finalized result on the current head.
+        return True
+    if pull_request.head_sha != iteration.reviewed_head_sha:
         return False
     finalized_on_head = [
         other
@@ -1387,6 +1421,12 @@ def settle_observed_implementation_result(
     status, or a no-longer-running attempt): the observation can no longer
     apply and nothing is rewritten. A concurrent finalize wins the
     conditional write and this composition fails closed.
+
+    The remediation subject set is re-proven in its post-admission form
+    (issue #579): the canonical PR head may have advanced after admission —
+    the Producer's expected push — without invalidating an otherwise current
+    admitted remediation. The exact pre-dispatch subject stays enforced at
+    dispatch time and for the observed-failure settlement.
     """
     if not isinstance(result, ImplementationResult):
         raise InvalidCommandError(
@@ -1399,6 +1439,7 @@ def settle_observed_implementation_result(
             task_id=task_id,
             execution_id=execution_id,
             subject=subject,
+            allow_moved_remediation_head=True,
         )
         if subjects is None:
             return None
@@ -1429,7 +1470,13 @@ def finalize_observed_implementation_failure(
     row lock, the still-running attempt finalizes ``failed_final`` with the
     safe ``execution_failed`` audit committing atomically, and the attempt
     is never rewritten afterwards. ``None`` means the subject set has moved
-    on: no failure is fabricated against resolved history.
+    on: no failure is fabricated against resolved history. The remediation
+    subject set keeps its exact pre-dispatch form (issue #579) — the
+    success-only head relaxation does not apply here, because the Level 2
+    report verification proves the same exact-head subject and a relaxed
+    failure settlement could only finalize an attempt whose report is
+    rejected as stale, stranding the Task without an actionable
+    disposition.
     """
     if not isinstance(failure_kind, str) or not failure_kind.strip():
         raise InvalidCommandError(
