@@ -558,6 +558,6 @@ class TestOrdinaryCoexistence:
         with client:
             payload = _post(client, token, "tools/list", {})
             tools = payload["result"]["tools"]
-            assert len(tools) == 44
+            assert len(tools) == 45
             tool_names = {tool["name"] for tool in tools}
             assert not any(name.startswith("events/") for name in tool_names)

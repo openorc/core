@@ -963,6 +963,9 @@ def test_the_detached_retry_dispatch_records_registers_admits_and_attaches_exact
     _script_subject_reads(conn)  # R1
     conn.on(_RECEIPT_INSERT, _retry_receipt_row())
     _script_subject_reads(conn)  # R2
+    # The attach entry locks the exact Task row before the receipt (issue
+    # #575 terminal-subject re-proof).
+    conn.on(_TASK_READ_LOCKED, _task_row())
     conn.on(_RECEIPT_FOR_UPDATE, _retry_receipt_row())
     conn.on(
         _RECEIPT_ATTACH,

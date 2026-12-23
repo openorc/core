@@ -89,6 +89,8 @@ __all__ = [
     "TurnEvidenceFamily",
     "TurnFreshness",
     "TurnStatusEvidenceVerdict",
+    "TurnStatusEvidenceVerdict",
+    "SessionRunActivityVerdict",
     "TurnTerminalClassification",
     "TurnTerminalOutcome",
     "initialization_recovery_candidate_field_names",
@@ -250,6 +252,26 @@ class TurnStatusEvidenceVerdict(StrEnum):
     FAILURE_EVIDENCE = "failure_evidence"
     COMPLETION_WITHOUT_RESULT_EVIDENCE = "completion_without_result_evidence"
     UNRESOLVED_EVIDENCE = "unresolved_evidence"
+
+
+class SessionRunActivityVerdict(StrEnum):
+    """The neutral verdict of one bounded session run-activity inspection.
+
+    The concrete integration interprets its native status-only run records
+    for one exact external session as a whole — never for one outstanding
+    turn reference. ``NO_KNOWN_ACTIVITY`` positively records that the
+    consultation returned no run record at all. ``ACTIVE_OR_QUEUED_RUN``
+    positively records at least one run in a state the integration
+    recognizes as not terminally finished. ``UNRESOLVED_ACTIVITY`` is the
+    honest inconclusive verdict — an uninterpretable record, or a state
+    token the integration does not positively classify — and never proves
+    inactivity: a consumer whose safety depends on established inactivity
+    refuses on it, exactly as on a failed consultation.
+    """
+
+    NO_KNOWN_ACTIVITY = "no_known_activity"
+    ACTIVE_OR_QUEUED_RUN = "active_or_queued_run"
+    UNRESOLVED_ACTIVITY = "unresolved_activity"
 
 
 @dataclass(frozen=True, slots=True)

@@ -24,7 +24,7 @@ from openorc.config import Settings
 __all__ = ["build_mcp_tools"]
 
 # The exact approved assignment across the leaves (C2: 20, C3: 4, C4: 20).
-_APPROVED_CATALOG_SIZE = 44
+_APPROVED_CATALOG_SIZE = 45
 
 
 def build_mcp_tools(settings: Settings) -> ComposedTools:

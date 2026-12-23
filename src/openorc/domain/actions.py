@@ -37,6 +37,7 @@ class TaskActionToken(StrEnum):
     START = "start"
     ABORT = "abort"
     CANCEL_TASK = "cancel_task"
+    ABANDON = "abandon"
     PURGE = "purge"
 
 

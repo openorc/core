@@ -116,6 +116,7 @@ from openorc.services.errors import InvalidCommandError, NotFoundError
 from openorc.services.profile_lifecycle_guard import account_operationally_offered
 from openorc.services.task_abort import abort_durably_offered
 from openorc.services.task_cancellation import cancellation_durably_offered
+from openorc.services.task_owner_abandon import abandon_durably_offered
 from openorc.services.task_owner_resume import blocked_continuation_durably_offered
 from openorc.services.task_pending_runtime_interactions import (
     list_pending_task_runtime_interactions,
@@ -637,6 +638,9 @@ def _task_level_actions(
     conditions (the authoritative in-flight fact); ``cancel_task`` only
     under the existing safe-inactivity/accounted-interrupt/gate rules — and
     never duplicated when the current gate's menu already offers it;
+    ``abandon`` only for the stranded uncertain-delivery planning-revision
+    shape (issue #575, the command boundary's own predicate — the bounded
+    runtime inspection is the command's release condition, never the offer);
     ``purge`` only for archived attempts. Once the terminalization
     commitment is committed, ordinary commands are barred even when the
     primary status is not yet terminal; the only ever-offered action past
@@ -658,6 +662,8 @@ def _task_level_actions(
         actions.append(TaskActionToken.ABORT.value)
     if not gate_offers_cancel and cancellation_durably_offered(tx_view, task=task):
         actions.append(TaskActionToken.CANCEL_TASK.value)
+    if abandon_durably_offered(tx_view, task=task):
+        actions.append(TaskActionToken.ABANDON.value)
     return tuple(actions)
 
 

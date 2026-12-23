@@ -1387,7 +1387,8 @@ def _dispatch_phase_results(
         None,  # no outstanding receipt
     ]
     if receipt_row is not None:
-        results.append(receipt_row)
+        results.append(receipt_row)  # the receipt insert
+        results.append(_task_row(env.workspace_id))  # the attach's entry Task-row lock (issue #575)
         results.append(receipt_row)  # the attach's for-update lock
         results.append(receipt_row)  # the runId attach returns the admitted row
         results.append(None)  # no staged early completion
@@ -1653,8 +1654,10 @@ def test_readiness_resumed_continuation_dispatches_the_detached_prepare() -> Non
         (claim_token, _OBSERVED, None, None),
         True,
         receipt_row,
-        # The acknowledgement attach: the for-update lock, the attach, and
-        # the staged early-completion read (none staged).
+        # The acknowledgement attach: the entry Task-row lock (issue #575),
+        # the for-update lock, the attach, and the staged early-completion
+        # read (none staged).
+        _task_row(env.workspace_id),
         receipt_row,
         receipt_row,
         None,

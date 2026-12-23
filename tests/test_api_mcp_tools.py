@@ -269,6 +269,7 @@ def test_tools_list_advertises_exactly_the_approved_catalog(
         "abort_task",
         "resume_task",
         "cancel_task",
+        "abandon_task",
         "authorize_implementation",
         "authorize_pr_publication",
         "approve_and_merge_pr",
@@ -294,6 +295,7 @@ def test_tools_list_advertises_exactly_the_approved_catalog(
         "start_task",
         "abort_task",
         "cancel_task",
+        "abandon_task",
         "ignore_github_source_change",
     ):
         assert by_name[name]["annotations"]["openWorldHint"] is True

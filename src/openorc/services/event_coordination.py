@@ -1033,6 +1033,53 @@ def record_task_blocked_event(
     )
 
 
+def record_task_abandoned_event(
+    transaction_pool: DatabasePool,
+    *,
+    workspace_id: UUID,
+    task_id: UUID,
+    owner_gate_id: UUID,
+    actor: WorkflowActorContext,
+    send_claim_id: UUID,
+    detached_turn_receipt_id: UUID,
+    failure_episode_id: UUID,
+) -> None:
+    """Record one Owner-attributed controlled abandonment decision (issue #575).
+
+    Task-scoped; the primary modeled subject is the resolved ``BLOCK_RESOLUTION``
+    gate the abandonment decision resolved over the Task scope. The context
+    carries only the exact safe references of the stranded attempt the
+    decision abandoned — the one-shot runtime send claim, its correlated
+    detached-turn receipt, and the escalated failure episode — plus the
+    explicit acknowledgement token: the Owner decision accepts residual
+    native execution and token-consumption risk without proving
+    non-delivery. The claim, receipt, episode, block, and gate records stay
+    canonical on their own rows and are never shadowed into the event.
+    """
+    _require_uuid_command(workspace_id, "workspace_id")
+    _require_uuid_command(task_id, "task_id")
+    _require_uuid_command(owner_gate_id, "owner_gate_id")
+    _require_uuid_command(send_claim_id, "send_claim_id")
+    _require_uuid_command(detached_turn_receipt_id, "detached_turn_receipt_id")
+    _require_uuid_command(failure_episode_id, "failure_episode_id")
+    event_records.record_workflow_event(
+        transaction_pool,
+        workspace_id=workspace_id,
+        task_id=task_id,
+        event_type=WorkflowEventType.TASK_ABANDONED,
+        actor_type=actor.actor_type,
+        actor_id=actor.actor_id,
+        subject_type=_SUBJECT_TYPE_OWNER_GATE,
+        subject_id=owner_gate_id,
+        context={
+            "send_claim_id": str(send_claim_id),
+            "detached_turn_receipt_id": str(detached_turn_receipt_id),
+            "failure_episode_id": str(failure_episode_id),
+            "acknowledged_uncertain_delivery": True,
+        },
+    )
+
+
 def record_pr_created_event(
     transaction_pool: DatabasePool,
     *,

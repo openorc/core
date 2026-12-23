@@ -74,6 +74,7 @@ from tests.fakes.cline_sdk_backend import (
     OP_DISPOSE,
     FakeClineSdkBackend,
 )
+from tests.fakes.task_rows import task_row
 
 _OBSERVED = datetime(2026, 11, 15, 9, 0, 0, tzinfo=UTC)
 _WORKSPACE_ID = uuid4()
@@ -461,6 +462,17 @@ def _script_bindings(conn: ScriptedConnection, bindings: _BindingRow) -> None:
     )
 
 
+def _current_task_row() -> tuple[Any, ...]:
+    """One current, non-terminal Task row for the settlement entry's lock."""
+    return task_row(
+        id=_TASK_ID,
+        workspace_id=_WORKSPACE_ID,
+        status="implementing",
+        state_token=uuid4(),
+        source_requirements_fingerprint="a" * 64,
+    )
+
+
 def _script_outstanding_receipts(conn: ScriptedConnection, receipts: _ReceiptRow) -> None:
     conn.on_repeat(
         _sql_has("from openorc.task_hub_run_receipts", "status in ('claimed', 'admitted')"),
@@ -804,6 +816,12 @@ def test_a_terminal_event_before_the_acknowledgement_is_staged_and_observation_i
         None,
     )
     _script_outstanding_receipts(conn, receipts)
+    # The settlement entry locks the exact Task row before the receipt
+    # (issue #575 terminal-subject re-proof): the Task is current here.
+    conn.on(
+        _sql_has("from openorc.tasks where id = %s for update"),
+        _current_task_row(),
+    )
     conn.on_repeat(
         _sql_has("select max((outcome ->> 'consumed_sequence')::bigint)"),
         None,

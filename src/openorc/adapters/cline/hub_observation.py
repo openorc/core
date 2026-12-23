@@ -56,6 +56,7 @@ from openorc.adapters.cline.errors import ClineSdkBackendError
 from openorc.adapters.cline.hub_projection import (
     classify_hub_run_start,
     classify_hub_run_statuses,
+    classify_session_run_activity,
     classify_terminal_hub_run,
     hub_evidence_family,
 )
@@ -72,6 +73,7 @@ from openorc.domain.detached_turns import (
     NativeTurnEvidence,
     ObservationLease,
     ObservedTurnEvidence,
+    SessionRunActivityVerdict,
     SessionUsageReading,
     TurnAttribution,
     TurnEvidenceFamily,
@@ -801,6 +803,23 @@ class ClineHubTurnObservationSource:
         backend = self._connection_backend(connection_id)
         records = backend.list_runs(external_session_id)
         return _ClineStatusRecordsEvidence(records)
+
+    def consult_session_run_activity(
+        self, *, connection_id: UUID, external_session_id: str
+    ) -> SessionRunActivityVerdict:
+        """Read one bounded session run-activity consultation (issue #575).
+
+        The whole status-only ``run.list`` record set for the exact external
+        session, classified against the pinned terminal state tokens alone.
+        This is SDK I/O: the caller keeps no database transaction open
+        across it and treats every failure — a transport error, an
+        uninterpretable record, or an unclassifiable state token — as the
+        inconclusive inspection its consumer must refuse on, never as
+        inactivity.
+        """
+        backend = self._connection_backend(connection_id)
+        records = backend.list_runs(external_session_id)
+        return classify_session_run_activity(records)
 
     def consult_session_usage(
         self, *, connection_id: UUID, external_session_id: str

@@ -1145,6 +1145,16 @@ _CANCEL_OUTCOME_SCHEMA: dict[str, object] = object_schema(
         "close_intent",
     ],
 )
+_ABANDON_OUTCOME_SCHEMA: dict[str, object] = object_schema(
+    {
+        "kind": TEXT_FIELD,
+        "task": _DECISION_SNAPSHOT_SCHEMA,
+        "terminalization": _nullable_object(_TERMINALIZATION_SCHEMA),
+        "owner_gate": _nullable_object(_GATE_RESOLUTION_SCHEMA),
+        "closed_loops": {"type": "array", "items": _CLOSED_REVIEW_LOOP_SCHEMA},
+    },
+    ["kind", "task", "terminalization", "owner_gate", "closed_loops"],
+)
 _MERGE_RETRY_ATTEMPT_SCHEMA: dict[str, object] = object_schema(
     {
         "id": UUID_FIELD,
@@ -1449,7 +1459,8 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
             "tokens that map to the precise command tools — they never grant "
             "authority and the service re-proves every command. Task-level "
             "tokens: 'start' → start_task, 'abort' → abort_task, "
-            "'cancel_task' → cancel_task; the 'purge' token is deliberately "
+            "'cancel_task' → cancel_task, 'abandon' → abandon_task; the "
+            "'purge' token is deliberately "
             "not exposed through MCP. Gate-scoped tokens, keyed by the "
             "current gate's gate_type: 'approve' on an "
             "implementation_authorization gate → authorize_implementation, "
@@ -1852,6 +1863,54 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
         annotations=tool_annotations(destructive=True, open_world=True),
     ),
     Tool(
+        name="abandon_task",
+        title="Abandon Task",
+        description=(
+            "Permanently abandon the exact stranded planning Task (issue "
+            "#575 shape): workspace_id and task_id from get_task plus its "
+            "exact current state_token and the explicit "
+            "acknowledge_uncertain_delivery Owner decision. Eligible only "
+            "for the pre-implementation planning-revision shape whose "
+            "current BLOCK_RESOLUTION gate is bound to the "
+            "runtime_delivery_uncertain block with conservatively "
+            "unclassified effect evidence, exactly one claimed "
+            "planning_revise_dispatch send claim, its one correlated claimed "
+            "receipt with no acknowledged admission and no staged "
+            "completion, zero authorized retries, and no ordinary exit. The "
+            "release condition is the bounded run-activity inspection of "
+            "both exact bound sessions through the status-only Hub run.list "
+            "seam: an active or queued run, a failed consultation, or an "
+            "inconclusive verdict refuses without mutation. The "
+            "acknowledgement accepts the residual native execution and "
+            "token-consumption risk WITHOUT proving non-delivery and "
+            "authorizes permanent abandonment only: the guarded CANCELLED "
+            "terminalization commits atomically (the exact current gate "
+            "resolved with truthful OWNER provenance, the open ReviewLoops "
+            "closed) and the archive-only final finalization follows — no "
+            "checkout cleanup. The stranded claim, receipt, uncertainty, and "
+            "costs are never re-statused and stay auditable; a fresh Task "
+            "can start on the same issue after the archival. Subsequent "
+            "state comes from get_task."
+        ),
+        input_schema=object_schema(
+            {
+                "workspace_id": UUID_FIELD,
+                "task_id": UUID_FIELD,
+                "state_token": UUID_FIELD,
+                "acknowledge_uncertain_delivery": {"type": "boolean"},
+            },
+            [
+                "workspace_id",
+                "task_id",
+                "state_token",
+                "acknowledge_uncertain_delivery",
+            ],
+            additional_properties=True,
+        ),
+        output_schema=_ABANDON_OUTCOME_SCHEMA,
+        annotations=tool_annotations(destructive=True, open_world=True),
+    ),
+    Tool(
         name="authorize_implementation",
         title="Authorize Implementation",
         description=(
@@ -2012,5 +2071,7 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
     ),
 )
 
-# The exact assigned catalog: exactly the 20 approved identifiers, no extras.
-assert len(WORKFLOW_CATALOG_TOOLS) == 20, "the approved C4 catalog is exactly 20 tools"
+# The exact assigned catalog: exactly the 21 approved identifiers, no extras.
+# Issue #575 adds the Owner's controlled abandonment to the approved workflow
+# vocabulary as a deliberate extension.
+assert len(WORKFLOW_CATALOG_TOOLS) == 21, "the approved C4 catalog is exactly 21 tools"

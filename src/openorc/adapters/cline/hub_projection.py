@@ -54,6 +54,7 @@ from typing import Final
 from openorc.adapters.cline.values import ClineHubEvent, JsonObject
 from openorc.domain.detached_turns import (
     DetachedTurnObservationKind,
+    SessionRunActivityVerdict,
     TurnAttribution,
     TurnEvidenceFamily,
     TurnFreshness,
@@ -244,3 +245,38 @@ def classify_hub_run_statuses(
     if matching_statuses[0] == _RUN_LIST_COMPLETED_STATUS:
         return TurnStatusEvidenceVerdict.COMPLETION_WITHOUT_RESULT_EVIDENCE
     return TurnStatusEvidenceVerdict.UNRESOLVED_EVIDENCE
+
+
+def classify_session_run_activity(
+    records: Sequence[JsonObject],
+) -> SessionRunActivityVerdict:
+    """Classify status-only ``run.list`` records for one exact session.
+
+    The bounded session-level inspection (issue #575): the whole record set
+    the Hub reports for the exact external session, interpreted against the
+    pinned terminal state tokens alone — never against one outstanding turn
+    reference, which a claimed-unadmitted stranded dispatch has none of.
+    Only the Hub's positively classified terminal states (``failed`` and
+    ``completed``) establish a finished run; any other record is refused
+    interpretation, never guessed into terminality. An empty record set is
+    the positive no-activity verdict; a record the pinned contract cannot
+    interpret raises :class:`HubRunClassificationError` — the consultation
+    that produced it is abandoned rather than partially interpreted, and a
+    state token outside the classified terminal vocabulary is the honest
+    ``UNRESOLVED_ACTIVITY`` inconclusive verdict, never inactivity.
+    """
+    for record in records:
+        if not isinstance(record, dict):
+            raise HubRunClassificationError("a run.list record was not a usable record object")
+        run_id = _non_blank_str(record.get(_RUN_LIST_RECORD_ID_KEY))
+        status = _non_blank_str(record.get(_RUN_LIST_RECORD_STATUS_KEY))
+        if run_id is None or status is None:
+            raise HubRunClassificationError(
+                "a run.list record carried no interpretable run identity or status token"
+            )
+        if status not in (_RUN_LIST_FAILED_STATUS, _RUN_LIST_COMPLETED_STATUS):
+            # A state the pinned contract does not positively classify as
+            # terminal: the session's activity stays unresolved — never
+            # fabricated into inactivity, never invented into a state name.
+            return SessionRunActivityVerdict.UNRESOLVED_ACTIVITY
+    return SessionRunActivityVerdict.NO_KNOWN_ACTIVITY
