@@ -6,8 +6,8 @@ You have been authorized cleanup of exactly one Task checkout:
 - Repository: {{repository_full_name}}
 - Task checkout directory: {{target_directory}}
 
-Remove only that designated Task checkout directory. Do not remove any parent directory, any unrelated checkout, or anything beyond this Task checkout. There is no broader cleanup to perform.
+Remove the designated Task checkout. For a linked Git worktree, remove it using `git worktree remove`; discarding Task-local changes is authorized. Confirm the exact checkout before removal, preserving the repository cache, unrelated worktrees and local and remote branches.
 
-Cleanup is authorized, not inferred: a pull request being closed is not evidence that it was merged, and no other workflow event substitutes for this authorization. If you cannot establish that cleanup completed safely, report failure; never report completed cleanup based on intent alone.
+Use ordinary Git tools to resolve routine cleanup problems. If the checkout is already absent, cleanup is complete.
 
-Respond with a canonical `workspace_result` with `operation` `"CLEANUP"`: `status` `"COMPLETED"` when cleanup is complete, or `status` `"FAILED"` when safe completion cannot be established.
+Respond with a canonical `workspace_result` with `operation` `"CLEANUP"`: `status` `"COMPLETED"` when cleanup is complete, or `status` `"FAILED"` if it cannot be completed safely.

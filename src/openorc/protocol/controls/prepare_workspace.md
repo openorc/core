@@ -1,15 +1,13 @@
 Prepare the Task workspace for {{repository_full_name}} issue #{{issue_number}}.
 
-You have been authorized preparation of your isolated Task checkout:
-
 - Task: {{task_uuid}}
 - Repository: {{repository_full_name}}
 - Target checkout directory: {{target_directory}}
 
-Create your Task checkout by cloning the authoritative repository {{repository_full_name}} into the exact target checkout directory above. Work only within that directory for this Task.
+Create a clean, detached Git worktree at the target directory from the current default branch of the authoritative GitHub repository.
 
-Do not create a feature branch, produce a plan, implement anything, or open a pull request yet. Normal planning begins separately after preparation has completed.
+The persistent repository cache is at `<parent of target directory>/.openorc-cache/<owner>/<repo>.git`. If it does not exist, clone the authoritative repository into that path as a bare repository. Otherwise, reuse the existing cache. Configure ordinary remote-tracking refs (e.g. `+refs/heads/*:refs/remotes/origin/*`) and fetch current updates using the runtime's Git authentication. Preserve unrelated files, worktrees and local branches.
 
-Never substitute a different repository or destination, and never destructively overwrite an unexpected existing path. If you cannot complete preparation safely, report failure rather than claiming success.
+Use ordinary Git tools to resolve routine setup problems. This authorizes workspace preparation only; planning and feature-branch creation happen separately.
 
-Respond with a canonical `workspace_result` with `operation` `"PREPARE"`: `status` `"COMPLETED"` when preparation is complete, or `status` `"FAILED"` when preparation cannot be completed safely.
+Respond with a canonical `workspace_result` with `operation` `"PREPARE"`: `status` `"COMPLETED"` when the designated checkout is ready for planning, or `status` `"FAILED"` if it cannot be prepared safely.

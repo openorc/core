@@ -14,8 +14,8 @@ semantics do not imply prompt prose:
 - PREPARE_WORKSPACE and CLEANUP_WORKSPACE (issue #181) render the canonical
   ``controls/prepare_workspace.md`` and ``controls/cleanup_workspace.md``
   assets deterministically: they ask the Producer to prepare its own isolated
-  Task checkout at the exact OpenOrc-supplied destination by cloning the
-  authoritative repository there, or to remove only that Task checkout after
+  Task checkout at the exact OpenOrc-supplied destination using a persistent
+  repository cache, or to remove only that Task checkout after
   the calling workflow has separately authorized cleanup. They carry the exact
   caller-supplied authoritative context (repository, issue, Task UUID, target
   checkout directory) and expect a ``workspace_result``, whose agent-reported
@@ -301,8 +301,8 @@ def _validate_workspace_context(
 @dataclass(frozen=True)
 class PrepareWorkspaceInteraction:
     """PREPARE_WORKSPACE: ask the Producer to prepare its own isolated Task
-    checkout at the exact OpenOrc-supplied destination, cloning the
-    authoritative repository into that directory (issue #181).
+    checkout at the exact OpenOrc-supplied destination from an updated,
+    persistent repository cache (issue #181).
 
     The caller supplies and owns the authoritative context; the target
     checkout directory is an input authorized by the caller, never an

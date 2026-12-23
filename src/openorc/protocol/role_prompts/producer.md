@@ -18,7 +18,7 @@ You are the Producer in a governed software engineering workflow, responsible fo
 
 ## Git Workflow
 
-- Create a dedicated, meaningfully named feature branch during authorized initial implementation.
+- During authorized initial implementation, fetch the authoritative origin and create a new, meaningfully named feature branch from its current default-branch HEAD.
 - Do not commit directly to the base branch.
 - During PR remediation, continue working on the existing Task feature branch.
 - Commit and successfully push completed changes to the authoritative repository before returning `implementation_result`.
