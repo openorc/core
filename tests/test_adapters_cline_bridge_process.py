@@ -14,11 +14,13 @@ prerequisite is a hard failure instead of a silent skip.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -50,6 +52,10 @@ from openorc.adapters.cline.bridge_process import (
     _BridgeAttachment,
     _default_entrypoint_path,
     _SubscriptionEntry,
+)
+from openorc.observability import (
+    admission_diagnostic_context,
+    admission_diagnostic_context_snapshot,
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1509,6 +1515,301 @@ def test_enqueue_maps_refusal_uncertainty_and_session_absence(tmp_path: Path) ->
     with pytest.raises(ClineSessionNotFoundError):
         backend.enqueue("sess-1", "turn")
     backend.dispose()
+
+
+# --- bounded enqueue-admission diagnostics (issue #564) ----------------------
+
+
+def _uncertain_admission_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        record for record in caplog.records if "runtime_admission_uncertain" in record.getMessage()
+    ]
+
+
+def test_enqueue_uncertain_error_carries_bounded_admission_evidence(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING)
+    script = {
+        "outcomes": {
+            "enqueue": [
+                {
+                    "error": {
+                        "kind": "uncertain_outcome",
+                        "diagnostic": {"stage": "command_pending", "reason": "command_timeout"},
+                    }
+                }
+            ]
+        }
+    }
+    command, child_env, record_path = _scripted_child(tmp_path, "enqueue-evidence", script)
+    backend = _make_backend(command, child_env)
+    backend.connect(_remote_config())
+    backend.start(_start_request())
+    workspace_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    claim_id = uuid.uuid4()
+    receipt_id = uuid.uuid4()
+    with (
+        admission_diagnostic_context(
+            workspace_id=str(workspace_id),
+            task_id=str(task_id),
+            operation="planning_revise_dispatch",
+            send_claim_id=str(claim_id),
+            receipt_id=str(receipt_id),
+        ),
+        pytest.raises(ClineBackendUncertainOutcomeError),
+    ):
+        backend.enqueue("sess-1", "turn")
+    # The scoped binding is always reset in ``finally``.
+    assert admission_diagnostic_context_snapshot() is None
+    backend.dispose()
+
+    warnings = _uncertain_admission_warnings(caplog)
+    assert len(warnings) == 1
+    record = warnings[0]
+    message = record.getMessage()
+    assert "runtime_admission_uncertain" in message
+    assert f"workspace_id={workspace_id}" in message
+    assert f"task_id={task_id}" in message
+    assert "operation=planning_revise_dispatch" in message
+    assert f"send_claim_id={claim_id}" in message
+    assert f"receipt_id={receipt_id}" in message
+    assert "stage=command_pending" in message
+    assert "reason=command_timeout" in message
+    elapsed = record.__dict__["openorc.runtime_admission_elapsed_ms"]
+    assert type(elapsed) is int and elapsed >= 0
+    assert record.__dict__["openorc.runtime_admission_stage"] == "command_pending"
+    assert record.__dict__["openorc.runtime_admission_reason"] == "command_timeout"
+    assert record.__dict__["openorc.workspace_id"] == str(workspace_id)
+    assert record.__dict__["openorc.task_id"] == str(task_id)
+    assert record.__dict__["openorc.operation"] == "planning_revise_dispatch"
+    assert record.__dict__["openorc.send_claim_id"] == str(claim_id)
+    assert record.__dict__["openorc.detached_turn_receipt_id"] == str(receipt_id)
+    # Exactly one enqueue dispatch: the evidence never authorizes a resend.
+    enqueue_calls = [call for call in _recorded_calls(record_path) if call["method"] == "enqueue"]
+    assert len(enqueue_calls) == 1
+
+
+def test_enqueue_diagnostic_unfamiliar_values_degrade_without_leakage(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING)
+    script = {
+        "outcomes": {
+            "enqueue": [
+                {
+                    "error": {
+                        "kind": "uncertain_outcome",
+                        "diagnostic": {
+                            "stage": "HUB-EVIL-STAGE with spaces",
+                            "reason": "EVIL-REASON-SENTINEL",
+                            "payload": "SECRET-PAYLOAD-SENTINEL",
+                        },
+                    }
+                }
+            ]
+        }
+    }
+    command, child_env, _ = _scripted_child(tmp_path, "enqueue-evil", script)
+    backend = _make_backend(command, child_env)
+    backend.connect(_remote_config())
+    backend.start(_start_request())
+    with pytest.raises(ClineBackendUncertainOutcomeError) as raised:
+        backend.enqueue("sess-1", "turn")
+    backend.dispose()
+
+    warnings = _uncertain_admission_warnings(caplog)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "stage=unknown" in message
+    assert "reason=unknown" in message
+    # No raw or malformed detail reaches the message, the record, or the error.
+    for sentinel in ("HUB-EVIL-STAGE", "EVIL-REASON-SENTINEL", "SECRET-PAYLOAD-SENTINEL"):
+        assert sentinel not in message
+        assert sentinel not in str(warnings[0].__dict__)
+        assert sentinel not in str(raised.value)
+
+
+def test_enqueue_malformed_diagnostic_shapes_degrade_independently_without_reader_loss(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Malformed diagnostic values — unhashable JSON arrays and objects among
+    them — degrade stage and reason independently to ``unknown`` on the reader
+    thread without raising, and the attachment stays fully usable afterwards
+    (issue #564 PR review)."""
+    caplog.set_level(logging.WARNING)
+    script = {
+        "outcomes": {
+            "enqueue": [
+                {
+                    "error": {
+                        "kind": "uncertain_outcome",
+                        "diagnostic": {"stage": ["hub_acquire"], "reason": "command_timeout"},
+                    }
+                },
+                {
+                    "error": {
+                        "kind": "uncertain_outcome",
+                        "diagnostic": {"stage": "command_pending", "reason": {"deep": "junk"}},
+                    }
+                },
+                # A healthy scripted reply on the same attachment proves the
+                # reader survived and a new dispatch is served.
+                {"ok": {"run_id": "hub-run-9", "accepted_at": 1794712612935, "queue_position": 2}},
+            ]
+        }
+    }
+    command, child_env, record_path = _scripted_child(tmp_path, "enqueue-shapes", script)
+    backend = _make_backend(command, child_env)
+    backend.connect(_remote_config())
+    backend.start(_start_request())
+    with pytest.raises(ClineBackendUncertainOutcomeError):
+        backend.enqueue("sess-1", "first turn")
+    with pytest.raises(ClineBackendUncertainOutcomeError):
+        backend.enqueue("sess-1", "second turn")
+    # The same attachment still serves a successful admission: the malformed
+    # evidence never invalidated the transport and never disturbed unrelated
+    # pending calls or subscriptions.
+    admission = backend.enqueue("sess-1", "third turn")
+    assert admission == ClineRunAdmission(
+        run_id="hub-run-9", accepted_at=1794712612935, queue_position=2
+    )
+    backend.dispose()
+
+    warnings = _uncertain_admission_warnings(caplog)
+    assert len(warnings) == 2
+    first = warnings[0].getMessage()
+    second = warnings[1].getMessage()
+    assert "stage=unknown" in first and "reason=command_timeout" in first
+    assert "stage=command_pending" in second and "reason=unknown" in second
+    # Exactly three enqueue dispatches on one attachment generation: no
+    # reader death, no resend of either uncertain admission.
+    enqueue_calls = [call for call in _recorded_calls(record_path) if call["method"] == "enqueue"]
+    assert len(enqueue_calls) == 3
+
+
+def test_enqueue_error_without_diagnostic_keeps_older_bridge_compatibility(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING)
+    script = {"outcomes": {"enqueue": [{"error": {"kind": "uncertain_outcome"}}]}}
+    command, child_env, _ = _scripted_child(tmp_path, "enqueue-legacy", script)
+    backend = _make_backend(command, child_env)
+    backend.connect(_remote_config())
+    backend.start(_start_request())
+    with pytest.raises(ClineBackendUncertainOutcomeError):
+        backend.enqueue("sess-1", "turn")
+    backend.dispose()
+
+    # No SDK progress was reported and no local step applies: no evidence
+    # warning; the outcome classification is unchanged.
+    assert _uncertain_admission_warnings(caplog) == []
+
+
+def test_enqueue_bridge_timeout_records_the_local_step(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING)
+    script = {
+        "outcomes": {
+            "enqueue": [
+                {
+                    "delay_ms": 2000,
+                    "ok": {"run_id": "hub-run-1", "accepted_at": 1, "queue_position": 0},
+                }
+            ]
+        }
+    }
+    command, child_env, _ = _scripted_child(tmp_path, "enqueue-timeout", script)
+    backend = _make_backend(command, child_env, request_timeout=0.3)
+    backend.connect(_remote_config())
+    backend.start(_start_request())
+    with pytest.raises(ClineBackendUncertainOutcomeError):
+        backend.enqueue("sess-1", "turn")
+    backend.dispose()
+
+    warnings = _uncertain_admission_warnings(caplog)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "stage=bridge_timeout" in message
+    assert "reason=unknown" in message
+
+
+def test_enqueue_attachment_loss_records_the_local_step(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING)
+    script = {"outcomes": {"enqueue": [{"crash": True}]}}
+    command, child_env, _ = _scripted_child(tmp_path, "enqueue-crash", script)
+    backend = _make_backend(command, child_env)
+    backend.connect(_remote_config())
+    backend.start(_start_request())
+    with pytest.raises(ClineBackendUncertainOutcomeError):
+        backend.enqueue("sess-1", "turn")
+    backend.dispose()
+
+    warnings = _uncertain_admission_warnings(caplog)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "stage=bridge_lost" in message
+    assert "reason=unknown" in message
+
+
+def test_enqueue_malformed_envelope_records_the_local_step(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING)
+    script = {"outcomes": {"enqueue": [{"malformed": "both"}]}}
+    command, child_env, _ = _scripted_child(tmp_path, "enqueue-malformed", script)
+    backend = _make_backend(command, child_env)
+    backend.connect(_remote_config())
+    backend.start(_start_request())
+    with pytest.raises(ClineBackendUncertainOutcomeError):
+        backend.enqueue("sess-1", "turn")
+    backend.dispose()
+
+    warnings = _uncertain_admission_warnings(caplog)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "stage=invalid_rpc_response" in message
+    assert "reason=unknown" in message
+
+
+def test_enqueue_invalid_result_records_the_local_step(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING)
+    script = {"outcomes": {"enqueue": [{"ok": {"unexpected": "shape"}}]}}
+    command, child_env, _ = _scripted_child(tmp_path, "enqueue-invalid", script)
+    backend = _make_backend(command, child_env)
+    backend.connect(_remote_config())
+    backend.start(_start_request())
+    with pytest.raises(ClineBackendUncertainOutcomeError):
+        backend.enqueue("sess-1", "turn")
+    backend.dispose()
+
+    warnings = _uncertain_admission_warnings(caplog)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "stage=invalid_rpc_result" in message
+    assert "reason=unknown" in message
+
+
+def test_non_enqueue_uncertain_failure_emits_no_admission_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING)
+    script = {"outcomes": {"send": [{"error": {"kind": "uncertain_outcome"}}]}}
+    command, child_env, _ = _scripted_child(tmp_path, "send-uncertain", script)
+    backend = _make_backend(command, child_env)
+    backend.connect(_remote_config())
+    backend.start(_start_request())
+    with pytest.raises(ClineBackendUncertainOutcomeError):
+        backend.send("sess-1", "ordinary prompt")
+    backend.dispose()
+
+    assert _uncertain_admission_warnings(caplog) == []
 
 
 def test_list_runs_returns_status_only_records_opaquely(tmp_path: Path) -> None:

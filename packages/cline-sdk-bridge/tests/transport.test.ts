@@ -28,6 +28,7 @@ import type { RawData, WebSocket as StubSocket } from "ws";
 import { WebSocketServer } from "ws";
 import * as ClineSdk from "@cline/sdk";
 import type { ClineCore } from "@cline/sdk";
+import { observedAdmissionStage } from "../src/errors.js";
 import { ClineCoreBridgeClient } from "../src/sdk-client.js";
 import type { SdkHubEvent } from "../src/bridge.js";
 import type { WireRemoteConfig } from "../src/types.js";
@@ -330,6 +331,69 @@ describe("real pinned ClineCore remote-path transport behavior (issue #407)", ()
     // dispatch of the consequential control command, no retransmission.
     expect(hub.state.abortFrames).toHaveLength(1);
     expect(hub.state.registrations).toBe(1);
+  });
+});
+
+/** Issue #564 qualification: admission reuse of the same bridge client after
+ * a real idle connection loss, over the real pinned `NodeHubClient` and a
+ * real stub Hub. The wire frames and registrations here are evidence of
+ * actual SDK reconnect behavior; the `onDispatch` callback itself is
+ * observable only in the mocked-boundary tests (`sdk-client-options.test.ts`)
+ * — the transport evidence below is the stronger signal. */
+describe("admission reuse after connection loss (issue #564)", () => {
+  const SESSION = "exact-session-564";
+
+  function makeAdapter(hub: StubHubHandle): ClineCoreBridgeClient {
+    const stubCore = { dispose: async (): Promise<void> => undefined } as unknown as ClineCore;
+    const remote: WireRemoteConfig = { endpoint: hub.url, client_identity: "openorc-core/test" };
+    const adapter = new ClineCoreBridgeClient(stubCore, remote);
+    openCores.push(adapter);
+    return adapter;
+  }
+
+  it("serves a second independently authorized admission through the same client after idle connection loss, and never resends a lost-reply admission", async () => {
+    const hub = await startStubHub();
+    openHubs.push(hub);
+    const adapter = makeAdapter(hub);
+
+    // First admission: healthy dispatch and acknowledgement.
+    await adapter.enqueue({ sessionId: SESSION, prompt: "first turn" });
+    expect(hub.state.enqueueFrames).toHaveLength(1);
+    await untilConnectionCount(hub, 1);
+
+    // Simulated idle connection loss with zero active subscriptions: the
+    // pinned client schedules no reconnect on its own.
+    hub.drop();
+    await untilConnectionCount(hub, 0);
+    const idleRegistrations = hub.state.registrations;
+    await delay(700); // exceeds the pinned reconnect backoff base window
+    expect(hub.connectionCount()).toBe(0);
+    expect(hub.state.registrations).toBe(idleRegistrations);
+
+    // Second, independently authorized admission through the SAME client:
+    // the hub command surface re-establishes the transport (a fresh client
+    // registration) and the second turn produces exactly one consequential
+    // dispatch.
+    await adapter.enqueue({ sessionId: SESSION, prompt: "second turn" });
+    expect(hub.state.enqueueFrames).toHaveLength(2);
+    expect(hub.state.registrations).toBeGreaterThan(idleRegistrations);
+
+    // Losing the reply of a possibly-dispatched consequential command never
+    // authorizes a retransmission: exactly one frame for the third admission
+    // even though the transport died after dispatch. The tracked stage on the
+    // real pinned client's thrown failure is direct evidence that the SDK
+    // actually invoked the diagnostic dispatch callback before writing the
+    // frame (complementing the mocked-boundary coverage in
+    // sdk-client-options.test.ts).
+    hub.state.scenario = "drop-after-dispatch";
+    const thrown: unknown = await adapter.enqueue({ sessionId: SESSION, prompt: "third turn" }).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(thrown).toBeInstanceOf(Error);
+    expect(thrown).toMatchObject({ code: "hub_connection_closed" });
+    expect(observedAdmissionStage(thrown)).toBe("dispatch_callback");
+    expect(hub.state.enqueueFrames).toHaveLength(3);
   });
 });
 

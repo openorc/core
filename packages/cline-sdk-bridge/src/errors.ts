@@ -58,7 +58,93 @@ export type WireBackendErrorData = {
   kind: WireBackendErrorKind;
   code?: string;
   close_code?: number;
+  /** Bounded admission diagnostic of an uncertain enqueue failure (issue
+   * #564): the last observed SDK step and the bounded failure reason. It is
+   * transport evidence only — never delivery, non-delivery, or Hub-acceptance
+   * evidence — and never carries raw native detail. */
+  diagnostic?: WireAdmissionDiagnostic;
 };
+
+/** Closed vocabulary of the SDK-side enqueue steps the real client adapter
+ * can observe per invocation (issue #564). A command timeout can occur
+ * during registration, so `command_pending` stays the truthful last step
+ * when the dispatch callback never fired. */
+export const ADMISSION_STAGES = [
+  "hub_acquire",
+  "command_pending",
+  "dispatch_callback",
+  "reply_received",
+] as const;
+
+export type ObservedAdmissionStage = (typeof ADMISSION_STAGES)[number] | "unknown";
+
+/** Closed bounded reason vocabulary mapped from qualified native evidence
+ * before normalization (issue #564). */
+export const ADMISSION_REASONS = [
+  "command_timeout",
+  "connect_timeout",
+  "connect_failed",
+  "connection_closed",
+  "connection_not_open",
+  "invalid_ack",
+  "unknown",
+] as const;
+
+export type WireAdmissionReason = (typeof ADMISSION_REASONS)[number];
+
+/** The bounded `{stage, reason}` pair carried on uncertain enqueue
+ * failures (issue #564). */
+export type WireAdmissionDiagnostic = {
+  stage: ObservedAdmissionStage;
+  reason: WireAdmissionReason;
+};
+
+/** The per-invocation tracking property the real client adapter attaches to
+ * a thrown native failure (issue #564). Attached to the thrown value — never
+ * stored on the shared client — and read back only through the bounded
+ * allowlist check, so arbitrary or malformed values degrade to `unknown`. */
+const ADMISSION_STAGE_PROPERTY = "openorcTrackedAdmissionStage";
+
+/** Attach the last observed SDK step of one enqueue invocation to the thrown
+ * failure value (issue #564). No-op for non-object throws; never stored on
+ * the shared client; never an inference about delivery, non-delivery, or Hub
+ * acceptance. */
+export function trackAdmissionStage(error: unknown, stage: string): void {
+  if (error !== null && typeof error === "object") {
+    (error as Record<string, unknown>)[ADMISSION_STAGE_PROPERTY] = stage;
+  }
+}
+
+/** Bounded read of a tracked admission stage: only the closed vocabulary is
+ * honored; anything else — absent, malformed, or unfamiliar — is `unknown`.
+ * Exported as the diagnostic surface for the real client's tests (issue
+ * #564); never a delivery, non-delivery, or Hub-acceptance claim. */
+export function observedAdmissionStage(error: unknown): ObservedAdmissionStage {
+  const candidate = (error as Record<string, unknown> | null | undefined)?.[ADMISSION_STAGE_PROPERTY];
+  if (typeof candidate === "string" && (ADMISSION_STAGES as readonly string[]).includes(candidate)) {
+    return candidate as (typeof ADMISSION_STAGES)[number];
+  }
+  return "unknown";
+}
+
+/** The bounded reason mapped from one qualified native evidence code for the
+ * uncertain enqueue admission path (issue #564). Unrecognized evidence is
+ * `unknown`; refusal codes never reach this mapping (they keep the
+ * `sdk_operation_rejected` classification). */
+const ENQUEUE_ADMISSION_REASONS: ReadonlyMap<string, WireAdmissionReason> = new Map([
+  ["hub_command_timeout", "command_timeout"],
+  ["hub_connect_timeout", "connect_timeout"],
+  ["hub_connect_failed", "connect_failed"],
+  ["hub_connection_closed", "connection_closed"],
+  ["hub_connection_not_open", "connection_not_open"],
+]);
+
+function enqueueAdmissionDiagnostic(error: unknown): WireAdmissionDiagnostic {
+  return {
+    stage: observedAdmissionStage(error),
+    reason: ENQUEUE_ADMISSION_REASONS.get(safeCodeOf(error) ?? "") ?? "unknown",
+  };
+}
 
 /** A classified backend failure, thrown by bridge operation handlers. */
 export class WireBackendError extends Error {
@@ -172,13 +258,21 @@ export function classifyNativeError(operation: string, error: unknown): WireBack
     if (safeCode === "hub_command_timeout") {
       // A client-side dispatch timeout is never a Hub answer: the command
       // may already have been admitted, so the outcome stays uncertain.
-      return new WireBackendError({ kind: "uncertain_outcome" });
+      const data: WireBackendErrorData = { kind: "uncertain_outcome" };
+      if (operation === "enqueue") {
+        data.diagnostic = enqueueAdmissionDiagnostic(error);
+      }
+      return new WireBackendError(data);
     }
     if (HUB_COMMAND_OPERATIONS.has(operation) && HUB_TRANSPORT_CODES.has(safeCode)) {
       // Hub transport failure around a possibly-dispatched hub command:
       // admission and refusal are both unproven; downstream reconciles
       // against public reads instead of resending.
-      return new WireBackendError({ kind: "uncertain_outcome" });
+      const data: WireBackendErrorData = { kind: "uncertain_outcome" };
+      if (operation === "enqueue") {
+        data.diagnostic = enqueueAdmissionDiagnostic(error);
+      }
+      return new WireBackendError(data);
     }
     const closeCode = closeCodeOf(error);
     const data: WireBackendErrorData = { kind: "sdk_operation_rejected", code: safeCode };
@@ -189,18 +283,29 @@ export function classifyNativeError(operation: string, error: unknown): WireBack
   }
 
   if (systemCodeOf(error) !== undefined) {
-    return new WireBackendError({
-      kind: operation === "connect" ? "remote_attachment_unavailable" : "uncertain_outcome",
-    });
+    return new WireBackendError(backendUncertaintyOrUnavailability(operation, error));
   }
 
   if (operation === "connect" && (error instanceof TypeError || error instanceof RangeError || error instanceof SyntaxError)) {
     return new WireBackendError({ kind: "remote_attachment_rejected" });
   }
 
-  return new WireBackendError({
-    kind: operation === "connect" ? "remote_attachment_unavailable" : "uncertain_outcome",
-  });
+  return new WireBackendError(backendUncertaintyOrUnavailability(operation, error));
+}
+
+/** The connect/enqueue fallback data: connect failures produce no client
+ * attachment (known unavailability); every other operation may have reached
+ * the Hub, so it is an uncertain outcome — for enqueue carrying the bounded
+ * admission diagnostic (issue #564). */
+function backendUncertaintyOrUnavailability(operation: string, error: unknown): WireBackendErrorData {
+  if (operation === "connect") {
+    return { kind: "remote_attachment_unavailable" };
+  }
+  const data: WireBackendErrorData = { kind: "uncertain_outcome" };
+  if (operation === "enqueue") {
+    data.diagnostic = enqueueAdmissionDiagnostic(error);
+  }
+  return data;
 }
 
 /** JSON `error.data` for wire-protocol errors: bounded reason only. */

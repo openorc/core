@@ -700,8 +700,19 @@ function requireSessionIdParam(params: unknown): string {
  * uncertain one (admission may still have happened); it is never reshaped
  * into a refusal or a synthesized identity. */
 function verifyRunAdmission(payload: unknown): WireRunAdmission {
+  // An ok reply outside the qualified ack shape is an invalid acknowledgement
+  // (issue #564): the command was dispatched and answered, but no verified
+  // run handle can be carried, so the outcome stays uncertain with the
+  // bounded reply-stage evidence. This classified WireBackendError bypasses
+  // `classifyNativeError()` — the diagnostic is built here, before
+  // normalization. Explicit Hub refusals keep their own classification.
+  const invalidAck = (): WireBackendError =>
+    new WireBackendError({
+      kind: "uncertain_outcome",
+      diagnostic: { stage: "reply_received", reason: "invalid_ack" },
+    });
   if (!isJsonObject(payload)) {
-    throw new WireBackendError({ kind: "uncertain_outcome" });
+    throw invalidAck();
   }
   const runId = payload["runId"];
   const acceptedAt = payload["acceptedAt"];
@@ -715,7 +726,7 @@ function verifyRunAdmission(payload: unknown): WireRunAdmission {
     !Number.isSafeInteger(queuePosition) ||
     queuePosition < 0
   ) {
-    throw new WireBackendError({ kind: "uncertain_outcome" });
+    throw invalidAck();
   }
   return { run_id: runId, accepted_at: acceptedAt, queue_position: queuePosition };
 }

@@ -25,6 +25,9 @@ const sdkMock = vi.hoisted(() => {
   const startCalls: Array<Record<string, unknown>> = [];
   let commandReply: { payload?: Record<string, unknown> } = { payload: { recorded: true } };
   let failPendingPrompts = false;
+  let commandFailure: Error | undefined;
+  let invokeOnDispatchBeforeFailure = false;
+  let connectFailure: Error | undefined;
 
   class FakeHubClient {
     readonly options: unknown;
@@ -34,7 +37,11 @@ const sdkMock = vi.hoisted(() => {
       this.options = options;
     }
 
-    async connect(): Promise<void> {}
+    async connect(): Promise<void> {
+      if (connectFailure !== undefined) {
+        throw connectFailure;
+      }
+    }
 
     async command(
       command: string,
@@ -43,6 +50,15 @@ const sdkMock = vi.hoisted(() => {
       options?: unknown,
     ): Promise<{ payload?: Record<string, unknown> }> {
       commandCalls.push({ command, payload, sessionId, options });
+      if (commandFailure !== undefined) {
+        // The pinned SDK invokes onDispatch after the local guard and before
+        // writing the frame; the failure can land on either side of it.
+        if (invokeOnDispatchBeforeFailure) {
+          const onDispatch = (options as { onDispatch?: (requestId: string) => void } | undefined)?.onDispatch;
+          onDispatch?.("native-request-id");
+        }
+        throw commandFailure;
+      }
       return commandReply;
     }
 
@@ -82,6 +98,13 @@ const sdkMock = vi.hoisted(() => {
     setPendingPromptsFailure: (value: boolean) => {
       failPendingPrompts = value;
     },
+    setCommandFailure: (error: Error | undefined, invokeOnDispatch = false) => {
+      commandFailure = error;
+      invokeOnDispatchBeforeFailure = invokeOnDispatch;
+    },
+    setConnectFailure: (error: Error | undefined) => {
+      connectFailure = error;
+    },
     FakeHubClient,
     fakeCore,
   };
@@ -96,6 +119,7 @@ vi.mock("@cline/sdk", () => ({
   normalizeHubWebSocketUrl: (url: string) => url,
 }));
 
+import { observedAdmissionStage } from "../src/errors.js";
 import { createRealClientFactory } from "../src/sdk-client.js";
 import type { SdkResumeInput } from "../src/bridge.js";
 import type { JsonObject, WireRemoteConfig } from "../src/types.js";
@@ -153,6 +177,8 @@ beforeEach(() => {
   sdkMock.startCalls().length = 0;
   sdkMock.setPendingPromptsFailure(false);
   sdkMock.setCommandReply({ payload: { recorded: true } });
+  sdkMock.setCommandFailure(undefined);
+  sdkMock.setConnectFailure(undefined);
 });
 
 describe("consequential dispatch option contract (issue #407)", () => {
@@ -165,7 +191,9 @@ describe("consequential dispatch option contract (issue #407)", () => {
       command: "run.enqueue",
       payload: { prompt: "turn" },
       sessionId: "exact-session-1",
-      options: { retryAfterDispatch: false },
+      // Issue #564: the dispatch observer rides the same per-command options;
+      // retransmission protection is unchanged.
+      options: { retryAfterDispatch: false, onDispatch: expect.any(Function) },
     });
   });
 
@@ -202,7 +230,10 @@ describe("consequential dispatch option contract (issue #407)", () => {
       clientType: "openorc-core/test",
       authToken: "attach-token",
     });
-    expect(sdkMock.commandCalls[0]?.options).toEqual({ retryAfterDispatch: false });
+    expect(sdkMock.commandCalls[0]?.options).toEqual({
+      retryAfterDispatch: false,
+      onDispatch: expect.any(Function),
+    });
   });
 });
 
@@ -281,6 +312,71 @@ describe("native session.resume call-site contract (issue #408)", () => {
 
     expect(result).toEqual({ sessionId: "exact-session-1" });
     expect(sdkMock.pendingPromptsCalls).toEqual([{ sessionId: "exact-session-1" }]);
+  });
+});
+
+describe("per-invocation admission-stage tracking (issue #564)", () => {
+  it("records command_pending when the command fails before the dispatch callback", async () => {
+    const client = await createRealClientFactory()(REMOTE);
+    sdkMock.setCommandFailure(new Error("registration-time transport loss"));
+
+    const error: unknown = await client.enqueue({ sessionId: "exact-session-1", prompt: "turn" }).then(
+      () => undefined,
+      (thrown: unknown) => thrown,
+    );
+
+    expect(error).toBeInstanceOf(Error);
+    expect(observedAdmissionStage(error)).toBe("command_pending");
+  });
+
+  it("records dispatch_callback when the command fails after the dispatch callback", async () => {
+    const client = await createRealClientFactory()(REMOTE);
+    sdkMock.setCommandFailure(
+      Object.assign(new Error("dispatched then lost"), { code: "hub_command_timeout" }),
+      true,
+    );
+
+    const error: unknown = await client.enqueue({ sessionId: "exact-session-1", prompt: "turn" }).then(
+      () => undefined,
+      (thrown: unknown) => thrown,
+    );
+
+    expect(error).toBeInstanceOf(Error);
+    expect(observedAdmissionStage(error)).toBe("dispatch_callback");
+  });
+
+  it("records hub_acquire when the attachment cannot connect before the command", async () => {
+    const client = await createRealClientFactory()(REMOTE);
+    sdkMock.setConnectFailure(Object.assign(new Error("connect refused"), { code: "hub_connect_failed" }));
+
+    const error: unknown = await client.enqueue({ sessionId: "exact-session-1", prompt: "turn" }).then(
+      () => undefined,
+      (thrown: unknown) => thrown,
+    );
+
+    expect(error).toBeInstanceOf(Error);
+    expect(observedAdmissionStage(error)).toBe("hub_acquire");
+  });
+
+  it("keeps retransmission protection on the same command as the dispatch observer", async () => {
+    const client = await createRealClientFactory()({
+      ...REMOTE,
+      remote_options: { retryAfterDispatch: true },
+    });
+    await client.enqueue({ sessionId: "exact-session-1", prompt: "turn" });
+
+    expect(sdkMock.commandCalls[0]?.options).toEqual({
+      retryAfterDispatch: false,
+      onDispatch: expect.any(Function),
+    });
+  });
+
+  it("leaves the resume call-site options unchanged (no admission instrumentation)", async () => {
+    sdkMock.setCommandReply({ payload: { snapshot: { sessionId: "exact-session-1" } } });
+    const client = await createRealClientFactory()(REMOTE);
+    await client.resume(RESUME_INPUT);
+
+    expect(sdkMock.commandCalls[0]?.options).toEqual({ retryAfterDispatch: false });
   });
 });
 

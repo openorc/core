@@ -10,7 +10,10 @@ the explicit safe keyword arguments defined here, so raw secrets, bearer
 tokens, authorization headers, Supabase secret/admin keys, GitHub
 installation tokens, runtime credentials, Workspace guidance prose, prompt
 bodies, agent transcripts, or arbitrary payload bodies have no supported
-path into telemetry attributes.
+path into telemetry attributes. The bounded runtime-admission diagnostic
+vocabulary (issue #564) carries only closed machine identifiers and the
+safe committed-attempt identifiers; unfamiliar values degrade to ``unknown``
+before they can reach a record.
 """
 
 from __future__ import annotations
@@ -33,6 +36,11 @@ GITHUB_ISSUE_NUMBER = "openorc.github_issue_number"
 GITHUB_PULL_REQUEST_NUMBER = "openorc.github_pull_request_number"
 GITHUB_HEAD_SHA = "openorc.github_head_sha"
 RQ_JOB_ID = "openorc.rq_job_id"
+SEND_CLAIM_ID = "openorc.send_claim_id"
+DETACHED_TURN_RECEIPT_ID = "openorc.detached_turn_receipt_id"
+RUNTIME_ADMISSION_STAGE = "openorc.runtime_admission_stage"
+RUNTIME_ADMISSION_REASON = "openorc.runtime_admission_reason"
+RUNTIME_ADMISSION_ELAPSED_MS = "openorc.runtime_admission_elapsed_ms"
 
 
 def annotate_span(

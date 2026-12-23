@@ -132,7 +132,7 @@ from openorc.domain.send_claims import (
 )
 from openorc.domain.sessions import TaskAgentSession, TaskSessionLifecycleStatus
 from openorc.domain.tasks import Task, TaskStatus
-from openorc.observability import annotate_span, application_span
+from openorc.observability import admission_diagnostic_context, annotate_span, application_span
 from openorc.persistence import planning as planning_records
 from openorc.persistence import reviews as review_records
 from openorc.persistence import send_claims as send_claim_records
@@ -1431,9 +1431,20 @@ def _dispatch_plan_turn(
 
         # --- The admission (external, no transaction held). One
         # detached-turn admission of the composed canonical instruction
-        # verbatim. ---
+        # verbatim. The committed attempt's safe identifiers are bound around
+        # exactly this call (issue #564) so an uncertain admission is
+        # diagnosable from ordinary worker logs; the binding is always reset
+        # in ``finally`` and is runtime-neutral — no runtime vocabulary and
+        # never a second copy of durable state. ---
         try:
-            admission = admit_detached_turn(producer_external_session_id, message)
+            with admission_diagnostic_context(
+                workspace_id=str(workspace_id),
+                task_id=str(task_id),
+                operation=operation.value,
+                send_claim_id=str(send_claim.id),
+                receipt_id=str(receipt.id),
+            ):
+                admission = admit_detached_turn(producer_external_session_id, message)
         except AgentRuntimeUncertainOutcomeError as error:
             logger.warning(
                 "the detached plan-production admission ended with an uncertain "

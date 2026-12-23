@@ -43,6 +43,7 @@ import type {
   SdkStartInput,
   SdkStartResult,
 } from "./bridge.js";
+import { ADMISSION_STAGES, trackAdmissionStage } from "./errors.js";
 import type { WireReasoningEffort, WireRemoteConfig } from "./types.js";
 
 /** Structural surface of the officially exported `NodeHubClient` (issue
@@ -71,6 +72,12 @@ interface HubClientOptionsInput {
  * declaration entry point, so it is carried through the same boundary cast. */
 interface HubCommandOptionsInput {
   retryAfterDispatch?: boolean;
+  /** Pinned 0.2.3 documented per-command callback (issue #564): the SDK
+   * invokes it after the local guard and before writing the command frame.
+   * The native request id is deliberately ignored; the callback only marks
+   * the observed dispatch step and never proves delivery, non-delivery, or
+   * Hub acceptance. */
+  onDispatch?: (requestId: string) => void;
 }
 
 interface HubCommandReplyLike {
@@ -343,23 +350,46 @@ export class ClineCoreBridgeClient implements BridgeSdkClient {
   }
 
   async enqueue(input: { sessionId: string; prompt: string }): Promise<unknown> {
-    const hub = await this.requireHub();
-    // Consequential admission (issue #407): `retryAfterDispatch: false` is
-    // applied authoritatively at the real SDK call site — it is a per-command
-    // options argument, never part of the construction options, so neither
-    // the opaque `remote_options` nor any remote configuration can override
-    // it. The pinned SDK performs one transport-recovery resend after
-    // dispatch unless this option is passed; a retransmitted admission is
-    // never acceptable because dispatch alone does not confirm Hub-side
-    // acceptance and the bridge's uncertain-outcome discipline (never a
-    // resend) owns the recovery decision.
-    const reply = await hub.command(
-      "run.enqueue",
-      { prompt: input.prompt },
-      input.sessionId,
-      { retryAfterDispatch: false },
-    );
-    return reply.payload ?? {};
+    // Per-invocation admission-stage tracking (issue #564): the last observed
+    // SDK step of THIS enqueue is held in a local variable — never on the
+    // shared client — and attached to the thrown failure so the boundary can
+    // carry bounded `{stage, reason}` evidence on the uncertain wire kind.
+    // The stage is a truthful observation only: it never infers delivery,
+    // non-delivery, or Hub acceptance, and the dispatch callback fires before
+    // the frame is written (a registration-time command timeout stays at
+    // `command_pending`).
+    let stage: (typeof ADMISSION_STAGES)[number] = "hub_acquire";
+    try {
+      const hub = await this.requireHub();
+      stage = "command_pending";
+      // Consequential admission (issue #407): `retryAfterDispatch: false` is
+      // applied authoritatively at the real SDK call site — it is a per-command
+      // options argument, never part of the construction options, so neither
+      // the opaque `remote_options` nor any remote configuration can override
+      // it. The pinned SDK performs one transport-recovery resend after
+      // dispatch unless this option is passed; a retransmitted admission is
+      // never acceptable because dispatch alone does not confirm Hub-side
+      // acceptance and the bridge's uncertain-outcome discipline (never a
+      // resend) owns the recovery decision.
+      const reply = await hub.command(
+        "run.enqueue",
+        { prompt: input.prompt },
+        input.sessionId,
+        {
+          retryAfterDispatch: false,
+          // The SDK invokes this after the local guard and before writing the
+          // frame (pinned 0.2.3 contract); the native request id is ignored.
+          onDispatch: () => {
+            stage = "dispatch_callback";
+          },
+        },
+      );
+      stage = "reply_received";
+      return reply.payload ?? {};
+    } catch (error) {
+      trackAdmissionStage(error, stage);
+      throw error;
+    }
   }
 
   async listRuns(sessionId: string | null): Promise<unknown> {
