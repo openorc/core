@@ -17,10 +17,11 @@ deterministic service tests.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, Final
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -88,7 +89,13 @@ def _events_request(
     params: dict[str, Any],
     *,
     request_id: int = 2,
+    declared: bool = True,
 ) -> dict[str, Any]:
+    # The per-request envelope's clientCapabilities is the SDK's public
+    # capability surface: `declared` mirrors a Beta-declaring client, while
+    # `declared=False` mirrors an earlier-draft client that never declares
+    # the extension at all (issue #566's compatibility surface).
+    capabilities = {"extensions": {EVENTS_IDENTIFIER: {}}} if declared else {}
     return {
         "jsonrpc": "2.0",
         "id": request_id,
@@ -96,7 +103,7 @@ def _events_request(
         "params": {
             "_meta": {
                 PROTOCOL_VERSION_META_KEY: MODERN_PROTOCOL_VERSION,
-                CLIENT_CAPABILITIES_META_KEY: {"extensions": {EVENTS_IDENTIFIER: {}}},
+                CLIENT_CAPABILITIES_META_KEY: capabilities,
             },
             **params,
         },
@@ -127,12 +134,13 @@ def _post(
     *,
     request_id: int = 2,
     name: str | None = _MISSING,
+    declared: bool = True,
 ) -> dict[str, Any]:
     if name is _MISSING:
         name = params.get("name") if isinstance(params.get("name"), str) else None
     response = client.post(
         "/mcp",
-        json=_events_request(method, token, params, request_id=request_id),
+        json=_events_request(method, token, params, request_id=request_id, declared=declared),
         headers=_events_headers(token, method, name=name),
     )
     # A JSON-RPC error may surface as an HTTP-level 4xx (the transport's
@@ -502,6 +510,9 @@ class TestRoutingHeaders:
         with client:
             payload = _post(client, token, "events/subscribe", _subscribe_params(), name=None)
             assert payload["error"]["code"] == -32020
+        # A Beta-declaring client must send the named header: the service is
+        # never invoked on the rejection.
+        assert recorded_subscribe.subscribe_calls == []
 
     def test_a_mismatched_name_header_is_the_pinned_header_mismatch(
         self,
@@ -520,6 +531,30 @@ class TestRoutingHeaders:
                 name="task_cancelled",
             )
             assert payload["error"]["code"] == -32020
+        assert recorded_subscribe.subscribe_calls == []
+
+    def test_a_malformed_encoded_name_header_is_the_pinned_header_mismatch(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+    ) -> None:
+        """A supplied but corrupt encoded header never matches by accident:
+        `decode_header_value` maps the malformed sentinel to None, which can
+        never equal the typed name — the pinned HeaderMismatch, with the
+        service never invoked."""
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            payload = _post(
+                client,
+                token,
+                "events/subscribe",
+                _subscribe_params(),
+                name="=?base64?!!!?=",
+            )
+            assert payload["error"]["code"] == -32020
+        assert recorded_subscribe.subscribe_calls == []
 
     def test_the_matching_name_header_is_accepted(
         self,
@@ -544,6 +579,213 @@ class TestRoutingHeaders:
         with client:
             payload = _post(client, token, "events/list", {})
             assert payload["result"]["resultType"] == "complete"
+
+
+def _assert_verified_principal(principal: Any, subject: UUID) -> None:
+    """The fallback must serve the exact verified #525 admission identity."""
+    assert principal.profile_id == subject
+    assert str(principal.oauth_client_id) == CLIENT_ID
+    assert principal.resource_scope == RESOURCE
+    assert principal.issuer == PROJECT_URL + "/auth/v1"
+    assert principal.admission_mode == "strict"
+
+
+_COMPATIBILITY_DIAGNOSTIC = (
+    "the events/subscribe request was admitted through the earlier-draft "
+    "compatibility path: the optional mcp-name header was absent"
+)
+
+
+def _assert_single_compatibility_diagnostic(caplog: pytest.LogCaptureFixture) -> None:
+    """One credential-safe diagnostic marks the fallback: method, path, and
+    header absence only — no callback URL, secret or raw header material."""
+    records = [
+        record for record in caplog.records if record.name == "openorc.api.mcp.events.extension"
+    ]
+    assert len(records) == 1
+    assert records[0].levelno == logging.INFO
+    assert records[0].getMessage() == _COMPATIBILITY_DIAGNOSTIC
+
+
+def _assert_no_compatibility_diagnostic(caplog: pytest.LogCaptureFixture) -> None:
+    """Rejections never select the fallback, so no diagnostic fires."""
+    assert not [
+        record for record in caplog.records if record.name == "openorc.api.mcp.events.extension"
+    ]
+
+
+class TestEarlierDraftCompatibility:
+    """The bounded earlier-draft compatibility path (issue #566).
+
+    A client that never declares the Beta extension — the OpenAI earlier-
+    draft wire convention — must reach the same subscription service through
+    the same verified admission, on both the supplied-header rule and the
+    genuinely absent-header fallback. Every rejection below is checked with
+    a no-service-invocation assertion, and the fallback diagnostic is pinned
+    to its credential-safe metadata.
+    """
+
+    def test_an_undeclared_matching_header_is_admitted_through_the_same_service(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        subject = uuid4()
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE, subject=subject)
+        with client:
+            payload = _post(
+                client,
+                token,
+                "events/subscribe",
+                _subscribe_params(),
+                declared=False,
+            )
+            assert "result" in payload
+        call = recorded_subscribe.subscribe_calls[0]
+        assert call["event_name"] == "task_created"
+        assert call["arguments"] == {"workspace_id": "11111111-1111-1111-1111-111111111111"}
+        _assert_verified_principal(call["principal"], subject)
+        # A supplied matching header is the pinned rule, not the fallback:
+        # no compatibility diagnostic fires.
+        _assert_no_compatibility_diagnostic(caplog)
+
+    def test_an_undeclared_subscribe_with_an_absent_header_uses_the_fallback(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        subject = uuid4()
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE, subject=subject)
+        caplog.set_level(logging.INFO)
+        with client:
+            payload = _post(
+                client,
+                token,
+                "events/subscribe",
+                _subscribe_params(),
+                declared=False,
+                name=None,
+            )
+            result = payload["result"]
+            assert result["id"] == "01234567-89ab-cdef-0123-456789abcdef"
+            assert result["resultType"] == "complete"
+        call = recorded_subscribe.subscribe_calls[0]
+        assert call["event_name"] == "task_created"
+        assert call["arguments"] == {"workspace_id": "11111111-1111-1111-1111-111111111111"}
+        _assert_verified_principal(call["principal"], subject)
+        _assert_single_compatibility_diagnostic(caplog)
+
+    def test_an_undeclared_unsubscribe_with_an_absent_header_uses_the_fallback(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        subject = uuid4()
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE, subject=subject)
+        caplog.set_level(logging.INFO)
+        with client:
+            payload = _post(
+                client,
+                token,
+                "events/unsubscribe",
+                {
+                    "name": "task_created",
+                    "delivery": {"url": "https://receiver.example.com/hooks/mcp"},
+                    "arguments": {"workspace_id": "11111111-1111-1111-1111-111111111111"},
+                },
+                declared=False,
+                name=None,
+            )
+            assert payload["result"]["resultType"] == "complete"
+        call = recorded_subscribe.unsubscribe_calls[0]
+        assert call["event_name"] == "task_created"
+        assert call["arguments"] == {"workspace_id": "11111111-1111-1111-1111-111111111111"}
+        assert call["callback_url"] == "https://receiver.example.com/hooks/mcp"
+        _assert_verified_principal(call["principal"], subject)
+        # The unsubscribe fallback carries the unsubscribe method name.
+        records = [
+            record for record in caplog.records if record.name == "openorc.api.mcp.events.extension"
+        ]
+        assert len(records) == 1
+        assert records[0].levelno == logging.INFO
+        assert records[0].getMessage() == _COMPATIBILITY_DIAGNOSTIC.replace(
+            "events/subscribe", "events/unsubscribe"
+        )
+
+    def test_an_undeclared_mismatching_header_is_rejected_without_the_fallback(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            payload = _post(
+                client,
+                token,
+                "events/subscribe",
+                _subscribe_params(),
+                declared=False,
+                name="task_cancelled",
+            )
+            assert payload["error"]["code"] == -32020
+        assert recorded_subscribe.subscribe_calls == []
+        _assert_no_compatibility_diagnostic(caplog)
+
+    def test_an_undeclared_malformed_header_is_rejected_without_the_fallback(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            payload = _post(
+                client,
+                token,
+                "events/subscribe",
+                _subscribe_params(),
+                declared=False,
+                name="=?base64?!!!?=",
+            )
+            assert payload["error"]["code"] == -32020
+        assert recorded_subscribe.subscribe_calls == []
+        _assert_no_compatibility_diagnostic(caplog)
+
+    def test_an_undeclared_empty_header_is_rejected_without_the_fallback(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        with client:
+            payload = _post(
+                client,
+                token,
+                "events/subscribe",
+                _subscribe_params(),
+                declared=False,
+                name="",
+            )
+            assert payload["error"]["code"] == -32020
+        assert recorded_subscribe.subscribe_calls == []
+        _assert_no_compatibility_diagnostic(caplog)
 
 
 class TestOrdinaryCoexistence:

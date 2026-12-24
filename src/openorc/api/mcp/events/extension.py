@@ -30,11 +30,18 @@ SDK transport's own server-side rule set. At the qualified SDK 2.3.0
 baseline its name-bearing table covers the core named methods; extension
 method header enforcement arrives with the SDK's own support, and this
 surface neither hand-rolls a parallel protocol layer nor patches the SDK.
+The named events methods enforce the pinned ``Mcp-Name`` rule here, with
+one bounded earlier-draft compatibility fallback (issue #566): a
+Beta-declaring client — and every client that supplies the header — must
+match ``params.name`` exactly, while a genuinely absent header is admitted
+on the earlier-draft wire convention only when the client does not declare
+the Beta extension (its declaration is optional under the pinned Beta).
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -44,7 +51,6 @@ from uuid import UUID
 from mcp.server.context import ServerRequestContext
 from mcp.server.extension import Extension, MethodBinding
 from mcp.server.lowlevel.server import Server
-from mcp.server.mcpserver import require_client_extension
 from mcp.shared.exceptions import MCPError
 from mcp.shared.inbound import MCP_NAME_HEADER, decode_header_value
 from mcp_types import HEADER_MISMATCH, INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND
@@ -99,6 +105,8 @@ __all__ = [
     "apply_events_extension",
     "build_mcp_events_extension",
 ]
+
+logger = logging.getLogger(__name__)
 
 # The official extension identifier (pinned SEP-3415 Beta).
 EVENTS_EXTENSION_IDENTIFIER = "io.modelcontextprotocol/events"
@@ -229,23 +237,77 @@ def _auth_issuer(settings: Settings) -> str:
     return project_url.rstrip("/") + AUTH_ISSUER_PATH
 
 
-def _require_name_header(request: Request, name: str) -> None:
-    """Validate the pinned routing header through the supported seam.
+def _declares_events_extension(ctx: ServerRequestContext[Any, Any]) -> bool:
+    """Whether the client explicitly declares the Beta extension on this request.
 
-    The SDK attaches the verified HTTP request to the handler context, so
-    the SEP-3415 ``Mcp-Name`` routing rule for the named events methods is
-    enforced here without any SDK patch: a missing or mismatching header is
-    the pinned HeaderMismatch (-32020) rejection (the transport surfaces
-    JSON-RPC errors with the HTTP 400 status the spec requires). The
-    ``Mcp-Method`` header is already validated by the SDK's own inbound
-    ladder for every request."""
-    header_value = decode_header_value(request.headers.get(MCP_NAME_HEADER))
-    if header_value is None or header_value != name:
+    The SDK's public per-request capability surface — exactly the
+    ``client_capabilities`` fact ``require_client_extension`` reads — carries
+    the modern envelope's ``io.modelcontextprotocol/clientCapabilities``. The
+    pinned Beta makes the client's declaration optional, so this is an
+    observation the admission rule consults, never a requirement.
+    """
+    capabilities = ctx.session.client_capabilities
+    declared = capabilities.extensions if capabilities else None
+    return declared is not None and EVENTS_EXTENSION_IDENTIFIER in declared
+
+
+def _admit_named_events_method(
+    ctx: ServerRequestContext[Any, Any], request: Request, name: str, method: str
+) -> None:
+    """Admit one named events request through the SEP-3415 routing rule.
+
+    The pinned Beta is the primary contract: a client that declares the
+    extension must send a valid ``Mcp-Name`` header matching the typed
+    ``params.name``, and a missing header is the pinned HeaderMismatch
+    (-32020) rejection (the transport surfaces JSON-RPC errors with the
+    HTTP 400 status the spec requires). A supplied header is validated the
+    same way regardless of any capability declaration — malformed, empty,
+    or mismatching is the same HeaderMismatch, because the typed request
+    models admit an unconstrained string name and an empty header must
+    never pass by matching one.
+
+    One bounded compatibility fallback keeps an earlier-draft client
+    workable (issue #566): when the client does not declare the Beta
+    extension AND the ``Mcp-Name`` header is genuinely absent, the request
+    is admitted on the earlier-draft wire convention using the
+    already-validated typed ``params.name``. This is not proof of real
+    client identity and grants no authority: the same verified principal,
+    descriptor check, authorization and subscription service serve every
+    admitted request. Exactly one credential-safe informational diagnostic
+    marks the fallback (method, compatibility path, header absence only —
+    never raw headers, body, callback URL, secret, token, filter
+    identifiers or Task data) so the live experiment is distinguishable
+    from failures before the Events handler.
+    """
+    raw = request.headers.get(MCP_NAME_HEADER)
+    if raw is not None:
+        # Presence of a raw value (including an empty string) is a supplied
+        # header. `decode_header_value` maps both an absent header and a
+        # malformed encoded value to None, so the raw read above — not the
+        # decode — is what distinguishes absence from corruption.
+        decoded = decode_header_value(raw)
+        if decoded is None or decoded == "" or decoded != name:
+            raise MCPError(
+                code=HEADER_MISMATCH,
+                message=(
+                    f"{MCP_NAME_HEADER} header does not match the request body's 'name' parameter"
+                ),
+            )
+    elif _declares_events_extension(ctx):
+        # A Beta-declaring client must send the named routing header.
         raise MCPError(
             code=HEADER_MISMATCH,
             message=(
                 f"{MCP_NAME_HEADER} header does not match the request body's 'name' parameter"
             ),
+        )
+    else:
+        # Earlier-draft compatibility path: absent header, no declaration.
+        logger.info(
+            "the %s request was admitted through the earlier-draft compatibility path: "
+            "the optional %s header was absent",
+            method,
+            MCP_NAME_HEADER,
         )
 
 
@@ -366,9 +428,8 @@ class OpenOrcEventsExtension(Extension):
             ctx: ServerRequestContext[Any, Any],
             params: SubscribeEventsParams,
         ) -> dict[str, Any]:
-            require_client_extension(ctx, EVENTS_EXTENSION_IDENTIFIER)
             request, _ = _verified_principal(ctx, settings)
-            _require_name_header(request, params.name)
+            _admit_named_events_method(ctx, request, params.name, "events/subscribe")
             descriptor = event_descriptor(params.name)
             if descriptor is None:
                 raise MCPError(
@@ -415,9 +476,8 @@ class OpenOrcEventsExtension(Extension):
             ctx: ServerRequestContext[Any, Any],
             params: UnsubscribeEventsParams,
         ) -> dict[str, Any]:
-            require_client_extension(ctx, EVENTS_EXTENSION_IDENTIFIER)
             request, _ = _verified_principal(ctx, settings)
-            _require_name_header(request, params.name)
+            _admit_named_events_method(ctx, request, params.name, "events/unsubscribe")
             if event_descriptor(params.name) is None:
                 raise MCPError(
                     code=_EVENTS_NOT_FOUND,
