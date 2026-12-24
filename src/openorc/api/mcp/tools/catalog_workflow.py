@@ -42,6 +42,7 @@ from openorc.api.mcp.tools.transport import (
 from openorc.domain.tasks import TaskStatus
 from openorc.services.event_reads import EVENT_PAGE_LIMIT_MAX
 from openorc.services.github_issue_reads import MAX_GITHUB_ISSUE_NUMBER
+from openorc.services.task_history import HISTORY_COLLECTIONS
 
 __all__ = ["WORKFLOW_CATALOG_TOOLS"]
 
@@ -1392,7 +1393,7 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
         description=(
             "List Tasks at the explicitly typed scope: 'workspace' (its ID "
             "from list_workspaces), 'repository' (additionally the exact "
-            "repository_id), or 'issue' (additionally the exact issue_id) — "
+            "repository_id), or 'issue' (requires both repository_id and issue_id) — "
             "there is no implicit widening. Each Task is one attempt. The "
             "archival defaults differ by scope and are never overridden "
             "silently: the issue attempt history includes archived attempts "
@@ -1507,8 +1508,8 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
                 "task_id": UUID_FIELD,
                 "collections": {
                     "type": "array",
-                    "items": TEXT_FIELD,
-                    "description": "the documented collection selection (default: all)",
+                    "items": {"type": "string", "enum": list(HISTORY_COLLECTIONS)},
+                    "description": "History collections to retrieve (default: all)",
                 },
                 "cursor": {
                     "type": "string",

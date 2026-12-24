@@ -78,6 +78,7 @@ from openorc.domain.tasks import (
 )
 from openorc.services.errors import ConflictError, NotFoundError
 from openorc.services.event_reads import PublicWorkflowEvent
+from openorc.services.task_history import HISTORY_COLLECTIONS
 from openorc.services.task_pr_authorization import PrAuthorizationGateOpened
 from openorc.workers.invocation import SubmissionOutcome
 from openorc.workers.task_cleanup_operations import F1TerminalFinalizationSubmission
@@ -315,6 +316,9 @@ def test_tools_list_advertises_the_c4_catalog_inside_the_composed_catalog(
         assert tool["description"]
         assert tool["inputSchema"]["type"] == "object"
         assert tool["outputSchema"]["type"] == "object"
+    # History selection exposes the service's canonical accepted vocabulary.
+    history_items = by_name["get_task_history"]["inputSchema"]["properties"]["collections"]["items"]
+    assert history_items["enum"] == list(HISTORY_COLLECTIONS)
     # Truthful annotations: the reads are read-only; the intake and Start
     # commands are additive, not destructive; the consequential gate
     # commands and interruption/cancellation are destructive.
@@ -544,6 +548,16 @@ def test_list_tasks_rejects_scope_mismatches_with_zero_service_calls(
                 "repository_id": str(repository_id),
             },
         )
+        missing_repository_id = _call_tool(
+            client,
+            token,
+            "list_tasks",
+            {
+                "workspace_id": str(workspace_id),
+                "scope": "issue",
+                "issue_id": str(uuid4()),
+            },
+        )
         widened_scope = _call_tool(
             client,
             token,
@@ -555,6 +569,7 @@ def test_list_tasks_rejects_scope_mismatches_with_zero_service_calls(
             },
         )
     assert missing_issue_id.json()["error"]["code"] == INVALID_PARAMS
+    assert missing_repository_id.json()["error"]["code"] == INVALID_PARAMS
     assert widened_scope.json()["error"]["code"] == INVALID_PARAMS
     assert called == []
 
@@ -865,8 +880,34 @@ def test_get_task_history_projects_historical_gates_without_actionable_menus(
                 {"workspace_id": str(workspace_id), "task_id": str(task.id)},
             )
         )
+        selected = _result(
+            _call_tool(
+                client,
+                token,
+                "get_task_history",
+                {
+                    "workspace_id": str(workspace_id),
+                    "task_id": str(task.id),
+                    "collections": ["plan_revisions", "owner_gates"],
+                },
+            )
+        )
+        invalid = _call_tool(
+            client,
+            token,
+            "get_task_history",
+            {
+                "workspace_id": str(workspace_id),
+                "task_id": str(task.id),
+                "collections": ["blocks"],
+            },
+        )
+    assert len(calls) == 2
     assert calls[0]["task_id"] == task.id
     assert calls[0]["collections"] is None
+    assert calls[1]["collections"] == ["plan_revisions", "owner_gates"]
+    assert selected["structuredContent"] == result["structuredContent"]
+    assert invalid.json()["error"]["code"] == INVALID_PARAMS
     collections = result["structuredContent"]["collections"]
     assert "actions" not in collections[1]["items"][0]  # never actionable
     assert collections[1]["items"][0]["status"] == "approved"
