@@ -441,6 +441,9 @@ def _attempt_row(
         resulting_execution_id,
         consumed_at,
         _OBSERVED,
+        "retry",
+        None,
+        None,
     )
 
 
@@ -901,6 +904,7 @@ def _retry_receipt_row(
         admitted_at,
         settled_at,
         _OBSERVED,
+        None,
         None,
         None,
         None,

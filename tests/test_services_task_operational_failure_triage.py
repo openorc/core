@@ -343,6 +343,9 @@ def _attempt_row(
         resulting_execution_id,
         consumed_at,
         _OBSERVED,
+        "retry",
+        None,
+        None,
     )
 
 
@@ -2302,3 +2305,295 @@ def test_a_mismatched_claim_identity_makes_the_prepare_report_stale() -> None:
     )
     assert result.kind is DispositionKind.NO_OP
     assert result.no_op_reason is NoOpReason.STALE
+
+
+# --- the one-shot corrective-response disposition (issue #580) ------------------
+
+_ATTEMPT_READ = _sql_has("from openorc.operational_failure_attempts where id = %s")
+_CORRECTION_RECEIPT_LOOKUP = _sql_has(
+    "from openorc.task_hub_run_receipts where response_correction_attempt_id"
+)
+_CORRECTION_ATTEMPT_ID = uuid4()
+_CORRECTION_RECEIPT_ID = uuid4()
+
+
+def _correction_attempt_row(
+    *,
+    consumed: bool = True,
+    source_id: Any = _CLAIM_ID,
+    episode_id: Any = _EPISODE_ID,
+) -> tuple[Any, ...]:
+    return (
+        _CORRECTION_ATTEMPT_ID,
+        _WORKSPACE_ID,
+        _TASK_ID,
+        episode_id,
+        1,
+        "original",
+        source_id,
+        "runtime_protocol",
+        _NOW,
+        None,
+        _OBSERVED if consumed else None,
+        _OBSERVED,
+        "response_correction",
+        None,
+        None,
+    )
+
+
+def _settled_corrective_receipt_row(*, status: str = "settled") -> tuple[Any, ...]:
+    settled_at = _OBSERVED if status in ("settled", "refused") else None
+    return (
+        _CORRECTION_RECEIPT_ID,
+        _WORKSPACE_ID,
+        _TASK_ID,
+        _PRODUCER_SESSION_ID,
+        "initial_plan_dispatch",
+        "runtime_send_claim",
+        _CLAIM_ID,
+        "plan_result",
+        "turn-9",
+        status,
+        {"settlement": "observed_failure"} if status == "settled" else {},
+        None,
+        _OBSERVED,
+        _OBSERVED if status == "settled" else None,
+        settled_at,
+        _OBSERVED,
+        None,
+        None,
+        None,
+        None,
+        _CORRECTION_ATTEMPT_ID,
+    )
+
+
+def _plan_correction_operation() -> OperationalFailureOperation:
+    return _operation(
+        family=PendingTaskRuntimeInteractionOperation.INITIAL_PLAN_DISPATCH,
+        kind=OriginalAttemptKind.RUNTIME_SEND_CLAIM,
+        original_id=_CLAIM_ID,
+    )
+
+
+def _invalid_formal_response_report(
+    *,
+    reporting_kind: OperationalFailureSourceKind = OperationalFailureSourceKind.ORIGINAL,
+    reporting_id: Any = _CLAIM_ID,
+    effect: Any = None,
+) -> OperationalFailureReport:
+    return _report(
+        code=OperationalFailureCode.RUNTIME_PROTOCOL,
+        evidence=FailureEffectEvidence.KNOWN_FAILED,
+        reporting_kind=reporting_kind,
+        reporting_id=reporting_id,
+        effect=effect,
+        diagnostics={
+            "observation": "observed_turn_failure",
+            "failure_kind": "invalid_formal_response",
+        },
+    )
+
+
+def test_an_invalid_formal_response_on_a_plan_family_authorizes_one_correction() -> None:
+    """The issue #580 contract: an attributable invalid formal response on an
+    in-scope planning family authorizes exactly one durable corrective
+    attempt — keyed at the ORIGINAL report key so a replayed report echoes —
+    never consuming the retry budget and never escalating."""
+    conn = ScriptedConnection()
+    conn.on(_TASK_LOCKED, _task(status="planning"))
+    conn.on(_EPISODE_BY_ORIGINAL, None)
+    conn.on(_ATTEMPT_BY_SOURCE, None)
+    conn.on(_CLAIM_LOCKED, _claim_row(kind="initial_plan_dispatch"))
+    conn.on(
+        _SESSION_LOCKED,
+        _session_row("producer", _PRODUCER_SESSION_ID, "fake-session-0"),
+    )
+    conn.on(
+        _EPISODE_INSERT,
+        _episode_row(
+            family="initial_plan_dispatch", kind="runtime_send_claim", original_id=_CLAIM_ID
+        ),
+    )
+    conn.on(_ATTEMPT_INSERT, _correction_attempt_row(consumed=False))
+    result = _triage(
+        conn,
+        status=TaskStatus.PLANNING,
+        operation=_plan_correction_operation(),
+        report=_invalid_formal_response_report(),
+    )
+    assert result.kind is DispositionKind.CORRECTION_AUTHORIZED
+    assert result.correction_attempt is not None
+    assert result.retry_attempt is None
+    attempt_inserts = [
+        params for sql, params in conn.executed if _ATTEMPT_INSERT(sql, None) and params is not None
+    ]
+    assert len(attempt_inserts) == 1
+    params = attempt_inserts[0]
+    values = [str(value) for value in params]
+    assert "response_correction" in values
+    assert "runtime_protocol" in values
+    assert "original" in values
+    assert str(_CLAIM_ID) in values
+    # The one-shot correction never installs a block.
+    assert _count(conn, _BLOCK_INSERT) == 0
+
+
+def test_a_replayed_original_report_cannot_disturb_a_pending_correction() -> None:
+    """The duplicate backstop is keyed at the ORIGINAL report key: a replayed
+    original report is the typed already-disposed no-op — it can never mint
+    a second authorization, escalate, or disturb a pending correction."""
+    conn = ScriptedConnection()
+    conn.on(_TASK_LOCKED, _task(status="planning"))
+    conn.on(
+        _EPISODE_BY_ORIGINAL,
+        _episode_row(
+            family="initial_plan_dispatch", kind="runtime_send_claim", original_id=_CLAIM_ID
+        ),
+    )
+    conn.on(_ATTEMPTS_LIST, [_correction_attempt_row(consumed=False)])
+    conn.on(_ATTEMPT_BY_SOURCE, _correction_attempt_row(consumed=False))
+    result = _triage(
+        conn,
+        status=TaskStatus.PLANNING,
+        operation=_plan_correction_operation(),
+        report=_invalid_formal_response_report(),
+    )
+    assert result.kind is DispositionKind.NO_OP
+    assert result.no_op_reason is NoOpReason.ALREADY_DISPOSED
+    assert result.existing_attempt_id == _CORRECTION_ATTEMPT_ID
+    assert _count(conn, _ATTEMPT_INSERT) == 0
+    assert _count(conn, _BLOCK_INSERT) == 0
+
+
+def test_a_corrective_runs_own_failure_advances_the_episode_and_escalates() -> None:
+    """The corrected run's failure reports under the RESPONSE_CORRECTION
+    source flavor, proved against the consumed corrective attempt and its
+    bound settled receipt — the episode's correction is already consumed, so
+    the report escalates through the existing block path with no second
+    correction."""
+    conn = ScriptedConnection()
+    task_row = _task(status="planning")
+    conn.on(_TASK_LOCKED, task_row)
+    conn.on(
+        _EPISODE_BY_ORIGINAL,
+        _episode_row(
+            family="initial_plan_dispatch", kind="runtime_send_claim", original_id=_CLAIM_ID
+        ),
+    )
+    conn.on(_ATTEMPTS_LIST, [_correction_attempt_row(consumed=True)])
+    conn.on(_ATTEMPT_BY_SOURCE, None)
+    conn.on(_ATTEMPT_READ, _correction_attempt_row(consumed=True))
+    conn.on(_CORRECTION_RECEIPT_LOOKUP, _settled_corrective_receipt_row(status="settled"))
+    # The F3 escalation tail re-locks and re-reads the Task row.
+    conn.on(_TASK_LOCKED, task_row)
+    conn.on(_TASK_PLAIN, task_row)
+    conn.on(
+        _BLOCK_INSERT,
+        (_BLOCK_ID, _WORKSPACE_ID, _TASK_ID, "runtime_failure", {}, None, _OBSERVED),
+    )
+    conn.on(
+        _GATE_INSERT,
+        (
+            _NEW_GATE_ID,
+            _WORKSPACE_ID,
+            _TASK_ID,
+            "block_resolution",
+            "pending",
+            None,
+            None,
+            None,
+            _BLOCK_ID,
+            None,
+            _OBSERVED,
+        ),
+    )
+    conn.on(
+        _TASK_BLOCK_UPDATE,
+        _task(status="blocked", state_token=_ROTATED_TOKEN, current_gate=_NEW_GATE_ID),
+    )
+    conn.on(_EVENT_INSERT, _event_returned_row("task_blocked"))
+    conn.on(_EVENT_INSERT, _event_returned_row("owner_gate_created"))
+    conn.on(_EPISODE_ESCALATE, _episode_row(escalated=_BLOCK_ID))
+    result = _triage(
+        conn,
+        status=TaskStatus.PLANNING,
+        operation=_plan_correction_operation(),
+        report=_invalid_formal_response_report(
+            reporting_kind=OperationalFailureSourceKind.RESPONSE_CORRECTION,
+            reporting_id=_CORRECTION_ATTEMPT_ID,
+            effect=_CORRECTION_RECEIPT_ID,
+        ),
+    )
+    assert result.kind is DispositionKind.BLOCKED
+    assert result.installation is not None
+    assert _count(conn, _ATTEMPT_INSERT) == 0
+
+
+def test_a_corrective_failure_report_citing_the_original_receipt_is_stale() -> None:
+    """The original receipt can never corroborate a corrective failure: a
+    report whose bound-receipt proof does not resolve to the correction's
+    exact binding is a stale no-op, never an escalation built on invented
+    evidence."""
+    conn = ScriptedConnection()
+    conn.on(_TASK_LOCKED, _task(status="planning"))
+    conn.on(
+        _EPISODE_BY_ORIGINAL,
+        _episode_row(
+            family="initial_plan_dispatch", kind="runtime_send_claim", original_id=_CLAIM_ID
+        ),
+    )
+    conn.on(_ATTEMPTS_LIST, [_correction_attempt_row(consumed=True)])
+    conn.on(_ATTEMPT_BY_SOURCE, None)
+    conn.on(_ATTEMPT_READ, _correction_attempt_row(consumed=True))
+    # No corrective receipt is bound to the attempt.
+    conn.on(_CORRECTION_RECEIPT_LOOKUP, None)
+    result = _triage(
+        conn,
+        status=TaskStatus.PLANNING,
+        operation=_plan_correction_operation(),
+        report=_invalid_formal_response_report(
+            reporting_kind=OperationalFailureSourceKind.RESPONSE_CORRECTION,
+            reporting_id=_CORRECTION_ATTEMPT_ID,
+            effect=_CORRECTION_RECEIPT_ID,
+        ),
+    )
+    assert result.kind is DispositionKind.NO_OP
+    assert result.no_op_reason is NoOpReason.STALE
+    assert _count(conn, _BLOCK_INSERT) == 0
+
+
+def test_a_moved_on_review_iteration_never_authorizes_a_correction() -> None:
+    """The reviewer family's exact-subject currency: a plan-subject iteration
+    whose plan revision is no longer the Task's current plan revision is
+    stale — the report can never authorize a correction against moved-on
+    work, and it can never block newer work."""
+    conn = ScriptedConnection()
+    # The Task's current plan revision is a NEWER revision than the
+    # iteration addresses.
+    conn.on(_TASK_LOCKED, _task(status="planning", plan_revision=uuid4()))
+    conn.on(_EPISODE_BY_ORIGINAL, None)
+    conn.on(_ATTEMPT_BY_SOURCE, None)
+    conn.on(_ITERATION_READ, _planning_iteration_row())
+    conn.on(
+        _sql_has("from openorc.review_loops"),
+        _loop_row(),
+    )
+    conn.on(
+        _sql_has("from openorc.review_iterations where review_loop_id"),
+        [_planning_iteration_row()],
+    )
+    result = _triage(
+        conn,
+        status=TaskStatus.PLANNING,
+        operation=_operation(
+            family=PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
+            kind=OriginalAttemptKind.REVIEW_ITERATION,
+            original_id=_ITERATION_ID,
+        ),
+        report=_invalid_formal_response_report(reporting_id=_ITERATION_ID),
+    )
+    assert result.kind is DispositionKind.NO_OP
+    assert result.no_op_reason is NoOpReason.STALE
+    assert _count(conn, _ATTEMPT_INSERT) == 0

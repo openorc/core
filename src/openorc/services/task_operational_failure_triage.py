@@ -79,10 +79,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from types import MappingProxyType
+from typing import Final
 from uuid import UUID
 
 from openorc.domain.blocks import TaskBlockReason, canonical_task_block_context
 from openorc.domain.connections import WorkflowRole
+from openorc.domain.detached_turns import TaskDetachedTurnReceiptStatus
 from openorc.domain.events import WorkflowEventActor, WorkflowEventType
 from openorc.domain.executions import ExecutionStatus
 from openorc.domain.gates import OwnerGate, OwnerGateStatus, OwnerGateType
@@ -91,6 +93,7 @@ from openorc.domain.operational_failures import (
     GitHubMergeOperation,
     ImplementationAuthorizationPresentationOperation,
     OperationalFailureAttempt,
+    OperationalFailureAttemptKind,
     OperationalFailureCode,
     OperationalFailureDomainError,
     OperationalFailureEpisode,
@@ -126,10 +129,14 @@ from openorc.persistence import reviews as review_records
 from openorc.persistence import send_claims as send_claim_records
 from openorc.persistence import sessions as session_records
 from openorc.persistence import tasks as task_records
+from openorc.persistence.detached_turns import (
+    find_task_detached_turn_receipt_for_response_correction,
+)
 from openorc.persistence.intents import (
     TaskResumeIntentStatus,
 )
 from openorc.persistence.pool import DatabasePool
+from openorc.persistence.pull_requests import get_task_pull_request_for_task
 from openorc.services.errors import (
     ConflictError,
     InvalidCommandError,
@@ -147,6 +154,7 @@ from openorc.services.transaction_composition import composed_transaction
 
 __all__ = [
     "DispositionKind",
+    "INVALID_FORMAL_RESPONSE_FAILURE_KIND",
     "NoOpReason",
     "OperationalFailureDisposition",
     "OperationalFailureOperation",
@@ -155,6 +163,25 @@ __all__ = [
     "execution_failure_audit_kind",
     "triage_operational_failure",
 ]
+
+# The canonical attributable invalid-formal-response evidence token (issue
+# #580): the classified failure kind a planning/review settlement records
+# when an attributed completion carried a result candidate that failed the
+# shared formal contract. The settlement routes report it in the Level 2
+# report's diagnostic context; the one-shot corrective disposition requires
+# exactly this positive evidence — never the broad ``runtime_protocol`` code
+# alone, never a resultless run, and never a transport failure.
+INVALID_FORMAL_RESPONSE_FAILURE_KIND: Final[str] = "invalid_formal_response"
+
+# The in-scope families of the one-shot corrective response disposition
+# (issue #580). Every other family escalates exactly as before.
+_CORRECTION_FAMILIES: frozenset[OperationalFailureFamily] = frozenset(
+    {
+        PendingTaskRuntimeInteractionOperation.INITIAL_PLAN_DISPATCH,
+        PendingTaskRuntimeInteractionOperation.PLANNING_REVISE_DISPATCH,
+        PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
+    }
+)
 
 _TRACER_SCOPE = "openorc.services.task_operational_failure_triage"
 _TRIAGE_SPAN_NAME = "task_operational_failure_triage.triage_operational_failure"
@@ -177,9 +204,13 @@ _EXECUTION_FAILURE_EVENT_LIMIT = 50
 
 
 class DispositionKind(StrEnum):
-    """The three disposition outcomes of one triage decision."""
+    """The four disposition outcomes of one triage decision."""
 
     RETRY_AUTHORIZED = "retry_authorized"
+    # The one-shot corrective response authorization (issue #580): exactly
+    # one per episode, only for an attributable invalid formal response on a
+    # planning or review family, never consuming the retry budget.
+    CORRECTION_AUTHORIZED = "correction_authorized"
     BLOCKED = "blocked"
     NO_OP = "no_op"
 
@@ -252,6 +283,10 @@ class OperationalFailureDisposition:
 
     kind: DispositionKind
     retry_attempt: OperationalFailureAttempt | None = None
+    # ``CORRECTION_AUTHORIZED`` carries the durably persisted one-shot
+    # corrective attempt (issue #580) the post-commit submission seam
+    # arranges.
+    correction_attempt: OperationalFailureAttempt | None = None
     installation: ExceptionalBlockInstallation | None = None
     no_op_reason: NoOpReason | None = None
     existing_task_block_id: UUID | None = None
@@ -782,6 +817,37 @@ def _triage_locked(
         ):
             return _stale_no_op()
 
+    # The corrective run's own failure report (issue #580) verifies against
+    # its per-case durable proof — the consumed corrective attempt and the
+    # state of its bound receipt — never the ORIGINAL-family verification,
+    # and it always escalates: the episode's one-shot correction is by
+    # definition already consumed, so the corrected run's failure can never
+    # mint a second correction and never retries.
+    if report.reporting_attempt_kind is OperationalFailureSourceKind.RESPONSE_CORRECTION:
+        verified = _verify_correction_report(
+            transaction_pool,
+            task=task,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            operation=operation,
+            episode=episode,
+            report=report,
+        )
+        if isinstance(verified, OperationalFailureDisposition):
+            return verified
+        return _escalate(
+            transaction_pool,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            task=task,
+            actor=actor,
+            operation=operation,
+            report=report,
+            episode=episode,
+            authorized_attempt_count=len(attempts),
+            session_lost=verified.session_lost,
+        )
+
     # Per-family verification under the evidence locks: exact subject
     # currentness, outcome non-contradiction, and binding applicability.
     verified = _verify_family(
@@ -794,6 +860,50 @@ def _triage_locked(
     )
     if isinstance(verified, OperationalFailureDisposition):
         return verified
+
+    # The one-shot corrective-response eligibility (issue #580), evaluated
+    # only after the report was proven current: an attributable invalid
+    # formal response on an in-scope planning/review family, with a durable
+    # binding that is not lost and an episode that carries no authorized
+    # attempt yet, authorizes exactly one corrective response run. The
+    # positive evidence token is required — the broad ``runtime_protocol``
+    # code alone, a resultless run, or a transport failure never qualifies —
+    # and the authorization never consumes the retry budget. Everything else
+    # escalates exactly as before.
+    correction_eligible = (
+        not verified.session_lost
+        and not attempts
+        and operation.family in _CORRECTION_FAMILIES
+        and report.reporting_attempt_kind is OperationalFailureSourceKind.ORIGINAL
+        and report.error_code is OperationalFailureCode.RUNTIME_PROTOCOL
+        and report.diagnostic_context.get("failure_kind") == INVALID_FORMAL_RESPONSE_FAILURE_KIND
+    )
+    if correction_eligible:
+        if episode is None:
+            episode = failure_records.create_operational_failure_episode(
+                transaction_pool,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                operation_family=operation.family,
+                original_attempt_kind=operation.original_attempt_kind,
+                original_attempt_id=operation.original_attempt_id,
+                subject=operation.subject,
+            )
+        attempt = failure_records.create_operational_failure_attempt(
+            transaction_pool,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            episode_id=episode.id,
+            ordinal=1,
+            source_kind=report.reporting_attempt_kind,
+            source_attempt_id=report.reporting_attempt_id,
+            error_code=report.error_code,
+            not_before=now(),
+            attempt_kind=OperationalFailureAttemptKind.RESPONSE_CORRECTION,
+        )
+        return OperationalFailureDisposition(
+            kind=DispositionKind.CORRECTION_AUTHORIZED, correction_attempt=attempt
+        )
 
     # Eligibility: the explicit small matrix, evaluated only after the
     # report was proven current.
@@ -927,6 +1037,7 @@ def _verify_family(
     if family is PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW:
         return _verify_reviewer_review_family(
             transaction_pool,
+            task=task,
             workspace_id=workspace_id,
             task_id=task_id,
             operation=operation,
@@ -1383,6 +1494,7 @@ def _verify_bootstrap_family(
 def _verify_reviewer_review_family(
     transaction_pool: DatabasePool,
     *,
+    task: Task,
     workspace_id: UUID,
     task_id: UUID,
     operation: OperationalFailureOperation,
@@ -1392,7 +1504,15 @@ def _verify_reviewer_review_family(
     The reserved unfinalized iteration is the outstanding REVIEW dispatch's
     durable identity. A finalized outcome contradicts the failure report
     (the review completed); a moved-on loop or a later iteration means the
-    subject was superseded.
+    subject was superseded. Beyond the loop-level checks, the iteration must
+    still address the Task's EXACT current subject (issue #580): a
+    plan-subject iteration must address the Task's current plan revision, and
+    a canonical-pull-request/head iteration must address the canonical pull
+    request's current reconciled head — the same exact-subject guard the
+    interruption-retention proof applies. A newer subject, Owner gate, or
+    stop owning the Task makes the report stale: it can never authorize a
+    one-shot correction against moved-on work, and it can never block newer
+    work.
     """
     iteration = review_records.get_review_iteration(
         transaction_pool, review_iteration_id=operation.original_attempt_id
@@ -1404,17 +1524,122 @@ def _verify_reviewer_review_family(
         or iteration.outcome is not None
     ):
         return _stale_no_op()
-    stale = _review_iteration_superseded(
-        transaction_pool, workspace_id=workspace_id, iteration=iteration
+    loop = review_records.get_review_loop(transaction_pool, review_loop_id=iteration.review_loop_id)
+    if (
+        loop is None
+        or loop.workspace_id != workspace_id
+        or loop.task_id != iteration.task_id
+        or loop.status is not ReviewLoopStatus.OPEN
+    ):
+        return _stale_no_op()
+    later = any(
+        other.iteration_number > iteration.iteration_number
+        for other in review_records.list_review_loop_iterations(
+            transaction_pool, review_loop_id=iteration.review_loop_id
+        )
     )
-    if stale is not None:
-        return stale
+    if later:
+        return _stale_no_op()
+    # The exact current subject: the same guard the interruption-retention
+    # proof applies (deferred import — the shared authority guard lives in
+    # the cancellation module, which transitively re-imports this seam).
+    from openorc.services.task_cancellation import (  # noqa: PLC0415
+        _review_iteration_addresses_current_subject,
+    )
+
+    if not _review_iteration_addresses_current_subject(
+        task,
+        loop=loop,
+        iteration=iteration,
+        pull_request=get_task_pull_request_for_task(transaction_pool, task_id=task_id),
+    ):
+        return _stale_no_op()
     return _require_applicable_binding(
         transaction_pool,
         task_id=task_id,
         role=WorkflowRole.REVIEWER,
         expected_session_id=None,
     )
+
+
+def _verify_correction_report(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    workspace_id: UUID,
+    task_id: UUID,
+    operation: OperationalFailureOperation,
+    episode: OperationalFailureEpisode | None,
+    report: OperationalFailureReport,
+) -> _VerifiedFailure | OperationalFailureDisposition:
+    """Verify a corrective run's failure report against its per-case proof.
+
+    The report addresses the episode's one-shot corrective attempt (issue
+    #580), never the ORIGINAL report key: the source pair must resolve to
+    exactly this episode's ``response_correction``-flavored attempt row,
+    consumed by the executing seam. The durable proof is the attempt's state
+    together with the state of its bound corrective detached-turn receipt,
+    in exactly the form the report's evidence class declares — a settled
+    receipt for a known failure, a refused receipt for a proven pre-effect
+    refusal, a still-outstanding receipt for the delivery-uncertain form,
+    and the provable absence of any bound receipt for the pre-receipt
+    reproof form. Every mismatched, replayed, or invented shape is a stale
+    no-op: the original receipt can never corroborate a corrective failure,
+    and no settlement is ever fabricated.
+    """
+    if episode is None or episode.escalated_task_block_id is not None:
+        return _stale_no_op()
+    attempt = failure_records.get_operational_failure_attempt(
+        transaction_pool, attempt_id=report.reporting_attempt_id
+    )
+    if (
+        attempt is None
+        or attempt.workspace_id != workspace_id
+        or attempt.task_id != task_id
+        or attempt.episode_id != episode.id
+        or attempt.attempt_kind is not OperationalFailureAttemptKind.RESPONSE_CORRECTION
+        or attempt.source_kind is not OperationalFailureSourceKind.ORIGINAL
+        or attempt.source_attempt_id != episode.original_attempt_id
+        or attempt.consumed_at is None
+    ):
+        return _stale_no_op()
+    if report.effect_attempt_id is None:
+        # The pre-receipt reproof form: the dispatch-time reproof failed
+        # before any receipt was composed, so the provable absence of a
+        # bound receipt IS the proof.
+        bound = find_task_detached_turn_receipt_for_response_correction(
+            transaction_pool, correction_attempt_id=attempt.id
+        )
+        if bound is not None:
+            return _stale_no_op()
+        return _VerifiedFailure(session_lost=False)
+    bound = find_task_detached_turn_receipt_for_response_correction(
+        transaction_pool, correction_attempt_id=attempt.id
+    )
+    if bound is None or bound.id != report.effect_attempt_id:
+        return _stale_no_op()
+    if report.effect_evidence is FailureEffectEvidence.EFFECT_UNCLASSIFIED:
+        # The delivery-uncertain form: the corrective turn may be running —
+        # the receipt must still be outstanding, never settled and never
+        # reclassified.
+        if bound.status not in (
+            TaskDetachedTurnReceiptStatus.CLAIMED,
+            TaskDetachedTurnReceiptStatus.ADMITTED,
+        ):
+            return _stale_no_op()
+    elif report.effect_evidence is FailureEffectEvidence.KNOWN_FAILED:
+        # The admitted corrective turn's positively attributed terminal
+        # failure: the bound receipt settled truthfully.
+        if bound.status is not TaskDetachedTurnReceiptStatus.SETTLED:
+            return _stale_no_op()
+    elif report.effect_evidence is FailureEffectEvidence.PRE_EFFECT_NOT_APPLIED:
+        # The proven pre-effect refusal: the bound receipt is positively
+        # refused and the turn never ran.
+        if bound.status is not TaskDetachedTurnReceiptStatus.REFUSED:
+            return _stale_no_op()
+    else:
+        return _stale_no_op()
+    return _VerifiedFailure(session_lost=False)
 
 
 def _resolve_approved_implementation_gate(

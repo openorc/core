@@ -586,7 +586,7 @@ def test_outstanding_initialization_receipts_project_the_detached_establishment(
 
 def _initialization_receipt_row(task_agent_session_id: Any) -> tuple[Any, ...]:
     """One claimed ``session_initialization`` receipt row in the projection's
-    19-column read order."""
+    20-column read order."""
     return (
         _RECEIPT_ID,
         _WORKSPACE_ID,
@@ -606,6 +606,7 @@ def _initialization_receipt_row(task_agent_session_id: Any) -> tuple[Any, ...]:
         _OBSERVED,
         "ext-session-7",
         {"adapter": "clin", "configuration": {}},
+        None,
         None,
         None,
     )

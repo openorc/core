@@ -338,6 +338,7 @@ def _discussion_receipt_row(
         None,
         None,
         _OBSERVED if attempted else None,
+        None,
     )
 
 

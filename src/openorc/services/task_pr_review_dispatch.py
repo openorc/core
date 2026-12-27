@@ -1173,6 +1173,7 @@ def _dispatch_pr_review_turn(
     reviewer_runtime_factory: ReviewerRuntimeAttachmentFactory,
     observation_registrar: PrReviewObservationRegistrar,
     completion_handoff: DetachedTurnCompletionHandoff,
+    correction_submission=None,
 ) -> DispatchedPrReview:
     """Admit the canonical REVIEW instruction as one detached agent turn.
 
@@ -1326,6 +1327,7 @@ def _dispatch_pr_review_turn(
                     task_id=task_id,
                     receipt_id=receipt.id,
                     admitted_turn_reference=admission.turn_reference,
+                    correction_submission=correction_submission,
                 )
             )
         except ApplicationError:
@@ -1398,6 +1400,7 @@ def dispatch_pr_review_detached(
     observation_registrar: PrReviewObservationRegistrar,
     completion_handoff: DetachedTurnCompletionHandoff,
     attempt_evidence: InvocationAttemptEvidence | None = None,
+    correction_submission=None,
 ) -> DispatchedPrReview:
     """Dispatch the canonical PR's ordinary review as one detached agent turn.
 
@@ -1465,4 +1468,5 @@ def dispatch_pr_review_detached(
             reviewer_runtime_factory=reviewer_factory,
             observation_registrar=observation_registrar,
             completion_handoff=completion_handoff,
+            correction_submission=correction_submission,
         )

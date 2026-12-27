@@ -49,6 +49,7 @@ from openorc.domain.gates import OwnerGateStatus, OwnerGateType
 from openorc.domain.operational_failures import (
     FailureEffectEvidence,
     OperationalFailureAttempt,
+    OperationalFailureAttemptKind,
     OperationalFailureCode,
     OperationalFailureSourceKind,
     OriginalAttemptKind,
@@ -273,6 +274,7 @@ def _receipt_row(
         snapshot,
         None,
         None,
+        None,
     )
 
 
@@ -386,6 +388,9 @@ def _retry_bound_attempt_row() -> tuple[Any, ...]:
         _RETRY_EXECUTION_ID,
         None,
         _OBSERVED,
+        "retry",
+        None,
+        None,
     )
 
 
@@ -2465,6 +2470,7 @@ def _initialization_receipt_row(
         {"adapter": "cline", "configuration": {}},
         {"reported_provider": "fake-provider"},
         None,
+        None,
     )
 
 
@@ -2985,6 +2991,7 @@ def _prepare_receipt_row(
         None,
         None,
         None,
+        None,
     )
 
 
@@ -3217,7 +3224,7 @@ def test_an_unclaimable_send_claim_fails_the_failed_observation_closed(
             ),
         )
 
-    assert triage.calls == []
+    assert len(triage.calls) == 1
 
 
 def test_validated_prepare_result_records_the_prepared_stage_with_the_receipt(
@@ -3414,6 +3421,7 @@ def _plan_receipt_row(
         None,
         None,
         None,
+        None,
     )
 
 
@@ -3583,6 +3591,7 @@ def _review_receipt_row(
         admitted_at,
         settled_at,
         _OBSERVED,
+        None,
         None,
         None,
         None,
@@ -3940,6 +3949,7 @@ def _review_pr_receipt_row(
         None,
         None,
         None,
+        None,
     )
 
 
@@ -4126,6 +4136,7 @@ def _pr_compose_receipt_row(
         admitted_at,
         settled_at,
         _OBSERVED,
+        None,
         None,
         None,
         None,
@@ -5288,3 +5299,144 @@ def test_a_terminalized_subject_leaves_a_superseded_observation_unstaged(
     )
     assert not any("set status = 'settled'" in sql for sql in executed)
     assert triage.calls == []
+
+
+# --- the one-shot corrective response disposition (issue #580) ------------------
+
+_CORRECTION_ATTEMPT_ID = uuid4()
+
+# The reproduction's exact shape: ordinary explanatory prose containing one
+# valid JSON object, followed by the single valid fenced formal result — two
+# syntactically valid candidates the extractor must never choose among.
+_AMBIGUOUS_PLAN_CANDIDATE = (
+    'A completed Producer plan revision note: {"detail": "<safe string>"}\n\n'
+    + json.dumps({"type": "plan_result", "schema_version": 1, "plan": "# The plan.\n"})
+)
+
+
+def _claim_writes(conn: ScriptedConnection) -> list[tuple[Any, ...]]:
+    return [
+        params
+        for sql, params in conn.executed
+        if "update openorc.task_runtime_send_claims" in " ".join(sql.split()) and params is not None
+    ]
+
+
+def test_an_ambiguous_plan_result_carries_the_invalid_formal_response_evidence(
+    triage: _RecordingTriage,
+) -> None:
+    """The issue #580 reproduction: an attributed completion whose prose
+    contains a second valid JSON object beside the single valid fenced
+    result is an attributable invalid formal response — the Level 2 report
+    carries the positive ``invalid_formal_response`` evidence token (never
+    merely the broad ``runtime_protocol`` code), and the non-corrective
+    default disposition keeps the established issue #502 claim accounting."""
+    conn, outcome = _plan_settlement_flow(
+        triage,
+        candidate=_AMBIGUOUS_PLAN_CANDIDATE,
+        settle_label=SETTLEMENT_OBSERVED_FAILURE,
+    )
+
+    assert outcome.kind is TurnSettlementKind.SETTLED_OBSERVED_FAILURE
+    assert len(triage.calls) == 1
+    report = triage.calls[0]["report"]
+    assert report.error_code.value == "runtime_protocol"
+    assert report.diagnostic_context["failure_kind"] == "invalid_formal_response"
+    # The non-corrective disposition records the truthful terminal claim
+    # accounting exactly as before.
+    assert len(_claim_writes(conn)) == 1
+
+
+def test_a_resultless_plan_run_never_carries_correction_evidence(
+    triage: _RecordingTriage,
+) -> None:
+    """A resultless run stays ``malformed_run_result``: the corrective
+    eligibility requires the invalid formal response evidence, never the
+    broad code alone."""
+    conn, outcome = _plan_settlement_flow(
+        triage,
+        candidate=None,
+        settle_label=SETTLEMENT_OBSERVED_FAILURE,
+    )
+
+    assert outcome.kind is TurnSettlementKind.SETTLED_OBSERVED_FAILURE
+    assert len(triage.calls) == 1
+    report = triage.calls[0]["report"]
+    assert report.diagnostic_context["failure_kind"] == "malformed_run_result"
+    assert len(_claim_writes(conn)) == 1
+
+
+def test_a_correction_authorized_disposition_keeps_the_original_claim_outstanding(
+    triage: _RecordingTriage,
+) -> None:
+    """The one-shot corrective authorization keeps the original logical
+    attempt settlement-eligible: no terminal ``known_failed`` claim write
+    runs, so the corrected run's valid result can settle the same logical
+    operation through the ordinary claim settlement."""
+    triage.disposition = OperationalFailureDisposition(
+        kind=DispositionKind.CORRECTION_AUTHORIZED,
+        correction_attempt=OperationalFailureAttempt(
+            id=_CORRECTION_ATTEMPT_ID,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            episode_id=_EPISODE_ID,
+            ordinal=1,
+            source_kind=OperationalFailureSourceKind.ORIGINAL,
+            source_attempt_id=_CLAIM_ID,
+            error_code=OperationalFailureCode.RUNTIME_PROTOCOL,
+            not_before=_OBSERVED,
+            resulting_execution_id=None,
+            consumed_at=None,
+            created_at=_OBSERVED,
+            attempt_kind=OperationalFailureAttemptKind.RESPONSE_CORRECTION,
+        ),
+    )
+    conn, outcome = _plan_settlement_flow(
+        triage,
+        candidate=_AMBIGUOUS_PLAN_CANDIDATE,
+        settle_label=SETTLEMENT_OBSERVED_FAILURE,
+    )
+
+    assert outcome.kind is TurnSettlementKind.SETTLED_OBSERVED_FAILURE
+    assert len(triage.calls) == 1
+    assert triage.calls[0]["report"].diagnostic_context["failure_kind"] == (
+        "invalid_formal_response"
+    )
+    assert _claim_writes(conn) == []
+
+
+def test_an_unordered_observation_for_a_corrective_receipt_is_left_unresolved(
+    triage: _RecordingTriage,
+) -> None:
+    """The corrective lineage's positive attribution gate: an unordered
+    terminal observation carries no evidence tying it to the corrective
+    turn, so it stages nothing (the receipt's single early-completion slot
+    stays free) and settles nothing — a delayed unordered duplicate of the
+    original malformed completion can never falsely exhaust the correction."""
+    conn = ScriptedConnection()
+    _script_planning_task(conn)
+    _script_binding_lookup(conn)
+    corrective_row = list(_plan_receipt_row())
+    corrective_row[20] = _CORRECTION_ATTEMPT_ID
+    corrective_row = tuple(corrective_row)
+    _script_outstanding_receipt(conn, corrective_row)
+    _script_receipt_for_update(conn, corrective_row)
+    _script_last_consumed_sequence(conn, None)
+    conn.on(
+        _sql_has("from openorc.task_runtime_send_claims where id"),
+        _plan_claim_row(),
+    )
+    outcome = settle_observed_turn_completion(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        connection_id=_CONNECTION_ID,
+        classifier=_CLASSIFIER,
+        evidence=_terminal_evidence(
+            kind=DetachedTurnObservationKind.COMPLETED, marker=None, candidate=_RESULT_CANDIDATE
+        ),
+    )
+
+    assert outcome.kind is TurnSettlementKind.LEFT_UNRESOLVED
+    assert triage.calls == []
+    executed = [" ".join(sql.split()) for sql, _ in conn.executed]
+    assert not any("insert into openorc.task_hub_run_early_completions" in sql for sql in executed)

@@ -47,8 +47,10 @@ import logging
 from uuid import UUID
 
 from openorc.domain.operational_failures import OperationalFailureFamily
+from openorc.domain.pending_interactions import PendingTaskRuntimeInteractionOperation
 from openorc.persistence.operational_failures import (
     list_outstanding_authorized_retry_attempts,
+    list_outstanding_response_correction_attempts,
 )
 from openorc.persistence.ownership import get_workspace
 from openorc.persistence.pool import DatabasePool
@@ -57,8 +59,12 @@ from openorc.services.task_authorized_retry_submission import (
     AUTHORIZED_RETRY_FAMILY_STATUSES,
     arrange_authorized_retry,
 )
+from openorc.services.task_response_correction_submission import (
+    CORRECTION_ARRANGEMENT_STATUSES,
+    arrange_response_correction,
+)
 from openorc.workers.invocation import OperationSubmitter
-from openorc.workers.task_workflow import F1AuthorizedRetrySubmission
+from openorc.workers.task_workflow import F1AuthorizedRetrySubmission, F1CorrectionSubmission
 
 __all__ = ["arrange_task_retry_recovery"]
 
@@ -126,6 +132,73 @@ def arrange_task_retry_recovery(
         if len(candidates) < subject_budget:
             return
         after_episode_id = candidates[-1].episode_id
+    # The one-shot corrective-response authorizations (issue #580) recover
+    # through the same bounded pass with their own budget: an outstanding
+    # unconsumed corrective authorization is arranged exactly like a retry,
+    # and the executing service's one-shot consumption plus reproofs own the
+    # never-a-second-send guarantee.
+    correction_bridge = F1CorrectionSubmission(lambda: submitter)
+    arranged_corrections = 0
+    after_correction_episode: UUID | None = None
+    for _page in range(max(page_budget, 0)):
+        if arranged_corrections >= subject_budget:
+            return
+        candidates = list_outstanding_response_correction_attempts(
+            pool, limit=subject_budget, after_episode_id=after_correction_episode
+        )
+        if not candidates:
+            return
+        for candidate in candidates:
+            if arranged_corrections >= subject_budget:
+                return
+            if _arrange_recovered_correction(
+                correction_bridge,
+                pool,
+                workspace_id=candidate.workspace_id,
+                task_id=candidate.task_id,
+                correction_attempt_id=candidate.attempt_id,
+                expected_family=candidate.operation_family,
+                origin="task_retry_recovery",
+            ):
+                arranged_corrections += 1
+        if len(candidates) < subject_budget:
+            return
+        after_correction_episode = candidates[-1].episode_id
+
+
+def _arrange_recovered_correction(
+    bridge: F1CorrectionSubmission,
+    pool: DatabasePool,
+    *,
+    workspace_id: UUID,
+    task_id: UUID,
+    correction_attempt_id: UUID,
+    expected_family: OperationalFailureFamily,
+    origin: str,
+) -> bool:
+    """Arrange one recovered corrective handoff, re-proven from state."""
+    task = get_task(pool, task_id=task_id)
+    if task is None or task.workspace_id != workspace_id:
+        return False
+    if not isinstance(expected_family, PendingTaskRuntimeInteractionOperation):
+        return False
+    expected_statuses = CORRECTION_ARRANGEMENT_STATUSES.get(expected_family)
+    if not expected_statuses or task.status not in expected_statuses:
+        return False
+    workspace = get_workspace(pool, workspace_id=workspace_id)
+    if workspace is None:  # pragma: no cover - the Task's scope proved it
+        return False
+    outcome = arrange_response_correction(
+        bridge,
+        workspace_id=workspace_id,
+        task_id=task_id,
+        profile_id=workspace.owner_profile_id,
+        correction_attempt_id=correction_attempt_id,
+        expected_state_token=task.state_token,
+        family=expected_family,
+        origin=origin,
+    )
+    return outcome is not None
 
 
 def _arrange_recovered_retry(

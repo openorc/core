@@ -607,6 +607,9 @@ class TestSafePublicProjection:
             _FAILED_WORKSPACE_RESULT_FAILURE_KIND,
             _MALFORMED_RUN_RESULT_FAILURE_KIND,
         )
+        from openorc.services.task_operational_failure_triage import (
+            INVALID_FORMAL_RESPONSE_FAILURE_KIND,
+        )
 
         producer_tokens = {
             OBSERVED_RUN_FAILURE_KIND,
@@ -614,6 +617,7 @@ class TestSafePublicProjection:
             _RUNTIME_PRE_EFFECT_FAILURE_KIND,
             _MALFORMED_RUN_RESULT_FAILURE_KIND,
             _FAILED_WORKSPACE_RESULT_FAILURE_KIND,
+            INVALID_FORMAL_RESPONSE_FAILURE_KIND,
         }
         assert producer_tokens == event_reads._FAILURE_KIND_TOKENS
 

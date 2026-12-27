@@ -208,6 +208,7 @@ _RECEIPT_ROW = (
     None,
     None,
     None,
+    None,
 )
 
 _COMMITTED_TASK_ROW = _task_row(
@@ -605,6 +606,7 @@ def test_an_acknowledged_admission_receipt_refuses(monkeypatch: pytest.MonkeyPat
         None,
         None,
         None,
+        None,
     )
     with _stranded_refusal(
         monkeypatch,
@@ -658,6 +660,9 @@ def test_an_unconsumed_authorized_retry_attempt_refuses(
                 None,
                 None,
                 _OBSERVED,
+                "retry",
+                None,
+                None,
             )
         ],
     ) as conn:

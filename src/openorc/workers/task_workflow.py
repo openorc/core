@@ -153,6 +153,9 @@ from openorc.services.task_pr_review_dispatch import (
     dispatch_pr_review_detached,
 )
 from openorc.services.task_queue_wake import arrange_task_queue_wake
+from openorc.services.task_response_correction_submission import (
+    CorrectionSubmissionOutcome,
+)
 from openorc.services.task_subject_guards import (
     require_canonical_task_pull_request,
     require_current_plan_revision,
@@ -181,6 +184,7 @@ from openorc.workers.invocation import (
     TaskPrAuthorizationRetryPayload,
     TaskPrCompositionPayload,
     TaskPrReviewPayload,
+    TaskResponseCorrectionPayload,
     TaskScope,
     TaskSessionResumePayload,
     WorkflowRoleRef,
@@ -665,6 +669,64 @@ class F1AuthorizedRetrySubmission:
         if result.outcome is SubmissionOutcome.KNOWN_REFUSED:
             return AuthorizedRetrySubmissionOutcome.KNOWN_REFUSED
         return AuthorizedRetrySubmissionOutcome.UNCERTAIN
+
+
+class F1CorrectionSubmission:
+    """The F1-backed one-shot corrective-response submission bridge (issue #580).
+
+    Implements the shared
+    :class:`~openorc.services.task_response_correction_submission.CorrectionSubmission`
+    seam over a supplied process-local F1 submitter provider: each post-commit
+    arrangement resolves the executing process's
+    :class:`~openorc.workers.invocation.OperationSubmitter` at submit time
+    and becomes exactly one typed corrective-dispatch invocation carrying
+    only the scoped Task identifiers, the accountable Owner Profile, the
+    exact authorized attempt UUID, and the currentness seed. The submission
+    outcome maps 1:1 onto the shared correction outcome vocabulary. A
+    submission error is an unknown outcome — never a known non-delivery,
+    never a replay — and acceptance is never execution, admission, or
+    completion: the executing F1 worker/job re-proves everything and the
+    one-shot consumption owns the send.
+    """
+
+    def __init__(self, submitter_provider: Callable[[], OperationSubmitter]) -> None:
+        self._submitter_provider = submitter_provider
+
+    def submit(
+        self,
+        *,
+        workspace_id: UUID,
+        task_id: UUID,
+        profile_id: UUID,
+        correction_attempt_id: UUID,
+        expected_state_token: UUID,
+        family: PendingTaskRuntimeInteractionOperation,
+    ) -> CorrectionSubmissionOutcome:
+        """Submit one authorized correction through the resolved F1 submitter."""
+        submitter = self._submitter_provider()
+        role = (
+            WorkflowRoleRef.REVIEWER
+            if family is PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW
+            else WorkflowRoleRef.PRODUCER
+        )
+        payload = TaskResponseCorrectionPayload(
+            task=TaskScope(
+                workspace_id=str(workspace_id),
+                task_id=str(task_id),
+                role=role,
+            ),
+            profile_id=str(profile_id),
+            correction_attempt_id=str(correction_attempt_id),
+            expected_state_token=str(expected_state_token),
+        )
+        result = submitter.submit(
+            OperationInvocation(kind=OperationKind.TASK_RESPONSE_CORRECTION, payload=payload)
+        )
+        if result.outcome is SubmissionOutcome.ACCEPTED_FOR_DELIVERY:
+            return CorrectionSubmissionOutcome.ACCEPTED_FOR_DELIVERY
+        if result.outcome is SubmissionOutcome.KNOWN_REFUSED:
+            return CorrectionSubmissionOutcome.KNOWN_REFUSED
+        return CorrectionSubmissionOutcome.UNCERTAIN
 
 
 # --- explicit workflow entry continuations -----------------------------------
@@ -1400,6 +1462,7 @@ def _handoff_review_result_completion(
             observation_registrar=dependencies.detached_turn_observer(),
             completion_handoff=build_detached_completion_handoff(dependencies),
             attempt_evidence=evidence,
+            correction_submission=F1CorrectionSubmission(dependencies.continuation_submitter),
         )
 
     coordinate_task_workflow_operation(
@@ -1825,6 +1888,7 @@ def _compose_task_planning_bootstrap_and_initial_plan(
         observation_registrar=observation_registrar,
         completion_handoff=build_detached_completion_handoff(dependencies),
         attempt_evidence=attempt_evidence,
+        correction_submission=F1CorrectionSubmission(dependencies.continuation_submitter),
     )
     # The detached dispatch is durably admitted: the worker returns without
     # waiting for the plan result. The observed completion owns the
@@ -1885,6 +1949,7 @@ def _compose_task_planning_review(
         observation_registrar=dependencies.detached_turn_observer(),
         completion_handoff=build_detached_completion_handoff(dependencies),
         attempt_evidence=attempt_evidence,
+        correction_submission=F1CorrectionSubmission(dependencies.continuation_submitter),
     )
     # The detached dispatch is durably admitted: the worker returns without
     # waiting for the review result. The observed completion owns the
@@ -2259,6 +2324,7 @@ def _compose_task_pr_review(
         expected_state_token=published.task.state_token,
         observation_registrar=dependencies.detached_turn_observer(),
         completion_handoff=build_detached_completion_handoff(dependencies),
+        correction_submission=F1CorrectionSubmission(dependencies.continuation_submitter),
         attempt_evidence=attempt_evidence,
     )
     # The detached dispatch is durably admitted: the worker returns without

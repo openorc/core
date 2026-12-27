@@ -166,7 +166,9 @@ class DetachedTurnObservationKind(StrEnum):
 # --- validation helpers -------------------------------------------------------
 
 
-def _require_uuid(value: object, name: str) -> None:
+def _require_uuid(value: object, name: str, *, nullable: bool = False) -> None:
+    if value is None and nullable:
+        return
     if not isinstance(value, UUID):
         raise ValueError(f"detached-turn receipt {name} must be a UUID")
 
@@ -489,6 +491,13 @@ class TaskDetachedTurnReceipt:
     # acknowledged, refused at the runtime, or uncertain — carries the stamp
     # truthfully.
     admission_attempted_at: datetime | None = None
+    # The corrective run's exact authorizing attempt binding (issue #580).
+    # Both receipts of a correction lineage share the original logical
+    # attempt id, so this explicit binding — not the shared identity — is
+    # what durably proves which receipt belongs to the Level 2 one-shot
+    # corrective response run. Only the in-scope planning/review families
+    # carry it (the migration's conditional CHECK backstops the same rule).
+    response_correction_attempt_id: UUID | None = None
 
     def __post_init__(self) -> None:
         for name in ("id", "workspace_id", "task_id", "task_agent_session_id"):
@@ -550,6 +559,20 @@ class TaskDetachedTurnReceipt:
         _require_instant(self.settled_at, "settled_at", nullable=True)
         _require_instant(self.updated_at, "updated_at")
         _require_instant(self.admission_attempted_at, "admission_attempted_at", nullable=True)
+        _require_uuid(
+            self.response_correction_attempt_id,
+            "response_correction_attempt_id",
+            nullable=True,
+        )
+        if self.response_correction_attempt_id is not None and self.operation not in (
+            PendingTaskRuntimeInteractionOperation.INITIAL_PLAN_DISPATCH,
+            PendingTaskRuntimeInteractionOperation.PLANNING_REVISE_DISPATCH,
+            PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
+        ):
+            raise ValueError(
+                "only an in-scope planning/review detached-turn receipt carries a "
+                "response-correction attempt binding"
+            )
         self._require_status_coherence()
 
     def _require_status_coherence(self) -> None:

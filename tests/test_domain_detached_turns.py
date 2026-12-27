@@ -117,6 +117,7 @@ def test_claimed_receipt_is_the_valid_default() -> None:
             "effective_config_snapshot",
             "created_session_provenance",
             "admission_attempted_at",
+            "response_correction_attempt_id",
         }
     )
 

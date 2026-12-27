@@ -83,6 +83,7 @@ __all__ = [
     "get_task_detached_turn_early_completion_for_update",
     "get_task_detached_turn_early_completion",
     "list_outstanding_turn_observation_candidates",
+    "find_task_detached_turn_receipt_for_response_correction",
     "get_task_detached_turn_receipt",
     "get_task_detached_turn_receipt_for_update",
     "list_outstanding_session_initialization_receipts",
@@ -102,7 +103,7 @@ _RECEIPT_COLUMNS = (
     "run_id, status, outcome, contradicted_at, claimed_at, admitted_at, "
     "settled_at, updated_at, created_external_session_id, "
     "effective_config_snapshot, created_session_provenance, "
-    "admission_attempted_at"
+    "admission_attempted_at, response_correction_attempt_id"
 )
 
 # The same receipt projection aliased for the establishment settlement's
@@ -114,7 +115,7 @@ _RECEIPT_COLUMNS_ALIASED = (
     "r.run_id, r.status, r.outcome, r.contradicted_at, r.claimed_at, "
     "r.admitted_at, r.settled_at, r.updated_at, r.created_external_session_id, "
     "r.effective_config_snapshot, r.created_session_provenance, "
-    "r.admission_attempted_at"
+    "r.admission_attempted_at, r.response_correction_attempt_id"
 )
 
 _EARLY_COMPLETION_COLUMNS = (
@@ -158,6 +159,7 @@ def _receipt_from_row(row: Sequence[Any]) -> TaskDetachedTurnReceipt:
         effective_config_snapshot=row[17],
         created_session_provenance=row[18],
         admission_attempted_at=None if row[19] is None else normalize_utc(row[19]),
+        response_correction_attempt_id=row[20],
     )
 
 
@@ -192,6 +194,7 @@ def create_task_detached_turn_receipt(
     created_external_session_id: str | None = None,
     effective_config_snapshot: Mapping[str, object] | None = None,
     created_session_provenance: Mapping[str, object] | None = None,
+    response_correction_attempt_id: UUID | None = None,
 ) -> TaskDetachedTurnReceipt:
     """Insert one claimed Hub-run receipt exactly once, before any enqueue.
 
@@ -221,6 +224,17 @@ def create_task_detached_turn_receipt(
         )
     if not isinstance(original_attempt_kind, OriginalAttemptKind):
         raise ValueError("create_task_detached_turn_receipt requires an OriginalAttemptKind")
+    if response_correction_attempt_id is not None:
+        _require_uuid(response_correction_attempt_id, "response_correction_attempt_id")
+        if operation not in (
+            PendingTaskRuntimeInteractionOperation.INITIAL_PLAN_DISPATCH,
+            PendingTaskRuntimeInteractionOperation.PLANNING_REVISE_DISPATCH,
+            PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
+        ):
+            raise ValueError(
+                "create_task_detached_turn_receipt binds a response-correction attempt "
+                "only on an in-scope planning/review operation"
+            )
     if not isinstance(expected_formal_family, str) or not expected_formal_family.strip():
         raise ValueError("create_task_detached_turn_receipt requires a non-empty formal family")
     if created_external_session_id is not None and (
@@ -251,8 +265,8 @@ def create_task_detached_turn_receipt(
             "(workspace_id, task_id, task_agent_session_id, operation, "
             "original_attempt_kind, original_attempt_id, expected_formal_family, "
             "created_external_session_id, effective_config_snapshot, "
-            "created_session_provenance) "
-            "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+            "created_session_provenance, response_correction_attempt_id) "
+            "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
             f"returning {_RECEIPT_COLUMNS}",
             (
                 workspace_id,
@@ -265,10 +279,35 @@ def create_task_detached_turn_receipt(
                 created_external_session_id,
                 Jsonb(snapshot) if snapshot is not None else None,
                 Jsonb(provenance) if provenance is not None else None,
+                response_correction_attempt_id,
             ),
         ).fetchone()
     assert row is not None
     return _receipt_from_row(row)
+
+
+def find_task_detached_turn_receipt_for_response_correction(
+    pool: DatabasePool,
+    *,
+    correction_attempt_id: UUID,
+) -> TaskDetachedTurnReceipt | None:
+    """Return the corrective receipt bound to one authorizing attempt, or ``None``.
+
+    The read side of the receipt↔attempt binding (issue #580): the durable
+    proof of WHICH detached-turn receipt belongs to the Level 2 one-shot
+    corrective response run. Both receipts of a correction lineage share the
+    original logical attempt id, so this explicit binding — never the shared
+    identity — resolves the corrective receipt; the absence of a bound
+    receipt is the receipt-less pre-receipt failure form's proof.
+    """
+    _require_uuid(correction_attempt_id, "correction_attempt_id")
+    with transaction(pool) as conn:
+        row = conn.execute(
+            f"select {_RECEIPT_COLUMNS} from openorc.task_hub_run_receipts "
+            "where response_correction_attempt_id = %s",
+            (correction_attempt_id,),
+        ).fetchone()
+    return None if row is None else _receipt_from_row(row)
 
 
 def get_task_detached_turn_receipt(

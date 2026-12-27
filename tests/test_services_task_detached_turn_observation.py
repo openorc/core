@@ -279,6 +279,7 @@ def _admitted_receipt_row() -> tuple[Any, ...]:
         None,
         None,
         None,
+        None,
     )
 
 
@@ -814,6 +815,7 @@ def test_a_terminal_event_before_the_acknowledgement_is_staged_and_observation_i
         None,
         None,
         None,
+        None,
     )
     _script_outstanding_receipts(conn, receipts)
     # The settlement entry locks the exact Task row before the receipt
@@ -1283,6 +1285,7 @@ def _establishment_receipt_row(
         _OBSERVED,
         external_session_id,
         {"adapter": "cline", "configuration": {}},
+        None,
         None,
         None,
     )
@@ -2605,6 +2608,7 @@ def _admitted_establishment_receipt_row(
         _OBSERVED,
         external_session_id,
         {"adapter": "cline", "configuration": {}},
+        None,
         None,
         None,
     )

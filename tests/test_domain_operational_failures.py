@@ -126,6 +126,9 @@ def test_the_attempt_carries_exactly_its_own_facts() -> None:
             "resulting_execution_id",
             "consumed_at",
             "created_at",
+            "attempt_kind",
+            "resolved_kind",
+            "resolved_at",
         }
     )
 

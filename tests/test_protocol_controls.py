@@ -115,9 +115,11 @@ def test_owner_reviewer_advisory_discussion_is_not_a_workflow_control():
 # --- Canonical control assets: closed set and deterministic rendering ---
 
 
-def test_only_the_four_canonical_control_assets_are_renderable():
+def test_only_the_canonical_control_assets_are_renderable():
     assert (
-        frozenset({"plan", "pr_compose", "prepare_workspace", "cleanup_workspace"})
+        frozenset(
+            {"plan", "pr_compose", "prepare_workspace", "cleanup_workspace", "revise_response"}
+        )
         == CONTROL_ASSETS
     )
 

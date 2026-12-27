@@ -137,6 +137,11 @@ def recovery_harness(monkeypatch: pytest.MonkeyPatch) -> _RecoveryHarness:
     monkeypatch.setattr(
         task_retry_recovery, "list_outstanding_authorized_retry_attempts", harness.enumerate
     )
+    monkeypatch.setattr(
+        task_retry_recovery,
+        "list_outstanding_response_correction_attempts",
+        lambda pool, *, limit, after_episode_id=None: [],
+    )
     monkeypatch.setattr(task_retry_recovery, "get_task", harness.task)
     monkeypatch.setattr(task_retry_recovery, "get_workspace", harness.workspace)
     return harness

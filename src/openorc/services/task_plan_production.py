@@ -1276,6 +1276,7 @@ def _dispatch_plan_turn(
     observation_registrar: PlanProductionObservationRegistrar,
     completion_handoff: DetachedTurnCompletionHandoff,
     attempt_evidence: InvocationAttemptEvidence | None,
+    correction_submission=None,
 ) -> DispatchedPlanProduction:
     """Admit one canonical plan instruction as one detached agent turn.
 
@@ -1481,6 +1482,7 @@ def _dispatch_plan_turn(
                     task_id=task_id,
                     receipt_id=receipt.id,
                     admitted_turn_reference=admission.turn_reference,
+                    correction_submission=correction_submission,
                 )
             )
         except ApplicationError:
@@ -1553,6 +1555,7 @@ def dispatch_initial_plan_detached(
     observation_registrar: PlanProductionObservationRegistrar,
     completion_handoff: DetachedTurnCompletionHandoff,
     attempt_evidence: InvocationAttemptEvidence | None = None,
+    correction_submission=None,
 ) -> DispatchedPlanProduction:
     """Dispatch the first canonical PLAN as one detached agent turn.
 
@@ -1655,6 +1658,7 @@ def dispatch_initial_plan_detached(
             observation_registrar=observation_registrar,
             completion_handoff=completion_handoff,
             attempt_evidence=attempt_evidence,
+            correction_submission=correction_submission,
         )
 
 
@@ -1672,6 +1676,7 @@ def dispatch_planning_revise_detached(
     observation_registrar: PlanProductionObservationRegistrar,
     completion_handoff: DetachedTurnCompletionHandoff,
     attempt_evidence: InvocationAttemptEvidence | None = None,
+    correction_submission=None,
 ) -> DispatchedPlanProduction:
     """Dispatch one routed planning REVISE as one detached agent turn.
 
@@ -1784,6 +1789,7 @@ def dispatch_planning_revise_detached(
             observation_registrar=observation_registrar,
             completion_handoff=completion_handoff,
             attempt_evidence=attempt_evidence,
+            correction_submission=correction_submission,
         )
 
 

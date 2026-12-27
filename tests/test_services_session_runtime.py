@@ -2433,6 +2433,7 @@ def _initialization_receipt_row(
         {"adapter": "cline", "configuration": {}},
         None,
         None,
+        None,
     )
 
 

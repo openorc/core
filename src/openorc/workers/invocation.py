@@ -158,6 +158,13 @@ class OperationKind(StrEnum):
     # authority, never durable workflow state, and a duplicate or lost wake
     # is always harmless. Not enrolled in the F5b Level 2/3 triage — the
     # durable queued facts own recovery.
+    # The Level 2 one-shot corrective-response dispatch (issue #580). The
+    # handler invokes the corrective-dispatch execution service directly —
+    # deliberately NOT enrolled in the F5b coordinator's ORIGINAL-flavor
+    # Level 2 handoff, whose duplicate-report backstop would swallow the
+    # corrective run's own failure reports; the service owns its
+    # RESPONSE_CORRECTION-source Level 2 reporting.
+    TASK_RESPONSE_CORRECTION = "task_response_correction"
     TASK_QUEUE_WAKE = "task_queue_wake"
 
 
@@ -283,6 +290,16 @@ class TaskScope:
 # The per-kind consuming workflow role a Task-workflow payload must carry:
 # the wire vocabulary stays self-describing, and a payload whose role does
 # not match its kind is rejected before any effect.
+# The corrective-dispatch kind consumes either role session — the executing
+# service resolves the family from the committed authorization and the
+# arrangement supplies the matching envelope role — so its scope accepts
+# exactly the two role refs.
+_CORRECTION_KIND_ROLES: Mapping[OperationKind, frozenset[WorkflowRoleRef]] = {
+    OperationKind.TASK_RESPONSE_CORRECTION: frozenset(
+        {WorkflowRoleRef.PRODUCER, WorkflowRoleRef.REVIEWER}
+    ),
+}
+
 _TASK_KIND_ROLES: Mapping[OperationKind, WorkflowRoleRef] = {
     OperationKind.TASK_PLANNING_BOOTSTRAP_AND_INITIAL_PLAN: WorkflowRoleRef.PRODUCER,
     OperationKind.TASK_PLANNING_REVIEW: WorkflowRoleRef.REVIEWER,
@@ -310,6 +327,12 @@ _TASK_KIND_ROLES: Mapping[OperationKind, WorkflowRoleRef] = {
 def _decode_task_scope_for_kind(raw: object, kind: OperationKind) -> TaskScope:
     """Strictly decode the Task-scope component, pinned to the kind's role."""
     scope = TaskScope.decode(raw)
+    if kind in _CORRECTION_KIND_ROLES:
+        if scope.role not in _CORRECTION_KIND_ROLES[kind]:
+            raise InvalidInvocationError(
+                f"the invocation field 'role' does not match the operation kind {kind.value!r}"
+            )
+        return scope
     if scope.role is not _TASK_KIND_ROLES[kind]:
         raise InvalidInvocationError(
             f"the invocation field 'role' does not match the operation kind {kind.value!r}"
@@ -497,6 +520,41 @@ class TaskPrAuthorizationRetryPayload:
             self,
             "retry_attempt_id",
             _require_canonical_uuid(self.retry_attempt_id, "retry_attempt_id"),
+        )
+        object.__setattr__(
+            self,
+            "expected_state_token",
+            _require_canonical_uuid(self.expected_state_token, "expected_state_token"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TaskResponseCorrectionPayload:
+    """The Level 2 one-shot corrective-response dispatch payload (issue #580).
+
+    The exact durable Workspace/Task units with the consuming role session's
+    envelope identity (the executing service resolves the family from the
+    committed authorization), the accountable Owner Profile identity, the
+    exact F4-authorized one-shot corrective attempt, and the exact
+    ``state_token`` the committed disposition proved current. No prompt,
+    schema, response, or error text is carried: the executing service sends
+    the canonical ``revise_response`` control asset verbatim and re-derives
+    every subject from committed state.
+    """
+
+    task: TaskScope
+    profile_id: str
+    correction_attempt_id: str
+    expected_state_token: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "profile_id", _require_canonical_uuid(self.profile_id, "profile_id")
+        )
+        object.__setattr__(
+            self,
+            "correction_attempt_id",
+            _require_canonical_uuid(self.correction_attempt_id, "correction_attempt_id"),
         )
         object.__setattr__(
             self,
@@ -745,6 +803,7 @@ OperationPayload = (
     | TaskSessionResumePayload
     | TerminalFinalizationPayload
     | TaskOwnerReviewerDiscussionPayload
+    | TaskResponseCorrectionPayload
     | QueueWakePayload
 )
 
@@ -781,6 +840,9 @@ _ALLOWED_PAYLOAD_FIELDS: Mapping[OperationKind, frozenset[str]] = {
     OperationKind.TASK_OWNER_REVIEWER_DISCUSSION: frozenset(
         {"task", "profile_id", "owner_gate_id", "receipt_id", "message"}
     ),
+    OperationKind.TASK_RESPONSE_CORRECTION: frozenset(
+        {"task", "profile_id", "correction_attempt_id", "expected_state_token"}
+    ),
     OperationKind.TASK_QUEUE_WAKE: frozenset({"workspace_id", "after_queued_at", "after_task_id"}),
 }
 
@@ -803,6 +865,7 @@ _PAYLOAD_TYPES: Mapping[OperationKind, type[OperationPayload]] = {
     OperationKind.TASK_SESSION_RESUME: TaskSessionResumePayload,
     OperationKind.TASK_TERMINAL_FINALIZATION: TerminalFinalizationPayload,
     OperationKind.TASK_OWNER_REVIEWER_DISCUSSION: TaskOwnerReviewerDiscussionPayload,
+    OperationKind.TASK_RESPONSE_CORRECTION: TaskResponseCorrectionPayload,
     OperationKind.TASK_QUEUE_WAKE: QueueWakePayload,
 }
 
@@ -980,6 +1043,23 @@ def _decode_task_owner_reviewer_discussion_payload(
     )
 
 
+def _decode_task_response_correction_payload(
+    raw: object,
+) -> TaskResponseCorrectionPayload:
+    kind = OperationKind.TASK_RESPONSE_CORRECTION
+    fields = _require_exact_fields(raw, _ALLOWED_PAYLOAD_FIELDS[kind])
+    return TaskResponseCorrectionPayload(
+        task=_decode_task_scope_for_kind(fields["task"], kind),
+        profile_id=_require_canonical_uuid(fields["profile_id"], "profile_id"),
+        correction_attempt_id=_require_canonical_uuid(
+            fields["correction_attempt_id"], "correction_attempt_id"
+        ),
+        expected_state_token=_require_canonical_uuid(
+            fields["expected_state_token"], "expected_state_token"
+        ),
+    )
+
+
 def _decode_queue_wake_payload(raw: object) -> QueueWakePayload:
     kind = OperationKind.TASK_QUEUE_WAKE
     fields = _require_exact_fields(raw, _ALLOWED_PAYLOAD_FIELDS[kind])
@@ -1016,6 +1096,7 @@ _PAYLOAD_DECODERS: Mapping[OperationKind, Callable[[object], OperationPayload]] 
     OperationKind.TASK_SESSION_RESUME: _decode_task_session_resume_payload,
     OperationKind.TASK_TERMINAL_FINALIZATION: _decode_terminal_finalization_payload,
     OperationKind.TASK_OWNER_REVIEWER_DISCUSSION: (_decode_task_owner_reviewer_discussion_payload),
+    OperationKind.TASK_RESPONSE_CORRECTION: (_decode_task_response_correction_payload),
     OperationKind.TASK_QUEUE_WAKE: _decode_queue_wake_payload,
 }
 
@@ -1034,6 +1115,15 @@ def _encode_payload(kind: OperationKind, payload: OperationPayload) -> dict[str,
         kind is OperationKind.TASK_TERMINAL_FINALIZATION
     ):
         return {"workspace_id": payload.workspace_id, "task_id": payload.task_id}
+    if isinstance(payload, TaskResponseCorrectionPayload) and (
+        kind is OperationKind.TASK_RESPONSE_CORRECTION
+    ):
+        return {
+            "task": payload.task.encode(),
+            "profile_id": payload.profile_id,
+            "correction_attempt_id": payload.correction_attempt_id,
+            "expected_state_token": payload.expected_state_token,
+        }
     if isinstance(payload, QueueWakePayload) and kind is OperationKind.TASK_QUEUE_WAKE:
         return {
             "workspace_id": payload.workspace_id,

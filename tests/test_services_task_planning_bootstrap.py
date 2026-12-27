@@ -1312,6 +1312,7 @@ def _detached_initialization_receipt_row(
         {"adapter": "cline", "configuration": {}},
         None,
         None,
+        None,
     )
 
 
@@ -1339,6 +1340,7 @@ def _settled_initialization_receipt_row(
         {"adapter": "cline", "configuration": {}},
         None,
         None,
+        None,
     )
 
 
@@ -1362,6 +1364,7 @@ def _detached_prepare_receipt_row(
         None,
         None,
         _OBSERVED,
+        None,
         None,
         None,
         None,

@@ -132,6 +132,7 @@ from openorc.domain.intents import (
 )
 from openorc.domain.operational_failures import (
     FailureEffectEvidence,
+    OperationalFailureAttempt,
     OperationalFailureCode,
     OperationalFailureSourceKind,
     OriginalAttemptKind,
@@ -195,11 +196,17 @@ from openorc.services.task_authorized_retry_submission import (
 from openorc.services.task_exceptional_blocking import install_exceptional_block_gate
 from openorc.services.task_level3_blocking_catalog import classify_blocking_case
 from openorc.services.task_operational_failure_triage import (
+    INVALID_FORMAL_RESPONSE_FAILURE_KIND,
     DispositionKind,
     OperationalFailureDisposition,
     OperationalFailureOperation,
     OperationalFailureReport,
     triage_operational_failure,
+)
+from openorc.services.task_response_correction_submission import (
+    CORRECTION_ARRANGEMENT_STATUSES,
+    CorrectionSubmission,
+    arrange_response_correction,
 )
 from openorc.services.transaction_composition import composed_transaction
 
@@ -308,6 +315,18 @@ _REVIEW_SETTLEMENT_FAMILIES: Final[frozenset[PendingTaskRuntimeInteractionOperat
     {PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW}
 )
 
+# The in-scope families of the Level 2 one-shot corrective response
+# disposition (issue #580): exactly the planning and review turns whose
+# attributed completion can carry an attributable invalid formal response.
+# Every other family escalates exactly as before.
+_CORRECTION_FAMILIES: Final[frozenset[PendingTaskRuntimeInteractionOperation]] = frozenset(
+    {
+        PendingTaskRuntimeInteractionOperation.INITIAL_PLAN_DISPATCH,
+        PendingTaskRuntimeInteractionOperation.PLANNING_REVISE_DISPATCH,
+        PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
+    }
+)
+
 # The PR-composition family with detached settlement routing in this seam
 # (issue #337): the Producer PR_COMPOSE dispatch whose validated ``pr_result``
 # finalizes through the owning PR-composition service's settlement. The
@@ -345,6 +364,16 @@ _TERMINAL_CLEANUP_SETTLEMENT_FAMILIES: Final[frozenset[PendingTaskRuntimeInterac
 # contract (post-dispatch evidence — never a pre-effect classification, and
 # therefore never a safe-retry basis).
 _MALFORMED_RUN_RESULT_FAILURE_KIND: Final[str] = "malformed_run_result"
+
+# The attributable invalid-formal-response evidence token (issue #580), owned
+# by the Level 2 triage as the single source of truth: an attributed
+# completion that CARRIED a result candidate and failed the shared formal
+# contract — extraction, syntax, family/version, or schema validation,
+# including the ambiguous two-object case. The distinct token is the positive
+# evidence the Level 2 one-shot corrective disposition requires: a resultless
+# run (no candidate at all) stays ``malformed_run_result`` and is never
+# correction-eligible, and neither is any native envelope/transport failure.
+_INVALID_FORMAL_RESPONSE_FAILURE_KIND: Final[str] = INVALID_FORMAL_RESPONSE_FAILURE_KIND
 
 # The safe failure-classification token the settlement records for a
 # positively established unexpected interruption (issue #509): an
@@ -569,6 +598,7 @@ def record_task_detached_turn_receipt(
     created_external_session_id: str | None = None,
     effective_config_snapshot: Mapping[str, object] | None = None,
     created_session_provenance: Mapping[str, object] | None = None,
+    response_correction_attempt_id: UUID | None = None,
 ) -> TaskDetachedTurnReceipt:
     """Record the claim-to-turn receipt companion of one committed one-shot claim.
 
@@ -699,6 +729,7 @@ def record_task_detached_turn_receipt(
             created_external_session_id=created_external_session_id,
             effective_config_snapshot=effective_config_snapshot,
             created_session_provenance=created_session_provenance,
+            response_correction_attempt_id=response_correction_attempt_id,
         )
     except UniqueViolation as error:
         raise ConflictError(
@@ -717,6 +748,7 @@ def attach_acknowledged_turn(
     task_id: UUID,
     receipt_id: UUID,
     admitted_turn_reference: str,
+    correction_submission: CorrectionSubmission | None = None,
 ) -> TurnSettlementOutcome:
     """Attach one acknowledged opaque turn reference to its claimed receipt.
 
@@ -793,7 +825,11 @@ def attach_acknowledged_turn(
                 transaction_pool, receipt_id=receipt.id
             )
             if staged is None:
-                return TurnSettlementOutcome(kind=TurnSettlementKind.ADMITTED, receipt=attached)
+                outcome = TurnSettlementOutcome(kind=TurnSettlementKind.ADMITTED, receipt=attached)
+                _arrange_authorized_successor_after_settlement(
+                    pool, None, correction_submission, outcome
+                )
+                return outcome
             outcome = _route_observed_terminal(
                 transaction_pool,
                 workspace_id=workspace_id,
@@ -808,6 +844,13 @@ def attach_acknowledged_turn(
             )
             turn_records.consume_task_detached_turn_early_completion(
                 transaction_pool, completion_id=staged.id, receipt_id=receipt.id
+            )
+            # A staged invalid completion settled at the attach routes its
+            # committed Level 2 disposition's post-commit handoff exactly
+            # like the observation path (issue #580): the one-shot corrective
+            # authorization submits here, never idling until restart.
+            _arrange_authorized_successor_after_settlement(
+                pool, None, correction_submission, outcome
             )
             return outcome
 
@@ -1628,6 +1671,7 @@ def _route_plan_terminal(
     # silently unresolved evidence, never a safe retry) — while a validated
     # result finalizes the one-shot claim through the owning service.
     parsed: FormalResponse | None
+    parse_failed = False
     if outcome.result_candidate is not None:
         try:
             parsed = parse_formal_response(
@@ -1635,6 +1679,10 @@ def _route_plan_terminal(
             )
         except ProtocolError:
             parsed = None
+            # The attributable invalid-formal-response evidence (issue #580):
+            # the completion carried a candidate and the shared formal
+            # contract rejected it. A resultless run never takes this branch.
+            parse_failed = True
     else:
         parsed = None
     if not isinstance(parsed, PlanResult):
@@ -1649,7 +1697,11 @@ def _route_plan_terminal(
             receipt=receipt,
             ordering_marker=ordering_marker,
             error_code=OperationalFailureCode.RUNTIME_PROTOCOL,
-            failure_kind=_MALFORMED_RUN_RESULT_FAILURE_KIND,
+            failure_kind=(
+                _INVALID_FORMAL_RESPONSE_FAILURE_KIND
+                if parse_failed
+                else _MALFORMED_RUN_RESULT_FAILURE_KIND
+            ),
         )
     finalized = settle_observed_plan_result(
         transaction_pool,
@@ -1781,6 +1833,7 @@ def _route_review_terminal(
     # silently unresolved evidence, never a safe retry) — while a validated
     # result finalizes the reserved attempt through the owning service.
     parsed: FormalResponse | None
+    parse_failed = False
     if outcome.result_candidate is not None:
         try:
             parsed = parse_formal_response(
@@ -1788,6 +1841,10 @@ def _route_review_terminal(
             )
         except ProtocolError:
             parsed = None
+            # The attributable invalid-formal-response evidence (issue #580):
+            # the completion carried a candidate and the shared formal
+            # contract rejected it. A resultless run never takes this branch.
+            parse_failed = True
     else:
         parsed = None
     if not isinstance(parsed, ReviewResult):
@@ -1802,7 +1859,11 @@ def _route_review_terminal(
             receipt=receipt,
             ordering_marker=ordering_marker,
             error_code=OperationalFailureCode.RUNTIME_PROTOCOL,
-            failure_kind=_MALFORMED_RUN_RESULT_FAILURE_KIND,
+            failure_kind=(
+                _INVALID_FORMAL_RESPONSE_FAILURE_KIND
+                if parse_failed
+                else _MALFORMED_RUN_RESULT_FAILURE_KIND
+            ),
         )
     if iteration.plan_revision_id is not None:
         # The planning flavor (issue #336): the owning planning-review
@@ -2857,37 +2918,17 @@ def _settle_observed_turn_failure(
                 "the session-resume record could not record its failed "
                 "outcome; the observation is left unresolved"
             )
-    if receipt.original_attempt_kind is OriginalAttemptKind.RUNTIME_SEND_CLAIM:
-        # The send-claim-backed detached dispatch families (issue #502):
-        # the exact original claim truthfully records its terminal failed
-        # outcome — the third terminal form beside validated ``settled``
-        # and proven pre-effect ``known_nondelivery`` — atomically with the
-        # receipt settlement and the Level 2 report. The committed
-        # ``known_failed`` claim is not the ``settled`` contradiction, so
-        # the triage's send-claim evidence verification below stays
-        # current; the outstanding-work veto reads only ``claimed``, so
-        # the accounted claim no longer vetoes Owner Cancel.
-        recorded_claim = send_claim_records.record_task_runtime_send_claim_known_failure(
-            transaction_pool,
-            claim_id=receipt.original_attempt_id,
-            task_id=task_id,
-            workspace_id=workspace_id,
-            failure_kind=failure_kind,
-        )
-        if recorded_claim is None:
-            # An already-terminal or out-of-scope claim under the locked
-            # admitted receipt is an unexpected durable shape: fail the
-            # whole observation closed instead of accounting settled work
-            # as failed.
-            logger.warning(
-                "the failed detached turn's original send claim was no longer "
-                "claimable when its terminal failed outcome was recorded; "
-                "failing the observation closed"
-            )
-            raise ConflictError(
-                "the runtime send claim could not record its terminal failed "
-                "outcome; the observation is left unresolved"
-            )
+    # The Level 2 report runs BEFORE the claim's terminal accounting so the
+    # one-shot corrective disposition (issue #580) can keep the original
+    # logical attempt settlement-eligible: a ``CORRECTION_AUTHORIZED``
+    # disposition leaves the still-outstanding send claim conservatively
+    # claimed — the corrected run's valid result settles it through the
+    # ordinary claim settlement — while every other disposition records the
+    # claim's truthful terminal ``known_failed`` outcome exactly as before.
+    # The triage's own send-claim verification recognizes both the claimed
+    # and the ``known_failed`` forms, so the reordered composition stays
+    # coherent, and one composition rolls everything back together on any
+    # failure.
     current = task_records.get_task(transaction_pool, task_id=task_id)
     if current is None or current.workspace_id != workspace_id:
         # Unreachable for a Task-scoped receipt; kept explicit for fail-closed
@@ -2909,7 +2950,14 @@ def _settle_observed_turn_failure(
         reporting_attempt_id=receipt.original_attempt_id,
         error_code=error_code,
         effect_evidence=FailureEffectEvidence.KNOWN_FAILED,
-        diagnostic_context={"observation": "observed_turn_failure"},
+        # The classified failure kind is the report's positive evidence: the
+        # Level 2 corrective disposition (issue #580) requires the
+        # attributable invalid-formal-response token, never the broad
+        # ``runtime_protocol`` code alone.
+        diagnostic_context={
+            "observation": "observed_turn_failure",
+            "failure_kind": failure_kind,
+        },
     )
     disposition = triage_operational_failure(
         transaction_pool,
@@ -2922,6 +2970,44 @@ def _settle_observed_turn_failure(
         operation=operation,
         report=report,
     )
+    if receipt.original_attempt_kind is OriginalAttemptKind.RUNTIME_SEND_CLAIM and (
+        not isinstance(disposition, OperationalFailureDisposition)
+        or disposition.kind is not DispositionKind.CORRECTION_AUTHORIZED
+    ):
+        # The send-claim-backed detached dispatch families (issue #502):
+        # the exact original claim truthfully records its terminal failed
+        # outcome — the third terminal form beside validated ``settled``
+        # and proven pre-effect ``known_nondelivery`` — atomically with the
+        # receipt settlement and the Level 2 report. The committed
+        # ``known_failed`` claim is not the ``settled`` contradiction, so
+        # the triage's send-claim evidence verification stays current; the
+        # outstanding-work veto reads only ``claimed``, so the accounted
+        # claim no longer vetoes Owner Cancel. The one-shot corrective
+        # authorization (issue #580) deliberately skips this write: the
+        # original logical attempt stays claimed and remains eligible for
+        # the corrected run's valid settlement rather than being terminally
+        # failed and later reopened.
+        recorded_claim = send_claim_records.record_task_runtime_send_claim_known_failure(
+            transaction_pool,
+            claim_id=receipt.original_attempt_id,
+            task_id=task_id,
+            workspace_id=workspace_id,
+            failure_kind=failure_kind,
+        )
+        if recorded_claim is None:
+            # An already-terminal or out-of-scope claim under the locked
+            # admitted receipt is an unexpected durable shape: fail the
+            # whole observation closed instead of accounting settled work
+            # as failed.
+            logger.warning(
+                "the failed detached turn's original send claim was no longer "
+                "claimable when its terminal failed outcome was recorded; "
+                "failing the observation closed"
+            )
+            raise ConflictError(
+                "the runtime send claim could not record its terminal failed "
+                "outcome; the observation is left unresolved"
+            )
     return TurnSettlementOutcome(
         kind=_failure_settlement_kind(settlement_label),
         receipt=settled,
@@ -3682,6 +3768,7 @@ def settle_observed_turn_completion(
     connection_id: UUID,
     evidence: ObservedTurnEvidence,
     retry_submission: AuthorizedRetrySubmission | None = None,
+    correction_submission: CorrectionSubmission | None = None,
 ) -> TurnSettlementOutcome:
     """Settle one independently observed terminal turn observation.
 
@@ -3792,7 +3879,9 @@ def settle_observed_turn_completion(
                     evidence=evidence,
                     locked_task=locked_task,
                 )
-            _arrange_authorized_retry_after_settlement(pool, retry_submission, outcome)
+            _arrange_authorized_successor_after_settlement(
+                pool, retry_submission, correction_submission, outcome
+            )
             return outcome
         with composed_transaction(pool) as transaction_pool:
             # The canonical lock order (Task row → detached-turn receipt) with
@@ -3830,13 +3919,16 @@ def settle_observed_turn_completion(
                 evidence=evidence,
                 locked_task=locked_task,
             )
-        _arrange_authorized_retry_after_settlement(pool, retry_submission, outcome)
+        _arrange_authorized_successor_after_settlement(
+            pool, retry_submission, correction_submission, outcome
+        )
         return outcome
 
 
-def _arrange_authorized_retry_after_settlement(
+def _arrange_authorized_successor_after_settlement(
     pool: DatabasePool,
     retry_submission: AuthorizedRetrySubmission | None,
+    correction_submission: CorrectionSubmission | None,
     outcome: TurnSettlementOutcome,
 ) -> None:
     """Arrange the authorized retry's F1 handoff after the settlement commits.
@@ -3854,18 +3946,39 @@ def _arrange_authorized_retry_after_settlement(
     """
     disposition = outcome.disposition
     receipt = outcome.receipt
+    if not isinstance(disposition, OperationalFailureDisposition) or receipt is None:
+        return
     if (
-        retry_submission is None
-        or not isinstance(disposition, OperationalFailureDisposition)
-        or disposition.kind is not DispositionKind.RETRY_AUTHORIZED
-        or disposition.retry_attempt is None
-        or receipt is None
+        disposition.kind is DispositionKind.RETRY_AUTHORIZED
+        and disposition.retry_attempt is not None
     ):
+        _arrange_retry_after_settlement(pool, retry_submission, receipt, disposition.retry_attempt)
+    elif (
+        disposition.kind is DispositionKind.CORRECTION_AUTHORIZED
+        and disposition.correction_attempt is not None
+    ):
+        # The one-shot corrective authorization's post-commit handoff (issue
+        # #580): the same containment discipline as the retry arrangement —
+        # a refused, failed, or uncertain submission never disturbs the
+        # settled receipt, and the committed authorization row stays
+        # outstanding for the bounded startup recovery either way.
+        _arrange_correction_after_settlement(
+            pool, correction_submission, receipt, disposition.correction_attempt
+        )
+
+
+def _arrange_retry_after_settlement(
+    pool: DatabasePool,
+    retry_submission: AuthorizedRetrySubmission | None,
+    receipt: TaskDetachedTurnReceipt,
+    attempt: OperationalFailureAttempt,
+) -> None:
+    """Arrange the durably authorized bounded retry's F1 handoff."""
+    if retry_submission is None:
         return
     family = receipt.operation
     if family not in AUTHORIZED_RETRY_FAMILY_STATUSES:
         return
-    attempt = disposition.retry_attempt
     try:
         task = task_records.get_task(pool, task_id=attempt.task_id)
         if task is None or task.workspace_id != attempt.workspace_id:
@@ -3888,6 +4001,53 @@ def _arrange_authorized_retry_after_settlement(
         task_id=attempt.task_id,
         profile_id=workspace.owner_profile_id,
         retry_attempt_id=attempt.id,
+        expected_state_token=task.state_token,
+        family=family,
+        origin="detached_turn_observed_failure_settlement",
+    )
+
+
+def _arrange_correction_after_settlement(
+    pool: DatabasePool,
+    correction_submission: CorrectionSubmission | None,
+    receipt: TaskDetachedTurnReceipt,
+    attempt: OperationalFailureAttempt,
+) -> None:
+    """Arrange the durably authorized one-shot correction's F1 handoff.
+
+    The same arrangement discipline as the retry handoff: the candidate's
+    coarse Task status must still match its family's executing expectation
+    between the committed disposition and this arrangement, so a candidate
+    whose durable facts moved on submits nothing. An unwired seam arranges
+    nothing and the committed authorization row owns recovery.
+    """
+    if correction_submission is None:
+        return
+    family = receipt.operation
+    if family not in _CORRECTION_FAMILIES:
+        return
+    try:
+        task = task_records.get_task(pool, task_id=attempt.task_id)
+        if task is None or task.workspace_id != attempt.workspace_id:
+            return
+        if task.status not in CORRECTION_ARRANGEMENT_STATUSES[family]:
+            return
+        workspace = get_workspace(pool, workspace_id=attempt.workspace_id)
+    except Exception as error:  # noqa: BLE001 - contained post-commit arrangement
+        logger.warning(
+            "the post-settlement correction arrangement did not complete "
+            "(error type %s); the committed authorization row owns recovery",
+            type(error).__name__,
+        )
+        return
+    if workspace is None:  # pragma: no cover - the attempt's scope proved it
+        return
+    arrange_response_correction(
+        correction_submission,
+        workspace_id=attempt.workspace_id,
+        task_id=attempt.task_id,
+        profile_id=workspace.owner_profile_id,
+        correction_attempt_id=attempt.id,
         expected_state_token=task.state_token,
         family=family,
         origin="detached_turn_observed_failure_settlement",
@@ -3945,6 +4105,32 @@ def _settle_locked_receipt(
             "session's consumed ordering marker; the stale duplicate is rejected"
         )
         return TurnSettlementOutcome(kind=TurnSettlementKind.REJECTED_STALE, receipt=receipt)
+    if (
+        receipt.response_correction_attempt_id is not None
+        and classification.freshness is TurnFreshness.UNORDERED
+    ):
+        # The corrective lineage's positive attribution gate (issue #580).
+        # An unordered terminal observation carries no evidence tying it to
+        # the corrective turn — Cline's terminal events carry no run or
+        # request identity — so a delayed unordered duplicate of the ORIGINAL
+        # malformed completion could otherwise stage onto, or settle against,
+        # the corrective receipt and falsely exhaust the correction. The
+        # gate covers both resolutions: unattributable evidence stages
+        # nothing (the receipt's single early-completion slot stays free for
+        # evidence that can qualify) and settles nothing (the observation is
+        # left unresolved). Ordered evidence is unchanged: a marker newer
+        # than the session's consumed markers — including the original
+        # turn's durable terminal marker — attributes by the established
+        # freshness rule, and a stale marker is rejected above. A positively
+        # admitted corrective receipt retains its acknowledged reference, so
+        # the bounded status-only reconciliation remains the later
+        # resolution path where the integration supports it.
+        logger.info(
+            "the observed terminal completion for a corrective response run carries "
+            "no ordering or identity evidence tying it to the corrective turn; the "
+            "observation is left unresolved"
+        )
+        return TurnSettlementOutcome(kind=TurnSettlementKind.LEFT_UNRESOLVED, receipt=receipt)
     if receipt.status is TaskDetachedTurnReceiptStatus.CLAIMED:
         if (
             locked_task.terminalization_outcome is not None or locked_task.archived_at is not None

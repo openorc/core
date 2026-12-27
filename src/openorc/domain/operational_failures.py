@@ -72,6 +72,7 @@ from dataclasses import dataclass, fields
 from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
+from typing import Final
 from uuid import UUID
 
 from openorc.domain.intents import canonical_intent_outcome
@@ -81,6 +82,7 @@ __all__ = [
     "FailureEffectEvidence",
     "GitHubMergeOperation",
     "OperationalFailureAttempt",
+    "OperationalFailureAttemptKind",
     "OperationalFailureCode",
     "OperationalFailureDomainError",
     "OperationalFailureEpisode",
@@ -152,11 +154,52 @@ class OperationalFailureSourceKind(StrEnum):
 
     ``ORIGINAL`` reports the episode's root logical attempt;
     ``PRIOR_AUTHORIZED`` reports one of the episode's durably authorized
-    additional attempts after it was actually executed.
+    additional attempts after it was actually executed;
+    ``RESPONSE_CORRECTION`` (issue #580) reports the outcome of the
+    episode's durably authorized one-shot corrective response run — its
+    address is the corrective attempt row's own identity, and its durable
+    proof is that consumed attempt together with the state of its bound
+    corrective detached-turn receipt (settled failure, refused,
+    claimed-uncertain, or provably receipt-less), never a fabricated
+    settlement.
     """
 
     ORIGINAL = "original"
     PRIOR_AUTHORIZED = "prior_authorized"
+    RESPONSE_CORRECTION = "response_correction"
+
+
+# The corrective attempt's closed terminal-resolution vocabulary (issue
+# #580): safe classified labels only, never exception text or provider
+# material.
+_CORRECTION_RESOLUTION_REFUSED: Final[str] = "refused"
+_CORRECTION_RESOLUTION_STALE: Final[str] = "stale_subject"
+_CORRECTION_RESOLUTION_UNCERTAIN: Final[str] = "uncertain_delivery"
+_CORRECTION_RESOLUTION_FAILED: Final[str] = "failed"
+_CORRECTION_RESOLUTION_KINDS: Final[frozenset[str]] = frozenset(
+    {
+        _CORRECTION_RESOLUTION_REFUSED,
+        _CORRECTION_RESOLUTION_STALE,
+        _CORRECTION_RESOLUTION_UNCERTAIN,
+        _CORRECTION_RESOLUTION_FAILED,
+    }
+)
+
+
+class OperationalFailureAttemptKind(StrEnum):
+    """The closed vocabulary of durably authorized additional attempts.
+
+    ``RETRY`` is the established bounded safe retry of the same operation
+    prompt; ``RESPONSE_CORRECTION`` (issue #580) is the one-shot corrective
+    response run Level 2 authorizes for an attributable invalid formal
+    response on a planning or review family. The discriminator keeps the
+    two authorization flavors distinct in the shared attempts store: a
+    correction is never a retry candidate, never consumes the retry
+    budget, and is authorized at most once per episode.
+    """
+
+    RETRY = "retry"
+    RESPONSE_CORRECTION = "response_correction"
 
 
 class OriginalAttemptKind(StrEnum):
@@ -490,6 +533,17 @@ class OperationalFailureAttempt:
     resulting_execution_id: UUID | None
     consumed_at: datetime | None
     created_at: datetime
+    # The authorization flavor (issue #580): defaults to the established
+    # retry flavor so pre-#580 rows and every retry construction are
+    # unchanged; the corrective flavor is set explicitly at authorization.
+    attempt_kind: OperationalFailureAttemptKind = OperationalFailureAttemptKind.RETRY
+    # The corrective attempt's set-once terminal outcome stamps (issue
+    # #580), written together: refused, stale_subject, uncertain_delivery,
+    # or failed. Retry-flavored attempts never carry them; the uncertain
+    # and failed forms require the consumption stamp the executing seam
+    # wrote before the send.
+    resolved_kind: str | None = None
+    resolved_at: datetime | None = None
 
     def __post_init__(self) -> None:
         for name in ("id", "workspace_id", "task_id", "episode_id", "source_attempt_id"):
@@ -508,12 +562,45 @@ class OperationalFailureAttempt:
             raise OperationalFailureDomainError(
                 "OperationalFailureAttempt.source_kind must be an OperationalFailureSourceKind"
             )
+        if not isinstance(self.attempt_kind, OperationalFailureAttemptKind):
+            raise OperationalFailureDomainError(
+                "OperationalFailureAttempt.attempt_kind must be an OperationalFailureAttemptKind"
+            )
         if not isinstance(self.error_code, OperationalFailureCode):
             raise OperationalFailureDomainError(
                 "OperationalFailureAttempt.error_code must be an OperationalFailureCode"
             )
         _require_instant(self.not_before, "not_before")
         _require_instant(self.created_at, "created_at")
+        if self.attempt_kind is OperationalFailureAttemptKind.RETRY:
+            if self.resolved_kind is not None or self.resolved_at is not None:
+                raise OperationalFailureDomainError(
+                    "a retry-flavored attempt carries no corrective resolution"
+                )
+        else:
+            if (self.resolved_kind is None) != (self.resolved_at is None):
+                raise OperationalFailureDomainError(
+                    "a corrective attempt's resolution kind and instant are written together"
+                )
+            if self.resolved_kind is not None:
+                if self.resolved_kind not in _CORRECTION_RESOLUTION_KINDS:
+                    raise OperationalFailureDomainError(
+                        "OperationalFailureAttempt.resolved_kind must be a corrective "
+                        "resolution vocabulary member"
+                    )
+                if (
+                    self.resolved_kind
+                    in (
+                        _CORRECTION_RESOLUTION_UNCERTAIN,
+                        _CORRECTION_RESOLUTION_FAILED,
+                    )
+                    and self.consumed_at is None
+                ):
+                    raise OperationalFailureDomainError(
+                        "a delivery-consequential corrective resolution requires its "
+                        "consumption stamp"
+                    )
+        _require_instant(self.resolved_at, "resolved_at", nullable=True)
 
 
 def operational_failure_episode_field_names() -> frozenset[str]:

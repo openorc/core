@@ -1,15 +1,22 @@
 """Loading and deterministic rendering of the canonical v1 workflow-control
-prose assets (issue #129; workspace lifecycle per issue #181).
+prose assets (issue #129; workspace lifecycle per issue #181; the Level 2
+corrective response control per issue #580).
 
-The canonical v1 control Markdown assets are the four files shipped under
+The canonical v1 control Markdown assets are the five files shipped under
 ``src/openorc/protocol/controls/``: ``plan.md`` (rendered by PLAN),
 ``pr_compose.md`` (rendered by PR_COMPOSE), ``prepare_workspace.md`` (rendered
-by PREPARE_WORKSPACE), and ``cleanup_workspace.md`` (rendered by
-CLEANUP_WORKSPACE). They are settled OpenOrc product contracts. This module is
+by PREPARE_WORKSPACE), ``cleanup_workspace.md`` (rendered by
+CLEANUP_WORKSPACE), and ``revise_response.md`` (the Level 2 one-shot
+corrective-prompt control sent verbatim to the bound role session when a
+planning or review turn's formal response failed the shared formal contract).
+They are settled OpenOrc product contracts. This module is
 their single access path so installed wheels load the same canonical assets
 the repository ships, and so REVIEW, REVISE, and IMPLEMENT can never resolve
 to a hidden prompt asset: any control-asset name outside this closed set fails
-closed.
+closed. The ``revise_response`` asset carries no controlled insertion points:
+the corrective send transmits its exact canonical text, never a rendered
+variant, never the original operation prompt or schema, and never
+error-specific diagnostic prose.
 
 Workflow semantics do not imply prompt prose. v1 defines no review, remediation,
 or implementation Markdown asset, and no Python-synthesized competing prompt
@@ -42,6 +49,7 @@ PLAN_CONTROL_ASSET: Final = "plan"
 PR_COMPOSE_CONTROL_ASSET: Final = "pr_compose"
 PREPARE_WORKSPACE_CONTROL_ASSET: Final = "prepare_workspace"
 CLEANUP_WORKSPACE_CONTROL_ASSET: Final = "cleanup_workspace"
+REVISE_RESPONSE_CONTROL_ASSET: Final = "revise_response"
 
 # The closed set of renderable canonical v1 control assets. REVIEW, REVISE,
 # IMPLEMENT, and every other name resolve to no asset, by construction.
@@ -51,6 +59,7 @@ CONTROL_ASSETS: Final[frozenset[str]] = frozenset(
         PR_COMPOSE_CONTROL_ASSET,
         PREPARE_WORKSPACE_CONTROL_ASSET,
         CLEANUP_WORKSPACE_CONTROL_ASSET,
+        REVISE_RESPONSE_CONTROL_ASSET,
     }
 )
 
@@ -61,7 +70,10 @@ _TARGET_DIRECTORY_PLACEHOLDER: Final = "{{target_directory}}"
 
 # Per-asset closed sets of controlled insertion points. An asset missing an
 # expected placeholder, a caller omitting a value the asset requires, or a
-# caller supplying a value the asset does not use all fail closed.
+# caller supplying a value the asset does not use all fail closed. The
+# Level 2 corrective-prompt control (issue #580) carries no controlled
+# insertion points: its exact canonical text is sent verbatim, so the render
+# path is never used for it and no placeholder value is consumed.
 _ASSET_PLACEHOLDERS: Final[dict[str, frozenset[str]]] = {
     PLAN_CONTROL_ASSET: frozenset({_REPOSITORY_FULL_NAME_PLACEHOLDER, _ISSUE_NUMBER_PLACEHOLDER}),
     PR_COMPOSE_CONTROL_ASSET: frozenset(
@@ -83,6 +95,7 @@ _ASSET_PLACEHOLDERS: Final[dict[str, frozenset[str]]] = {
             _TARGET_DIRECTORY_PLACEHOLDER,
         }
     ),
+    REVISE_RESPONSE_CONTROL_ASSET: frozenset(),
 }
 
 _UNRESOLVED_PLACEHOLDER_PATTERN: Final[re.Pattern[str]] = re.compile(r"\{\{[a-z0-9_]+\}\}")

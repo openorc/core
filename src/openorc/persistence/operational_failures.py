@@ -44,6 +44,7 @@ from psycopg.types.json import Jsonb
 from openorc.domain.operational_failures import (
     GitHubMergeOperation,
     OperationalFailureAttempt,
+    OperationalFailureAttemptKind,
     OperationalFailureCode,
     OperationalFailureEpisode,
     OperationalFailureFamily,
@@ -67,6 +68,9 @@ __all__ = [
     "find_operational_failure_attempt_by_resulting_execution",
     "get_operational_failure_attempt",
     "get_operational_failure_attempt_by_source",
+    "get_operational_failure_attempt_for_update",
+    "list_outstanding_response_correction_attempts",
+    "resolve_response_correction_attempt_outcome",
     "get_operational_failure_episode",
     "get_operational_failure_episode_by_original_attempt",
     "list_operational_failure_attempts",
@@ -82,13 +86,24 @@ _EPISODE_COLUMNS = (
 _ATTEMPT_COLUMNS = (
     "id, workspace_id, task_id, episode_id, ordinal, source_kind, "
     "source_attempt_id, error_code, not_before, resulting_execution_id, "
-    "consumed_at, created_at"
+    "consumed_at, created_at, attempt_kind, resolved_kind, resolved_at"
 )
 
 # The F12 startup-recovery enumeration's supported retry families (issue
 # #316): exactly the three families F4's eligibility matrix can authorize.
 # The per-family outstanding predicate is expressed beside them in the
 # lookup below; no other family ever yields a recovery candidate.
+# The startup-recovery enumeration's supported corrective families (issue
+# #580): exactly the three planning/review families the one-shot corrective
+# disposition can authorize. The reviewer family's executing expectation
+# admits both Task flavors its iterations address (planning review and
+# PR/head review); the executing service re-proves the exact subject itself.
+_CORRECTION_FAMILY_VALUES = (
+    PendingTaskRuntimeInteractionOperation.INITIAL_PLAN_DISPATCH.value,
+    PendingTaskRuntimeInteractionOperation.PLANNING_REVISE_DISPATCH.value,
+    PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW.value,
+)
+
 _OUTSTANDING_RETRY_FAMILY_VALUES = (
     PendingTaskRuntimeInteractionOperation.IMPLEMENTATION_EXECUTION.value,
     GitHubMergeOperation.EXACT_HEAD_MERGE.value,
@@ -129,6 +144,9 @@ def _attempt_from_row(row: Sequence[Any]) -> OperationalFailureAttempt:
         resulting_execution_id=row[9],
         consumed_at=None if row[10] is None else normalize_utc(row[10]),
         created_at=normalize_utc(row[11]),
+        attempt_kind=OperationalFailureAttemptKind(row[12]),
+        resolved_kind=row[13],
+        resolved_at=None if row[14] is None else normalize_utc(row[14]),
     )
 
 
@@ -299,6 +317,7 @@ def create_operational_failure_attempt(
     source_attempt_id: UUID,
     error_code: OperationalFailureCode,
     not_before: Any,
+    attempt_kind: OperationalFailureAttemptKind = OperationalFailureAttemptKind.RETRY,
 ) -> OperationalFailureAttempt:
     """Insert one authorized additional attempt exactly once.
 
@@ -306,7 +325,10 @@ def create_operational_failure_attempt(
     successor for the same failed attempt with ``UniqueViolation``; the
     composite foreign key keeps the attempt in its episode's Task/Workspace
     scope. ``not_before`` must be a timezone-aware UTC instant computed by
-    the calling service's injectable clock at authorization time.
+    the calling service's injectable clock at authorization time. The
+    authorization flavor defaults to the established retry form; the
+    corrective-response flavor (issue #580) is set explicitly at its own
+    authorization and never consumes the retry budget.
     """
     _require_uuid(workspace_id, "workspace_id")
     _require_uuid(task_id, "task_id")
@@ -316,8 +338,8 @@ def create_operational_failure_attempt(
         row = conn.execute(
             "insert into openorc.operational_failure_attempts "
             "(workspace_id, task_id, episode_id, ordinal, source_kind, "
-            "source_attempt_id, error_code, not_before) "
-            "values (%s, %s, %s, %s, %s, %s, %s, %s) "
+            "source_attempt_id, error_code, not_before, attempt_kind) "
+            "values (%s, %s, %s, %s, %s, %s, %s, %s, %s) "
             f"returning {_ATTEMPT_COLUMNS}",
             (
                 workspace_id,
@@ -328,6 +350,7 @@ def create_operational_failure_attempt(
                 source_attempt_id,
                 error_code.value,
                 not_before,
+                attempt_kind.value,
             ),
         ).fetchone()
     assert row is not None
@@ -442,6 +465,122 @@ def mark_episode_escalated(
             (escalated_task_block_id, episode_id, task_id, workspace_id),
         ).fetchone()
     return None if row is None else _episode_from_row(row)
+
+
+def get_operational_failure_attempt_for_update(
+    pool: DatabasePool,
+    *,
+    attempt_id: UUID,
+) -> OperationalFailureAttempt | None:
+    """Return one authorized attempt row-locked, or ``None`` when missing.
+
+    The locked read the corrective-disposition seams use to serialize the
+    attempt's consumption and outcome writes with the triage's own reads,
+    in Task-lock-first order.
+    """
+    _require_uuid(attempt_id, "attempt_id")
+    with transaction(pool) as conn:
+        row = conn.execute(
+            f"select {_ATTEMPT_COLUMNS} from openorc.operational_failure_attempts "
+            "where id = %s for update",
+            (attempt_id,),
+        ).fetchone()
+    return None if row is None else _attempt_from_row(row)
+
+
+def resolve_response_correction_attempt_outcome(
+    pool: DatabasePool,
+    *,
+    attempt_id: UUID,
+    task_id: UUID,
+    workspace_id: UUID,
+    resolved_kind: str,
+    resolved_at: Any,
+) -> OperationalFailureAttempt | None:
+    """Stamp a corrective attempt's terminal outcome exactly once (issue #580).
+
+    The set-once conditional update applies while the attempt is in the
+    addressed Task/Workspace scope, is corrective-flavored, and carries no
+    resolution yet (``resolved_at IS NULL``). ``None`` means the attempt is
+    missing, out of scope, retry-flavored, or already resolved — the calling
+    seam fails closed instead of rewriting a settled outcome. The stamp is
+    never cleared or rewritten; the bounded startup recovery skips resolved
+    attempts.
+    """
+    _require_uuid(attempt_id, "attempt_id")
+    _require_uuid(task_id, "task_id")
+    _require_uuid(workspace_id, "workspace_id")
+    if not isinstance(resolved_kind, str) or not resolved_kind:
+        raise ValueError("the corrective outcome requires a non-empty resolution kind")
+    with transaction(pool) as conn:
+        row = conn.execute(
+            "update openorc.operational_failure_attempts "
+            "set resolved_kind = %s, resolved_at = %s "
+            "where id = %s and task_id = %s and workspace_id = %s "
+            "and attempt_kind = 'response_correction' and resolved_at is null "
+            f"returning {_ATTEMPT_COLUMNS}",
+            (resolved_kind, resolved_at, attempt_id, task_id, workspace_id),
+        ).fetchone()
+    return None if row is None else _attempt_from_row(row)
+
+
+def list_outstanding_response_correction_attempts(
+    pool: DatabasePool,
+    *,
+    limit: int,
+    after_episode_id: UUID | None = None,
+) -> list[OutstandingAuthorizedRetryAttempt]:
+    """List the bounded startup-recovery corrective candidates (issue #580).
+
+    Exactly the authorized, not-yet-executed, not-yet-resolved one-shot
+    corrective-response attempts of non-escalated episodes in the three
+    in-scope planning/review families, on Tasks whose status still matches
+    the family's executing expectation — the same enumeration discipline as
+    the retry lookup, with the corrective attempt kind as the candidate
+    source. A consumed or resolved attempt is never enumerated: consumption
+    means the corrective turn was submitted (its receipt owns the outcome)
+    and a resolution means the authorization reached a terminal outcome, so
+    neither can be re-submitted.
+
+    Keyset paging orders by episode id and ``limit`` bounds one page; the
+    read never mutates the ledger and yields no workflow authority: the
+    executing service re-proves everything.
+    """
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise ValueError("the outstanding-correction lookup requires a positive limit")
+    if after_episode_id is not None:
+        _require_uuid(after_episode_id, "after_episode_id")
+    with transaction(pool) as conn:
+        rows = conn.execute(
+            "select a.id, a.workspace_id, a.task_id, a.episode_id, a.ordinal, "
+            "e.operation_family, a.not_before "
+            "from openorc.operational_failure_attempts a "
+            "join openorc.operational_failure_episodes e on e.id = a.episode_id "
+            "join openorc.tasks t on t.id = a.task_id "
+            "where e.escalated_task_block_id is null "
+            "and e.operation_family = any(%s) "
+            "and a.attempt_kind = 'response_correction' "
+            "and a.consumed_at is null and a.resolved_at is null "
+            "and a.ordinal = (select max(a2.ordinal) "
+            "from openorc.operational_failure_attempts a2 "
+            "where a2.episode_id = a.episode_id) "
+            "and ((e.operation_family = %s and t.status = 'planning') "
+            "or (e.operation_family = %s and t.status = 'planning') "
+            "or (e.operation_family = %s and t.status in ('planning', 'reviewing'))) "
+            "and (%s::uuid is null or a.episode_id > %s::uuid) "
+            "order by a.episode_id "
+            "limit %s",
+            (
+                _CORRECTION_FAMILY_VALUES,
+                PendingTaskRuntimeInteractionOperation.INITIAL_PLAN_DISPATCH.value,
+                PendingTaskRuntimeInteractionOperation.PLANNING_REVISE_DISPATCH.value,
+                PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW.value,
+                after_episode_id,
+                after_episode_id,
+                limit,
+            ),
+        ).fetchall()
+    return [_outstanding_from_row(row) for row in rows]
 
 
 def list_outstanding_authorized_retry_attempts(

@@ -426,6 +426,9 @@ def _failure_attempt_row(
         None,
         consumed_at,
         _OBSERVED,
+        "retry",
+        None,
+        None,
     )
 
 

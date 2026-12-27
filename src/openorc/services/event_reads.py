@@ -312,6 +312,12 @@ _FAILURE_KIND_TOKENS: Final[frozenset[str]] = frozenset(
         "observed_run_failure",
         "malformed_run_result",
         "failed_workspace_result",
+        # The attributable invalid-formal-response token the detached-turn
+        # settlement records (issue #580): an attributed completion that
+        # carried a result candidate and failed the shared formal contract —
+        # the positive evidence the Level 2 one-shot corrective disposition
+        # requires.
+        "invalid_formal_response",
     }
 )
 
