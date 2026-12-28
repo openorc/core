@@ -80,7 +80,8 @@ def test_worker_surface_uses_worker_identity_and_terminal_shutdown() -> None:
     assert pre_exit["service_name"] == "openorc-worker"
     assert pre_exit["reinit_terminal_error"] is True
     assert post_exit["spans"] == 0
-    assert post_exit["logs"] == 0
+    # The worker's startup log is flushed to the in-memory exporter on shutdown.
+    assert post_exit["logs"] == 1
 
 
 def test_foreign_global_runtime_fails_closed() -> None:

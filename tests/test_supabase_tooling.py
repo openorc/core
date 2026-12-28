@@ -481,7 +481,10 @@ def test_branch_settle_confirmation_failure_recovers_on_next_cycle(
     # Reachability is not stability (issue #105): the first confirmation
     # probe fails during the settle window; the next successful probe
     # settles and confirms AGAIN before migrations are applied.
-    env = branch_env(SUPABASE_STUB_MIGRATION_LIST_FAIL_CALLS="2")
+    env = branch_env(
+        SUPABASE_STUB_MIGRATION_LIST_FAIL_CALLS="2",
+        OPENORC_SUPABASE_BRANCH_WAIT_SLEEP_SECONDS="0",
+    )
 
     result = run_tool(*BRANCH_ARGS, env=env, with_migration=True)
 
