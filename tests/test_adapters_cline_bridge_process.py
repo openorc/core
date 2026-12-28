@@ -218,21 +218,21 @@ def test_presentation_saturation_cannot_block_or_drop_operational_evidence() -> 
     )
     presentation_worker = threading.Thread(target=attachment._dispatcher_loop, daemon=True)
     operational_worker.start()
-    presentation_worker.start()
     try:
         # Park the operational handler behind session A's start evidence.
         start_a = ClineHubEvent("sess-a", "run.started", 1, {"requestId": "run-a"})
         attachment.offer_event(entry_a, start_a)
         assert a_parked.wait(10.0)
 
-        # Saturate session B's independent presentation queue: honest
-        # optional loss only, flagged on the presentation subscription. The
-        # single queued presentation event is still delivered (the optional
-        # dispatcher is independent); exactly one of the four survives.
+        # Saturate session B's independent presentation queue BEFORE its
+        # dispatcher starts, so saturation is deterministic: honest optional
+        # loss only, flagged on the presentation subscription, with exactly
+        # one of the four events queued for later delivery.
         status_b = ClineSessionEvent("sess-b", "status", {"status": "running"})
         for _ in range(4):
             attachment.offer_event(entry_b, status_b)
         assert entry_b.lost.is_set()
+        presentation_worker.start()
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline and len(delivered_b) < 1:
             time.sleep(0.01)
