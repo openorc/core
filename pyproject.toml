@@ -7,11 +7,11 @@ license-files = ["LICENSE"]
 requires-python = ">=3.13,<3.14"
 dynamic = ["version"]
 dependencies = [
-    "fastapi==0.167.0",
-    "uvicorn==0.56.0",
+    "fastapi==0.168.4",
+    "uvicorn==0.58.0",
     "rq==2.12.0",
-    "redis==8.2.0",
-    "psycopg[binary]==3.3.10",
+    "redis==8.2.1",
+    "psycopg[binary]==3.3.11",
     "psycopg-pool==3.3.4",
     # JWT signing/verification. Latest stable release verified on PyPI
     # (2026-12-02); remediation for Dependabot alerts #28/#4
@@ -34,7 +34,7 @@ dependencies = [
     # foundation. Latest stable release verified on PyPI (2026-12-18); its
     # exact companion package ``mcp-types==2.3.0`` is captured in the
     # lockfile. Python 3.13-compatible.
-    "mcp==2.3.0",
+    "mcp==2.4.1",
     # Formal-response protocol best-effort JSON syntax repair (issue #588):
     # one qualified repair attempt for an explicitly expected canonical v1
     # response family after ordinary JSON decoding fails syntactically.
@@ -50,7 +50,7 @@ Homepage = "https://github.com/openorc/core"
 dev = [
     "httpx==0.29.0",
     "pytest==9.2.0",
-    "ruff==0.17.7",
+    "ruff==0.17.8",
     "pyright==1.1.414",
     # Direct dev dependency: the JWT/JWKS tests import cryptography directly
     # to generate ES256/RSA keypairs for deterministic verifier tests.
