@@ -23,6 +23,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import cast
+from unittest.mock import patch
 
 import redis
 import rq
@@ -225,11 +226,14 @@ def run_worker_mode() -> None:
         def work(self) -> None:
             return None
 
-    run_worker(
-        _settings("https://collector.example"),
-        client_factory=lambda _settings: cast(redis.Redis, _FakeRedisClient()),
-        worker_builder=lambda _client: cast(rq.Worker, _FakeWorker()),
-    )
+    # Keep the real worker lifecycle, but replace its production OTLP factories
+    # before initialization so terminal shutdown flushes only in-memory exporters.
+    with patch("openorc.observability.bootstrap.default_factories", harness.factories):
+        run_worker(
+            _settings("https://collector.example"),
+            client_factory=lambda _settings: cast(redis.Redis, _FakeRedisClient()),
+            worker_builder=lambda _client: cast(rq.Worker, _FakeWorker()),
+        )
     status = observability_status()
     tracer_provider = trace.get_tracer_provider()
     assert isinstance(tracer_provider, SdkTracerProvider)

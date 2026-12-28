@@ -285,13 +285,16 @@ def test_cache_eviction_is_lru_not_fifo() -> None:
     assert len(fetch.calls) == 3
 
 
-def test_the_default_cache_bound_is_enforced() -> None:
+def test_the_default_cache_bound_is_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
     # Regression guard: cardinality cannot grow without limit on the
     # documented default bound either.
     fetch = FakeFetcher(
         [(201, {}, _mint_body()) for _ in range(INSTALLATION_TOKEN_CACHE_MAX_ENTRIES + 2)]
     )
     authenticator = _authenticator(fetch, FakeClock())
+    # JWT signing has its own contract tests; exercise cache capacity without
+    # repeatedly parsing the RSA key and signing tokens for the fake transport.
+    monkeypatch.setattr(authenticator, "app_jwt", lambda: "test-app-jwt")
 
     for installation_id in range(1, INSTALLATION_TOKEN_CACHE_MAX_ENTRIES + 3):
         authenticator.installation_token(installation_id)
