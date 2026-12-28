@@ -648,9 +648,7 @@ def test_repair_recovers_a_fenced_issue_565_plan_fixture():
     "text",
     [
         pytest.param(_ISSUE_580_MALFORMED_PR_JSON, id="bare"),
-        pytest.param(
-            f"```json\n{_ISSUE_580_MALFORMED_PR_JSON}\n```", id="json-fenced"
-        ),
+        pytest.param(f"```json\n{_ISSUE_580_MALFORMED_PR_JSON}\n```", id="json-fenced"),
     ],
 )
 def test_repaired_pr_result_preserves_title_and_body(text: str):
