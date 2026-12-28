@@ -897,7 +897,23 @@ class ClineHubTurnObservationSource:
         def listener(event: ClineHubEvent) -> None:
             evidence = self._wrap_event(event)
             if evidence is not None:
-                deliver(evidence)
+                try:
+                    deliver(evidence)
+                except Exception as error:
+                    # A failed mandatory delivery is reported through the
+                    # source's existing type-only diagnostics (issue #590) —
+                    # never silently swallowed and never conflated with the
+                    # guarded presentation containment below — and re-raised
+                    # so the bridge dispatch boundary also marks the
+                    # subscription lost. This preserves uncertainty: no
+                    # recovery, redelivery, or synthetic outcome is attempted
+                    # here, and no evidence content enters the diagnostic.
+                    logger.warning(
+                        "detached-turn operational delivery failed (%s) for session %s",
+                        type(error).__name__,
+                        external_session_id,
+                    )
+                    raise
             try:
                 with self._lock:
                     lease = self._observations.get((connection_id, external_session_id))
@@ -943,10 +959,26 @@ class ClineHubTurnObservationSource:
 
         def listener(event: ClineSessionEvent) -> None:
             observations = project_session_event(event, expected_session_id=external_session_id)
-            for evidence in self._session_activity_pulses(
-                observations, expected_session_id=external_session_id
-            ):
-                deliver(evidence)
+            try:
+                for evidence in self._session_activity_pulses(
+                    observations, expected_session_id=external_session_id
+                ):
+                    deliver(evidence)
+            except Exception as error:
+                # A failed mandatory usage-pulse delivery is reported through
+                # the source's existing type-only diagnostics (issue #590) —
+                # never silently swallowed and never conflated with the guarded
+                # presentation containment below — and re-raised so the bridge
+                # dispatch boundary also marks the subscription lost. This
+                # preserves uncertainty: no recovery, redelivery, or synthetic
+                # outcome is attempted here, and no event content enters the
+                # diagnostic.
+                logger.warning(
+                    "detached-turn operational delivery failed (%s) for session %s",
+                    type(error).__name__,
+                    external_session_id,
+                )
+                raise
             try:
                 projected = project_live(observations, external_session_id)
                 if projected:

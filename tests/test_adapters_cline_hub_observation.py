@@ -12,6 +12,7 @@ and reconnection policy by the observation-host tests.
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from decimal import Decimal
@@ -185,6 +186,47 @@ def test_the_observation_delivers_only_qualified_turn_evidence_envelopes() -> No
     carried = cast(source_module._ClineHubEventEvidence, delivered[0].native_evidence)
     assert carried.event.payload["result"]["text"] == _RESULT_TEXT
     assert delivered[1].family is TurnEvidenceFamily.TURN_START
+
+
+def test_an_operational_delivery_failure_is_reported_not_swallowed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    attempts = {"count": 0}
+    delivered: list[Any] = []
+
+    def failing_then_working(evidence: Any) -> None:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise ValueError("observer delivery exploded")
+        delivered.append(evidence)
+
+    backend = FakeClineSdkBackend()
+    source = ClineHubTurnObservationSource(backend_factory=lambda: backend)
+    _attach(source, backend)
+    source.observe_session(
+        connection_id=_CONNECTION_ID,
+        external_session_id=_EXTERNAL_SESSION,
+        deliver=failing_then_working,
+    )
+
+    # A failed mandatory delivery is reported through the source's existing
+    # type-only diagnostics (issue #590) — never silently swallowed — and the
+    # exception stays contained at the bridge dispatch boundary, so here it
+    # re-raises out of the synchronous fake listener invocation. The next
+    # delivery still works, and no evidence content enters the diagnostic.
+    with (
+        caplog.at_level(logging.WARNING, logger="openorc.adapters.cline.hub_observation"),
+        pytest.raises(ValueError),
+    ):
+        backend.emit_hub(_terminal_event())
+    backend.emit_hub(_terminal_event())
+
+    assert attempts["count"] == 2
+    records = [r for r in caplog.records if "operational" in r.getMessage()]
+    assert any("ValueError" in r.getMessage() for r in records)
+    assert all(_RESULT_TEXT not in r.getMessage() for r in caplog.records)
+    assert len(delivered) == 1
+    assert delivered[0].family is TurnEvidenceFamily.TURN_TERMINAL
 
 
 class _ForeignLease(ObservationLease):

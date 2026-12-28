@@ -20,7 +20,11 @@
  * identity, safe machine kind, and the unchanged JSON payload; asynchronous
  * Hub event envelopes are emitted as `cline.hub_event` notifications carrying
  * the subscription handle and the envelope's own session identity, event
- * name, durable-log sequence, and unchanged payload.
+ * name, durable-log sequence, and unchanged payload. Both notifications are
+ * gated by a strict native event-type allowlist (issue #590): only the event
+ * kinds the qualified Python consumers interpret are serialized, and raw
+ * streaming deltas, unqualified nested agent events, and unknown kinds are
+ * dropped before any frame is built.
  */
 
 import {
@@ -57,6 +61,73 @@ import {
   type WireReasoningEffort,
 } from "./types.js";
 import { isJsonObject, isNonEmptyString } from "./types.js";
+
+/** The strict native event-type allowlist (issue #590), applied before any
+ * wire serialization. It is the closed set of native event kinds today's
+ * qualified Python consumers interpret: the Hub run start/terminal
+ * classification and the liveness tracker (hub_projection.py /
+ * telemetry_live.py), and the session activity projection plus the usage
+ * pulse derived from it (activity.py / hub_observation.py). Everything else
+ * — raw assistant/reasoning streaming deltas (including the unqualified
+ * `chunk` kind), unqualified nested agent events, and unknown kinds — is
+ * dropped before a frame is built and never reaches the Python dispatch
+ * queues. Discriminator/content-type filtering only: surviving payloads are
+ * still forwarded verbatim, and the consumers' own projections remain in
+ * place. */
+const HUB_EVENT_KIND_ALLOWLIST = new Set([
+  "run.started",
+  "run.completed",
+  "run.failed",
+  "run.aborted",
+  "run.heartbeat",
+]);
+
+const SESSION_EVENT_KIND_ALLOWLIST = new Set(["agent_event", "status", "ended", "session_snapshot"]);
+
+/** The nested agent-event discriminators the qualified projection can
+ * interpret. `usage` is the qualifying usage/accounting signal; every other
+ * qualified nested type is presentation traffic. */
+const AGENT_EVENT_TYPE_ALLOWLIST = new Set([
+  "content_start",
+  "content_update",
+  "content_end",
+  "iteration_start",
+  "iteration_end",
+  "notice",
+  "usage",
+  "done",
+  "error",
+]);
+
+/** The content types each content-kind nested agent event may carry for the
+ * qualified projection. Streaming text/reasoning updates are raw deltas and
+ * are never supported: only completed content ends become commentary, and
+ * only tool updates are safe progress. */
+const AGENT_CONTENT_TYPES: Readonly<Record<string, ReadonlySet<string>>> = {
+  content_start: new Set(["reasoning", "tool"]),
+  content_update: new Set(["tool"]),
+  content_end: new Set(["reasoning", "tool", "text"]),
+};
+
+/** Whether one `agent_event` payload carries a nested agent event the
+ * qualified projection can interpret. The nested discriminator and content
+ * type are the only payload fields inspected here. */
+function isQualifiedAgentEvent(payload: JsonObject): boolean {
+  const nested = payload["event"];
+  if (!isJsonObject(nested)) {
+    return false;
+  }
+  const type = nested["type"];
+  if (typeof type !== "string" || !AGENT_EVENT_TYPE_ALLOWLIST.has(type)) {
+    return false;
+  }
+  const contentTypes = AGENT_CONTENT_TYPES[type];
+  if (contentTypes === undefined) {
+    return true;
+  }
+  const contentType = nested["contentType"];
+  return typeof contentType === "string" && contentTypes.has(contentType);
+}
 
 /** Notification method carrying asynchronous SDK session events. */
 export const EVENT_NOTIFICATION_METHOD = "cline.event";
@@ -632,6 +703,11 @@ export class BridgeCore {
     if (typeof event.type !== "string" || event.type.length === 0) {
       return;
     }
+    // Strict allowlist gate (issue #590): unsupported session events are
+    // dropped before any frame is built or serialized.
+    if (!SESSION_EVENT_KIND_ALLOWLIST.has(event.type)) {
+      return;
+    }
     const payload = event.payload;
     if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
       return;
@@ -641,6 +717,10 @@ export class BridgeCore {
       return;
     }
     if (subscription.filter !== null && sessionId !== subscription.filter) {
+      return;
+    }
+    // The payload was verified to be a non-null, non-array object above.
+    if (event.type === "agent_event" && !isQualifiedAgentEvent(payload as JsonObject)) {
       return;
     }
     const params: WireSessionEventParams = {
@@ -656,6 +736,11 @@ export class BridgeCore {
 
   private forwardHubEvent(subscription: BridgeSubscription, event: SdkHubEvent): void {
     if (typeof event.event !== "string" || event.event.length === 0) {
+      return;
+    }
+    // Strict allowlist gate (issue #590): unsupported Hub event names are
+    // dropped before any frame is built or serialized.
+    if (!HUB_EVENT_KIND_ALLOWLIST.has(event.event)) {
       return;
     }
     const sessionId = event.sessionId;

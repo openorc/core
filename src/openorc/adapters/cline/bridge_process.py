@@ -61,9 +61,12 @@ Hub-acceptance proof and never changes the outcome classification.
 Concurrency discipline: request frames are written atomically under a
 short write lock (never held while awaiting a reply), a dedicated reader
 thread matches replies to their exact per-generation request IDs as they
-complete out of order, and ``cline.event`` notifications dispatch to their
-subscription listener through one small bounded dispatcher (listener code
-never runs under transport locks or on the reader thread). Lifecycle
+complete out of order, and event notifications dispatch to their subscription
+listeners through two dispatchers (issue #590): a bounded best-effort
+presentation dispatcher and an independent, ordered, non-dropping operational
+FIFO dispatcher for mandatory run/usage evidence, with unsupported event types
+dropped by a strict native event-type allowlist before any queuing (listener
+code never runs under transport locks or on the reader thread). Lifecycle
 changes — ``connect`` replacement, ``dispose``, explicit reconnection —
 are serialized against the process generation and outstanding requests.
 A replaced child's late replies can never satisfy the new attachment's
@@ -73,6 +76,7 @@ calls, and old subscription handles never resurrect onto a new attachment.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import re
@@ -84,7 +88,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from openorc.adapters.cline.errors import (
     ClineBackendUncertainOutcomeError,
@@ -112,6 +116,8 @@ from openorc.adapters.cline.values import (
 from openorc.observability import annotate_span, application_span, emit_runtime_admission_uncertain
 
 __all__ = ["ClineBridgeProcessBackend"]
+
+logger = logging.getLogger(__name__)
 
 _TRACER_SCOPE = "openorc.adapters.cline.bridge_process"
 
@@ -153,10 +159,137 @@ _DISPATCH_JOIN_SECONDS = 5.0
 # corruption, not a frame, and invalidates the attachment.
 _MAX_FRAME_BYTES = 64 * 1024 * 1024
 
-# One small bounded event dispatcher per attachment. Events beyond the bound
-# are dropped observations — telemetry loss, never workflow authority — so a
-# slow listener can never stall the reader or an independent RPC.
+# The bounded, best-effort presentation dispatcher per attachment (issue
+# #590). Events beyond the bound are dropped observations — honest optional
+# telemetry loss, never workflow authority — so a slow presentation listener
+# can never stall the reader, an independent RPC, or the operational stream.
 _DISPATCH_QUEUE_BOUND = 256
+
+# The strict native event-type allowlist (issue #590), applied before any
+# dispatch queuing in both the bridge process and its local dispatch paths.
+# It is the closed set of native event kinds today's qualified consumers
+# interpret: hub_projection.py's start/terminal run classification,
+# telemetry_live.py's liveness tracking, activity.py's session projection,
+# and the usage pulse hub_observation.py derives from the shared projection.
+# Everything else — raw assistant/reasoning streaming deltas (including the
+# unqualified ``chunk`` kind), unqualified nested agent events, and unknown
+# kinds — is dropped before queuing and never reaches either dispatcher.
+# Discriminator/content-type filtering only: surviving payloads are still
+# forwarded verbatim, and the consumers' own projections remain in place.
+_HUB_EVENT_KIND_ALLOWLIST: Final[frozenset[str]] = frozenset(
+    {
+        "run.started",
+        "run.completed",
+        "run.failed",
+        "run.aborted",
+        "run.heartbeat",
+    }
+)
+
+# Hub kinds whose delivery is mandatory operational evidence (start and
+# terminal run evidence). Every other allowlisted hub kind is presentation.
+_OPERATIONAL_HUB_EVENT_KINDS: Final[frozenset[str]] = frozenset(
+    {"run.started", "run.completed", "run.failed", "run.aborted"}
+)
+
+_SESSION_EVENT_KIND_ALLOWLIST: Final[frozenset[str]] = frozenset(
+    {"agent_event", "status", "ended", "session_snapshot"}
+)
+
+# The nested agent-event discriminators activity.py's qualified projection
+# can interpret. ``usage`` is the qualifying usage/accounting signal whose
+# delivery is mandatory operational evidence (the cost path's cumulative
+# re-read trigger); every other qualified nested type is presentation.
+_AGENT_EVENT_TYPE_ALLOWLIST: Final[frozenset[str]] = frozenset(
+    {
+        "content_start",
+        "content_update",
+        "content_end",
+        "iteration_start",
+        "iteration_end",
+        "notice",
+        "usage",
+        "done",
+        "error",
+    }
+)
+
+# The content types each content-kind nested agent event may carry for the
+# qualified projection. Streaming text/reasoning updates are raw deltas and
+# are never supported: only completed content ends become commentary, and
+# only tool updates are safe progress.
+_AGENT_CONTENT_TYPES: Final[dict[str, frozenset[str]]] = {
+    "content_start": frozenset({"reasoning", "tool"}),
+    "content_update": frozenset({"tool"}),
+    "content_end": frozenset({"reasoning", "tool", "text"}),
+}
+
+_ROUTE_OPERATIONAL: Final[str] = "operational"
+_ROUTE_PRESENTATION: Final[str] = "presentation"
+
+
+def _hub_event_route(kind: str) -> str | None:
+    """Classify one Hub event kind as operational, presentation, or unsupported.
+
+    ``None`` means the event name is outside the strict allowlist: it is
+    dropped before any dispatch queuing and never reaches a dispatcher.
+    """
+    if kind in _OPERATIONAL_HUB_EVENT_KINDS:
+        return _ROUTE_OPERATIONAL
+    if kind in _HUB_EVENT_KIND_ALLOWLIST:
+        return _ROUTE_PRESENTATION
+    return None
+
+
+def _session_event_route(kind: str, payload: JsonObject) -> str | None:
+    """Classify one session event as operational, presentation, or unsupported.
+
+    ``None`` means the native event is outside the strict allowlist — an
+    unsupported kind (including raw ``chunk`` deltas), an unqualified or
+    malformed nested agent event, or an unqualified content type — and is
+    dropped before any dispatch queuing. The nested discriminator and
+    content-type checks mirror exactly what the shared qualified projection
+    can interpret; no other payload field is inspected.
+    """
+    if kind not in _SESSION_EVENT_KIND_ALLOWLIST:
+        return None
+    if kind != "agent_event":
+        return _ROUTE_PRESENTATION
+    nested = payload.get("event")
+    if not isinstance(nested, dict):
+        return None
+    event_type = nested.get("type")
+    if not isinstance(event_type, str) or event_type not in _AGENT_EVENT_TYPE_ALLOWLIST:
+        return None
+    if event_type == "usage":
+        return _ROUTE_OPERATIONAL
+    content_types = _AGENT_CONTENT_TYPES.get(event_type)
+    if content_types is None:
+        return _ROUTE_PRESENTATION
+    content_type = nested.get("contentType")
+    if not isinstance(content_type, str) or content_type not in content_types:
+        return None
+    return _ROUTE_PRESENTATION
+
+
+def _report_operational_dispatch_failure(error: BaseException) -> None:
+    """Report one failed mandatory delivery through the existing safe
+    observation diagnostics (issue #590).
+
+    A failed operational delivery can leave an admitted run unsettled, so it
+    is never silently swallowed and never conflated with the contained
+    presentation listener failures: one bounded, type-only warning names the
+    failure class while the subscription's existing loss signal marks the
+    observation lost. This preserves uncertainty — no recovery, redelivery,
+    polling, or synthetic terminal outcome is attempted here — and no event
+    kind, payload, session, or transcript material can leak into the
+    diagnostic.
+    """
+    logger.warning(
+        "bridge operational event dispatch failed (%s); subscription marked lost",
+        type(error).__name__,
+    )
+
 
 _WIRE_PROTOCOL_KIND = "wire_protocol"
 _NOT_ATTACHED_REASON = "not_attached"
@@ -574,6 +707,16 @@ class _BridgeAttachment:
         self._dispatch_queue: queue.Queue[
             tuple[_SubscriptionEntry[Any], ClineSessionEvent | ClineHubEvent]
         ] = queue.Queue(maxsize=_DISPATCH_QUEUE_BOUND)
+        # The independent, ordered, non-dropping operational FIFO (issue
+        # #590): mandatory operational evidence is deliberately unbounded —
+        # no arbitrary drop-on-full count limit — because a discarded start,
+        # terminal, or usage signal can leave an admitted run unsettled. Its
+        # own dispatcher serves it; presentation interest, slow callbacks, or
+        # presentation overflow can never cause an operational event to be
+        # dropped or prevent accounting.
+        self._operational_queue: queue.Queue[
+            tuple[_SubscriptionEntry[Any], ClineSessionEvent | ClineHubEvent]
+        ] = queue.Queue()
         self._reader = threading.Thread(
             target=self._reader_loop, name=f"openorc-cline-bridge-reader-{generation}", daemon=True
         )
@@ -582,8 +725,14 @@ class _BridgeAttachment:
             name=f"openorc-cline-bridge-dispatcher-{generation}",
             daemon=True,
         )
+        self._operational_dispatcher = threading.Thread(
+            target=self._operational_dispatcher_loop,
+            name=f"openorc-cline-bridge-operational-dispatcher-{generation}",
+            daemon=True,
+        )
         self._reader.start()
         self._dispatcher.start()
+        self._operational_dispatcher.start()
 
     def dispatch(self, method: str, params: JsonObject) -> _PendingCall:
         """Register one pending call, then write its frame atomically.
@@ -718,13 +867,29 @@ class _BridgeAttachment:
     def offer_event(
         self, entry: _SubscriptionEntry[Any], event: ClineSessionEvent | ClineHubEvent
     ) -> None:
-        """Hand one event to the bounded dispatcher; never block the reader."""
-        # Bounded dispatch: a dropped event is lost telemetry, never authority.
+        """Route one allowlisted event to its dispatcher; never block the reader.
+
+        Mandatory operational evidence (run start/terminal envelopes and the
+        qualifying usage signal) goes to the independent, ordered, non-dropping
+        operational FIFO; every other allowlisted event goes to the bounded,
+        best-effort presentation dispatcher, where a dropped event is lost
+        telemetry, never authority. Unsupported event types were already
+        dropped before queuing by the notification handlers; this routing
+        drops defensively as well, so nothing unsupported can reach dispatch.
+        """
+        if isinstance(event, ClineHubEvent):
+            route = _hub_event_route(event.kind)
+        else:
+            route = _session_event_route(event.kind, event.payload)
+        if route is None:
+            return
+        target = self._operational_queue if route == _ROUTE_OPERATIONAL else self._dispatch_queue
         try:
-            self._dispatch_queue.put_nowait((entry, event))
+            target.put_nowait((entry, event))
         except queue.Full:
-            # Affects presentation confidence only; operational dispatch
-            # retains its existing bounded, best-effort behavior.
+            # Presentation overflow only: honest optional-telemetry loss that
+            # never touches the operational stream. The operational FIFO is
+            # unbounded, so its enqueue cannot overflow.
             entry.lost.set()
 
     def invalidate(self) -> None:
@@ -851,6 +1016,11 @@ class _BridgeAttachment:
             and isinstance(payload, dict)
         ):
             return
+        # Strict allowlist gate (issue #590): unsupported session events —
+        # including raw ``chunk`` deltas and unqualified nested agent events —
+        # are dropped here, before any dispatch queuing.
+        if _session_event_route(kind, payload) is None:
+            return
         with self._lock:
             entry = self._subscriptions.get(subscription_id)
         if entry is not None and entry.active:
@@ -877,6 +1047,10 @@ class _BridgeAttachment:
             and (session_id is None or (isinstance(session_id, str) and session_id.strip()))
             and (sequence is None or type(sequence) is int)
         ):
+            return
+        # Strict allowlist gate (issue #590): unsupported Hub event names are
+        # dropped here, before any dispatch queuing.
+        if _hub_event_route(kind) is None:
             return
         with self._lock:
             entry = self._subscriptions.get(subscription_id)
@@ -907,6 +1081,39 @@ class _BridgeAttachment:
                 # Listener failures are contained at this boundary: they must
                 # never destroy the dispatcher, stall an independent RPC, or
                 # leak event contents into errors or logs.
+                continue
+
+    def _operational_dispatcher_loop(self) -> None:
+        """The mandatory-evidence dispatch boundary (issue #590): ordered,
+        non-dropping delivery of operational events from its own FIFO.
+
+        Mandatory operational evidence — run start/terminal envelopes and the
+        qualifying usage signal — is delivered in order with no drop-on-full
+        bound, and presentation interest, slow callbacks, or presentation
+        overflow can never cause an operational event to be discarded. A
+        failed operational delivery is reported through the existing safe
+        observation diagnostics and the subscription's loss signal — never
+        silently contained like a presentation listener failure, and never
+        turned into a synthetic outcome. Listener code still never runs under
+        transport locks, on the reader, or one thread per event.
+        """
+        while True:
+            try:
+                item = self._operational_queue.get(timeout=0.1)
+            except queue.Empty:
+                if self._closing.is_set():
+                    break
+                continue
+            if item is None or self._closing.is_set():
+                break
+            entry, event = item
+            if not entry.active:
+                continue
+            try:
+                entry.listener(event)
+            except BaseException as error:
+                _report_operational_dispatch_failure(error)
+                entry.lost.set()
                 continue
 
     def unsubscribe(self, subscription_id: str) -> None:
@@ -979,6 +1186,7 @@ class _BridgeAttachment:
         self.fail_pending()
         self.deactivate_subscriptions()
         self._dispatcher.join(_DISPATCH_JOIN_SECONDS)
+        self._operational_dispatcher.join(_DISPATCH_JOIN_SECONDS)
         self._close_handles()
         self._backend._attachment_died(self)
 

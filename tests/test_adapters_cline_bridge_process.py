@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import shutil
 import sys
 import threading
@@ -69,10 +70,7 @@ _FAKE_RECORD_ENV = "OPENORC_BRIDGE_FAKE_RECORD"
 
 
 def test_bridge_queue_overflow_marks_loss_without_blocking_or_changing_delivery() -> None:
-    import queue
-
-    attachment = object.__new__(_BridgeAttachment)
-    attachment._dispatch_queue = queue.Queue(maxsize=1)
+    attachment = _bare_attachment(presentation_bound=1)
     delivered: list[ClineSessionEvent] = []
     entry = _SubscriptionEntry("sub", "session", delivered.append)
     event = ClineSessionEvent("session", "status", {"status": "running"})
@@ -82,6 +80,269 @@ def test_bridge_queue_overflow_marks_loss_without_blocking_or_changing_delivery(
     queued_entry, queued_event = attachment._dispatch_queue.get_nowait()
     queued_entry.listener(queued_event)
     assert delivered == [event]
+    # Presentation overflow never touches the independent operational FIFO.
+    assert attachment._operational_queue.empty()
+
+
+def _bare_attachment(*, presentation_bound: int = 1) -> _BridgeAttachment:
+    """A bare attachment with only the two dispatch queues and closing flag."""
+    attachment = object.__new__(_BridgeAttachment)
+    attachment._dispatch_queue = queue.Queue(maxsize=presentation_bound)
+    attachment._operational_queue = queue.Queue()
+    attachment._closing = threading.Event()
+    return attachment
+
+
+def test_allowlisted_events_route_to_their_dispatch_path_and_survive() -> None:
+    attachment = _bare_attachment(presentation_bound=8)
+    operational: list[ClineHubEvent | ClineSessionEvent] = []
+    presentation: list[ClineHubEvent | ClineSessionEvent] = []
+    operational_entry = _SubscriptionEntry("sub-op", None, operational.append)
+    presentation_entry = _SubscriptionEntry("sub-p", None, presentation.append)
+
+    # Hub: mandatory start/terminal evidence and the presentation heartbeat.
+    start = ClineHubEvent("sess-1", "run.started", 1, {"requestId": "hub-run-1"})
+    terminal = ClineHubEvent(
+        "sess-1", "run.completed", 9, {"reason": "finished", "result": {"text": "done"}}
+    )
+    heartbeat = ClineHubEvent("sess-1", "run.heartbeat", 4, {"requestId": "hub-run-1"})
+    attachment.offer_event(operational_entry, start)
+    attachment.offer_event(operational_entry, terminal)
+    attachment.offer_event(operational_entry, heartbeat)
+
+    # Session: the qualifying usage signal and presentation-only activity.
+    usage = ClineSessionEvent(
+        "sess-1", "agent_event", {"event": {"type": "usage", "inputTokens": 5}}
+    )
+    tool_end = ClineSessionEvent(
+        "sess-1",
+        "agent_event",
+        {"event": {"type": "content_end", "contentType": "tool", "toolName": "read_file"}},
+    )
+    commentary = ClineSessionEvent(
+        "sess-1",
+        "agent_event",
+        {"event": {"type": "content_end", "contentType": "text", "text": "working"}},
+    )
+    thinking = ClineSessionEvent(
+        "sess-1", "agent_event", {"event": {"type": "content_start", "contentType": "reasoning"}}
+    )
+    status = ClineSessionEvent("sess-1", "status", {"status": "running"})
+    attachment.offer_event(operational_entry, usage)
+    for item in (tool_end, commentary, thinking, status):
+        attachment.offer_event(presentation_entry, item)
+
+    queued_operational = []
+    while not attachment._operational_queue.empty():
+        queued_entry, queued_event = attachment._operational_queue.get_nowait()
+        queued_operational.append((queued_entry.subscription_id, queued_event.kind))
+    assert queued_operational == [
+        ("sub-op", "run.started"),
+        ("sub-op", "run.completed"),
+        ("sub-op", "agent_event"),
+    ]
+    queued_presentation = []
+    while not attachment._dispatch_queue.empty():
+        queued_entry, queued_event = attachment._dispatch_queue.get_nowait()
+        queued_presentation.append((queued_entry.subscription_id, queued_event.kind))
+    assert queued_presentation == [
+        ("sub-op", "run.heartbeat"),
+        ("sub-p", "agent_event"),
+        ("sub-p", "agent_event"),
+        ("sub-p", "agent_event"),
+        ("sub-p", "status"),
+    ]
+    assert not operational_entry.lost.is_set()
+    assert not presentation_entry.lost.is_set()
+
+
+def test_unsupported_events_never_reach_either_dispatch_queue() -> None:
+    attachment = _bare_attachment(presentation_bound=8)
+    delivered: list[ClineHubEvent | ClineSessionEvent] = []
+    entry = _SubscriptionEntry("sub", None, delivered.append)
+
+    unsupported = [
+        # Raw assistant/reasoning streaming deltas and unqualified kinds.
+        ClineSessionEvent("sess-1", "chunk", {"text": "delta"}),
+        ClineSessionEvent("sess-1", "team_event", {"x": 1}),
+        # Unqualified and malformed nested agent events.
+        ClineSessionEvent("sess-1", "agent_event", {"event": {"type": "teammate_status"}}),
+        ClineSessionEvent("sess-1", "agent_event", {"event": "not-an-object"}),
+        # Streaming text/reasoning updates are raw deltas, never supported.
+        ClineSessionEvent(
+            "sess-1", "agent_event", {"event": {"type": "content_update", "contentType": "text"}}
+        ),
+        ClineSessionEvent(
+            "sess-1",
+            "agent_event",
+            {"event": {"type": "content_update", "contentType": "reasoning"}},
+        ),
+        # Unqualified content types for the content kinds.
+        ClineSessionEvent(
+            "sess-1", "agent_event", {"event": {"type": "content_start", "contentType": "text"}}
+        ),
+        ClineSessionEvent(
+            "sess-1", "agent_event", {"event": {"type": "content_end", "contentType": "media"}}
+        ),
+        # Hub kinds outside the closed allowlist.
+        ClineHubEvent("sess-1", "usage.updated", 2, {"tokens": 5}),
+        ClineHubEvent("sess-1", "assistant.delta", 3, {"text": "delta"}),
+        ClineHubEvent(None, "run.queued", 4, {}),
+    ]
+    for item in unsupported:
+        attachment.offer_event(entry, item)
+
+    assert delivered == []
+    assert attachment._dispatch_queue.empty()
+    assert attachment._operational_queue.empty()
+    assert not entry.lost.is_set()
+
+
+def test_presentation_saturation_cannot_block_or_drop_operational_evidence() -> None:
+    attachment = _bare_attachment(presentation_bound=1)
+    delivered_a: list[ClineHubEvent] = []
+    delivered_b: list[ClineHubEvent] = []
+    release_a = threading.Event()
+    a_parked = threading.Event()
+
+    def parked_listener(event: ClineHubEvent) -> None:
+        a_parked.set()
+        assert release_a.wait(10.0)
+        delivered_a.append(event)
+
+    entry_a = _SubscriptionEntry("sub-a", None, parked_listener)
+    entry_b = _SubscriptionEntry("sub-b", None, delivered_b.append)
+
+    operational_worker = threading.Thread(
+        target=attachment._operational_dispatcher_loop, daemon=True
+    )
+    presentation_worker = threading.Thread(target=attachment._dispatcher_loop, daemon=True)
+    operational_worker.start()
+    presentation_worker.start()
+    try:
+        # Park the operational handler behind session A's start evidence.
+        start_a = ClineHubEvent("sess-a", "run.started", 1, {"requestId": "run-a"})
+        attachment.offer_event(entry_a, start_a)
+        assert a_parked.wait(10.0)
+
+        # Saturate session B's independent presentation queue: honest
+        # optional loss only, flagged on the presentation subscription. The
+        # single queued presentation event is still delivered (the optional
+        # dispatcher is independent); exactly one of the four survives.
+        status_b = ClineSessionEvent("sess-b", "status", {"status": "running"})
+        for _ in range(4):
+            attachment.offer_event(entry_b, status_b)
+        assert entry_b.lost.is_set()
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and len(delivered_b) < 1:
+            time.sleep(0.01)
+        assert delivered_b == [status_b]
+
+        # Deliver B's ordered operational evidence while A is still parked:
+        # it must queue behind the parked handler, never be dropped.
+        start_b = ClineHubEvent("sess-b", "run.started", 2, {"requestId": "run-b"})
+        terminal_b = ClineHubEvent(
+            "sess-b", "run.completed", 3, {"reason": "finished", "result": {"text": "done"}}
+        )
+        attachment.offer_event(entry_b, start_b)
+        attachment.offer_event(entry_b, terminal_b)
+        time.sleep(0.1)
+        assert delivered_b == [status_b]
+
+        release_a.set()
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and len(delivered_b) < 3:
+            time.sleep(0.01)
+        # Releasing A lets B's ordered operational events reach the correct
+        # listener in their native order, after the surviving presentation
+        # event — no silent loss anywhere.
+        assert delivered_b == [status_b, start_b, terminal_b]
+        assert delivered_a == [start_a]
+        assert terminal_b.payload["result"] == {"text": "done"}
+    finally:
+        release_a.set()
+        attachment._closing.set()
+        operational_worker.join(5.0)
+        presentation_worker.join(5.0)
+
+
+def test_usage_signal_is_delivered_when_the_presentation_queue_is_saturated() -> None:
+    attachment = _bare_attachment(presentation_bound=1)
+    operational: list[ClineSessionEvent] = []
+    entry = _SubscriptionEntry("sub", None, operational.append)
+
+    status = ClineSessionEvent("sess-1", "status", {"status": "running"})
+    attachment.offer_event(entry, status)
+    attachment.offer_event(entry, status)
+    assert entry.lost.is_set()  # presentation overflow only
+
+    # The qualifying usage/accounting signal rides the independent
+    # operational FIFO: presentation overflow cannot prevent accounting.
+    usage = ClineSessionEvent(
+        "sess-1", "agent_event", {"event": {"type": "usage", "inputTokens": 5}}
+    )
+    attachment.offer_event(entry, usage)
+    assert not attachment._operational_queue.empty()
+    queued_entry, queued_event = attachment._operational_queue.get_nowait()
+    assert queued_entry is entry
+    assert queued_event == usage
+
+
+def test_operational_dispatch_failure_is_reported_not_swallowed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    attachment = _bare_attachment()
+    delivered: list[ClineHubEvent] = []
+    attempts = {"count": 0}
+
+    def failing_then_working(event: ClineHubEvent) -> None:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise ValueError("operational handler exploded")
+        delivered.append(event)
+
+    entry = _SubscriptionEntry("sub", None, failing_then_working)
+    start = ClineHubEvent("sess-1", "run.started", 1, {"requestId": "run-1"})
+    terminal = ClineHubEvent(
+        "sess-1", "run.completed", 2, {"reason": "finished", "result": {"text": "done"}}
+    )
+    attachment.offer_event(entry, start)
+    attachment.offer_event(entry, terminal)
+
+    worker = threading.Thread(target=attachment._operational_dispatcher_loop, daemon=True)
+    with caplog.at_level(logging.WARNING, logger="openorc.adapters.cline.bridge_process"):
+        worker.start()
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and len(delivered) < 1:
+            time.sleep(0.01)
+    attachment._closing.set()
+    worker.join(5.0)
+
+    # The failed delivery is reported through the existing safe observation
+    # diagnostics — distinctly, type-only, without payload content — and the
+    # subscription is marked lost. The dispatcher survives and the next
+    # operational event is still delivered in order.
+    assert attempts["count"] == 2
+    assert delivered == [terminal]
+    assert entry.lost.is_set()
+    operational_records = [r for r in caplog.records if "operational" in r.getMessage()]
+    assert any("ValueError" in r.getMessage() for r in operational_records)
+    assert all("run.completed" not in r.getMessage() for r in caplog.records)
+    assert all("finished" not in r.getMessage() for r in caplog.records)
+
+
+def test_presentation_overflow_emits_no_operational_dispatch_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    attachment = _bare_attachment(presentation_bound=1)
+    entry = _SubscriptionEntry("sub", None, lambda event: None)
+    status = ClineSessionEvent("sess-1", "status", {"status": "running"})
+    attachment.offer_event(entry, status)
+    attachment.offer_event(entry, status)
+    assert entry.lost.is_set()
+    with caplog.at_level(logging.WARNING, logger="openorc.adapters.cline.bridge_process"):
+        attachment.offer_event(entry, status)
+    assert not [r for r in caplog.records if "operational" in r.getMessage()]
 
 
 # Scripted JSON-RPC child standing in for the D3 bridge process. It mirrors
@@ -735,42 +996,42 @@ def test_event_filtering_and_payload_fidelity(tmp_path: Path) -> None:
                 "after_subscribe": 1,
                 "delay_ms": 30,
                 "session_id": "s1",
-                "kind": "message",
+                "kind": "status",
                 "payload": payload,
             },
             {
                 "after_subscribe": 1,
                 "delay_ms": 60,
                 "session_id": "s2",
-                "kind": "message",
+                "kind": "status",
                 "payload": {"other": True},
             },
             {
                 "after_subscribe": 1,
                 "delay_ms": 90,
                 "session_id": "s1",
-                "kind": "state",
+                "kind": "ended",
                 "payload": {"mode": "act"},
             },
             {
                 "after_subscribe": 2,
                 "delay_ms": 200,
                 "session_id": "s1",
-                "kind": "message",
+                "kind": "status",
                 "payload": payload,
             },
             {
                 "after_subscribe": 2,
                 "delay_ms": 230,
                 "session_id": "s2",
-                "kind": "message",
+                "kind": "status",
                 "payload": {"other": True},
             },
             {
                 "after_subscribe": 2,
                 "delay_ms": 260,
                 "session_id": "s1",
-                "kind": "state",
+                "kind": "ended",
                 "payload": {"mode": "act"},
             },
         ]
@@ -785,10 +1046,10 @@ def test_event_filtering_and_payload_fidelity(tmp_path: Path) -> None:
     # A scripted event is delivered to every active matching subscription.
     _wait_until(lambda: len(filtered) >= 4 and len(unfiltered) >= 6)
     assert [(event.session_id, event.kind) for event in filtered] == [
-        ("s1", "message"),
-        ("s1", "state"),
-        ("s1", "message"),
-        ("s1", "state"),
+        ("s1", "status"),
+        ("s1", "ended"),
+        ("s1", "status"),
+        ("s1", "ended"),
     ]
     assert [event.payload for event in unfiltered] == [
         payload,
@@ -821,14 +1082,14 @@ def test_listener_failure_reentrancy_and_independent_progress(tmp_path: Path) ->
                 "after_subscribe": 1,
                 "delay_ms": 30,
                 "session_id": "s1",
-                "kind": "message",
+                "kind": "status",
                 "payload": {"n": 1},
             },
             {
                 "after_subscribe": 1,
                 "delay_ms": 160,
                 "session_id": "s1",
-                "kind": "message",
+                "kind": "status",
                 "payload": {"n": 2},
             },
         ],
@@ -864,14 +1125,14 @@ def test_unsubscribe_is_idempotent_and_isolated(tmp_path: Path) -> None:
                 "after_subscribe": 1,
                 "delay_ms": 30,
                 "session_id": "s1",
-                "kind": "message",
+                "kind": "status",
                 "payload": {"n": 1},
             },
             {
                 "after_subscribe": 2,
                 "delay_ms": 400,
                 "session_id": "s1",
-                "kind": "message",
+                "kind": "status",
                 "payload": {"n": 2},
             },
         ]
@@ -903,14 +1164,14 @@ def test_queued_events_cannot_reach_an_unsubscribed_listener(tmp_path: Path) -> 
                 "after_subscribe": 1,
                 "delay_ms": 30,
                 "session_id": "s1",
-                "kind": "message",
+                "kind": "status",
                 "payload": {"n": 1},
             },
             {
                 "after_subscribe": 1,
                 "delay_ms": 60,
                 "session_id": "s1",
-                "kind": "message",
+                "kind": "status",
                 "payload": {"n": 2},
             },
         ]
@@ -1305,7 +1566,7 @@ def node_seam(tmp_path: Path) -> Iterator[tuple[list[str], dict[str, str], Path]
                 "afterSubscribe": 1,
                 "delayMs": 50,
                 "sessionId": "cline-session-1",
-                "kind": "message",
+                "kind": "status",
                 "payload": {"sessionId": "cline-session-1", "extra": {"deep": [1, 2, 3]}},
             }
         ],
@@ -1442,7 +1703,7 @@ def test_real_python_to_node_bridge_seam(node_seam: tuple[list[str], dict[str, s
     subscription = backend.subscribe("cline-session-1", received.append)
     _wait_until(lambda: len(received) >= 1)
     assert received[0].session_id == "cline-session-1"
-    assert received[0].kind == "message"
+    assert received[0].kind == "status"
     assert received[0].payload == {"sessionId": "cline-session-1", "extra": {"deep": [1, 2, 3]}}
     subscription.unsubscribe()
     backend.stop("cline-session-1")
@@ -2002,7 +2263,7 @@ def test_subscribe_hub_unfiltered_receives_identity_less_envelopes(tmp_path: Pat
             {
                 "after_subscribe_hub": 1,
                 "delay_ms": 10,
-                "envelope": {"kind": "usage.updated", "payload": {"tokens": 5}},
+                "envelope": {"kind": "run.started", "payload": {"requestId": "hub-run-1"}},
             }
         ]
     }
@@ -2015,7 +2276,7 @@ def test_subscribe_hub_unfiltered_receives_identity_less_envelopes(tmp_path: Pat
     subscription.unsubscribe()
     backend.dispose()
     assert received[0] == ClineHubEvent(
-        session_id=None, kind="usage.updated", sequence=None, payload={"tokens": 5}
+        session_id=None, kind="run.started", sequence=None, payload={"requestId": "hub-run-1"}
     )
 
 
