@@ -369,15 +369,15 @@ describe("hub event envelopes (subscribe_hub)", () => {
     // identity with null identity; absent sequence forwards as null too.
     bridge.feed(`${requestLine(3, "subscribe_hub", { session_id: null })}\n`);
     await until(() => (bridge.frames.some((frame) => frame["id"] === 3) ? true : undefined));
-    fake.emitHub({ event: "usage.updated", payload: { tokens: 5 } });
+    fake.emitHub({ event: "run.started", payload: { requestId: "hub-run-1" } });
     const events = eventsOf(bridge.frames);
     expect(events.length).toBe(1);
     expect(events[0]?.params).toEqual({
       subscription_id: "sub-2",
       session_id: null,
-      kind: "usage.updated",
+      kind: "run.started",
       sequence: null,
-      payload: { tokens: 5 },
+      payload: { requestId: "hub-run-1" },
     });
   });
 
@@ -434,5 +434,31 @@ describe("hub event envelopes (subscribe_hub)", () => {
     await until(() => (bridge.frames.some((frame) => frame["id"] === 3) ? true : undefined));
     expect(errorOf(bridge.frames, 3).data).toEqual({ kind: "uncertain_outcome" });
     expect(fake.callsOf("subscribe_hub").length).toBe(2);
+  });
+});
+
+describe("hub event-type allowlist (issue #590)", () => {
+  it("drops non-allowlisted hub envelopes before serialization", async () => {
+    const fake = new FakeClineCoreClient();
+    const bridge = await connectedBridge(fake);
+    bridge.feed(`${requestLine(2, "subscribe_hub", { session_id: null })}\n`);
+    await until(() => (bridge.frames.some((frame) => frame["id"] === 2) ? true : undefined));
+
+    fake.emitHub({ event: "usage.updated", sessionId: "s1", sequence: 2, payload: { tokens: 5 } });
+    fake.emitHub({ event: "assistant.delta", sessionId: "s1", sequence: 3, payload: { text: "delta" } });
+    fake.emitHub({ event: "run.queued", sessionId: "s1", sequence: 4, payload: {} });
+    expect(eventsOf(bridge.frames).length).toBe(0);
+
+    // Allowlisted kinds still pass through with envelope-owned identity.
+    fake.emitHub({ event: "run.heartbeat", sessionId: "s1", sequence: 5, payload: { requestId: "hub-run-1" } });
+    const events = eventsOf(bridge.frames);
+    expect(events.length).toBe(1);
+    expect(events[0]?.params).toEqual({
+      subscription_id: "sub-1",
+      session_id: "s1",
+      kind: "run.heartbeat",
+      sequence: 5,
+      payload: { requestId: "hub-run-1" },
+    });
   });
 });

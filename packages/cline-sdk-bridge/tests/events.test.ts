@@ -137,3 +137,85 @@ describe("event subscriptions", () => {
     expect(fake.callsOf("start").length).toBe(1);
   });
 });
+
+describe("session event-type allowlist (issue #590)", () => {
+  async function subscribedBridge(fake: FakeClineCoreClient) {
+    const bridge = await connectedBridge(fake);
+    bridge.feed(`${requestLine(2, "subscribe", { session_id: "s1" })}\n`);
+    await until(() => (bridge.frames.some((frame) => frame["id"] === 2) ? true : undefined));
+    return bridge;
+  }
+
+  it("drops raw streaming deltas, unknown kinds, and unqualified nested agent events", async () => {
+    const fake = new FakeClineCoreClient();
+    const bridge = await subscribedBridge(fake);
+
+    fake.emit("s1", "chunk", { sessionId: "s1", text: "delta" });
+    fake.emit("s1", "team_event", { sessionId: "s1" });
+    fake.emit("s1", "agent_event", { sessionId: "s1", event: { type: "teammate_status" } });
+    fake.emit("s1", "agent_event", { sessionId: "s1", event: "not-an-object" });
+    fake.emit("s1", "agent_event", {
+      sessionId: "s1",
+      event: { type: "content_update", contentType: "text" },
+    });
+    fake.emit("s1", "agent_event", {
+      sessionId: "s1",
+      event: { type: "content_update", contentType: "reasoning" },
+    });
+    fake.emit("s1", "agent_event", {
+      sessionId: "s1",
+      event: { type: "content_start", contentType: "text" },
+    });
+    fake.emit("s1", "agent_event", {
+      sessionId: "s1",
+      event: { type: "content_end", contentType: "media" },
+    });
+    expect(eventsOf(bridge.frames).length).toBe(0);
+
+    // Qualified kinds still serialize with their unchanged payload.
+    fake.emit("s1", "agent_event", {
+      sessionId: "s1",
+      event: { type: "content_end", contentType: "text", text: "working" },
+    });
+    fake.emit("s1", "agent_event", {
+      sessionId: "s1",
+      event: { type: "usage", inputTokens: 5 },
+    });
+    const events = eventsOf(bridge.frames);
+    expect(events.length).toBe(2);
+    expect(events[0]?.params).toEqual({
+      subscription_id: "sub-1",
+      session_id: "s1",
+      kind: "agent_event",
+      payload: { sessionId: "s1", event: { type: "content_end", contentType: "text", text: "working" } },
+    });
+    expect(events[1]?.params).toEqual({
+      subscription_id: "sub-1",
+      session_id: "s1",
+      kind: "agent_event",
+      payload: { sessionId: "s1", event: { type: "usage", inputTokens: 5 } },
+    });
+  });
+
+  it("forwards the qualified start/end indicators and lifecycle evidence", async () => {
+    const fake = new FakeClineCoreClient();
+    const bridge = await subscribedBridge(fake);
+
+    fake.emit("s1", "agent_event", {
+      sessionId: "s1",
+      event: { type: "content_start", contentType: "reasoning" },
+    });
+    fake.emit("s1", "agent_event", {
+      sessionId: "s1",
+      event: { type: "content_end", contentType: "reasoning" },
+    });
+    fake.emit("s1", "agent_event", {
+      sessionId: "s1",
+      event: { type: "content_start", contentType: "tool", toolName: "read_file" },
+    });
+    fake.emit("s1", "ended", { sessionId: "s1", reason: "complete" });
+    fake.emit("s1", "session_snapshot", { sessionId: "s1", snapshot: { status: "running" } });
+    const kinds = eventsOf(bridge.frames).map((frame) => frame.params["kind"]);
+    expect(kinds).toEqual(["agent_event", "agent_event", "agent_event", "ended", "session_snapshot"]);
+  });
+});
