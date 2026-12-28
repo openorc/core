@@ -25,17 +25,27 @@ out of malformed outer spans.
 The surrounding prose is never semantic input: it cannot supply, repair,
 override, or disambiguate any field of the formal object.
 
-One bounded syntax-normalization exception exists (issue #565): when ordinary
+One bounded best-effort repair fallback exists (issue #588): when ordinary
 extraction fails syntactically on a response the caller explicitly expects to
-be a v1 ``plan_result`` (``expected_family=PLAN_RESULT_FAMILY``), a single
-complete standalone JSON object — bare or within one JSON fence — whose plan
-string contains only unescaped paired double quotes around Markdown
-inline-code identifiers, optionally followed by a lone trailing comma, is
-deterministically normalized and decoded. The entire decoded plan body must
-be one valid JSON string; every other corruption, incomplete object, extra or
-duplicate structural field, surrounding prose, or multiple-object response is
-rejected. No schema-invalid but syntactically valid response is repaired, and
-no other response family, runtime envelope, or discussion surface reaches the
+be one of the canonical v1 response families, the single identifiable
+malformed JSON-object candidate isolated by the existing candidate extraction
+is supplied to exactly one repair attempt, ``json_repair.repair_json(candidate,
+strict=True, skip_json_loads=True, stream_stable=True, return_objects=True)``.
+A surrounding Markdown fence contributes no braces, so the same span isolation
+already covers a fenced response; the raw response text itself is never handed
+to the library, and a response with more than one brace-balanced span keeps
+its ordinary failure so multi-object ambiguity stays rejected. The library
+owns best-effort syntax repair heuristics; nothing schema-guided or
+family-specific is passed to it and no schema is supplied. A library exception
+or a non-object result keeps the original extraction failure, and there is no
+recursive repair. A repaired object follows exactly the same
+response-family/version,
+expected-family, canonical-schema validation and typed projection path as an
+ordinarily decoded object: heuristic repair cannot guarantee exact content
+preservation, so repaired objects receive no relaxed validation. A response
+with no expected family, an ambiguous multi-object response, a syntactically
+valid response (including a schema-invalid one), any runtime/provider
+envelope, MCP/API input, or Owner-Reviewer discussion never reaches the
 fallback. There is no retry, replay, or authority inference.
 
 Classification precedence is deterministic: unknown ``type``, then unsupported
@@ -53,9 +63,9 @@ Runtime adapter strips its own transport wrapper before invoking this parser
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
+import json_repair
 from jsonschema import Draft202012Validator
 
 from openorc.protocol import schema_assets
@@ -108,18 +118,18 @@ def parse_formal_response(
         try:
             payload = _extract_formal_object(raw)
         except (MalformedFormalObjectError, FormalObjectNotFoundError) as extraction_failure:
-            # Bounded deterministic normalization (issue #565): only a
-            # completed, explicitly expected formal v1 plan_result is eligible,
-            # and only for the observed narrow syntax damage. Any other
-            # expected family — or no explicit expectation — keeps the
-            # original failure; the fallback's own standalone-object fullmatch
-            # is the only repair gate.
-            if expected_family != PLAN_RESULT_FAMILY:
+            # Bounded best-effort repair (issue #588): only a response the
+            # caller explicitly expects to be one of the canonical v1 response
+            # families is eligible, and only after ordinary syntactic
+            # extraction fails. An ambiguous multi-object response is never a
+            # repair candidate; the fallback's single library attempt is the
+            # only repair gate.
+            if expected_family not in FORMAL_RESPONSE_FAMILIES:
                 raise
-            try:
-                payload = _normalized_plan_result_payload(raw)
-            except MalformedFormalObjectError:
+            repaired = _best_effort_repaired_payload(raw)
+            if repaired is None:
                 raise extraction_failure from None
+            payload = repaired
     family = _response_family(payload)
     _response_schema_version(payload)
     if expected_family is not None and family != expected_family:
@@ -202,57 +212,41 @@ def _top_level_object_spans(text: str) -> list[str]:
     return spans
 
 
-# --- bounded plan_result syntax normalization (issue #565) ----------------------------
-
-# Exactly one complete standalone JSON candidate: the whole stripped response
-# is either the bare object or a single fenced code block with nothing outside.
-_FENCED_PLAN_CANDIDATE_PATTERN = re.compile(
-    r"\A```(?:json)?[ \t]*\r?\n(?P<body>.*?)\r?\n?```\Z",
-    re.DOTALL,
-)
-
-# The exact complete three-field plan_result envelope in canonical field order.
-# Greedy plan-body capture binds to the final closing quote, so duplicate or
-# extra structural fields never match. The body itself must stay on one line:
-# a JSON string cannot contain a literal newline.
-_PLAN_RESULT_ENVELOPE_PATTERN = re.compile(
-    r'\{\s*"type"\s*:\s*"plan_result"\s*,\s*"schema_version"\s*:\s*1'
-    r'\s*,\s*"plan"\s*:\s*"(?P<plan>[^\n]*)"\s*,?\s*\}',
-)
-
-# Unescaped paired double quotes around a Markdown inline-code identifier: a
-# quote pair immediately inside backticks. Already-escaped quotes never match,
-# so existing valid escapes are preserved verbatim.
-_INLINE_CODE_QUOTED_IDENTIFIER_PATTERN = re.compile(r'(?<=`)"([^"`\n]*)"(?=`)')
+# --- shared best-effort formal-response JSON repair (issue #588) ---------------
 
 
-def _normalized_plan_result_payload(raw: str) -> dict[str, Any]:
-    """Normalize the one observed plan_result syntax damage, or re-raise.
+def _best_effort_repaired_payload(raw: str) -> dict[str, Any] | None:
+    """Attempt one best-effort JSON syntax repair of the isolated candidate.
 
-    The only accepted shape is a single complete standalone JSON object — bare
-    or within one JSON fence — with the explicit ``plan_result`` type, schema
-    version 1, and one ``plan`` string in canonical field order, whose only
-    damage is unescaped paired double quotes around Markdown inline-code
-    identifiers inside the plan string (plus an optional lone trailing comma
-    before the closing brace). Everything else re-raises the ordinary
-    malformed-object failure; the fallback never widens.
+    The malformed JSON-object candidate is isolated by the
+    existing candidate extraction; a surrounding Markdown fence contributes no
+    braces, so the same span isolation covers a fenced response, and the raw
+    response text itself is never handed to the library. The pinned library
+    owns the repair heuristics under the qualified configuration; this
+    boundary never supplies a schema, a response family, or any
+    family-specific logic. Without exactly one identifiable candidate — no
+    object at all, or more than one, so multi-object ambiguity stays rejected —
+    and on any repair exception or unusable (non-object) result, ``None`` is
+    returned so the original ordinary extraction failure — the existing typed
+    protocol failure — is preserved; there is no recursive repair. A returned
+    object is never trusted beyond being a JSON object: it proceeds through
+    the unchanged family/version, expected-family, canonical-schema validation
+    and typed projection path.
     """
-    stripped = raw.strip()
-    fenced = _FENCED_PLAN_CANDIDATE_PATTERN.match(stripped)
-    candidate = fenced.group("body") if fenced is not None else stripped
-    envelope = _PLAN_RESULT_ENVELOPE_PATTERN.fullmatch(candidate)
-    if envelope is None:
-        raise MalformedFormalObjectError("the isolated JSON-object payload is not valid JSON")
-    plan_body = _INLINE_CODE_QUOTED_IDENTIFIER_PATTERN.sub(r'\\"\1\\"', envelope.group("plan"))
+    spans = _top_level_object_spans(raw.strip())
+    if len(spans) != 1:
+        return None
     try:
-        plan = json.loads(f'"{plan_body}"')
-    except ValueError:
-        raise MalformedFormalObjectError(
-            "the isolated JSON-object payload is not valid JSON"
-        ) from None
-    if not isinstance(plan, str):
-        raise MalformedFormalObjectError("the isolated JSON-object payload is not valid JSON")
-    return {"type": PLAN_RESULT_FAMILY, "schema_version": SCHEMA_VERSION, "plan": plan}
+        repaired = json_repair.repair_json(
+            spans[0],
+            strict=True,
+            skip_json_loads=True,
+            stream_stable=True,
+            return_objects=True,
+        )
+    except Exception:  # any repair failure is a non-repair, never a new failure mode
+        return None
+    return repaired if isinstance(repaired, dict) else None
 
 
 def _response_family(payload: dict[str, Any]) -> str:
