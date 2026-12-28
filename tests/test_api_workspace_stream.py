@@ -87,6 +87,9 @@ class FakeNotificationListener:
         self.burst_on_register = list(burst_on_register or [])
         self.start_calls = 0
         self.stop_calls = 0
+        # The deterministic registration evidence for stream drivers: set once
+        # a consumer is registered and its burst handoff has completed.
+        self.registered = threading.Event()
 
     def start(self) -> None:
         self.start_calls += 1
@@ -109,6 +112,7 @@ class FakeNotificationListener:
         )
         for event in self.burst_on_register:
             callback(event)
+        self.registered.set()
         return registration
 
     def unregister_consumer(self, registration: Any) -> None:
@@ -289,7 +293,6 @@ def _drive_loss_after(
     *,
     gates: tuple[threading.Event, ...] = (),
     script: list[Any] | None = None,
-    pre_loss_delay: float = 0.0,
 ) -> threading.Thread:
     """Terminate the stream deterministically: scripted events, then loss."""
 
@@ -298,9 +301,7 @@ def _drive_loss_after(
             if drained is not None:
                 assert drained.wait(5), "the projected batch never drained"
             for gate in gates:
-                assert gate.wait(5), "the expected frames were never framed"
-            if pre_loss_delay:
-                time.sleep(pre_loss_delay)
+                assert gate.wait(5), "the expected stream evidence was never observed"
             for event in script or []:
                 listener.dispatch(event)
         finally:
@@ -641,13 +642,57 @@ def test_foreign_workspace_hints_never_reach_the_stream(
         burst_on_register=[NotificationDelivery(generation=1, message=foreign_hint)]
     )
     # A hint staged for another Workspace is dropped at the callback: no wake,
-    # no projection, no frame. The driver ends the stream after the transport
-    # ticks; only the quiet-stream heartbeats are ever emitted.
+    # no projection, no frame. The driver ends the stream only after the
+    # stream is live and quiet: registration evidence (the fake's registered
+    # gate) and an actually emitted heartbeat comment; only the quiet-stream
+    # heartbeats are ever emitted.
     monkeypatch.setattr(stream_router, "_HEARTBEAT_INTERVAL_SECONDS", 0.05)
+    # Test-only termination failsafe: an unintended missed loss would
+    # otherwise run the quiet stream to the production 900.0 s maximum
+    # lifetime. The short patched deadline bounds the run to seconds, and the
+    # take_batch observation below makes a deadline exit a failure, not a pass.
+    monkeypatch.setattr(workspace_stream, "STREAM_MAX_LIFETIME_SECONDS", 5.0)
     _revalidation_seam(monkeypatch)
     session = _session(owner_profile, expires_at=datetime(2099, 1, 1, tzinfo=UTC))
 
-    driver = _drive_loss_after(None, listener, pre_loss_delay=0.25)
+    # Observe the heartbeat on the wire (test-only seam): the pinned Starlette
+    # StreamingResponse sends every yielded chunk as its own
+    # http.response.body message, so the heartbeat comment is exactly one
+    # send the driver can gate on.
+    heartbeat_observed = threading.Event()
+    real_bounded_response = stream_router._BoundedStreamResponse
+
+    class _ObservedStreamResponse(real_bounded_response):
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            async def observing_send(message: Any) -> None:
+                if message["type"] == "http.response.body" and b": heartbeat" in message.get(
+                    "body", b""
+                ):
+                    heartbeat_observed.set()
+                await send(message)
+
+            await super().__call__(scope, receive, observing_send)
+
+    monkeypatch.setattr(stream_router, "_BoundedStreamResponse", _ObservedStreamResponse)
+
+    # Record what the stream's termination checks actually consumed:
+    # take_batch() is called only by the stream generator's drain loop (never
+    # by cleanup) and the router exits immediately on a non-None terminal, so
+    # the last recorded result is the stream's own exit fact.
+    take_batch_results: list[workspace_stream.WorkspaceStreamTermination | None] = []
+    real_subscription = stream_router.WorkspaceStreamSubscription
+
+    class _ObservedSubscription(real_subscription):
+        def take_batch(
+            self,
+        ) -> tuple[workspace_stream.WorkspaceStreamTermination | None, list[Any]]:
+            terminal, batch = super().take_batch()
+            take_batch_results.append(terminal)
+            return terminal, batch
+
+    monkeypatch.setattr(stream_router, "WorkspaceStreamSubscription", _ObservedSubscription)
+
+    driver = _drive_loss_after(None, listener, gates=(listener.registered, heartbeat_observed))
     with _stream_client(monkeypatch, settings_factory(), session, listener) as client:
         response = client.get(f"/api/v1/workspaces/{workspace_id}/stream")
     driver.join(5)
@@ -658,6 +703,11 @@ def test_foreign_workspace_hints_never_reach_the_stream(
     assert body.startswith(_READY_COMMENT)
     assert "event:" not in body
     assert ": heartbeat" in body
+    # The stream ended because its termination check consumed the scripted
+    # loss — not the (patched) failsafe deadline, which the loop-top check
+    # takes before any take_batch and which records no terminal fact.
+    assert take_batch_results
+    assert take_batch_results[-1] is workspace_stream.WorkspaceStreamTermination.DELIVERY_LOST
     assert len(listener.unregistered) == 1
 
 
