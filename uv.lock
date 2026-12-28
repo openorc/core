@@ -337,6 +337,15 @@ wheels = [
 ]
 
 [[package]]
+name = "json-repair"
+version = "0.64.11"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/9e/e7/31d246654733bf86f22d7da12cea3576427cd47cad73d6eb3a586f2f0c13/json_repair-0.64.11.tar.gz", hash = "sha256:5eefab3bf26f02b7c12ecb295442713aec7db47c1c27ad504c84680a97dc3baf", size = 58817, upload-time = "2026-12-26T05:40:18.599Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/34/5d/830e339fde8424954c79a5aaa9963b4f07096bfc5869c028967a05befd54/json_repair-0.64.11-py3-none-any.whl", hash = "sha256:54072db1ce8b6fbeba2035dec2b359870a5f14992ad372f43af44f21c4c40b56", size = 57455, upload-time = "2026-12-26T05:40:17.219Z" },
+]
+
+[[package]]
 name = "jsonschema"
 version = "4.26.0"
 source = { registry = "https://pypi.org/simple" }
@@ -415,6 +424,7 @@ name = "openorc"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
+    { name = "json-repair" },
     { name = "jsonschema" },
     { name = "mcp" },
     { name = "opentelemetry-api" },
@@ -441,6 +451,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = "==0.167.0" },
+    { name = "json-repair", specifier = "==0.64.11" },
     { name = "jsonschema", specifier = "==4.26.0" },
     { name = "mcp", specifier = "==2.3.0" },
     { name = "opentelemetry-api", specifier = "==1.45.3" },

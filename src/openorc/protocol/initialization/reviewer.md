@@ -1,4 +1,4 @@
-Use this schema for formal review responses in this session.
+Every formal response in this session must consist of exactly one valid JSON object conforming to the applicable schema below, with no surrounding prose.
 
 Review response → `review_result`:
 

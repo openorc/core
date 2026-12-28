@@ -48,9 +48,17 @@ _GUIDANCE_SECTION_DELIMITER = "\n\n---\n\n## Workspace guidance (Owner-authored,
 
 _PLACEHOLDER_PATTERN = re.compile(r"\{\{[A-Z][A-Z0-9_]*\}\}")
 
+# The exact required opening sentence of both canonical initialization
+# assets (issue #588).
+_OPENING_SENTENCE = (
+    "Every formal response in this session must consist of exactly one valid "
+    "JSON object conforming to the applicable schema below, with no surrounding "
+    "prose."
+)
+
 _OPENING_LINES: dict[str, str] = {
-    PRODUCER_ROLE: "Use these schemas for formal responses in this session.",
-    REVIEWER_ROLE: "Use this schema for formal review responses in this session.",
+    PRODUCER_ROLE: _OPENING_SENTENCE,
+    REVIEWER_ROLE: _OPENING_SENTENCE,
 }
 
 

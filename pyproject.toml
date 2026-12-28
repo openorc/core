@@ -35,6 +35,12 @@ dependencies = [
     # exact companion package ``mcp-types==2.3.0`` is captured in the
     # lockfile. Python 3.13-compatible.
     "mcp==2.3.0",
+    # Formal-response protocol best-effort JSON syntax repair (issue #588):
+    # one qualified repair attempt for an explicitly expected canonical v1
+    # response family after ordinary JSON decoding fails syntactically.
+    # Latest stable release verified on PyPI (2026-12-28); Python
+    # 3.13-compatible. Qualified entry point: ``json_repair.repair_json``.
+    "json-repair==0.64.11",
 ]
 
 [project.urls]

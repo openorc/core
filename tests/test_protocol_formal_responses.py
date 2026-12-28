@@ -9,10 +9,11 @@ presentation without ever inferring or repairing semantics.
 
 Issue #565 additions: unknown extra properties are tolerated and projected
 away across all formal response families; an explicit ``ACCEPTED`` review
-outcome ignores any supplied ``findings`` value completely; and one bounded,
-expected-family-gated syntax normalization recovers a v1 ``plan_result`` whose
-plan string contains only unescaped paired double quotes around Markdown
-inline-code identifiers (optionally with a lone trailing comma).
+outcome ignores any supplied ``findings`` value completely. Issue #588
+addition: when ordinary extraction fails syntactically and a canonical v1
+response family is explicitly expected, exactly one best-effort
+``json_repair.repair_json`` attempt recovers the object, which then follows
+the unchanged family/version/expected-family/schema validation path.
 """
 
 from __future__ import annotations
@@ -608,9 +609,9 @@ def test_protocol_failure_taxonomy_is_typed():
         assert issubclass(error_type, ProtocolError)
 
 
-# --- bounded plan_result syntax normalization (issue #565) ----------------------------
+# --- shared best-effort formal-response JSON repair (issue #588) ----------------------
 
-# The exact malformed Producer response shape from issue #565: unescaped paired
+# The malformed Producer response shape from issue #565: unescaped paired
 # double quotes around Markdown inline-code identifiers inside the plan string,
 # alongside an already-escaped quoted identifier and an escaped newline.
 _ISSUE_565_MALFORMED_PLAN_JSON = (
@@ -619,47 +620,58 @@ _ISSUE_565_MALFORMED_PLAN_JSON = (
 )
 _ISSUE_565_DECODED_PLAN = 'Use `"description"` and `"plan"`; retain "notes".\nNext line.'
 
+# The observed issue #580 damage: a trailing comma before the root closing
+# brace of an otherwise complete v1 pr_result.
+_ISSUE_580_MALFORMED_PR_JSON = (
+    '{"type":"pr_result","schema_version":1,"title":"Fix parsing","body":"Details of the fix.",}'
+)
+
+
+def test_repair_recovers_the_issue_565_plan_fixture():
+    result = parsing.parse_formal_response(
+        _ISSUE_565_MALFORMED_PLAN_JSON, expected_family=PLAN_RESULT_FAMILY
+    )
+    assert isinstance(result, PlanResult)
+    assert result.plan == _ISSUE_565_DECODED_PLAN
+
+
+def test_repair_recovers_a_fenced_issue_565_plan_fixture():
+    result = parsing.parse_formal_response(
+        f"```json\n{_ISSUE_565_MALFORMED_PLAN_JSON}\n```",
+        expected_family=PLAN_RESULT_FAMILY,
+    )
+    assert isinstance(result, PlanResult)
+    assert result.plan == _ISSUE_565_DECODED_PLAN
+
 
 @pytest.mark.parametrize(
-    ("text", "expected_plan"),
+    "text",
     [
-        pytest.param(_ISSUE_565_MALFORMED_PLAN_JSON, _ISSUE_565_DECODED_PLAN, id="bare"),
-        pytest.param(
-            f"```json\n{_ISSUE_565_MALFORMED_PLAN_JSON}\n```",
-            _ISSUE_565_DECODED_PLAN,
-            id="json-fenced",
-        ),
-        pytest.param(
-            f"```\n{_ISSUE_565_MALFORMED_PLAN_JSON}\n```",
-            _ISSUE_565_DECODED_PLAN,
-            id="plain-fenced",
-        ),
-        pytest.param(
-            f"{_ISSUE_565_MALFORMED_PLAN_JSON}\n",
-            _ISSUE_565_DECODED_PLAN,
-            id="surrounding-whitespace",
-        ),
-        pytest.param(
-            '{"type":"plan_result","schema_version":1,"plan":"Use `"a"`",}',
-            'Use `"a"`',
-            id="lone-trailing-comma",
-        ),
-        pytest.param(
-            '{"type":"plan_result","schema_version":1,"plan":"Use `"a"` {ok."}',
-            'Use `"a"` {ok.',
-            id="quote-brace-confusion-recovers-complete-object",
-        ),
+        pytest.param(_ISSUE_580_MALFORMED_PR_JSON, id="bare"),
+        pytest.param(f"```json\n{_ISSUE_580_MALFORMED_PR_JSON}\n```", id="json-fenced"),
     ],
 )
-def test_malformed_plan_result_syntax_is_deterministically_normalized(
-    text: str, expected_plan: str
-):
-    result = parsing.parse_formal_response(text, expected_family=PLAN_RESULT_FAMILY)
-    assert isinstance(result, PlanResult)
-    assert result.plan == expected_plan
+def test_repaired_pr_result_preserves_title_and_body(text: str):
+    result = parsing.parse_formal_response(text, expected_family=PR_RESULT_FAMILY)
+    assert isinstance(result, PrResult)
+    assert result.title == "Fix parsing"
+    assert result.body == "Details of the fix."
 
 
-def test_normalized_plan_result_still_passes_schema_validation():
+def test_repaired_object_still_passes_family_and_version_classification():
+    with pytest.raises(UnknownResponseTypeError):
+        parsing.parse_formal_response(
+            '{"type":"nope","schema_version":1,"plan":"x",}',
+            expected_family=PLAN_RESULT_FAMILY,
+        )
+    with pytest.raises(UnsupportedSchemaVersionError):
+        parsing.parse_formal_response(
+            '{"type":"plan_result","schema_version":2,"plan":"x",}',
+            expected_family=PLAN_RESULT_FAMILY,
+        )
+
+
+def test_repaired_plan_result_still_passes_schema_validation():
     with pytest.raises(SchemaInvalidPayloadError):
         parsing.parse_formal_response(
             '{"type":"plan_result","schema_version":1,"plan":"",}',
@@ -667,7 +679,7 @@ def test_normalized_plan_result_still_passes_schema_validation():
         )
 
 
-def test_valid_json_never_takes_the_normalization_path():
+def test_valid_json_never_takes_the_repair_path():
     # Field order is irrelevant for valid JSON: the ordinary parser handles it.
     result = parsing.parse_formal_response(
         '{"schema_version":1,"type":"plan_result","plan":"# Plan"}',
@@ -685,10 +697,30 @@ def test_schema_invalid_but_syntactically_valid_plan_result_is_not_repaired():
         )
 
 
+def test_ambiguous_response_is_never_a_repair_candidate():
+    first = _json(_valid_payload(PLAN_RESULT_FAMILY))
+    second = _json(_valid_payload(PR_RESULT_FAMILY))
+    with pytest.raises(AmbiguousFormalResponseError):
+        parsing.parse_formal_response(
+            f"Plan:\n{first}\nResult:\n{second}", expected_family=PLAN_RESULT_FAMILY
+        )
+
+
+def test_repair_without_an_explicitly_expected_family_is_not_attempted():
+    with pytest.raises(MalformedFormalObjectError):
+        parsing.parse_formal_response(_ISSUE_565_MALFORMED_PLAN_JSON)
+
+
+def test_repair_with_a_non_canonical_expected_family_is_not_attempted():
+    with pytest.raises(MalformedFormalObjectError):
+        parsing.parse_formal_response(
+            _ISSUE_565_MALFORMED_PLAN_JSON, expected_family="owner_reviewer_discussion"
+        )
+
+
 @pytest.mark.parametrize(
     "expected_family",
     [
-        pytest.param(None, id="no-expected-family"),
         pytest.param(REVIEW_RESULT_FAMILY, id="review-result-expected"),
         pytest.param(IMPLEMENTATION_RESULT_FAMILY, id="implementation-result-expected"),
         pytest.param(PR_RESULT_FAMILY, id="pr-result-expected"),
@@ -696,62 +728,30 @@ def test_schema_invalid_but_syntactically_valid_plan_result_is_not_repaired():
         pytest.param(WORKSPACE_RESULT_FAMILY, id="workspace-result-expected"),
     ],
 )
-def test_normalization_is_reached_only_with_an_explicitly_expected_plan_result(
-    expected_family: str | None,
+def test_repair_runs_for_every_explicitly_expected_canonical_family(
+    expected_family: str,
 ):
-    with pytest.raises(MalformedFormalObjectError):
+    # The repaired object follows the unchanged expected-family check, so a
+    # repaired plan_result under a different expected family fails the existing
+    # mismatch classification, not the syntax fallback.
+    with pytest.raises(UnexpectedResponseTypeError):
         parsing.parse_formal_response(
             _ISSUE_565_MALFORMED_PLAN_JSON, expected_family=expected_family
         )
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        pytest.param(
-            '{"type":"plan_result","schema_version":1,"plan":"Use `"a"`","plan":"Use `"b"`"}',
-            id="duplicate-structural-key",
-        ),
-        pytest.param(
-            '{"type":"plan_result","schema_version":1,"plan":"Use `"a"`","extra":"Use `"b"`"}',
-            id="extra-structural-field",
-        ),
-        pytest.param(
-            f"prose {_ISSUE_565_MALFORMED_PLAN_JSON} prose",
-            id="surrounding-prose",
-        ),
-        pytest.param(
-            '{"type":"plan_result","schema_version":1,"plan":"line\nbreak"}',
-            id="literal-newline-in-plan",
-        ),
-        pytest.param(
-            '{"type":"plan_result","schema_version":1,"plan":"trunc',
-            id="truncated-object",
-        ),
-        pytest.param(
-            '{"schema_version":1,"plan":"Use `"a"`","type":"plan_result"}',
-            id="reordered-malformed-fields",
-        ),
-        pytest.param(
-            '{"type":"plan_result","schema_version":2,"plan":"Use `"a"`"}',
-            id="malformed-wrong-version",
-        ),
-        pytest.param(
-            '{"type":"implementation_result","schema_version":1,"status":"COMPLETED",'
-            '"branch":"feat/x","summary":"use `"f"`","changes":[],"validation":[]}',
-            id="damaged-non-plan-family",
-        ),
-        pytest.param(
-            '{"type":"plan_result","schema_version":1,"plan":"Code {"x"} inline."}',
-            id="non-code-span-quote-pairs",
-        ),
-        pytest.param(
-            '{"type":"plan_result","schema_version":1,"plan":"Use `"a"`"}\n'
-            '{"type":"plan_result","schema_version":1,"plan":"Use `"b"`"}',
-            id="two-malformed-objects",
-        ),
-    ],
-)
-def test_other_syntax_damage_never_becomes_accepted_through_normalization(text: str):
-    with pytest.raises((MalformedFormalObjectError, FormalObjectNotFoundError)):
-        parsing.parse_formal_response(text, expected_family=PLAN_RESULT_FAMILY)
+def test_multiple_unparsable_candidates_stay_rejected():
+    # More than one brace-balanced span keeps the ordinary failure: repair
+    # never chooses among candidates.
+    doubled = f"{_ISSUE_580_MALFORMED_PR_JSON}\n{_ISSUE_580_MALFORMED_PR_JSON}"
+    with pytest.raises(MalformedFormalObjectError):
+        parsing.parse_formal_response(doubled, expected_family=PR_RESULT_FAMILY)
+
+
+def test_unrepairable_response_keeps_the_ordinary_typed_failure():
+    # A repair exception or non-object result preserves the original
+    # extraction failure; there is no recursive repair.
+    with pytest.raises(FormalObjectNotFoundError):
+        parsing.parse_formal_response(
+            "no formal object in this response at all", expected_family=PLAN_RESULT_FAMILY
+        )
