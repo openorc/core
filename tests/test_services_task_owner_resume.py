@@ -553,97 +553,7 @@ def test_a_block_resolution_resume_refuses_a_stale_pr_head(
     interruption evidence may be perfectly coherent, and the Resume is
     still refused without resolving the gate, committing a record, or
     dispatching any continuation."""
-    calls = _RecordingCalls()
-    _wire_authorization(monkeypatch, calls)
-    session_id = uuid.uuid4()
-    iteration_id = uuid.uuid4()
-    pr_id = uuid.uuid4()
-    stale_head = "a" * 40
-    current_head = "b" * 40
-    reviewer_session = _session()
-    object.__setattr__(reviewer_session, "role", WorkflowRole.REVIEWER)
-    object.__setattr__(reviewer_session, "id", session_id)
-    monkeypatch.setattr(
-        resume_module,
-        "require_current_owner_gate",
-        lambda pool, *, task, owner_gate_id: _block_resolution_gate(),
-    )
-    monkeypatch.setattr(
-        resume_module,
-        "require_owner_gate_unresolved_block_subject",
-        lambda pool, *, task, gate: _interruption_block(
-            session_id=session_id,
-            operation_family="reviewer_review",
-            original_attempt_kind="review_iteration",
-            original_attempt_id=iteration_id,
-            expected_family="review_result",
-        ),
-    )
-    monkeypatch.setattr(
-        resume_module.session_records,
-        "get_task_agent_session",
-        lambda pool, *, task_id, role: reviewer_session,
-    )
-    monkeypatch.setattr(
-        resume_module.turn_records,
-        "get_task_detached_turn_receipt",
-        lambda pool, *, receipt_id: (
-            _settled_interruption_receipt(
-                session_id=session_id,
-                operation=PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
-                original_attempt_kind=OriginalAttemptKind.REVIEW_ITERATION,
-                original_attempt_id=iteration_id,
-                expected_family="review_result",
-            )
-            if receipt_id == _INTERRUPTION_RECEIPT_ID
-            else None
-        ),
-    )
-    monkeypatch.setattr(
-        resume_module,
-        "get_task_pull_request_for_task",
-        lambda pool, *, task_id: SimpleNamespace(id=pr_id, head_sha=current_head),
-    )
-    monkeypatch.setattr(
-        resume_module.execution_records,
-        "list_task_executions",
-        lambda pool, *, task_id: [],
-    )
-    loop = ReviewLoop(
-        id=uuid.uuid4(),
-        workspace_id=_WORKSPACE_ID,
-        task_id=_TASK_ID,
-        purpose=ReviewLoopPurpose.PR_REVIEW,
-        iteration_limit=3,
-        status=ReviewLoopStatus.OPEN,
-        closed_at=None,
-        created_at=_NOW,
-    )
-    iteration = ReviewIteration(
-        id=iteration_id,
-        workspace_id=_WORKSPACE_ID,
-        task_id=_TASK_ID,
-        review_loop_id=loop.id,
-        iteration_number=1,
-        plan_revision_id=None,
-        task_pull_request_id=pr_id,
-        reviewed_head_sha=stale_head,
-        outcome=None,
-        summary=None,
-        findings=None,
-        decided_at=None,
-        created_at=_NOW,
-    )
-    monkeypatch.setattr(
-        resume_module.review_records,
-        "list_task_review_loops",
-        lambda pool, *, task_id, status: [loop],
-    )
-    monkeypatch.setattr(
-        resume_module.review_records,
-        "list_review_loop_iterations",
-        lambda pool, *, review_loop_id: [iteration],
-    )
+    calls = _wire_stale_pr_interruption(monkeypatch)
     with pytest.raises(ConflictError, match="no durably identifiable"):
         resume_task_after_abort(
             _POOL,
@@ -1007,6 +917,220 @@ def _wire_block_resolution_authorization(
         lambda pool, *, receipt_id: (
             _settled_interruption_receipt() if receipt_id == _INTERRUPTION_RECEIPT_ID else None
         ),
+    )
+
+
+def _wire_stale_pr_interruption(monkeypatch: pytest.MonkeyPatch) -> _RecordingCalls:
+    """The #537 GitHub-authority mismatch wiring: an interrupted PR review
+    for head A after the canonical PR's reconciliation advanced to head B —
+    coherent interruption evidence over a superseded subject, shared by the
+    command and the read-projection predicate tests."""
+    session_id = uuid.uuid4()
+    iteration_id = uuid.uuid4()
+    pr_id = uuid.uuid4()
+    stale_head = "a" * 40
+    current_head = "b" * 40
+    calls = _RecordingCalls()
+    _wire_authorization(monkeypatch, calls)
+    reviewer_session = _session()
+    object.__setattr__(reviewer_session, "role", WorkflowRole.REVIEWER)
+    object.__setattr__(reviewer_session, "id", session_id)
+    monkeypatch.setattr(
+        resume_module,
+        "require_current_owner_gate",
+        lambda pool, *, task, owner_gate_id: _block_resolution_gate(),
+    )
+    monkeypatch.setattr(
+        resume_module,
+        "require_owner_gate_unresolved_block_subject",
+        lambda pool, *, task, gate: _interruption_block(
+            session_id=session_id,
+            operation_family="reviewer_review",
+            original_attempt_kind="review_iteration",
+            original_attempt_id=iteration_id,
+            expected_family="review_result",
+        ),
+    )
+    monkeypatch.setattr(
+        resume_module.session_records,
+        "get_task_agent_session",
+        lambda pool, *, task_id, role: reviewer_session,
+    )
+    monkeypatch.setattr(
+        resume_module.turn_records,
+        "get_task_detached_turn_receipt",
+        lambda pool, *, receipt_id: (
+            _settled_interruption_receipt(
+                session_id=session_id,
+                operation=PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
+                original_attempt_kind=OriginalAttemptKind.REVIEW_ITERATION,
+                original_attempt_id=iteration_id,
+                expected_family="review_result",
+            )
+            if receipt_id == _INTERRUPTION_RECEIPT_ID
+            else None
+        ),
+    )
+    monkeypatch.setattr(
+        resume_module,
+        "get_task_pull_request_for_task",
+        lambda pool, *, task_id: SimpleNamespace(id=pr_id, head_sha=current_head),
+    )
+    monkeypatch.setattr(
+        resume_module.execution_records,
+        "list_task_executions",
+        lambda pool, *, task_id: [],
+    )
+    loop = ReviewLoop(
+        id=uuid.uuid4(),
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        purpose=ReviewLoopPurpose.PR_REVIEW,
+        iteration_limit=3,
+        status=ReviewLoopStatus.OPEN,
+        closed_at=None,
+        created_at=_NOW,
+    )
+    iteration = ReviewIteration(
+        id=iteration_id,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        review_loop_id=loop.id,
+        iteration_number=1,
+        plan_revision_id=None,
+        task_pull_request_id=pr_id,
+        reviewed_head_sha=stale_head,
+        outcome=None,
+        summary=None,
+        findings=None,
+        decided_at=None,
+        created_at=_NOW,
+    )
+    monkeypatch.setattr(
+        resume_module.review_records,
+        "list_task_review_loops",
+        lambda pool, *, task_id, status: [loop],
+    )
+    monkeypatch.setattr(
+        resume_module.review_records,
+        "list_review_loop_iterations",
+        lambda pool, *, review_loop_id: [iteration],
+    )
+    return calls
+
+
+# --- the shared durable offer predicate (issue #602) ---------------------------
+
+
+def test_the_shared_offer_predicate_offers_the_eligible_interruption_and_agrees_with_the_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One eligibility policy: a BLOCK_RESOLUTION block whose evidence
+    positively proves the exact admitted turn's settled interruption — no
+    Owner Interrupt intent required — is offered by the read projection's
+    predicate, and the same wiring authorizes the real command."""
+    calls = _RecordingCalls()
+    _wire_block_resolution_authorization(monkeypatch, calls)
+    gate = _block_resolution_gate()
+    assert (
+        resume_module.blocked_continuation_durably_offered(_POOL, task=_task(), gate=gate) is True
+    )
+    outcome = resume_task_after_abort(
+        _POOL,
+        profile_id=_OWNER_PROFILE_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        owner_gate_id=_GATE_ID,
+        expected_state_token=_STATE_TOKEN,
+    )
+    assert outcome.task.status is TaskStatus.IMPLEMENTING
+
+
+def test_the_shared_offer_predicate_refuses_missing_interruption_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A broad block without positive interruption evidence is never offered
+    (issue #602) and the command agrees: both the predicate's False and the
+    command's typed refusal come from the same shared guards."""
+    calls = _RecordingCalls()
+    _wire_block_resolution_authorization(monkeypatch, calls)
+    monkeypatch.setattr(
+        resume_module.turn_records,
+        "get_task_detached_turn_receipt",
+        lambda pool, *, receipt_id: None,
+    )
+    gate = _block_resolution_gate()
+    assert (
+        resume_module.blocked_continuation_durably_offered(_POOL, task=_task(), gate=gate) is False
+    )
+    with pytest.raises(ConflictError, match="does not positively prove"):
+        resume_task_after_abort(
+            _POOL,
+            profile_id=_OWNER_PROFILE_ID,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            owner_gate_id=_GATE_ID,
+            expected_state_token=_STATE_TOKEN,
+        )
+
+
+def test_the_shared_offer_predicate_refuses_a_non_interruption_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A retained idle session behind an ordinary failure block carries no
+    unexpected-turn-interruption evidence: the BLOCK_RESOLUTION predicate
+    refuses it — never an offered Resume for a non-interrupted block."""
+    calls = _RecordingCalls()
+    _wire_block_resolution_authorization(monkeypatch, calls)
+    monkeypatch.setattr(
+        resume_module,
+        "require_owner_gate_unresolved_block_subject",
+        lambda pool, *, task, gate: _block(),
+    )
+    assert (
+        resume_module.blocked_continuation_durably_offered(
+            _POOL, task=_task(), gate=_block_resolution_gate()
+        )
+        is False
+    )
+
+
+def test_the_shared_offer_predicate_refuses_a_stale_pr_subject(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stale GitHub authority shape: perfectly coherent interruption
+    evidence over a superseded PR head is never offered (issue #602) — the
+    read omits Resume exactly where the command's subject guard refuses."""
+    _wire_stale_pr_interruption(monkeypatch)
+    assert (
+        resume_module.blocked_continuation_durably_offered(
+            _POOL, task=_task(), gate=_block_resolution_gate()
+        )
+        is False
+    )
+
+
+def test_the_shared_offer_predicate_refuses_independently_outstanding_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An eligible interruption with independently outstanding or uncertain
+    runtime work beyond the derived subject is not offered — the shared
+    safety guard holds on the read side exactly as at the command."""
+    calls = _RecordingCalls()
+    _wire_block_resolution_authorization(monkeypatch, calls)
+    other = _running_execution()
+    object.__setattr__(other, "id", uuid.uuid4())
+    object.__setattr__(other, "producer_session_id", uuid.uuid4())
+    monkeypatch.setattr(
+        resume_module.execution_records,
+        "list_task_executions",
+        lambda pool, *, task_id: [_running_execution(), other],
+    )
+    assert (
+        resume_module.blocked_continuation_durably_offered(
+            _POOL, task=_task(), gate=_block_resolution_gate()
+        )
+        is False
     )
 
 
