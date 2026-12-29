@@ -515,6 +515,36 @@ def _require_retained_interruption_evidence(
         )
 
 
+def _require_interruption_evidence(
+    transaction_pool: DatabasePool,
+    *,
+    task: Task,
+    block: TaskBlock,
+    gate: OwnerGate,
+    targets: tuple[_ResumeTarget, ...],
+    routing: _ResumeRouting,
+) -> None:
+    """Require the addressed gate's own interruption-evidence precondition.
+
+    The ONE gate-specific selection of the shared blocked-Task continuation
+    derivation (issue #602), consumed identically by the command prologue
+    and its durable offer predicate: a ``BLOCK_RESOLUTION`` gate requires
+    the block's own positive exact-turn interruption evidence congruent with
+    the derived routing (issue #537 — never an Owner Interrupt intent),
+    while every other supported gate requires every episode interruption
+    bound to the block positively settled. Any other shape refuses the whole
+    derivation.
+    """
+    if gate.gate_type is OwnerGateType.BLOCK_RESOLUTION:
+        _require_retained_interruption_evidence(
+            transaction_pool, task=task, block=block, routing=routing
+        )
+    else:
+        _require_episode_interruptions_settled(
+            transaction_pool, task=task, block=block, targets=targets
+        )
+
+
 def _derive_resume_routing(
     transaction_pool: DatabasePool,
     *,
@@ -719,8 +749,9 @@ def _derive_reviewer_candidates(
     (issue #537): a PR-review iteration whose reviewed head no longer
     matches the canonical PR's reconciled head, or a planning iteration
     superseded by a newer plan revision, is stale GitHub authority and is
-    never resumable — the fixed menu still offers Resume and the service
-    refuses truthfully.
+    never resumable — the read projection omits Resume for those subjects
+    (issue #602), and a direct stale invocation is still independently
+    refused by the command's own fresh revalidation.
     """
     pull_request = get_task_pull_request_for_task(transaction_pool, task_id=task.id)
     candidates: list[_ResumeRouting] = []
@@ -916,17 +947,9 @@ def _authorize_blocked_task_continuation(
         ) from error
     targets = _resolve_resume_targets(transaction_pool, task=task, context=block)
     routing = _derive_resume_routing(transaction_pool, task=task, targets=targets)
-    if gate.gate_type is OwnerGateType.BLOCK_RESOLUTION:
-        # The #537 reauthorization precondition: the block's own positive
-        # exact-turn interruption evidence, congruent with the derived
-        # routing — never an Owner Interrupt intent.
-        _require_retained_interruption_evidence(
-            transaction_pool, task=task, block=block, routing=routing
-        )
-    else:
-        _require_episode_interruptions_settled(
-            transaction_pool, task=task, block=block, targets=targets
-        )
+    _require_interruption_evidence(
+        transaction_pool, task=task, block=block, gate=gate, targets=targets, routing=routing
+    )
     _require_no_independent_outstanding_work(transaction_pool, task=task, routing=routing)
     return _BlockedContinuationSubject(
         task=task, gate=gate, block=block, targets=targets, routing=routing
@@ -935,13 +958,16 @@ def _authorize_blocked_task_continuation(
 
 # The exceptional blocked-Task gate kinds whose guarded continuation runs
 # through this module's shared derivation: the OWNER_ABORT gate's Resume
-# (issue #292) and the COST_LIMIT gate's Continue (issue #291), each
-# addressing its own Level 3 blocking condition (issue #286).
+# (issue #292), the COST_LIMIT gate's Continue (issue #291), and the
+# BLOCK_RESOLUTION gate's Resume after an unexpected runtime interruption
+# (issue #537; issue #602 extended the shared offer predicate to it), each
+# addressing its own Level 3 blocking condition (issues #286, #537).
 _BLOCKED_CONTINUATION_GATE_CONDITIONS: Final[Mapping[OwnerGateType, Level3BlockingCondition]] = (
     MappingProxyType(
         {
             OwnerGateType.OWNER_ABORT: Level3BlockingCondition.OWNER_ABORT_ISSUED,
             OwnerGateType.COST_LIMIT: Level3BlockingCondition.TASK_COST_LIMIT_REACHED,
+            OwnerGateType.BLOCK_RESOLUTION: (Level3BlockingCondition.UNEXPECTED_TURN_INTERRUPTION),
         }
     )
 )
@@ -951,27 +977,27 @@ def blocked_continuation_durably_offered(
     transaction_pool: DatabasePool, *, task: Task, gate: OwnerGate
 ) -> bool:
     """Whether the durable facts positively support the blocked-Task continuation
-    actions — the OWNER_ABORT gate's ``resume`` and the COST_LIMIT gate's
-    ``continue`` (#376).
+    actions — the OWNER_ABORT gate's ``resume``, the COST_LIMIT gate's
+    ``continue``, and the BLOCK_RESOLUTION gate's ``resume`` (#376, #602).
 
     The authorized read surface's backend-generated action projection reuses
     this module's authoritative guarded-continuation derivation in
-    predicate mode: the blocked status, the exact current pending gate of a
-    supported continuation type, its sole unresolved TaskBlock with coherent
-    episode evidence for the addressed blocking condition, the interrupted
-    session targets re-derived from the block context, every Interrupt
-    intent bound to that episode positively ``settled`` (the #342
-    precondition — an unsettled current interruption never advertises the
-    continuation), the result-routing derivation, and no independently
-    outstanding or uncertain runtime work. Evaluated inside the caller's own
-    transaction with NO row locks, never persisted, never an external call,
-    and never a second policy engine; a refused, stale, or unclassifiable
-    shape is simply not offered. The command still revalidates the exact
-    currentness and targets freshly at execution under its own locks —
-    offering is neither permission nor a promise. The BLOCK_RESOLUTION
-    gate's ``resume`` (issue #537) is deliberately NOT predicate-gated
-    here: the fixed menu offers it for every current actionable Type B
-    gate, and only the command service decides safety on invocation.
+    predicate mode, in exactly the command prologue's guard order: the
+    blocked status, the exact current pending gate of a supported
+    continuation type, its sole unresolved TaskBlock with coherent episode
+    evidence for the addressed blocking condition, the interrupted session
+    targets re-derived from the block context, the gate's interruption-
+    evidence precondition (every Interrupt intent bound to an Owner-stop or
+    cost episode positively ``settled`` — the #342 precondition — or, for
+    the BLOCK_RESOLUTION gate, the block's own positive exact-turn
+    interruption evidence congruent with the derived routing, issue #537,
+    never an Owner Interrupt intent), the result-routing derivation, and no
+    independently outstanding or uncertain runtime work. Evaluated inside
+    the caller's own transaction with NO row locks, never persisted, never
+    an external call, and never a second policy engine; a refused, stale,
+    ambiguous, or unclassifiable shape is simply not offered (issue #602).
+    The command still revalidates everything freshly at execution under its
+    own locks — offering is neither permission nor a promise.
     """
     condition = _BLOCKED_CONTINUATION_GATE_CONDITIONS.get(gate.gate_type)
     if condition is None:
@@ -989,10 +1015,10 @@ def blocked_continuation_durably_offered(
                 f"the {condition.value} block carries incoherent episode evidence"
             ) from error
         targets = _resolve_resume_targets(transaction_pool, task=task, context=block)
-        _require_episode_interruptions_settled(
-            transaction_pool, task=task, block=block, targets=targets
-        )
         routing = _derive_resume_routing(transaction_pool, task=task, targets=targets)
+        _require_interruption_evidence(
+            transaction_pool, task=task, block=block, gate=gate, targets=targets, routing=routing
+        )
         _require_no_independent_outstanding_work(transaction_pool, task=task, routing=routing)
     except ApplicationError:
         return False

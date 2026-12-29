@@ -875,14 +875,46 @@ def test_summary_offers_resume_when_the_guarded_continuation_holds(
     assert summary.current_gate.actions == ("resume", "cancel_task")
 
 
-def test_summary_offers_block_resolution_resume_unconditionally(
+def test_summary_offers_block_resolution_resume_only_when_the_shared_derivation_holds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The fixed BLOCK_RESOLUTION menu (issue #537): the Type B gate offers
-    ``resume`` for every current actionable gate — never filtered by the
-    guarded continuation derivation or whether the recovery is expected to
-    succeed; only the command service decides on invocation. The eligible
-    cancel survives and the Task-level projection never duplicates it."""
+    """The guarded BLOCK_RESOLUTION projection (issue #602): the Type B gate
+    offers ``resume`` only where the shared durable continuation derivation
+    positively holds — the same predicate the command boundary applies. The
+    eligible cancel survives and the Task-level projection never duplicates
+    it."""
+    task = _task(status="blocked", source_requirements_fingerprint="a" * 64)
+    gate = _gate(OwnerGateType.BLOCK_RESOLUTION)
+
+    monkeypatch.setattr(
+        task_reads,
+        "blocked_continuation_durably_offered",
+        lambda pool, *, task, gate: True,
+    )
+    monkeypatch.setattr(task_reads, "cancellation_durably_offered", lambda pool, *, task: True)
+    monkeypatch.setattr(task_reads, "abort_durably_offered", lambda pool, *, task: False)
+
+    summary = task_reads._compose_summary(
+        _RecordingPool(),
+        task=task,
+        observation=_observation(task, current_gate=gate),
+        issue=None,
+        pull_request=None,
+        account_operational=True,
+    )
+
+    assert summary.current_gate is not None
+    assert summary.current_gate.actions == ("resume", "cancel_task")
+    assert summary.actions == ()
+
+
+def test_summary_suppresses_block_resolution_resume_while_the_derivation_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A BLOCK_RESOLUTION gate whose block does not positively evidence an
+    eligible interrupted-turn continuation never advertises ``resume``
+    (issue #602): whatever existing guards still offer survives — here the
+    eligible cancel — and the Task-level projection never duplicates it."""
     task = _task(status="blocked", source_requirements_fingerprint="a" * 64)
     gate = _gate(OwnerGateType.BLOCK_RESOLUTION)
 
@@ -904,8 +936,41 @@ def test_summary_offers_block_resolution_resume_unconditionally(
     )
 
     assert summary.current_gate is not None
-    assert summary.current_gate.actions == ("resume", "cancel_task")
+    assert summary.current_gate.actions == ("cancel_task",)
     assert summary.actions == ()
+
+
+def test_block_resolution_exit_falls_back_to_the_task_level_abandon(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Neither Resume nor Cancel is safe on this BLOCK_RESOLUTION gate
+    (issue #602): the gate menu is empty, while the #575 Task-level Abandon
+    offering survives as the otherwise-available exit — removing the invalid
+    Resume never fabricates cancellation safety nor removes an exit."""
+    task = _task(status="blocked", source_requirements_fingerprint="a" * 64)
+    gate = _gate(OwnerGateType.BLOCK_RESOLUTION)
+
+    monkeypatch.setattr(
+        task_reads,
+        "blocked_continuation_durably_offered",
+        lambda pool, *, task, gate: False,
+    )
+    monkeypatch.setattr(task_reads, "cancellation_durably_offered", lambda pool, *, task: False)
+    monkeypatch.setattr(task_reads, "abort_durably_offered", lambda pool, *, task: False)
+    monkeypatch.setattr(task_reads, "abandon_durably_offered", lambda pool, *, task: True)
+
+    summary = task_reads._compose_summary(
+        _RecordingPool(),
+        task=task,
+        observation=_observation(task, current_gate=gate),
+        issue=None,
+        pull_request=None,
+        account_operational=True,
+    )
+
+    assert summary.current_gate is not None
+    assert summary.current_gate.actions == ()
+    assert summary.actions == ("abandon",)
 
 
 def test_gate_menus_respect_the_account_and_terminalization_barriers(

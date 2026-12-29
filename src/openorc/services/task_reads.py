@@ -592,18 +592,19 @@ def _exceptional_action_offered(
 
     Each decision reuses its own command boundary's authoritative predicate:
     cancel through the shared cancellation guard, resume and continue
-    through the guarded blocked-Task continuation derivation (the #342
-    unsettled-current-Interrupt precondition included), and ignore through
-    the Ignore verification's durable Phase-1 checks. Unknown vocabulary is
-    never offered.
+    through the guarded blocked-Task continuation derivation, and ignore
+    through the Ignore verification's durable Phase-1 checks. Unknown
+    vocabulary is never offered.
 
-    The ``BLOCK_RESOLUTION`` gate's ``resume`` is the issue #537 exception:
-    the fixed menu offers it for every current actionable Type B gate —
-    never filtered by whether the recovery is expected to succeed, which
-    only the command service can decide on invocation. The same shared
-    barriers above (pending current gate, account operational, no
-    terminalization commitment, non-archived) still apply; the command
-    revalidates everything freshly and may truthfully refuse.
+    The shared derivation covers the BLOCK_RESOLUTION gate's ``resume``
+    too (issue #602 superseding #537's unconditional offering): it is
+    offered only where the bound block positively evidences an eligible
+    unexpected-turn interruption — the same durable subject/routing and
+    safety guards the command prologue applies. The same shared barriers
+    above (pending current gate, account operational, no terminalization
+    commitment, non-archived) still apply; the command revalidates
+    everything freshly and may truthfully refuse — an offered action is
+    neither permission nor a promise.
     """
     if action is ExceptionalOwnerGateAction.CANCEL_TASK:
         return cancellation_durably_offered(tx_view, task=task)
@@ -611,11 +612,6 @@ def _exceptional_action_offered(
         ExceptionalOwnerGateAction.RESUME,
         ExceptionalOwnerGateAction.CONTINUE,
     ):
-        if gate.gate_type is OwnerGateType.BLOCK_RESOLUTION:
-            # Issue #537: the fixed-menu offering is unconditional — a
-            # displayed Resume is an opportunity to ask the service, never
-            # a promise of continuation.
-            return True
         return blocked_continuation_durably_offered(tx_view, task=task, gate=gate)
     if action is ExceptionalOwnerGateAction.IGNORE:
         return ignore_durably_offered(tx_view, task=task, gate=gate)
