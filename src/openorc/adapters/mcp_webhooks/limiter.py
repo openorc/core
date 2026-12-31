@@ -34,8 +34,11 @@ __all__ = [
     "ChallengeAttemptLimiter",
 ]
 
-#: Attempts permitted per destination host per admission window.
-DEFAULT_WINDOW_ATTEMPTS = 5
+#: Attempts permitted per destination host per admission window. The
+#: default admits a client's ordinary multi-subscription registration
+#: batches within one window (issue #614) while still bounding challenge
+#: flooding.
+DEFAULT_WINDOW_ATTEMPTS = 20
 
 #: The per-host admission window length.
 DEFAULT_WINDOW_SECONDS = 60.0

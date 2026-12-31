@@ -23,7 +23,12 @@ Handler discipline (the same thin-transport rules as the tool leaves):
   JSON-RPC internal-error code with its safe typed message — never to a
   falsely revoked authority; and
 - no receiver URL, body, secret, signature, or nonce material ever enters
-  an error message, data payload, or log.
+  an error message, data payload, or log; and
+- one concise correlated outcome diagnostic per handled subscribe/unsubscribe
+  outcome (issue #614): committed created/renewed/removed successes and every
+  handled refusal with its pinned error code and fixed allowlisted
+  classification, under the ``openorc.api.mcp.events.outcomes`` logger —
+  never carrying request, receiver, or secret material.
 
 Routing headers: the ``Mcp-Name``/``Mcp-Method`` routing validation is the
 SDK transport's own server-side rule set. At the qualified SDK 2.3.0
@@ -45,7 +50,7 @@ import logging
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from functools import lru_cache
-from typing import Any
+from typing import Any, NoReturn
 from uuid import UUID
 
 from mcp.server.context import ServerRequestContext
@@ -75,6 +80,7 @@ from openorc.api.mcp.events.params import (
     SubscribeEventsParams,
     UnsubscribeEventsParams,
 )
+from openorc.api.request_correlation import REQUEST_ID_SCOPE_KEY, new_request_id
 from openorc.config import Settings
 from openorc.persistence.pool import DatabasePool, get_database_pool
 from openorc.services.errors import (
@@ -107,6 +113,14 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+# The subscription-outcome diagnostic logger (issue #614): a distinct name
+# beside the module logger so the pinned #566 compatibility diagnostic —
+# captured under the module logger's exact name — stays isolated. The name
+# stays inside the ``openorc`` hierarchy the observability bootstrap owns,
+# and the app-wide request-correlation middleware enriches every record with
+# the trusted ``openorc.request_id`` attribute.
+_OUTCOME_LOGGER = logging.getLogger("openorc.api.mcp.events.outcomes")
 
 # The official extension identifier (pinned SEP-3415 Beta).
 EVENTS_EXTENSION_IDENTIFIER = "io.modelcontextprotocol/events"
@@ -183,6 +197,88 @@ def _project_service_error(error: ApplicationError) -> MCPError:
     return _mcp_error(INTERNAL_ERROR, "the subscription operation failed")
 
 
+def _name_header_mismatch_error() -> MCPError:
+    """The pinned HeaderMismatch outcome for a failed ``Mcp-Name`` rule."""
+    return MCPError(
+        code=HEADER_MISMATCH,
+        message=(f"{MCP_NAME_HEADER} header does not match the request body's 'name' parameter"),
+    )
+
+
+def _correlation_id(ctx: ServerRequestContext[Any, Any]) -> str:
+    """The trusted per-request correlation identifier for one diagnostic.
+
+    The app-wide request-correlation middleware writes a safe opaque
+    server-side request id into request scope for every HTTP request,
+    including the MCP surface, and enriches correlated log records with it.
+    When the attachment is absent the correlation stays local to the
+    invocation with a fresh server-generated id. Caller-supplied material
+    never becomes correlation, and the identifier is observational only —
+    never authority.
+    """
+    request = ctx.request
+    scope = getattr(request, "scope", None)
+    state = scope.get("state") if isinstance(scope, dict) else None
+    request_id = state.get(REQUEST_ID_SCOPE_KEY) if isinstance(state, dict) else None
+    return request_id if isinstance(request_id, str) else new_request_id()
+
+
+def _refuse(
+    method: str, correlation: str, error: MCPError, *, cause: BaseException | None = None
+) -> NoReturn:
+    """Emit the one correlated diagnostic for a handled refusal, then raise it.
+
+    The diagnostic carries only fixed safe fields — the method, a fixed
+    failure outcome, the pinned error code, and the correlation id. The
+    error's message and data payload, any exception text, and every form of
+    caller-supplied material stay out of the log; the raised error is
+    exactly the wire outcome the transport already produced.
+    """
+    _OUTCOME_LOGGER.warning("%s refused: code=%s request_id=%s", method, error.code, correlation)
+    raise error from cause
+
+
+def _refuse_service_error(method: str, correlation: str, error: ApplicationError) -> NoReturn:
+    """Emit one correlated diagnostic for a projected service refusal, then raise it.
+
+    The classification beyond the pinned error code is a fixed allowlist
+    derived from the typed error: the literal ``data.limit`` value (the
+    ``challenge_attempts`` limiter refusal versus the per-Profile live
+    ``subscriptions`` quota) and the pinned callback-failure reason
+    categories. The safe typed exception message and every other field stay
+    out of the log; the raised error is exactly the projected wire outcome.
+    """
+    projected = _project_service_error(error)
+    extra: str
+    if isinstance(error, SubscriptionQuotaExceededError):
+        extra = f" limit={error.limit}"
+        if error.max_subscriptions is not None:
+            extra += f" max={error.max_subscriptions}"
+    elif isinstance(error, CallbackEndpointVerificationError):
+        extra = f" reason={error.reason}"
+    else:
+        extra = ""
+    _OUTCOME_LOGGER.warning(
+        "%s refused: code=%s request_id=%s%s",
+        method,
+        projected.code,
+        correlation,
+        extra,
+    )
+    raise projected from error
+
+
+def _report_committed(method: str, correlation: str, outcome: str) -> None:
+    """Emit the one correlated diagnostic for a committed subscription outcome.
+
+    Success is reported only after the service returned — its composed
+    transaction commits before returning — and the outcome word is fixed
+    vocabulary from the actual service result, never interpolated request
+    material.
+    """
+    _OUTCOME_LOGGER.info("%s committed: outcome=%s request_id=%s", method, outcome, correlation)
+
+
 def _verified_principal(
     ctx: ServerRequestContext[Any, Any], settings: Settings
 ) -> tuple[Request, McpEventPrincipal]:
@@ -252,7 +348,11 @@ def _declares_events_extension(ctx: ServerRequestContext[Any, Any]) -> bool:
 
 
 def _admit_named_events_method(
-    ctx: ServerRequestContext[Any, Any], request: Request, name: str, method: str
+    ctx: ServerRequestContext[Any, Any],
+    request: Request,
+    name: str,
+    method: str,
+    correlation: str,
 ) -> None:
     """Admit one named events request through the SEP-3415 routing rule.
 
@@ -278,6 +378,10 @@ def _admit_named_events_method(
     never raw headers, body, callback URL, secret, token, filter
     identifiers or Task data) so the live experiment is distinguishable
     from failures before the Events handler.
+
+    A HeaderMismatch refusal emits one correlated outcome diagnostic
+    (issue #614) through the events outcome logger, with the method and
+    the pinned error code only.
     """
     raw = request.headers.get(MCP_NAME_HEADER)
     if raw is not None:
@@ -287,20 +391,10 @@ def _admit_named_events_method(
         # decode — is what distinguishes absence from corruption.
         decoded = decode_header_value(raw)
         if decoded is None or decoded == "" or decoded != name:
-            raise MCPError(
-                code=HEADER_MISMATCH,
-                message=(
-                    f"{MCP_NAME_HEADER} header does not match the request body's 'name' parameter"
-                ),
-            )
+            _refuse(method, correlation, _name_header_mismatch_error())
     elif _declares_events_extension(ctx):
         # A Beta-declaring client must send the named routing header.
-        raise MCPError(
-            code=HEADER_MISMATCH,
-            message=(
-                f"{MCP_NAME_HEADER} header does not match the request body's 'name' parameter"
-            ),
-        )
+        _refuse(method, correlation, _name_header_mismatch_error())
     else:
         # Earlier-draft compatibility path: absent header, no declaration.
         logger.info(
@@ -311,32 +405,46 @@ def _admit_named_events_method(
         )
 
 
-def _parse_callback_url(value: str) -> WebhookDestination:
-    """Validate the callback URL through the #551 seam, failing closed."""
+def _parse_callback_url(value: str, method: str, correlation: str) -> WebhookDestination:
+    """Validate the callback URL through the #551 seam, failing closed.
+
+    The InvalidParams refusal emits one correlated outcome diagnostic
+    (issue #614) before raising; the URL value itself never appears."""
     try:
         return parse_webhook_destination_url(value)
     except WebhookDestinationError as error:
-        raise MCPError(
-            code=INVALID_PARAMS,
-            message="the delivery url is not a valid https callback URL",
-        ) from error
+        _refuse(
+            method,
+            correlation,
+            MCPError(
+                code=INVALID_PARAMS,
+                message="the delivery url is not a valid https callback URL",
+            ),
+            cause=error,
+        )
 
 
-def _validate_secret_format(value: str) -> None:
+def _validate_secret_format(value: str, method: str, correlation: str) -> None:
     """Statically validate the supplied ``whsec_`` signing secret.
 
     The pinned InvalidParams family covers a delivery secret that is not a
     valid Standard Webhooks signing secret — rejected before any external
     effect. The service re-parses defensively; the raw value travels only
     into the service boundary and the Vault writer, never into a log or an
-    error message."""
+    error message. The refusal emits one correlated outcome diagnostic
+    (issue #614) before raising."""
     try:
         parse_webhook_signing_secret(value)
     except WebhookSigningSecretFormatError as error:
-        raise MCPError(
-            code=INVALID_PARAMS,
-            message="the delivery secret is not a valid Standard Webhooks signing secret",
-        ) from error
+        _refuse(
+            method,
+            correlation,
+            MCPError(
+                code=INVALID_PARAMS,
+                message="the delivery secret is not a valid Standard Webhooks signing secret",
+            ),
+            cause=error,
+        )
 
 
 @lru_cache(maxsize=1)
@@ -428,23 +536,32 @@ class OpenOrcEventsExtension(Extension):
             ctx: ServerRequestContext[Any, Any],
             params: SubscribeEventsParams,
         ) -> dict[str, Any]:
+            correlation = _correlation_id(ctx)
             request, _ = _verified_principal(ctx, settings)
-            _admit_named_events_method(ctx, request, params.name, "events/subscribe")
+            _admit_named_events_method(ctx, request, params.name, "events/subscribe", correlation)
             descriptor = event_descriptor(params.name)
             if descriptor is None:
-                raise MCPError(
-                    code=_EVENTS_NOT_FOUND,
-                    message="the requested event is not available",
-                    data={"kind": "event"},
+                _refuse(
+                    "events/subscribe",
+                    correlation,
+                    MCPError(
+                        code=_EVENTS_NOT_FOUND,
+                        message="the requested event is not available",
+                        data={"kind": "event"},
+                    ),
                 )
             if params.delivery.mode != "webhook":
-                raise MCPError(
-                    code=_EVENTS_UNSUPPORTED,
-                    message="the event supports webhook delivery only",
-                    data={"feature": "deliveryMode", "value": params.delivery.mode},
+                _refuse(
+                    "events/subscribe",
+                    correlation,
+                    MCPError(
+                        code=_EVENTS_UNSUPPORTED,
+                        message="the event supports webhook delivery only",
+                        data={"feature": "deliveryMode", "value": params.delivery.mode},
+                    ),
                 )
-            destination = _parse_callback_url(params.delivery.url)
-            _validate_secret_format(params.delivery.secret)
+            destination = _parse_callback_url(params.delivery.url, "events/subscribe", correlation)
+            _validate_secret_format(params.delivery.secret, "events/subscribe", correlation)
             _, principal = _verified_principal(ctx, settings)
             # Absent and explicit-null suggestions both resolve to the
             # server's finite default/max grant (Core grants only finite TTLs).
@@ -463,7 +580,12 @@ class OpenOrcEventsExtension(Extension):
                     verify_callback=_challenge_verifier(),
                 )
             except ApplicationError as error:
-                raise _project_service_error(error) from error
+                _refuse_service_error("events/subscribe", correlation, error)
+            _report_committed(
+                "events/subscribe",
+                correlation,
+                "renewed" if grant.renewed else "created",
+            )
             return {
                 "id": grant.subscription_id,
                 "refreshBefore": grant.refresh_before.isoformat(),
@@ -476,15 +598,22 @@ class OpenOrcEventsExtension(Extension):
             ctx: ServerRequestContext[Any, Any],
             params: UnsubscribeEventsParams,
         ) -> dict[str, Any]:
+            correlation = _correlation_id(ctx)
             request, _ = _verified_principal(ctx, settings)
-            _admit_named_events_method(ctx, request, params.name, "events/unsubscribe")
+            _admit_named_events_method(ctx, request, params.name, "events/unsubscribe", correlation)
             if event_descriptor(params.name) is None:
-                raise MCPError(
-                    code=_EVENTS_NOT_FOUND,
-                    message="the requested event is not available",
-                    data={"kind": "event"},
+                _refuse(
+                    "events/unsubscribe",
+                    correlation,
+                    MCPError(
+                        code=_EVENTS_NOT_FOUND,
+                        message="the requested event is not available",
+                        data={"kind": "event"},
+                    ),
                 )
-            destination = _parse_callback_url(params.delivery.url)
+            destination = _parse_callback_url(
+                params.delivery.url, "events/unsubscribe", correlation
+            )
             _, principal = _verified_principal(ctx, settings)
             try:
                 await asyncio.to_thread(
@@ -497,7 +626,8 @@ class OpenOrcEventsExtension(Extension):
                     now=datetime.now(UTC),
                 )
             except ApplicationError as error:
-                raise _project_service_error(error) from error
+                _refuse_service_error("events/unsubscribe", correlation, error)
+            _report_committed("events/unsubscribe", correlation, "removed")
             return {"resultType": "complete"}
 
         return [
