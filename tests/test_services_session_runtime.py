@@ -62,6 +62,7 @@ from openorc.observability import (
     TASK_ID,
     WORKFLOW_ROLE,
     WORKSPACE_ID,
+    admission_diagnostic_context_snapshot,
     injected_tracer_source,
 )
 from openorc.persistence.pool import DatabasePool
@@ -2849,3 +2850,71 @@ def test_recognized_hub_admission_refusal_marks_the_receipt_refused() -> None:
         "update openorc.task_hub_run_receipts" in sql and "set status = 'admitted'" in sql
         for sql, _ in conn.executed
     )
+
+
+class _AdmissionSnapshotDouble(_DetachedAdapterDouble):
+    """Detached adapter double recording the #564 scoped diagnostic context
+    at its admission boundary — the regression witness that the detached
+    establishment dispatch binds the positively known identifiers."""
+
+    def __init__(self, allocation: Any, admission_outcomes: list[Any]) -> None:
+        super().__init__(allocation, admission_outcomes)
+        self.admission_snapshots: list[Any] = []
+
+    def admit_detached_turn(self, session_id: str, content: str) -> Any:
+        self.admission_snapshots.append(admission_diagnostic_context_snapshot())
+        return super().admit_detached_turn(session_id, content)
+
+
+def test_detached_establishment_admission_binds_the_real_identifiers() -> None:
+    """The detached establishment admission binds the exact Workspace, Task,
+    operation, just-recorded provisional receipt id, and the attempt's OWN
+    kind/id around the enqueue call (issue #612); nothing is invented and
+    the binding never leaks past the call."""
+    owner_profile_id = uuid.uuid4()
+    workspace_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    binding = _session_row(workspace_id, task_id, "producer", connection_id)
+    receipt_row = _initialization_receipt_row(workspace_id, task_id, binding[0])
+    conn = ScriptedConnection(
+        _dispatch_results(
+            workspace_id,
+            owner_profile_id,
+            task_id,
+            connection_id,
+            binding_row=binding,
+            receipt_row=receipt_row,
+            attach_receipt_rows=[
+                receipt_row,
+                _initialization_receipt_row(
+                    workspace_id, task_id, binding[0], status="admitted", run_id="run-324"
+                ),
+            ],
+            final_binding_row=binding,
+        )
+    )
+    kwargs = _dispatch_kwargs(workspace_id, task_id)
+    adapter = _AdmissionSnapshotDouble(
+        AgentSessionAllocation(external_session_id="ext-9"),
+        [AgentTurnAdmission(turn_reference="run-324")],
+    )
+
+    dispatch_task_agent_session_establishment(
+        _pool(conn),
+        adapter,  # type: ignore[arg-type]
+        **kwargs,
+        observation_registrar=_RecordingRegistrar(),  # type: ignore[arg-type]
+    )
+
+    assert len(adapter.admission_snapshots) == 1
+    snapshot = adapter.admission_snapshots[0]
+    assert snapshot is not None
+    assert snapshot.workspace_id == str(workspace_id)
+    assert snapshot.task_id == str(task_id)
+    assert snapshot.operation == "session_initialization"
+    assert snapshot.receipt_id == str(receipt_row[0])
+    assert snapshot.attempt_kind == "planning_bootstrap_claim"
+    assert snapshot.attempt_id == str(kwargs["original_attempt_id"])
+    assert snapshot.send_claim_id is None
+    assert admission_diagnostic_context_snapshot() is None

@@ -30,14 +30,23 @@ The collector is diagnostic handoff plumbing only: it is never workflow
 authority, never durable state, never a session/queue identity, and never
 read on the success path. Recording is optional everywhere (``None`` disables
 it), so existing callers stay source-compatible and the coordinator fails
-closed when a failing invocation produced no identity at all.
+closed when a failing invocation produced no identity at all. The optional
+runtime-failure annotations (issue #612) extend the same discipline: the
+exact failing call's positively known role and bounded initialization
+context are bound at the call boundary, snapshotted for an escaping failure
+before the binding resets, and consumed at most once — they are part of no
+attempt identity and never authority.
 """
 
 from __future__ import annotations
 
+import re
+from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 from uuid import UUID
 
+from openorc.domain.connections import WorkflowRole
 from openorc.domain.operational_failures import (
     GitHubMergeOperation,
     ImplementationAuthorizationPresentationOperation,
@@ -47,7 +56,41 @@ from openorc.domain.operational_failures import (
 )
 from openorc.domain.pending_interactions import PendingTaskRuntimeInteractionOperation
 
-__all__ = ["InvocationAttemptEvidence", "ProducedAttemptIdentity"]
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+__all__ = [
+    "InvocationAttemptEvidence",
+    "ProducedAttemptIdentity",
+    "RUNTIME_CONTEXT_ALLOWLIST",
+    "RuntimeFailureAnnotations",
+]
+
+# The closed bounded runtime-context vocabulary (issue #612): the caller-
+# positively-known establishment context the failing call carries. Initial
+# establishment (session initialization) is distinguished from later calls
+# on the same claim (for example a Producer-only workspace preparation)
+# because only the establishment call carries the initialization label.
+RUNTIME_CONTEXT_ALLOWLIST: frozenset[str] = frozenset({"session_initialization"})
+
+# The bounded machine-identifier shape of the runtime-context label.
+_CONTEXT_LABEL_PATTERN = re.compile(r"[a-z][a-z0-9_]*")
+_MAX_CONTEXT_LABEL_LENGTH = 64
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeFailureAnnotations:
+    """The bounded safe annotations of the exact failing runtime call.
+
+    The establishment caller's positively known workflow role and bounded
+    initialization context, bound at the call boundary — never durable, part
+    of no attempt identity, never workflow authority, and never carrying
+    payload content. Both fields degrade to absent when the caller does not
+    positively know them.
+    """
+
+    workflow_role: WorkflowRole | None = None
+    runtime_context: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +128,7 @@ class InvocationAttemptEvidence:
     def __init__(self) -> None:
         self._identities: list[ProducedAttemptIdentity] = []
         self._current_task_token: UUID | None = None
+        self._pending_failure_annotations = RuntimeFailureAnnotations()
 
     def record_attempt(
         self,
@@ -133,6 +177,61 @@ class InvocationAttemptEvidence:
         if not isinstance(token, UUID):
             raise TypeError("the recorded task state token must be a UUID")
         self._current_task_token = token
+
+    @contextmanager
+    def runtime_establishment_scope(
+        self,
+        *,
+        role: WorkflowRole,
+        runtime_context: str | None = None,
+    ) -> Iterator[None]:
+        """Bind the failing-call role/initialization annotations (issue #612).
+
+        Bound around ONE runtime call whose caller positively knows the
+        exact workflow role (an establishment, a workspace preparation, a
+        detached dispatch). On an exception escaping the scope, the exact
+        bound annotations are snapshotted for the escaping failure BEFORE
+        the active binding is reset — the coordinator catches only after
+        Level 1 unwinds, so the active binding alone would already be
+        cleared when it reads. On a normal exit nothing is snapshotted: a
+        later call on the same invocation binds its own annotations, so a
+        Reviewer establishment failure never leaks onto a later
+        Producer-only workspace-preparation failure, and the initialization
+        label is carried only by the calls that are initial establishment.
+        Annotations are never durable, part of no attempt identity, and
+        never workflow authority.
+        """
+        if not isinstance(role, WorkflowRole):
+            raise TypeError("the establishment role must be a WorkflowRole value")
+        if runtime_context is not None and (
+            not isinstance(runtime_context, str)
+            or len(runtime_context) > _MAX_CONTEXT_LABEL_LENGTH
+            or _CONTEXT_LABEL_PATTERN.fullmatch(runtime_context) is None
+            or runtime_context not in RUNTIME_CONTEXT_ALLOWLIST
+        ):
+            raise TypeError(
+                "the establishment runtime context must be None or a member of "
+                "RUNTIME_CONTEXT_ALLOWLIST"
+            )
+        try:
+            yield
+        except BaseException:
+            self._pending_failure_annotations = RuntimeFailureAnnotations(
+                workflow_role=role, runtime_context=runtime_context
+            )
+            raise
+
+    def consume_failure_annotations(self) -> RuntimeFailureAnnotations:
+        """The snapshotted annotations of the escaping failure, read once.
+
+        The pending slot is atomically cleared on read, so a later failing
+        call on the same invocation can never inherit an earlier call's
+        annotations; a call that fails outside any establishment scope
+        yields the absent annotations.
+        """
+        annotations = self._pending_failure_annotations
+        self._pending_failure_annotations = RuntimeFailureAnnotations()
+        return annotations
 
     @property
     def latest_identity(self) -> ProducedAttemptIdentity | None:

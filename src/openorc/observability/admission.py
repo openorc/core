@@ -18,7 +18,11 @@ copy of workflow state:
 
 Safety is structural: stage and reason are validated against closed
 allowlists before emission (unfamiliar values degrade to ``unknown``), and
-only the bound safe identifiers may appear. No arbitrary error text, raw
+only the bound safe identifiers may appear. The optional attempt identity
+(issue #612) carries the committed attempt's own kind label and id under
+their own bounded fields — never reshaped into a send claim — and every
+field is validated at the emission boundary, so no arbitrary text can pass.
+No arbitrary error text, raw
 native codes, native request IDs, payloads, prompts, endpoints, credentials,
 transcripts, or private environment details can pass through this boundary.
 Diagnostics are never workflow authority: they never authorize settlement,
@@ -28,6 +32,8 @@ retry, redispatch, or release.
 from __future__ import annotations
 
 import logging
+import re
+import uuid as uuid_module
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
@@ -36,6 +42,8 @@ from dataclasses import dataclass
 from openorc.observability.attributes import (
     DETACHED_TURN_RECEIPT_ID,
     OPERATION,
+    ORIGINAL_ATTEMPT_ID,
+    ORIGINAL_ATTEMPT_KIND,
     RUNTIME_ADMISSION_ELAPSED_MS,
     RUNTIME_ADMISSION_REASON,
     RUNTIME_ADMISSION_STAGE,
@@ -88,20 +96,35 @@ ADMISSION_REASON_ALLOWLIST: frozenset[str] = frozenset(
 
 logger = logging.getLogger(__name__)
 
+# The bounded safe shapes of the optional attempt-identity fields (issue
+# #612): the kind label is a lowercase snake_case machine identifier of
+# bounded length and the id a parseable UUID string, so arbitrary text can
+# never pass through this boundary.
+_MACHINE_IDENTIFIER = re.compile(r"[a-z][a-z0-9_]*")
+_MAX_ATTEMPT_LABEL_LENGTH = 64
+
 
 @dataclass(frozen=True)
 class AdmissionDiagnosticContext:
     """The bounded safe identifiers of one committed dispatch attempt.
 
     Bound around one admission call on the calling thread; never durable,
-    never workflow authority, and never carrying payload content.
+    never workflow authority, and never carrying payload content. The
+    optional attempt identity (issue #612) carries the committed attempt's
+    OWN kind label and id — a bootstrap claim is never reshaped into a send
+    claim — and the optional receipt is the positively recorded
+    detached-turn receipt when the composition recorded one before the
+    admission. Absent identifiers render ``unknown`` in the warning; none
+    is ever invented.
     """
 
     workspace_id: str
     task_id: str
     operation: str
-    send_claim_id: str
-    receipt_id: str
+    send_claim_id: str | None = None
+    receipt_id: str | None = None
+    attempt_kind: str | None = None
+    attempt_id: str | None = None
 
 
 _ADMISSION_DIAGNOSTIC_CONTEXT: ContextVar[AdmissionDiagnosticContext | None] = ContextVar(
@@ -115,8 +138,10 @@ def admission_diagnostic_context(
     workspace_id: str,
     task_id: str,
     operation: str,
-    send_claim_id: str,
-    receipt_id: str,
+    send_claim_id: str | None = None,
+    receipt_id: str | None = None,
+    attempt_kind: str | None = None,
+    attempt_id: str | None = None,
 ) -> Iterator[None]:
     """Bind the committed attempt's safe identifiers around one admission
     call; the binding is always reset (the context manager's ``finally``),
@@ -129,6 +154,8 @@ def admission_diagnostic_context(
             operation=operation,
             send_claim_id=send_claim_id,
             receipt_id=receipt_id,
+            attempt_kind=attempt_kind,
+            attempt_id=attempt_id,
         )
     )
     try:
@@ -140,6 +167,14 @@ def admission_diagnostic_context(
 def admission_diagnostic_context_snapshot() -> AdmissionDiagnosticContext | None:
     """The currently bound attempt identifiers, or ``None`` when unbound."""
     return _ADMISSION_DIAGNOSTIC_CONTEXT.get()
+
+
+def _parseable_uuid(value: str) -> bool:
+    try:
+        uuid_module.UUID(value)
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 def emit_runtime_admission_uncertain(
@@ -165,16 +200,42 @@ def emit_runtime_admission_uncertain(
     )
     elapsed = int(round(max(0.0, float(elapsed_ms))))
     context = _ADMISSION_DIAGNOSTIC_CONTEXT.get()
+    attempt_kind = (
+        context.attempt_kind
+        if context is not None
+        and isinstance(context.attempt_kind, str)
+        and _MACHINE_IDENTIFIER.fullmatch(context.attempt_kind) is not None
+        and len(context.attempt_kind) <= _MAX_ATTEMPT_LABEL_LENGTH
+        else None
+    )
+    attempt_id = (
+        context.attempt_id
+        if context is not None
+        and isinstance(context.attempt_id, str)
+        and len(context.attempt_id) <= _MAX_ATTEMPT_LABEL_LENGTH
+        and _parseable_uuid(context.attempt_id)
+        else None
+    )
+    send_claim = context.send_claim_id if context is not None else None
+    receipt = context.receipt_id if context is not None else None
     fields = [
         f"workspace_id={context.workspace_id if context is not None else 'unknown'}",
         f"task_id={context.task_id if context is not None else 'unknown'}",
         f"operation={context.operation if context is not None else 'unknown'}",
-        f"send_claim_id={context.send_claim_id if context is not None else 'unknown'}",
-        f"receipt_id={context.receipt_id if context is not None else 'unknown'}",
-        f"stage={safe_stage}",
-        f"reason={safe_reason}",
-        f"elapsed_ms={elapsed}",
+        f"send_claim_id={send_claim if send_claim is not None else 'unknown'}",
+        f"receipt_id={receipt if receipt is not None else 'unknown'}",
     ]
+    if attempt_kind is not None:
+        fields.append(f"attempt_kind={attempt_kind}")
+    if attempt_id is not None:
+        fields.append(f"attempt_id={attempt_id}")
+    fields.extend(
+        [
+            f"stage={safe_stage}",
+            f"reason={safe_reason}",
+            f"elapsed_ms={elapsed}",
+        ]
+    )
     extra: dict[str, str | int] = {
         RUNTIME_ADMISSION_STAGE: safe_stage,
         RUNTIME_ADMISSION_REASON: safe_reason,
@@ -186,8 +247,14 @@ def emit_runtime_admission_uncertain(
                 WORKSPACE_ID: context.workspace_id,
                 TASK_ID: context.task_id,
                 OPERATION: context.operation,
-                SEND_CLAIM_ID: context.send_claim_id,
-                DETACHED_TURN_RECEIPT_ID: context.receipt_id,
             }
         )
+        if context.send_claim_id is not None:
+            extra[SEND_CLAIM_ID] = context.send_claim_id
+        if context.receipt_id is not None:
+            extra[DETACHED_TURN_RECEIPT_ID] = context.receipt_id
+        if attempt_kind is not None:
+            extra[ORIGINAL_ATTEMPT_KIND] = attempt_kind
+        if attempt_id is not None:
+            extra[ORIGINAL_ATTEMPT_ID] = attempt_id
     logger.warning("runtime_admission_uncertain %s", " ".join(fields), extra=extra)

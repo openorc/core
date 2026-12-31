@@ -38,9 +38,16 @@ GITHUB_HEAD_SHA = "openorc.github_head_sha"
 RQ_JOB_ID = "openorc.rq_job_id"
 SEND_CLAIM_ID = "openorc.send_claim_id"
 DETACHED_TURN_RECEIPT_ID = "openorc.detached_turn_receipt_id"
+ORIGINAL_ATTEMPT_KIND = "openorc.original_attempt_kind"
+ORIGINAL_ATTEMPT_ID = "openorc.original_attempt_id"
+EFFECT_ATTEMPT_ID = "openorc.effect_attempt_id"
+RUNTIME_CONTEXT = "openorc.runtime_context"
 RUNTIME_ADMISSION_STAGE = "openorc.runtime_admission_stage"
 RUNTIME_ADMISSION_REASON = "openorc.runtime_admission_reason"
 RUNTIME_ADMISSION_ELAPSED_MS = "openorc.runtime_admission_elapsed_ms"
+RUNTIME_FAILURE_STAGE = "openorc.runtime_failure_stage"
+RUNTIME_FAILURE_REASON = "openorc.runtime_failure_reason"
+RUNTIME_FAILURE_ELAPSED_MS = "openorc.runtime_failure_elapsed_ms"
 
 
 def annotate_span(

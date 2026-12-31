@@ -28,6 +28,7 @@ from typing import Any
 
 import pytest
 
+from openorc.adapters.agent_runtime.errors import AgentRuntimeDeliveryUncertainError
 from openorc.adapters.cline import (
     ClineBackendUncertainOutcomeError,
     ClineBridgeProcessBackend,
@@ -54,6 +55,7 @@ from openorc.adapters.cline.bridge_process import (
     _default_entrypoint_path,
     _SubscriptionEntry,
 )
+from openorc.adapters.cline.classification import classify_backend_failure
 from openorc.observability import (
     admission_diagnostic_context,
     admission_diagnostic_context_snapshot,
@@ -2071,6 +2073,134 @@ def test_non_enqueue_uncertain_failure_emits_no_admission_warning(
     backend.dispose()
 
     assert _uncertain_admission_warnings(caplog) == []
+
+
+# --- normalized runtime-failure detail through the real bridge path (issue
+# --- #612) ---------------------------------------------------------------
+
+
+def test_enqueue_diagnostic_survives_normalization_with_attempt_identity(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The observed stage/reason reach the normalized report through the real
+    bridge-to-classifier conversion, with the attempt identity carried under
+    its own fields — never injected at the test seam."""
+    caplog.set_level(logging.WARNING)
+    script = {
+        "outcomes": {
+            "enqueue": [
+                {
+                    "error": {
+                        "kind": "uncertain_outcome",
+                        "diagnostic": {"stage": "hub_acquire", "reason": "connect_timeout"},
+                    }
+                }
+            ]
+        }
+    }
+    command, child_env, record_path = _scripted_child(tmp_path, "enqueue-612", script)
+    backend = _make_backend(command, child_env)
+    backend.connect(_remote_config())
+    backend.start(_start_request())
+    workspace_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    claim_token = uuid.uuid4()
+    receipt_id = uuid.uuid4()
+    with (
+        admission_diagnostic_context(
+            workspace_id=str(workspace_id),
+            task_id=str(task_id),
+            operation="planning_bootstrap_prepare",
+            receipt_id=str(receipt_id),
+            attempt_kind="planning_bootstrap_claim",
+            attempt_id=str(claim_token),
+        ),
+        pytest.raises(ClineBackendUncertainOutcomeError) as excinfo,
+    ):
+        backend.enqueue("sess-1", "turn")
+    assert admission_diagnostic_context_snapshot() is None
+    backend.dispose()
+
+    # The admission seam owns the detail: the single #564 warning carries the
+    # bound identifiers (the claim under its OWN attempt fields, never as a
+    # send claim) plus the observed evidence.
+    warnings = _uncertain_admission_warnings(caplog)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "attempt_kind=planning_bootstrap_claim" in message
+    assert f"attempt_id={claim_token}" in message
+    assert "send_claim_id=unknown" in message
+    assert f"receipt_id={receipt_id}" in message
+    assert "stage=hub_acquire" in message
+    assert "reason=connect_timeout" in message
+    record = warnings[0]
+    assert record.__dict__["openorc.original_attempt_kind"] == "planning_bootstrap_claim"
+    assert record.__dict__["openorc.original_attempt_id"] == str(claim_token)
+    assert record.__dict__["openorc.detached_turn_receipt_id"] == str(receipt_id)
+
+    # The backend error carries exactly the observed evidence with the
+    # admission seam's ownership, and no caught backend chain remains.
+    error = excinfo.value
+    assert error.admission_stage == "hub_acquire"
+    assert error.admission_reason == "connect_timeout"
+    assert error.diagnostic_owner == "runtime_admission_warning"
+    assert error.__cause__ is None and error.__context__ is None
+
+    # The real conversion lands the observed stage/reason on the normalized
+    # report with the exact uncertainty subtype preserved.
+    failure = classify_backend_failure(error, operation="enqueue")
+    assert type(failure) is AgentRuntimeDeliveryUncertainError
+    detail = failure.failure_detail
+    assert detail is not None
+    assert detail.operation == "hub_acquire"
+    assert detail.reason == "connect_timeout"
+    assert detail.elapsed_ms is None
+    assert detail.diagnostic_owner == "runtime_admission_warning"
+    # The evidence never changes the classification or authorizes a resend.
+    enqueue_calls = [call for call in _recorded_calls(record_path) if call["method"] == "enqueue"]
+    assert len(enqueue_calls) == 1
+
+
+def test_non_enqueue_timeout_reason_flows_to_the_shared_handoff(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A non-enqueue uncertain timeout keeps its observed reason through
+    normalization with the shared-handoff ownership; the admission emitter
+    stays enqueue-only."""
+    caplog.set_level(logging.WARNING)
+    script = {
+        "outcomes": {
+            "list_runs": [
+                {
+                    "error": {
+                        "kind": "uncertain_outcome",
+                        "diagnostic": {"reason": "command_timeout"},
+                    }
+                }
+            ]
+        }
+    }
+    command, child_env, _ = _scripted_child(tmp_path, "list-runs-612", script)
+    backend = _make_backend(command, child_env)
+    backend.connect(_remote_config())
+    with pytest.raises(ClineBackendUncertainOutcomeError) as excinfo:
+        backend.list_runs("sess-1")
+    backend.dispose()
+
+    # No admission warning: the #564 emitter is enqueue-only.
+    assert _uncertain_admission_warnings(caplog) == []
+
+    error = excinfo.value
+    assert error.admission_reason == "command_timeout"
+    assert error.admission_stage is None
+    assert error.diagnostic_owner == "task_workflow_handoff"
+    failure = classify_backend_failure(error, operation="list_runs")
+    assert type(failure) is AgentRuntimeDeliveryUncertainError
+    detail = failure.failure_detail
+    assert detail is not None
+    assert detail.operation == "list_runs"
+    assert detail.reason == "command_timeout"
+    assert detail.diagnostic_owner == "task_workflow_handoff"
 
 
 def test_list_runs_returns_status_only_records_opaquely(tmp_path: Path) -> None:

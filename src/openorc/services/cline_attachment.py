@@ -64,6 +64,7 @@ Boundary and discipline:
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
@@ -72,7 +73,11 @@ from typing import Final
 from uuid import UUID
 
 from openorc.adapters.agent_runtime.discovery import ProviderModelDiscovery
-from openorc.adapters.agent_runtime.errors import AgentRuntimeUncertainOutcomeError
+from openorc.adapters.agent_runtime.errors import (
+    AgentRuntimeError,
+    AgentRuntimeUncertainOutcomeError,
+    attach_runtime_failure_elapsed,
+)
 from openorc.adapters.cline.adapter import ClineAdapter
 from openorc.adapters.cline.bridge_process import ClineBridgeProcessBackend
 from openorc.adapters.cline.classification import classify_backend_failure
@@ -440,6 +445,8 @@ def attach_cline_runtime(
         # stop/abort/delete and never replaces a session. ---
         backend = backend_factory()
         try:
+            connect_failure: AgentRuntimeError | None = None
+            connect_started = time.monotonic()
             try:
                 backend.connect(
                     ClineRemoteConfig(
@@ -450,10 +457,20 @@ def attach_cline_runtime(
                 )
             except ClineSdkBackendError as error:
                 # Known taxonomy failures translate through the normalized
-                # seam; unexpected exceptions and cancellation propagate
-                # unchanged — both through the guaranteed disposal below.
-                failure = classify_backend_failure(error, operation=_CONNECT_OPERATION)
-                if isinstance(failure, AgentRuntimeUncertainOutcomeError):
+                # seam, with the measured connect elapsed recorded on the
+                # bounded detail (issue #612); the backend error object is
+                # discarded and the application conversion raises after the
+                # failing handler exits, so it is never reachable through
+                # ``__context__``. Unexpected exceptions and cancellation
+                # propagate unchanged — both through the guaranteed disposal
+                # below.
+                connect_failure = attach_runtime_failure_elapsed(
+                    classify_backend_failure(error, operation=_CONNECT_OPERATION),
+                    operation=_CONNECT_OPERATION,
+                    elapsed_ms=(time.monotonic() - connect_started) * 1000.0,
+                )
+            if connect_failure is not None:
+                if isinstance(connect_failure, AgentRuntimeUncertainOutcomeError):
                     logger.warning(
                         "cline runtime attachment ended with an uncertain outcome; "
                         "local bridge resources are released"
@@ -461,10 +478,10 @@ def attach_cline_runtime(
                     raise ExternalOperationUncertainError(
                         "the outcome of the cline runtime attachment is unknown; "
                         "no workflow effect was dispatched and nothing is retried here"
-                    ) from failure
+                    ) from connect_failure
                 raise ExternalOperationFailedError(
                     "the cline runtime attachment failed before any workflow effect"
-                ) from failure
+                ) from connect_failure
 
             resolver = DurableClineConstructionContextResolver(
                 pool,
@@ -586,6 +603,8 @@ def _attach_cline_discovery(
         # backend's own dispose is idempotent and local-only. ---
         backend = backend_factory()
         try:
+            connect_failure: AgentRuntimeError | None = None
+            connect_started = time.monotonic()
             try:
                 backend.connect(
                     ClineRemoteConfig(
@@ -595,8 +614,18 @@ def _attach_cline_discovery(
                     )
                 )
             except ClineSdkBackendError as error:
-                failure = classify_backend_failure(error, operation=_CONNECT_OPERATION)
-                if isinstance(failure, AgentRuntimeUncertainOutcomeError):
+                # The normalized translation records the measured connect
+                # elapsed on the bounded detail (issue #612); the backend
+                # error object is discarded and the application conversion
+                # raises after the failing handler exits, so it is never
+                # reachable through ``__context__``.
+                connect_failure = attach_runtime_failure_elapsed(
+                    classify_backend_failure(error, operation=_CONNECT_OPERATION),
+                    operation=_CONNECT_OPERATION,
+                    elapsed_ms=(time.monotonic() - connect_started) * 1000.0,
+                )
+            if connect_failure is not None:
+                if isinstance(connect_failure, AgentRuntimeUncertainOutcomeError):
                     logger.warning(
                         "cline discovery attachment ended with an uncertain outcome; "
                         "local bridge resources are released"
@@ -604,10 +633,10 @@ def _attach_cline_discovery(
                     raise ExternalOperationUncertainError(
                         "the outcome of the cline runtime attachment is unknown; "
                         "no discovery read was dispatched and nothing is retried here"
-                    ) from failure
+                    ) from connect_failure
                 raise ExternalOperationFailedError(
                     "the cline runtime attachment failed before any discovery read"
-                ) from failure
+                ) from connect_failure
             yield ClineProviderDiscovery(backend)
         finally:
             backend.dispose()

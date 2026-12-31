@@ -56,7 +56,12 @@ SDK step reported by the bridge, or the observed local bridge-process step
 when SDK progress is unavailable — and the calling thread emits one
 searchable ``runtime_admission_uncertain`` warning before backend failure
 normalization discards the evidence. Evidence is never delivery, refusal, or
-Hub-acceptance proof and never changes the outcome classification.
+Hub-acceptance proof and never changes the outcome classification. The
+emission and the detail ownership are enqueue-only (issue #612): a
+non-enqueue uncertain reply carries its decoded bounded transport reason
+through normalization into the shared workflow-failure handoff instead, and
+each converted backend error carries exactly the evidence its branch
+observed and emitted, stamped with the closed diagnostic-owner member.
 
 Concurrency discipline: request frames are written atomically under a
 short write lock (never held while awaiting a reply), a dedicated reader
@@ -399,13 +404,36 @@ def _decode_admission_diagnostic(data: dict[str, Any]) -> tuple[str | None, str 
     return stage, reason
 
 
+def _decode_uncertain_reason(data: dict[str, Any]) -> str | None:
+    """Decode the bounded transport reason of a non-enqueue uncertain reply
+    (issue #612).
+
+    The bridge attaches the reason-only bounded diagnostic of a mapped
+    qualified native evidence code (for example a command timeout) to its
+    uncertain replies. Only the reason is read here — a non-enqueue
+    operation has no admission stage — and an absent, malformed, or
+    unfamiliar value reports no evidence at all. The reason never changes
+    the uncertain-outcome classification.
+    """
+    diagnostic = data.get("diagnostic")
+    if not isinstance(diagnostic, dict):
+        return None
+    reason = diagnostic.get("reason")
+    if not isinstance(reason, str) or reason not in _ADMISSION_REASON_ALLOWLIST:
+        return None
+    return reason
+
+
 def _classify_error(error: Any, method: str | None = None) -> _Failure:
     """Map one wire ``error`` body onto the bounded failure classification.
 
     Unknown or malformed classifications resolve conservatively as an
     uncertain outcome; nothing received from the wire is ever embedded in a
     raised error. Uncertain enqueue errors additionally decode the bounded
-    admission diagnostic evidence (issue #564).
+    admission diagnostic evidence (issue #564); uncertain non-enqueue
+    replies decode the bounded transport reason only (issue #612) — an
+    observed timeout is never reported as unknown merely because the effect
+    is unproven.
     """
     if not isinstance(error, dict):
         return _UNCERTAIN_FAILURE
@@ -422,6 +450,8 @@ def _classify_error(error: Any, method: str | None = None) -> _Failure:
         if kind == "uncertain_outcome" and method == "enqueue":
             stage, admission_reason = _decode_admission_diagnostic(data)
             return _Failure(kind=kind, admission_stage=stage, admission_reason=admission_reason)
+        if kind == "uncertain_outcome":
+            return _Failure(kind=kind, admission_reason=_decode_uncertain_reason(data))
         return _Failure(kind=kind)
     if kind == "sdk_operation_rejected":
         code = data.get("code")
@@ -439,8 +469,15 @@ def _classify_error(error: Any, method: str | None = None) -> _Failure:
     return _UNCERTAIN_FAILURE
 
 
-def _failure_to_error(failure: _Failure) -> ClineSdkBackendError:
-    """Convert one classified wire failure into exactly one D2 backend error."""
+def _failure_to_error(failure: _Failure, *, method: str | None = None) -> ClineSdkBackendError:
+    """Convert one classified wire failure into exactly one D2 backend error.
+
+    An uncertain outcome carries the bounded admission-diagnostic evidence
+    the seam positively observed (issue #612), stamped with the closed
+    diagnostic-owner member: the enqueue admission seam when IT already
+    emitted the searchable #564 warning for this evidence, else the shared
+    workflow-failure handoff. The evidence never changes the error class.
+    """
     if failure.kind == "remote_attachment_rejected":
         return ClineRemoteAttachmentRejectedError()
     if failure.kind == "remote_attachment_unavailable":
@@ -456,7 +493,16 @@ def _failure_to_error(failure: _Failure) -> ClineSdkBackendError:
         reason = failure.reason
         assert reason is not None  # classification guarantees a validated machine reason
         return ClineBridgeProtocolError(reason)
-    return ClineBackendUncertainOutcomeError()
+    return ClineBackendUncertainOutcomeError(
+        admission_stage=failure.admission_stage,
+        admission_reason=failure.admission_reason,
+        diagnostic_owner=(
+            "runtime_admission_warning"
+            if method == "enqueue"
+            and (failure.admission_stage is not None or failure.admission_reason is not None)
+            else "task_workflow_handoff"
+        ),
+    )
 
 
 def _decode_result(method: str, value: Any) -> Any:
@@ -779,7 +825,10 @@ class _BridgeAttachment:
         failure (issue #564) is emitted as one searchable warning on this
         calling thread before backend failure normalization discards it —
         exactly once per call, never as delivery or refusal evidence, and
-        never as authority for settlement, retry, or redispatch.
+        never as authority for settlement, retry, or redispatch. Non-enqueue
+        operations have no admission context, so their evidence is never
+        emitted here: it flows through normalization into the shared
+        workflow-failure handoff (issue #612) instead.
         """
         if not pending.event.wait(self._request_timeout):
             with self._lock:
@@ -800,15 +849,20 @@ class _BridgeAttachment:
         if ok:
             return outcome
         if isinstance(outcome, _Failure):
-            if outcome.kind == "uncertain_outcome" and (
-                outcome.admission_stage is not None or outcome.admission_reason is not None
+            # Issue #612: only the enqueue admission seam emits the #564
+            # warning and owns the diagnostic detail; non-enqueue evidence
+            # stays owned by the shared handoff and is never emitted here.
+            if (
+                pending.method == "enqueue"
+                and outcome.kind == "uncertain_outcome"
+                and (outcome.admission_stage is not None or outcome.admission_reason is not None)
             ):
                 emit_runtime_admission_uncertain(
                     stage=outcome.admission_stage,
                     reason=outcome.admission_reason,
                     elapsed_ms=(time.monotonic() - pending.started) * 1000.0,
                 )
-            raise _failure_to_error(outcome)
+            raise _failure_to_error(outcome, method=pending.method)
         raise ClineBackendUncertainOutcomeError()
 
     def resolve(self, pending: _PendingCall, outcome: tuple[bool, Any]) -> None:
@@ -1343,12 +1397,20 @@ class ClineBridgeProcessBackend:
                 # The frame was not reliably delivered: the observed local
                 # step is the write failure (issue #564). One bounded warning
                 # on this calling thread; never delivery or refusal evidence.
+                # The constructed backend error carries exactly the evidence
+                # this branch observed and emitted, with the admission seam's
+                # ownership (issue #612).
                 emit_runtime_admission_uncertain(
                     stage="bridge_write_failed",
                     reason=None,
                     elapsed_ms=(time.monotonic() - started) * 1000.0,
                 )
-            serialization_failed = ClineBackendUncertainOutcomeError()
+                serialization_failed = ClineBackendUncertainOutcomeError(
+                    admission_stage="bridge_write_failed",
+                    diagnostic_owner="runtime_admission_warning",
+                )
+            else:
+                serialization_failed = ClineBackendUncertainOutcomeError()
         else:
             serialization_failed = None
         if serialization_failed is not None:

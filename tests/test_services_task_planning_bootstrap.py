@@ -31,6 +31,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import StatusCode
 
 from openorc.adapters.agent_runtime.contract import AgentRuntimeAdapter
+from openorc.adapters.agent_runtime.detached import AgentTurnAdmission
 from openorc.adapters.agent_runtime.errors import (
     AgentRuntimeDeliveryUncertainError,
     AgentRuntimeTimeoutError,
@@ -41,7 +42,12 @@ from openorc.domain.connections import WorkflowRole
 from openorc.domain.pending_interactions import PendingTaskRuntimeInteractionOperation
 from openorc.domain.sessions import TaskSessionLifecycleStatus
 from openorc.domain.tasks import TaskStatus
-from openorc.observability import TASK_ID, WORKSPACE_ID, injected_tracer_source
+from openorc.observability import (
+    TASK_ID,
+    WORKSPACE_ID,
+    admission_diagnostic_context_snapshot,
+    injected_tracer_source,
+)
 from openorc.persistence.pool import DatabasePool
 from openorc.protocol.interaction import PrepareWorkspaceInteraction
 from openorc.protocol.models import WORKSPACE_RESULT_FAMILY
@@ -2501,3 +2507,108 @@ class _RecordingRegistrar:
 
     def register_session(self, **kwargs: Any) -> None:
         self.session_registrations.append(dict(kwargs))
+
+
+class _AdmissionSnapshotAdapter(FakeAgentRuntimeAdapter):
+    """Fake adapter recording the #564 scoped diagnostic context at its
+    admission boundary — the regression witness that the detached
+    bootstrap admission binds the positively known identifiers."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.admission_snapshots: list[Any] = []
+
+    def admit_detached_turn(self, session_id: str, content: str) -> AgentTurnAdmission:
+        self.admission_snapshots.append(admission_diagnostic_context_snapshot())
+        return super().admit_detached_turn(session_id, content)
+
+
+def test_detached_prepare_admission_binds_the_real_identifiers() -> None:
+    """The detached bootstrap PREPARE admission binds the exact Workspace,
+    Task, operation, just-recorded receipt id, and the claim's OWN attempt
+    kind/id around the enqueue call (issue #612) — a bootstrap claim is
+    never reshaped into a send claim, and no receipt is invented."""
+    env = _Bootstrap()
+    claim_token = uuid.uuid4()
+    producer_ready = env.producer_ready_row
+    reviewer_ready = env.reviewer_ready_row
+    receipt_row = _detached_prepare_receipt_row(env, producer_ready[0], claim_token)
+    receipt_id = receipt_row[0]
+    results = [
+        *_entry_results(
+            env.workspace_id,
+            env.owner_profile_id,
+            env.post_claim_task_row,
+            claim=(claim_token,),
+            producer_row=producer_ready,
+            reviewer_row=reviewer_ready,
+            claim_write_result=None,
+            post_claim_task_row=None,
+            claim_evidence_row=(claim_token, _OBSERVED, None, None),
+            classifier_results=(
+                None,
+                None,
+                _settled_initialization_receipt_row(
+                    env.workspace_id, env.task_id, producer_ready[0], "ext-p"
+                ),
+                _settled_initialization_receipt_row(
+                    env.workspace_id, env.task_id, reviewer_ready[0], "ext-r"
+                ),
+            ),
+        ),
+        *_recheck_results(
+            env.post_claim_task_row,
+            (claim_token,),
+            producer_ready,
+            reviewer_ready,
+        ),
+        *_base_repository_results(producer_ready, env.connection_row, env.repository_row),
+        (claim_token, _OBSERVED, None, None),  # the pre-check's evidence read
+        (claim_token, _OBSERVED, None, None),  # the dispatch transaction's evidence read
+        True,  # the durable PREPARE-dispatch marker
+        receipt_row,  # the detached-turn receipt insert
+    ]
+    conn = ScriptedConnection(results)
+    producer = _AdmissionSnapshotAdapter()
+    producer.queue_creation(session_ready_candidate())
+    reviewer = FakeAgentRuntimeAdapter()
+    reviewer.queue_creation(session_ready_candidate())
+    runtime = _ScriptedBootstrapRuntime(
+        {WorkflowRole.PRODUCER: producer, WorkflowRole.REVIEWER: reviewer},
+        selected_configuration=dict(_SELECTED_CONFIGURATION),
+        producer_send_outcomes=(),
+    )
+    producer.allocate_detached_session(
+        AgentSessionCreationRequest(
+            workspace_id=env.workspace_id,
+            task_id=env.task_id,
+            role=WorkflowRole.PRODUCER,
+            initialization="seed",
+        )
+    )
+    producer.queue_detached_admission(AgentRuntimeTimeoutError("timed out"))
+
+    with pytest.raises(ExternalOperationUncertainError):
+        prepare_task_for_planning(
+            _pool(conn),
+            runtime,
+            workspace_id=env.workspace_id,
+            task_id=env.task_id,
+            profile_id=env.owner_profile_id,
+            expected_state_token=env.post_claim_token,
+            observation_registrar=_RecordingRegistrar(),
+            completion_handoff=_RecordingCompletionHandoff(),
+        )
+
+    assert len(producer.admission_snapshots) == 1
+    snapshot = producer.admission_snapshots[0]
+    assert snapshot is not None
+    assert snapshot.workspace_id == str(env.workspace_id)
+    assert snapshot.task_id == str(env.task_id)
+    assert snapshot.operation == "planning_bootstrap_prepare"
+    assert snapshot.receipt_id == str(receipt_id)
+    assert snapshot.attempt_kind == "planning_bootstrap_claim"
+    assert snapshot.attempt_id == str(claim_token)
+    assert snapshot.send_claim_id is None
+    # The binding never leaks past the admission call.
+    assert admission_diagnostic_context_snapshot() is None

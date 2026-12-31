@@ -41,6 +41,7 @@ from contextlib import contextmanager, suppress
 from typing import Final, Protocol
 from uuid import UUID
 
+from openorc.adapters.agent_runtime.errors import AgentRuntimeError
 from openorc.adapters.agent_runtime.telemetry import BufferedPresentationObservation
 from openorc.adapters.cline.activity import (
     ClineActivityKind,
@@ -346,6 +347,8 @@ class ClineHubTurnObservationSource:
                     DetachedTurnObservationSourceError.ATTACHMENT_UNAVAILABLE
                 )
         backend = self._backend_factory()
+        source_error: DetachedTurnObservationSourceError | None = None
+        source_cause: AgentRuntimeError | None = None
         try:
             backend.connect(
                 ClineRemoteConfig(
@@ -364,15 +367,20 @@ class ClineHubTurnObservationSource:
                 )
             if not isinstance(error, ClineSdkBackendError):
                 raise
-            failure = classify_backend_failure(error, operation=_CONNECT_OPERATION)
+            source_cause = classify_backend_failure(error, operation=_CONNECT_OPERATION)
             logger.warning(
                 "detached-turn observation attachment failed (%s) for connection %s",
-                type(failure).__name__,
+                type(source_cause).__name__,
                 connection_id,
             )
-            raise DetachedTurnObservationSourceError(
+            source_error = DetachedTurnObservationSourceError(
                 DetachedTurnObservationSourceError.ATTACHMENT_FAILED
-            ) from None
+            )
+        if source_error is not None:
+            # Raised after the failing handler exits: the discarded backend
+            # error object is never reachable through ``__context__``; the
+            # safe normalized cause is the only retained chain link.
+            raise source_error from source_cause
         with self._lock:
             if self._disposed:
                 doomed = backend
@@ -575,6 +583,8 @@ class ClineHubTurnObservationSource:
         backend = self._connection_backend(connection_id)
         token = object()
         fanout = _OperationalFanout(deliver)
+        source_error: DetachedTurnObservationSourceError | None = None
+        source_cause: AgentRuntimeError | None = None
         try:
             subscription = backend.subscribe_hub(
                 external_session_id,
@@ -585,15 +595,21 @@ class ClineHubTurnObservationSource:
         except Exception as error:
             if not isinstance(error, ClineSdkBackendError):
                 raise
-            failure = classify_backend_failure(error, operation=_SUBSCRIBE_OPERATION)
+            source_cause = classify_backend_failure(error, operation=_SUBSCRIBE_OPERATION)
             logger.warning(
                 "detached-turn observation subscription failed (%s) for session %s",
-                type(failure).__name__,
+                type(source_cause).__name__,
                 external_session_id,
             )
-            raise DetachedTurnObservationSourceError(
+            source_error = DetachedTurnObservationSourceError(
                 DetachedTurnObservationSourceError.SUBSCRIPTION_FAILED
-            ) from None
+            )
+        if source_error is not None:
+            # Raised after the failing handler exits: the discarded backend
+            # error object is never reachable through ``__context__``; the
+            # safe normalized cause is the only retained chain link.
+            raise source_error from source_cause
+        subscription_error: DetachedTurnObservationSourceError | None = None
         try:
             activity_subscription = backend.subscribe(
                 external_session_id,
@@ -615,15 +631,17 @@ class ClineHubTurnObservationSource:
                 )
             if not isinstance(error, ClineSdkBackendError):
                 raise
-            failure = classify_backend_failure(error, operation=_SUBSCRIBE_ACTIVITY_OPERATION)
+            source_cause = classify_backend_failure(error, operation=_SUBSCRIBE_ACTIVITY_OPERATION)
             logger.warning(
                 "detached-turn observation activity subscription failed (%s) for session %s",
-                type(failure).__name__,
+                type(source_cause).__name__,
                 external_session_id,
             )
-            raise DetachedTurnObservationSourceError(
+            subscription_error = DetachedTurnObservationSourceError(
                 DetachedTurnObservationSourceError.SUBSCRIPTION_FAILED
-            ) from None
+            )
+        if subscription_error is not None:
+            raise subscription_error from source_cause
         lease = _ClineObservationLease(
             connection_id=connection_id,
             external_session_id=external_session_id,

@@ -3976,3 +3976,26 @@ def test_admit_detached_turn_refuses_while_uncertain_effects_remain() -> None:
     admitted = adapter.admit_detached_turn(session_id, _INITIALIZATION)
     assert admitted.turn_reference == "run-343b"
     assert [call.operation for call in backend.calls()] == ["start", "send", "send", "enqueue"]
+
+
+def test_a_failed_backend_operation_records_the_measured_elapsed_on_its_detail() -> None:
+    """The adapter boundary measures the failed backend call and records the
+    monotonic elapsed on the normalized failure's bounded detail (issue
+    #612) — diagnostic evidence only, with the classification unchanged."""
+    adapter, backend, _, session_id = _ready_adapter()
+    backend.queue_send(session_id, ClineSdkOperationRejectedError("hub_connect_timeout"))
+
+    with pytest.raises(AgentRuntimeUncertainOutcomeError) as excinfo:
+        adapter.send(session_id, "Hello?")
+
+    error = excinfo.value
+    # The classification and chain discipline are unchanged.
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    detail = error.failure_detail
+    assert detail is not None
+    assert detail.operation == "send"
+    # The observed timeout reason survives; the measured elapsed is present.
+    assert detail.reason == "connect_timeout"
+    elapsed = detail.elapsed_ms
+    assert type(elapsed) is int and elapsed >= 0

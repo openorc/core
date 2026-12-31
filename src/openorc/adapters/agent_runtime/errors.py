@@ -60,14 +60,29 @@ exception is ``AgentRuntimeProtocolFailureError`` chaining the shared #65
 ``ProtocolError``, whose error vocabulary is itself safe by authoring (it
 names only the response family, the failing schema location, and the
 failing keyword).
+
+Bounded runtime-failure detail (issue #612): the concrete adapters may carry
+the safe machine facts of the actual failing boundary on the normalized
+error through ``AgentRuntimeFailureDetail`` — the failing operation/stage
+label, a closed bounded reason, a measured monotonic elapsed, and the closed
+diagnostic-owner member — strictly as structured fields, never inside any
+message, and always degrade-safe (unfamiliar values become ``unknown``,
+malformed measurements are dropped). The detail is diagnostic evidence only:
+it never changes any classification above, never authorizes or blocks
+retry/settlement, and never substitutes for effect evidence.
 """
 
 from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass
 
 __all__ = [
     "AgentRuntimeConfigurationRejectedError",
     "AgentRuntimeDeliveryUncertainError",
     "AgentRuntimeError",
+    "AgentRuntimeFailureDetail",
     "AgentRuntimeInterruptedTurnError",
     "AgentRuntimeProtocolFailureError",
     "AgentRuntimeTimeoutError",
@@ -75,11 +90,223 @@ __all__ = [
     "AgentRuntimeUnavailableError",
     "AgentRuntimeUncertainOutcomeError",
     "AgentSessionNotFoundError",
+    "RUNTIME_DIAGNOSTIC_OWNERS",
+    "RUNTIME_REASON_ALLOWLIST",
+    "RUNTIME_STAGE_ALLOWLIST",
+    "attach_runtime_failure_elapsed",
 ]
+
+# The bounded machine-identifier shape of the runtime-failure detail's
+# operation label (issue #612): lowercase snake_case of bounded length,
+# the same safe shape the Cline backend boundary enforces for its codes.
+# The label is always supplied by OpenOrc's own adapter code at a known
+# failing boundary, never by wire or provider data; the shape validation is
+# the degrade-safe guard, not an interpretation.
+_MACHINE_IDENTIFIER_PATTERN = re.compile(r"[a-z][a-z0-9_]*")
+_MAX_MACHINE_IDENTIFIER_LENGTH = 64
+
+# The closed bounded reason vocabulary of the runtime-failure detail
+# (issue #612). It reuses the #564 bounded admission reason vocabulary
+# (the qualified transport evidence the pinned bridge reports and decodes)
+# and extends it with the positively qualified refusal reasons the
+# classification already recognizes. Anything absent, malformed, or
+# unfamiliar degrades to ``unknown`` — no arbitrary provider text, raw
+# native code, or unbounded machine identifier can pass, and no reason is
+# ever inferred (a bare ``connect_failed`` never identifies credentials).
+RUNTIME_REASON_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "command_timeout",
+        "connect_timeout",
+        "connect_failed",
+        "connection_closed",
+        "connection_not_open",
+        "invalid_ack",
+        "configuration_rejected",
+        "not_attached",
+        "parse_error",
+        "invalid_request",
+        "method_not_found",
+        "invalid_params",
+        "run_admission_rejected",
+        "hub_draining",
+        "session_not_found",
+        "session_already_exists",
+        "session_messages_not_found",
+        "invalid_resume",
+        "unsupported_command",
+        "unknown",
+    }
+)
+
+# The closed stage/operation-label vocabulary of the runtime-failure detail
+# (issue #612): the exact failing backend operation boundaries the concrete
+# adapters invoke (attachment ``connect``, native session ``start`` and
+# ``resume`` reconstruction, initialization/admission ``enqueue``, turn
+# ``send`` and control ``stop``/``abort``, and the observational reads), the
+# observed local bridge-process admission steps of #564, and the ``unknown``
+# fallback. The vocabulary extends only through positively qualified
+# boundaries; unfamiliar values degrade to ``unknown``.
+RUNTIME_STAGE_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "connect",
+        "start",
+        "resume",
+        "send",
+        "stop",
+        "abort",
+        "enqueue",
+        "get",
+        "read_messages",
+        "list_history",
+        "get_accumulated_usage",
+        "subscribe",
+        "subscribe_hub",
+        "unsubscribe",
+        "list_runs",
+        "list_providers",
+        "list_provider_models",
+        "hub_acquire",
+        "command_pending",
+        "dispatch_callback",
+        "reply_received",
+        "bridge_write_failed",
+        "bridge_timeout",
+        "bridge_lost",
+        "invalid_rpc_response",
+        "invalid_rpc_result",
+        "unknown",
+    }
+)
+
+# The closed ownership vocabulary (issue #612): which emitter owns the
+# diagnostic detail of one failure. The admission seam owns the detail of
+# the enqueue failures it already reported through the searchable
+# ``runtime_admission_uncertain`` warning (issue #564); every other failure's
+# detail is owned by the shared workflow-failure handoff warning, so the
+# same observed evidence is never logged twice.
+RUNTIME_DIAGNOSTIC_OWNERS: frozenset[str] = frozenset(
+    {"runtime_admission_warning", "task_workflow_handoff"}
+)
+
+
+def _canonical_machine_identifier(value: object) -> str:
+    """One bounded machine identifier, degrading unfamiliar input to ``unknown``."""
+    if (
+        isinstance(value, str)
+        and len(value) <= _MAX_MACHINE_IDENTIFIER_LENGTH
+        and _MACHINE_IDENTIFIER_PATTERN.fullmatch(value) is not None
+    ):
+        return value
+    return "unknown"
+
+
+def _canonical_elapsed_ms(value: object) -> int | None:
+    """One non-negative measured elapsed in whole milliseconds, or ``None``.
+
+    Malformed (non-numeric), non-finite, or negative values carry no
+    evidence and are dropped to ``None`` — never fabricated and never raised.
+    """
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number < 0.0:
+        return None
+    return int(round(number))
+
+
+@dataclass(frozen=True, slots=True)
+class AgentRuntimeFailureDetail:
+    """The bounded sanitized detail of one normalized runtime failure (issue #612).
+
+    Exactly the safe machine facts available at the actual failing boundary:
+    the failing runtime operation/stage label, the bounded allowlisted reason,
+    the measured monotonic elapsed milliseconds when a boundary measured it,
+    and the closed diagnostic-owner member naming which emitter owns the
+    detail. Construction canonicalizes and degrades by contract: an
+    unfamiliar operation or reason becomes ``unknown``, a malformed elapsed
+    becomes ``None``, and an unfamiliar owner becomes the shared-handoff
+    member. The detail never carries or becomes exception text, raw native
+    codes, payloads, prompts, transcripts, credentials, endpoints, or any
+    customer content, is excluded from the exception's string and
+    representation, and is never workflow authority: it never changes the
+    error's class, effect semantics, retry eligibility, or settlement.
+    """
+
+    operation: str
+    reason: str
+    elapsed_ms: float | None
+    diagnostic_owner: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "operation", _canonical_machine_identifier(self.operation))
+        if self.reason not in RUNTIME_REASON_ALLOWLIST:
+            object.__setattr__(self, "reason", "unknown")
+        if self.elapsed_ms is not None:
+            object.__setattr__(self, "elapsed_ms", _canonical_elapsed_ms(self.elapsed_ms))
+        if self.diagnostic_owner not in RUNTIME_DIAGNOSTIC_OWNERS:
+            object.__setattr__(self, "diagnostic_owner", "task_workflow_handoff")
+
+
+def attach_runtime_failure_elapsed(
+    error: AgentRuntimeError,
+    *,
+    operation: str,
+    elapsed_ms: float,
+) -> AgentRuntimeError:
+    """Return ``error`` carrying the measured elapsed in its bounded detail.
+
+    The concrete adapter boundary measures one backend operation call and
+    records the monotonic elapsed on the classified normalized failure. An
+    existing detail is preserved field-for-field except for an absent
+    elapsed (which the measurement fills); a failure classified without
+    detail gains the failing operation's label with the shared-handoff
+    ownership.
+    """
+    if not isinstance(error, AgentRuntimeError):
+        raise TypeError("attach_runtime_failure_elapsed requires a normalized AgentRuntimeError")
+    existing = error.failure_detail
+    elapsed: float | None = None
+    if existing is None or existing.elapsed_ms is None:
+        elapsed = _canonical_elapsed_ms(elapsed_ms)
+    else:
+        elapsed = existing.elapsed_ms
+    error.failure_detail = AgentRuntimeFailureDetail(
+        operation=existing.operation if existing is not None else operation,
+        reason=existing.reason if existing is not None else "unknown",
+        elapsed_ms=elapsed,
+        diagnostic_owner=(
+            existing.diagnostic_owner if existing is not None else "task_workflow_handoff"
+        ),
+    )
+    return error
 
 
 class AgentRuntimeError(Exception):
-    """Base of the normalized Agent Runtime adapter failure taxonomy."""
+    """Base of the normalized Agent Runtime adapter failure taxonomy.
+
+    The optional ``failure_detail`` (issue #612) carries the bounded safe
+    machine diagnostic facts of the failing runtime boundary when a concrete
+    adapter positively holds them: the failing operation/stage label, the
+    bounded allowlisted reason, the measured monotonic elapsed milliseconds
+    when measured, and the closed diagnostic-owner member. It is carried
+    strictly as structured fields — never inside the message text — and the
+    detail never changes this error's class, its effect semantics, or any
+    downstream workflow decision; unknown or missing detail is explicit and
+    safe. The attribute defaults to ``None`` everywhere, so every existing
+    construction site stays source-compatible.
+    """
+
+    def __init__(
+        self,
+        *args: object,
+        failure_detail: AgentRuntimeFailureDetail | None = None,
+    ) -> None:
+        super().__init__(*args)
+        if failure_detail is not None and not isinstance(failure_detail, AgentRuntimeFailureDetail):
+            raise TypeError(
+                "AgentRuntimeError.failure_detail must be None or an AgentRuntimeFailureDetail"
+            )
+        self.failure_detail = failure_detail
 
 
 class AgentRuntimeConfigurationRejectedError(AgentRuntimeError):

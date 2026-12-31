@@ -100,7 +100,7 @@ from openorc.domain.sessions import (
     canonical_effective_config_snapshot,
 )
 from openorc.domain.tasks import Task
-from openorc.observability import annotate_span, application_span
+from openorc.observability import admission_diagnostic_context, annotate_span, application_span
 from openorc.persistence.connections import get_connection
 from openorc.persistence.detached_turns import (
     get_outstanding_task_detached_turn_receipt,
@@ -1011,32 +1011,45 @@ def _admit_detached_initialization(
 
     # --- Phase 3d: admission (external, no transaction held). One
     # detached-turn admission of the composed canonical initialization
-    # verbatim. ---
-    try:
-        admission = runtime.admit_detached_turn(allocation.external_session_id, initialization)
-    except AgentRuntimeUncertainOutcomeError as error:
-        logger.warning(
-            "the detached initialization admission ended with an uncertain "
-            "outcome for task %s session %s (receipt %s); the receipt stays "
-            "conservatively claimed and is never re-dispatched",
-            task_id,
-            binding.id,
-            receipt.id,
-        )
-        raise ExternalOperationUncertainError(
-            "the outcome of the initialization admission is unknown; the "
-            "receipt stays conservatively claimed and the establishment is "
-            "never re-dispatched"
-        ) from error
-    except AgentRuntimeError as error:
-        # A positively identified refusal (unreachable before effect, runtime
-        # rejection, exact-session absence): proven pre-effect, so the
-        # receipt is marked refused and the dispatch fails known.
-        _refuse_dispatched_receipt_quietly(pool, receipt, refusal_kind="admission_refused")
-        raise ExternalOperationRejectedError(
-            "the initialization admission was refused before any effect; "
-            "the receipt is refused and the binding remains CONNECTING"
-        ) from error
+    # verbatim. The #564 scoped diagnostic context binds the positively
+    # known identifiers of this exact dispatch — including the just-recorded
+    # provisional receipt and the attempt's OWN kind/id — around the
+    # admission call, so an uncertain enqueue's bounded warning carries the
+    # exact Workspace/Task/operation/receipt/attempt identifiers instead of
+    # unknowns (issue #612); the binding is always reset below. ---
+    with admission_diagnostic_context(
+        workspace_id=str(workspace_id),
+        task_id=str(task_id),
+        operation=PendingTaskRuntimeInteractionOperation.SESSION_INITIALIZATION.value,
+        receipt_id=str(receipt.id),
+        attempt_kind=original_attempt_kind.value,
+        attempt_id=str(original_attempt_id),
+    ):
+        try:
+            admission = runtime.admit_detached_turn(allocation.external_session_id, initialization)
+        except AgentRuntimeUncertainOutcomeError as error:
+            logger.warning(
+                "the detached initialization admission ended with an uncertain "
+                "outcome for task %s session %s (receipt %s); the receipt stays "
+                "conservatively claimed and is never re-dispatched",
+                task_id,
+                binding.id,
+                receipt.id,
+            )
+            raise ExternalOperationUncertainError(
+                "the outcome of the initialization admission is unknown; the "
+                "receipt stays conservatively claimed and the establishment is "
+                "never re-dispatched"
+            ) from error
+        except AgentRuntimeError as error:
+            # A positively identified refusal (unreachable before effect, runtime
+            # rejection, exact-session absence): proven pre-effect, so the
+            # receipt is marked refused and the dispatch fails known.
+            _refuse_dispatched_receipt_quietly(pool, receipt, refusal_kind="admission_refused")
+            raise ExternalOperationRejectedError(
+                "the initialization admission was refused before any effect; "
+                "the receipt is refused and the binding remains CONNECTING"
+            ) from error
 
     # --- Phase 3e: the acknowledgement attach (one short transaction). A
     # staged early completion is consumed exactly once here and routed

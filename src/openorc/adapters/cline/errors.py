@@ -67,6 +67,8 @@ import re
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from openorc.adapters.agent_runtime.errors import RUNTIME_DIAGNOSTIC_OWNERS
+
 if TYPE_CHECKING:
     from openorc.adapters.cline.values import JsonObject
 
@@ -104,7 +106,41 @@ class ClineBackendUncertainOutcomeError(ClineSdkBackendError):
     in-flight send/start/control — might already have reached the Hub.
     Neither success nor known failure: callers reconcile against current
     durable state instead of blindly replaying the operation.
+
+    The optional bounded admission-diagnostic fields (issue #612) carry the
+    decoded evidence the bridge seam positively observed at the failing
+    boundary — the bounded stage and reason of #564's closed vocabularies,
+    plus the closed diagnostic-owner member naming which emitter owns the
+    detail (the admission seam when it already reported this evidence
+    through the searchable ``runtime_admission_uncertain`` warning, else the
+    shared workflow-failure handoff). Values are validated against the
+    closed vocabularies by construction and degrade safely: an absent,
+    malformed, or unfamiliar value becomes ``unknown`` (owner becomes the
+    shared-handoff member); no arbitrary text, raw native code, payload, or
+    unbounded identifier can pass, and no field ever appears in the
+    exception's string or representation. The evidence is transport
+    diagnostics only — never delivery, non-delivery, refusal, or
+    Hub-acceptance evidence — and never changes the uncertain-outcome
+    classification or any effect semantics.
     """
+
+    def __init__(
+        self,
+        *args: object,
+        admission_stage: str | None = None,
+        admission_reason: str | None = None,
+        diagnostic_owner: str | None = None,
+    ) -> None:
+        super().__init__(*args)
+        self.admission_stage = _canonical_admission_value(admission_stage)
+        self.admission_reason = _canonical_admission_value(admission_reason)
+        if diagnostic_owner in RUNTIME_DIAGNOSTIC_OWNERS:
+            self.diagnostic_owner = diagnostic_owner
+        else:
+            self.diagnostic_owner = "task_workflow_handoff"
+
+    def __repr__(self) -> str:
+        return "ClineBackendUncertainOutcomeError()"
 
 
 class ClineSessionNotFoundError(ClineSdkBackendError):
@@ -125,6 +161,28 @@ class ClineSessionNotFoundError(ClineSdkBackendError):
 # remaining within this shape.
 _MACHINE_CODE_PATTERN = re.compile(r"[a-z][a-z0-9_]*")
 _MAX_MACHINE_CODE_LENGTH = 64
+
+
+def _canonical_admission_value(value: str | None) -> str | None:
+    """One bounded admission-diagnostic value, degrading malformed input.
+
+    An absent value stays ``None`` — no evidence is distinguishable from an
+    explicitly reported value, as the bridge decode already guarantees. A
+    value outside the bounded machine-identifier shape degrades to the
+    ``unknown`` member instead of being raised, so no arbitrary text can be
+    carried; the closed vocabulary membership itself is enforced upstream by
+    the bridge decode and the normalized carrier.
+    """
+    if value is None:
+        return None
+    if (
+        isinstance(value, str)
+        and len(value) <= _MAX_MACHINE_CODE_LENGTH
+        and _MACHINE_CODE_PATTERN.fullmatch(value) is not None
+    ):
+        return value
+    return "unknown"
+
 
 # The explicitly permitted bounded diagnostic fields of
 # ``ClineSdkOperationRejectedError.details``, declared here and extended

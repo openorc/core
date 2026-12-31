@@ -104,6 +104,7 @@ from __future__ import annotations
 
 import enum
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Final, TypeVar
@@ -120,6 +121,7 @@ from openorc.adapters.agent_runtime.errors import (
     AgentRuntimeUnavailableError,
     AgentRuntimeUncertainOutcomeError,
     AgentSessionNotFoundError,
+    attach_runtime_failure_elapsed,
 )
 from openorc.adapters.agent_runtime.instructions import RESUMPTION_INSTRUCTION
 from openorc.adapters.agent_runtime.results import (
@@ -515,8 +517,11 @@ class ClineAdapter(AgentRuntimeAdapter):
         The backend taxonomy is the only native boundary, so only
         ``ClineSdkBackendError`` is translated; the backend error object is
         discarded and the normalized error is raised after the failing
-        handler exits, keeping ``__cause__`` and ``__context__`` empty. An
-        uncertain outcome on a session-addressed *effectful* operation
+        handler exits, keeping ``__cause__`` and ``__context__`` empty. The
+        monotonic elapsed of the failed backend call is recorded on the
+        normalized failure's bounded detail (issue #612) — diagnostic
+        evidence only, never a classification or effect input. An uncertain
+        outcome on a session-addressed *effectful* operation
         (``EFFECTFUL_OPERATIONS``) records that operation kind as an
         unresolved uncertain effect for the session (D6b): same-ID
         reconstruction is refused while any kind remains. A pure
@@ -525,10 +530,15 @@ class ClineAdapter(AgentRuntimeAdapter):
         otherwise safe session.
         """
         failure: AgentRuntimeError | None = None
+        started = time.monotonic()
         try:
             return invoke()
         except ClineSdkBackendError as error:
-            failure = classify_backend_failure(error, operation=operation)
+            failure = attach_runtime_failure_elapsed(
+                classify_backend_failure(error, operation=operation),
+                operation=operation,
+                elapsed_ms=(time.monotonic() - started) * 1000.0,
+            )
             if (
                 session_id is not None
                 and operation in EFFECTFUL_OPERATIONS
@@ -536,6 +546,9 @@ class ClineAdapter(AgentRuntimeAdapter):
             ):
                 self._uncertain_effects.setdefault(session_id, set()).add(operation)
         assert failure is not None
+        # Raised after the failing handler exits: __cause__ and __context__
+        # stay empty, so the discarded backend error object is never
+        # reachable through the surfaced exception chain.
         raise failure from None
 
     def _resolve_bound_context(self, session_id: str) -> ClineConstructionContext:
