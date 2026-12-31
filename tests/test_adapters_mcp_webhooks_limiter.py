@@ -12,7 +12,11 @@ from unittest.mock import patch
 
 import pytest
 
-from openorc.adapters.mcp_webhooks import ChallengeAttemptLimiter, ChallengeAttemptLimitExceeded
+from openorc.adapters.mcp_webhooks import (
+    DEFAULT_WINDOW_ATTEMPTS,
+    ChallengeAttemptLimiter,
+    ChallengeAttemptLimitExceeded,
+)
 
 
 def _limiter(**overrides: object) -> ChallengeAttemptLimiter:
@@ -24,6 +28,27 @@ def _limiter(**overrides: object) -> ChallengeAttemptLimiter:
     }
     defaults.update(overrides)
     return ChallengeAttemptLimiter(**defaults)  # type: ignore[arg-type]
+
+
+def test_the_production_default_admits_twenty_same_host_attempts() -> None:
+    """The default allowance admits an ordinary multi-subscription
+    registration batch within one window (issue #614) and refuses the next
+    attempt safely."""
+    limiter = ChallengeAttemptLimiter()
+
+    for _ in range(DEFAULT_WINDOW_ATTEMPTS):
+        with limiter.attempt("receiver.example.com"):
+            pass
+
+    assert DEFAULT_WINDOW_ATTEMPTS == 20
+
+    with (
+        pytest.raises(ChallengeAttemptLimitExceeded) as exc_info,
+        limiter.attempt("receiver.example.com"),
+    ):
+        pass
+
+    assert "receiver.example.com" not in str(exc_info.value)
 
 
 def test_attempts_within_the_window_are_admitted() -> None:

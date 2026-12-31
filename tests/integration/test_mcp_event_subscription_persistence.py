@@ -300,6 +300,8 @@ class TestAuthorizedSubscriptionLifecycle:
         granted = grant.refresh_before - _db_now(conn)
         assert timedelta(hours=24) - _CLOCK_SLACK < granted < timedelta(hours=24) + _CLOCK_SLACK
         assert len(verifier_calls) == 1  # the not-yet-verified pair proves intent
+        # A fresh registration reports its actual service outcome (issue #614).
+        assert grant.renewed is False
         row = _row(pool, uuid.UUID(grant.subscription_id))
         assert row.profile_id == profile_id
         assert row.workspace_id == workspace_id
@@ -338,6 +340,9 @@ class TestAuthorizedSubscriptionLifecycle:
         granted = second.refresh_before - _db_now(conn)
         assert timedelta(hours=24) - _CLOCK_SLACK < granted < timedelta(hours=24) + _CLOCK_SLACK
         assert len(verifier_calls) == 1  # bounded evidence reused, no second challenge
+        # A same-key refresh reports its actual service outcome (issue #614).
+        assert first.renewed is False
+        assert second.renewed is True
         row = _row(pool, uuid.UUID(first.subscription_id))
         assert row.revision == 1
         assert row.previous_secret_reference is None

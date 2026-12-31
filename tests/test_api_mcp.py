@@ -309,6 +309,16 @@ def test_modern_protocol_request_admits_a_resource_bound_token(
         "extensions": {"io.modelcontextprotocol/events": {}},
     }
     assert result["instructions"].startswith("OpenOrc is a Cline-first")
+    # The advisory Workspace-event-subscription lifecycle guidance (issue
+    # #614) is advertised through the same standard instructions field.
+    assert (
+        "For ongoing Workspace monitoring, prefer persistent Workspace-scoped "
+        "event subscriptions. Reuse existing subscription identities when "
+        "renewing and maintain them across individual Task lifecycles. "
+        "Unsubscribe when monitoring is no longer needed. Use Task-specific "
+        "subscriptions when monitoring an individual Task is explicitly "
+        "intended." in result["instructions"]
+    )
     assert result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "openorc"
     assert response.headers["content-type"].startswith("application/json")
     assert len(authority.calls) == 1

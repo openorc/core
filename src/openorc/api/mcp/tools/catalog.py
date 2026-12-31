@@ -33,9 +33,12 @@ from openorc.api.mcp.tools.transport import tool_annotations as _annotations
 __all__ = ["MCP_SERVER_INSTRUCTIONS", "CATALOG_TOOLS"]
 
 # The concise standard server instructions field: product/resource navigation
-# only. Every tool remains understandable without it — descriptions are
+# plus the advisory Workspace-event-subscription lifecycle guidance (issue
+# #614). Every tool remains understandable without it — descriptions are
 # self-contained, and these instructions never introduce a rule the tools do
-# not already enforce.
+# not already enforce. The appended guidance is advisory for ongoing
+# Owner-authorized monitoring, not a server-enforced restriction or a change
+# to the grant-bound subscription identity.
 MCP_SERVER_INSTRUCTIONS = (
     "OpenOrc is a Cline-first, runtime-neutral control plane for governed "
     "GitHub-backed engineering. Navigate Workspace → Project → Repository: "
@@ -56,7 +59,12 @@ MCP_SERVER_INSTRUCTIONS = (
     "per gate type — get_task's description carries the exact mapping) and "
     "never grant authority. Most consequential commands need the exact "
     "current state_token from get_task; create_task intake and the gate "
-    "discussion send do not. Commands never replace a get_task re-query."
+    "discussion send do not. Commands never replace a get_task re-query. "
+    "For ongoing Workspace monitoring, prefer persistent Workspace-scoped "
+    "event subscriptions. Reuse existing subscription identities when "
+    "renewing and maintain them across individual Task lifecycles. "
+    "Unsubscribe when monitoring is no longer needed. Use Task-specific "
+    "subscriptions when monitoring an individual Task is explicitly intended."
 )
 
 
