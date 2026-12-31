@@ -681,7 +681,8 @@ def test_the_service_fails_closed_on_number_reuse_without_rebinding_identity(
     )
     conn.execute(
         "insert into openorc.task_issue_evidence (task_id, title, state, "
-        "latest_requirements_fingerprint) values (%s, 'Found a bug', 'open', %s)",
+        "latest_requirements_fingerprint, provenance) "
+        "values (%s, 'Found a bug', 'open', %s, 'observed')",
         (task_id, "a" * 64),
     )
     task_row = conn.execute("select * from openorc.tasks where id = %s", (task_id,)).fetchone()

@@ -41,6 +41,11 @@ from typing import Any, LiteralString, cast
 import pytest
 from psycopg import Connection, connect
 
+from openorc.notifications.contract import (
+    DataChangedNotification,
+    NotificationResourceType,
+    decode_notification_payload,
+)
 from tests.integration.persistence_fixtures import (
     _insert_installation,
     _insert_profile,
@@ -161,13 +166,42 @@ def _seed_task(
     return task_id
 
 
+def _reset_application_schema_preserving_extensions(conn: Connection[Any]) -> None:
+    """Reset the application schema on a database with managed extension state.
+
+    Issue #610 review: the supplied database carries managed extension state
+    (pg_cron). Dropping the application schema alone can fail with
+    ``DependentObjectsStillExist`` when extension-owned objects live inside
+    it, and replaying the chain's pg_cron statements then fails. The reset
+    therefore removes the extension-owned scheduling state FIRST — the same
+    ``create extension`` statement the replayed chain re-issues restores it
+    (in the chain's own documented schema) — and only then drops the
+    application schema.
+    """
+    if _pg_cron_available(conn):
+        job = conn.execute(
+            "select count(*) from cron.job where jobname = 'openorc_daily_retention_cleanup'"
+        ).fetchone()
+        if job is not None and int(job[0]) > 0:
+            conn.execute("select cron.unschedule('openorc_daily_retention_cleanup')")
+    conn.execute("drop extension if exists pg_cron cascade")
+    conn.execute("drop schema if exists openorc cascade")
+
+
+def _pg_cron_available(conn: Connection[Any]) -> bool:
+    row = conn.execute("select count(*) from pg_extension where extname = 'pg_cron'").fetchone()
+    assert row is not None
+    return int(row[0]) == 1
+
+
 def test_the_cutover_migration_backfills_a_populated_pre_cutover_schema(
     staged_conn: Connection[Any],
 ) -> None:
     cutover_path = _cutover_migration_path()
 
-    # Stage 1: the exact pre-cutover schema.
-    staged_conn.execute("drop schema if exists openorc cascade")
+    # Stage 1: the exact pre-cutover schema (managed extension state
+    # preserved by dropping and letting the chain re-create it).
+    _reset_application_schema_preserving_extensions(staged_conn)
     for migration_path in _pre_cutover_migrations(cutover_path):
         _apply(staged_conn, migration_path)
 
@@ -514,16 +548,44 @@ def _seed_delivery_and_route(
     workspace_id: uuid.UUID,
     repository_id: uuid.UUID,
     routing_target: str,
-    github_repository_id: int = 77_000_005,
+    github_repository_id: int | None = None,
 ) -> tuple[uuid.UUID, uuid.UUID]:
+    """Seed a delivery whose stable IDs are DERIVED from the seeded route's
+    installation and repository rows (issue #610 review) — unless the caller
+    deliberately overrides the repository identity for a stale case."""
+    if github_repository_id is None:
+        bound = writer.execute(
+            "select r.github_repository_id, i.github_installation_id "
+            "from openorc.repositories r join openorc.github_installations i "
+            "on i.id = r.github_installation_id where r.id = %s",
+            (repository_id,),
+        ).fetchone()
+        assert bound is not None
+        github_repository_id = int(bound[0])
+        external_installation_id = int(bound[1])
+    else:
+        bound = writer.execute(
+            "select i.github_installation_id from openorc.repositories r "
+            "join openorc.github_installations i on i.id = r.github_installation_id "
+            "where r.id = %s",
+            (repository_id,),
+        ).fetchone()
+        assert bound is not None
+        external_installation_id = int(bound[1])
     delivery_id = uuid.uuid4()
     writer.execute(
         "insert into openorc.github_webhook_deliveries "
         "(id, delivery_guid, event_name, action, classification, routing_target, "
         "routing_resolution, github_installation_id, github_repository_id, "
         "github_issue_number) values (%s, %s, 'issues', 'edited', 'relevant', %s, "
-        "'resolved', 4242, %s, 42)",
-        (delivery_id, f"guid-{uuid.uuid4()}", routing_target, github_repository_id),
+        "'resolved', %s, %s, 42)",
+        (
+            delivery_id,
+            f"guid-{uuid.uuid4()}",
+            routing_target,
+            external_installation_id,
+            github_repository_id,
+        ),
     )
     route_id = uuid.uuid4()
     writer.execute(
@@ -565,7 +627,17 @@ def test_route_settlement_publishes_the_repository_hint_exactly_when_authorized(
                 routing_target="issue_state",
             )
             _settle_route(writer, route_id, "reconciled")
-            assert collector.quiesce() != []
+            payloads = collector.quiesce()
+            assert payloads != []
+            # The exact authorized envelope: the repository-scope hint for
+            # the EXACT bound Workspace and Repository — never a workspace-
+            # only or foreign-scope publication.
+            decoded = [decode_notification_payload(payload) for payload in payloads]
+            assert (workspace_id, NotificationResourceType.REPOSITORY, repository_id) in {
+                (hint.workspace_id, hint.resource_type, hint.resource_id)
+                for hint in decoded
+                if isinstance(hint, DataChangedNotification)
+            }
 
             # A declined settlement never publishes.
             _delivery, declined_route = _seed_delivery_and_route(
@@ -585,7 +657,7 @@ def test_route_settlement_publishes_the_repository_hint_exactly_when_authorized(
                 repository_id=repository_id,
                 routing_target="issue_state",
                 github_repository_id=77_000_099,
-            )
+            )  # the delivery's stable repository identity is foreign
             _settle_route(writer, stale_route, "reconciled")
             assert collector.quiesce() == []
 

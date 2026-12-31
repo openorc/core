@@ -275,6 +275,21 @@ def _insert_task(
         "values (%s, %s, %s, %s, %s, 'planning', %s)",
         (task_id, workspace_id, repository_id, 7703, 42, _FINGERPRINT),
     )
+    # Issue #610: the Task's owned current issue evidence — the
+    # authorization re-proofs read this evidence, not the retired mirror.
+    conn.execute(
+        "insert into openorc.task_issue_evidence "
+        "(task_id, workspace_id, repository_id, github_issue_id, issue_number, "
+        "title, html_url, state, latest_requirements_fingerprint, provenance) "
+        "values (%s, %s, %s, 7703, 42, 'Found a bug', %s, 'open', %s, 'observed')",
+        (
+            task_id,
+            workspace_id,
+            repository_id,
+            "https://github.com/octocat/hello-world/issues/" + str(42),
+            _FINGERPRINT,
+        ),
+    )
     return task_id
 
 

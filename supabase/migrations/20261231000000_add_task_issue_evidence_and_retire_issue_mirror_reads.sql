@@ -252,6 +252,13 @@ declare
     v_workspace_id uuid;
     v_task_id uuid;
 begin
+    if tg_op = 'UPDATE' then
+        -- A genuine unchanged UPDATE is suppressed whole-row (the same
+        -- no-op semantics the task aggregate publication uses).
+        if old is not distinct from new then
+            return null;
+        end if;
+    end if;
     if tg_op = 'DELETE' then
         v_workspace_id := old.workspace_id;
         v_task_id := old.task_id;
