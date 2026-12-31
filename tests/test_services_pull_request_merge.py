@@ -28,6 +28,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from openorc.adapters.github import (
     GitHubAuthenticationRejectedError,
     GitHubAuthorizationRejectedError,
+    GitHubMergeRejectionReason,
     GitHubMergeRequestOutcome,
     GitHubMergeRequestResult,
     GitHubOutcomeUncertainError,
@@ -52,6 +53,7 @@ from openorc.services import pull_request_merge
 from openorc.services.errors import (
     AuthorizationError,
     ConflictError,
+    ExternalMergeRejectionReason,
     ExternalOperationFailedError,
     ExternalOperationRejectedError,
     ExternalOperationUncertainError,
@@ -649,10 +651,48 @@ def test_a_known_policy_state_rejection_is_the_machine_readable_subtype() -> Non
 
     # GitHub owns the merge policy; the provider-owned refusal is the
     # machine-readable subtype while remaining the known-failure superclass
-    # for callers that do not need the distinction.
+    # for callers that do not need the distinction. An unclassified refusal
+    # is the explicit UNKNOWN (issue #617), never a guessed diagnosis.
     assert isinstance(excinfo.value, ExternalOperationFailedError)
+    assert excinfo.value.rejection_reason is ExternalMergeRejectionReason.UNKNOWN
     assert len(github.merge_calls) == 1
     assert not any(sql.startswith("update") for sql, _ in conn.executed)
+
+
+def test_a_documented_not_mergeable_rejection_carries_the_bounded_reason() -> None:
+    conn = ScriptedConnection()
+    conn.on("from openorc.profiles", _guard_row())
+    conn.on("from openorc.workspaces", _workspace_row())
+    conn.on("from openorc.tasks", _task_row())
+    conn.on("from openorc.task_pull_requests where task_id", _pull_request_row())
+    conn.on("from openorc.repositories where id", _repository_row())
+    conn.on("from openorc.github_installations", _installation_row())
+    github = FakeGitHubAppClient(
+        pool=FakePool(conn),
+        repository_observation=_repository_observation(),
+        merge_result=GitHubMergeRequestResult(
+            outcome=GitHubMergeRequestOutcome.REJECTED,
+            merge_commit_sha=None,
+            rejection_reason=GitHubMergeRejectionReason.NOT_MERGEABLE,
+        ),
+    )
+
+    with pytest.raises(ExternalOperationRejectedError) as excinfo:
+        pull_request_merge.request_pull_request_merge(
+            _pool(conn),
+            github,
+            _resolver(conn),
+            profile_id=_PROFILE_ID,
+            workspace_id=_WORKSPACE_ID,
+            task_id=_TASK_ID,
+            expected_head_sha=_HEAD_SHA,
+        )
+
+    # The adapter's documented 405 classification maps into the bounded
+    # services vocabulary verbatim — explicit typed data, never message
+    # inspection or provider content.
+    assert excinfo.value.rejection_reason is ExternalMergeRejectionReason.NOT_MERGEABLE
+    assert len(github.merge_calls) == 1
 
 
 def test_a_confirmed_merge_whose_reconciliation_fails_preserves_the_evidence() -> None:

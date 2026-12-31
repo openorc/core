@@ -1434,6 +1434,10 @@ def test_approve_and_merge_pr_composes_the_f10_f12_seams_and_projects_the_outcom
         task_block=None,
         merge_commit_sha=None,
         retry_attempt=None,
+        merge_rejection=SimpleNamespace(
+            reason=_enum("not_mergeable"),
+            merge_state_support="behind",
+        ),
     )
     captured: dict[str, Any] = {}
 
@@ -1468,6 +1472,125 @@ def test_approve_and_merge_pr_composes_the_f10_f12_seams_and_projects_the_outcom
     assert structured["kind"] == "retry_gate_installed"
     assert structured["merge_commit_sha"] is None
     assert structured["retry_gate"]["id"] == str(retry_gate.id)
+    # Issue #617: the bounded refusal reason is projected through the MCP
+    # surface too — the actionable classification plus the recognized
+    # branch-update support fact, never a provider payload.
+    assert structured["merge_rejection"] == {
+        "reason": "not_mergeable",
+        "merge_state_support": "behind",
+    }
+    _assert_tool_conforms(result, "approve_and_merge_pr")
+
+
+def test_approve_and_merge_pr_projects_a_refusal_whose_read_failed(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A definitively refused merge whose post-refusal reconciliation read
+    failed returns blocked_uncertain with the bounded refusal classification
+    and no merge-state support — uncertainty about the follow-up read does
+    not erase a known refusal (issue #617)."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    _install_github_client_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(workspace_id, status=TaskStatus.REVIEWING)
+    gate = _pending_gate(workspace_id, task.id)
+    block = SimpleNamespace(
+        id=uuid4(), reason=_enum("external_operation_uncertain"), created_at=NOW
+    )
+    outcome = SimpleNamespace(
+        kind=_enum("blocked_uncertain"),
+        task=task,
+        pull_request=None,
+        retry_gate=None,
+        task_block=block,
+        merge_commit_sha=None,
+        retry_attempt=None,
+        merge_rejection=SimpleNamespace(
+            reason=_enum("unknown"),
+            merge_state_support=None,
+        ),
+    )
+
+    def fake_merge(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        return outcome
+
+    monkeypatch.setattr("openorc.services.task_merge_lifecycle.request_task_merge", fake_merge)
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "approve_and_merge_pr",
+                {
+                    "workspace_id": str(workspace_id),
+                    "task_id": str(task.id),
+                    "owner_gate_id": str(gate.id),
+                    "state_token": str(task.state_token),
+                },
+            )
+        )
+    structured = result["structuredContent"]
+    assert structured["kind"] == "blocked_uncertain"
+    assert structured["task_block"]["reason"] == "external_operation_uncertain"
+    # The known refusal survives the failed read on the MCP surface too,
+    # explicitly unknown, with no merge-state support asserted.
+    assert structured["merge_rejection"] == {
+        "reason": "unknown",
+        "merge_state_support": None,
+    }
+    _assert_tool_conforms(result, "approve_and_merge_pr")
+
+
+def test_approve_and_merge_pr_projects_a_null_refusal_evidence(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A proven pre-delivery failure or uncertain outcome carries no refusal
+    evidence: the bounded refusal classification is present exactly when
+    GitHub itself received and refused the merge (issue #617)."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    _install_github_client_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(workspace_id, status=TaskStatus.REVIEWING)
+    gate = _pending_gate(workspace_id, task.id)
+    retry_gate = _pending_gate(workspace_id, task.id)
+    outcome = SimpleNamespace(
+        kind=_enum("retry_gate_installed"),
+        task=task,
+        pull_request=None,
+        retry_gate=retry_gate,
+        task_block=None,
+        merge_commit_sha=None,
+        retry_attempt=None,
+        merge_rejection=None,
+    )
+
+    def fake_merge(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        return outcome
+
+    monkeypatch.setattr("openorc.services.task_merge_lifecycle.request_task_merge", fake_merge)
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "approve_and_merge_pr",
+                {
+                    "workspace_id": str(workspace_id),
+                    "task_id": str(task.id),
+                    "owner_gate_id": str(gate.id),
+                    "state_token": str(task.state_token),
+                },
+            )
+        )
+    structured = result["structuredContent"]
+    assert structured["kind"] == "retry_gate_installed"
+    assert structured["merge_rejection"] is None
     _assert_tool_conforms(result, "approve_and_merge_pr")
 
 

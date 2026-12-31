@@ -111,6 +111,7 @@ from openorc.adapters.github.observations_checks import (
     parse_combined_status_page,
 )
 from openorc.adapters.github.observations_pull_request import (
+    GitHubMergeRejectionReason,
     GitHubMergeRequestOutcome,
     GitHubMergeRequestResult,
     GitHubPullRequestCloseOperation,
@@ -1012,15 +1013,22 @@ class HttpGitHubAppClient:
             except GitHubRequestRejectedError as error:
                 # The definitive rejections of this documented operation are
                 # classified from GitHub's own documented response semantics:
-                # 409 is the expected-head mismatch; every other definitive
-                # non-success is GitHub-owned policy/state refusal. The merge
-                # applied nothing in either case.
+                # 409 is the expected-head mismatch; 405 is the documented
+                # broad not-mergeable refusal (issue #617); every other
+                # definitive non-success stays the unclassified GitHub-owned
+                # policy/state refusal. The merge applied nothing in every
+                # case, and no response content is ever echoed upward.
                 if error.status_code == 409:
                     return GitHubMergeRequestResult(
                         outcome=GitHubMergeRequestOutcome.HEAD_MISMATCH, merge_commit_sha=None
                     )
+                rejection_reason = (
+                    GitHubMergeRejectionReason.NOT_MERGEABLE if error.status_code == 405 else None
+                )
                 return GitHubMergeRequestResult(
-                    outcome=GitHubMergeRequestOutcome.REJECTED, merge_commit_sha=None
+                    outcome=GitHubMergeRequestOutcome.REJECTED,
+                    merge_commit_sha=None,
+                    rejection_reason=rejection_reason,
                 )
             return parse_merge_response_payload(_json_body(response))
 

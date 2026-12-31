@@ -72,6 +72,7 @@ __all__ = [
     "DiscussionStatusRead",
     "ImplementationAuthorizationApprovalRead",
     "MergeDecisionOutcomeRead",
+    "MergeRejectionEvidenceRead",
     "MergeRetryAttemptRead",
     "OwnerGateActionCommand",
     "OwnerGateContinueRead",
@@ -1073,6 +1074,37 @@ class MergeRetryAttemptRead(BaseModel):
     error_code: StrictStr
 
 
+class MergeRejectionEvidenceRead(BaseModel):
+    """The bounded refusal evidence of a definitive GitHub merge rejection (issue #617).
+
+    Present exactly when GitHub itself received and refused the merge —
+    including the ``blocked_uncertain`` outcome whose post-refusal
+    authoritative reconciliation read failed — and never for a proven
+    pre-delivery failure or an uncertain outcome, which carry no refusal
+    evidence at all. ``reason`` is the bounded machine-readable refusal
+    classification: ``not_mergeable`` when GitHub answered its documented
+    not-mergeable class, ``unknown`` when the refusal detail was not safely
+    classifiable — the Owner is directed to the actual PR in that case, and
+    no provider payload, credentials, or unbounded exception text is ever
+    exposed. ``merge_state_support`` carries the one recognized supporting
+    fact from the fresh authoritative PR reconciliation at the unchanged
+    accepted head: ``behind`` means GitHub itself reports the branch behind
+    its base, so the Owner/Operator updates the branch (merge or rebase as
+    appropriate) and finishes the merge directly in GitHub — GitHub owns
+    update, CI, merge policy, and the actual merge. ``null`` means no such
+    supporting fact is asserted: the supporting observation is deliberately
+    separate from the refusal's cause and is never fabricated, and an
+    unexpected provider value is omitted rather than guessed. Uncertainty
+    about the merge send itself carries no refusal evidence; uncertainty
+    about the post-refusal reconciliation read does not erase a known
+    refusal — the classification is still returned without the support
+    fact.
+    """
+
+    reason: StrictStr
+    merge_state_support: StrictStr | None
+
+
 class MergeDecisionOutcomeRead(BaseModel):
     """The classified outcome of one Owner merge decision command.
 
@@ -1095,10 +1127,18 @@ class MergeDecisionOutcomeRead(BaseModel):
     ``merge_commit_sha`` carries GitHub's confirmed merge commit exactly
     where the merge send itself confirmed it — ``null`` when the merge was
     confirmed through authoritative reconciliation without that SHA, never
-    synthesized. Hard precondition failures are typed HTTP errors, never a
-    classified outcome; approval alone does not certify the merge (an
-    uncertain outcome blocks) and subsequent state comes from the Task
-    reads.
+    synthesized. ``merge_rejection`` (issue #617) preserves the bounded,
+    sanitized reason of a definitive GitHub merge rejection — including
+    when a fresh retry gate is installed and when the post-refusal
+    reconciliation read failed (``blocked_uncertain`` keeps the
+    classification without merge-state evidence) — so the outcome token
+    alone is never the user-facing explanation: a refusal whose detail is
+    unknown stays explicitly unknown and directs the Owner to the actual
+    PR, and a proven pre-delivery failure or an uncertain merge send
+    carries ``null``.
+    Hard precondition failures are typed HTTP errors, never a classified
+    outcome; approval alone does not certify the merge (an uncertain
+    outcome blocks) and subsequent state comes from the Task reads.
     """
 
     kind: StrictStr
@@ -1109,6 +1149,7 @@ class MergeDecisionOutcomeRead(BaseModel):
     task_block: OpenOrcTaskBlockSummaryRead | None
     merge_commit_sha: StrictStr | None
     retry_attempt: MergeRetryAttemptRead | None
+    merge_rejection: MergeRejectionEvidenceRead | None
 
 
 # --- The Task-level Owner Abort and shared Cancel Task commands (issue #380) --

@@ -1165,6 +1165,13 @@ _MERGE_RETRY_ATTEMPT_SCHEMA: dict[str, object] = object_schema(
     },
     ["id", "ordinal", "due", "error_code"],
 )
+# The bounded refusal evidence of a definitive GitHub merge rejection
+# (issue #617): the bounded classification plus the one recognized supporting
+# PR merge-state fact, never provider content.
+_MERGE_REJECTION_SCHEMA: dict[str, object] = object_schema(
+    {"reason": TEXT_FIELD, "merge_state_support": _NULLABLE_TEXT},
+    ["reason", "merge_state_support"],
+)
 # The truthful classified merge outcome: every kind is a committed durable
 # disposition, never blanket acceptance or unconditional success.
 _MERGE_OUTCOME_SCHEMA: dict[str, object] = object_schema(
@@ -1177,6 +1184,7 @@ _MERGE_OUTCOME_SCHEMA: dict[str, object] = object_schema(
         "task_block": _nullable_object(_BLOCK_SUMMARY_SCHEMA),
         "merge_commit_sha": _NULLABLE_TEXT,
         "retry_attempt": _nullable_object(_MERGE_RETRY_ATTEMPT_SCHEMA),
+        "merge_rejection": _nullable_object(_MERGE_REJECTION_SCHEMA),
     },
     [
         "kind",
@@ -1187,6 +1195,7 @@ _MERGE_OUTCOME_SCHEMA: dict[str, object] = object_schema(
         "task_block",
         "merge_commit_sha",
         "retry_attempt",
+        "merge_rejection",
     ],
 )
 
@@ -1996,8 +2005,22 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
             "finalizer's follow-up), 'retry_gate_installed' installs a NEW "
             "pending gate, 'retry_authorized' documents the durably "
             "authorized bounded retry, and the blocked kinds document the "
-            "applied blocking condition. An uncertain outcome blocks. "
-            "Re-query get_task for current state."
+            "applied blocking condition. merge_rejection preserves the "
+            "bounded reason of a definitive GitHub merge rejection — "
+            "including when a fresh retry gate is installed: 'not_mergeable' "
+            "is GitHub's documented broad refusal, 'unknown' directs the "
+            "Owner to the actual PR, and merge_state_support 'behind' — "
+            "supporting evidence only, never the refusal's cause — means the "
+            "fresh exact-head PR observation reports the branch behind its "
+            "base, so the Owner/Operator updates the branch (merge or rebase "
+            "as appropriate) and finishes the merge directly in GitHub. A "
+            "proven pre-delivery failure or an uncertain merge send carries "
+            "no refusal evidence; uncertainty about the follow-up "
+            "reconciliation read does not erase a known refusal — a refused "
+            "merge whose reconciliation read failed returns "
+            "'blocked_uncertain' with the classification and no merge-state "
+            "support. An uncertain outcome blocks. Re-query get_task for "
+            "current state."
         ),
         input_schema=object_schema(
             {

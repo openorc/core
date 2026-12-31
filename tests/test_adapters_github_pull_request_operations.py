@@ -51,6 +51,7 @@ from openorc.adapters.github.observations_checks import (
     parse_combined_status_page,
 )
 from openorc.adapters.github.observations_pull_request import (
+    GitHubMergeRejectionReason,
     GitHubMergeRequestOutcome,
     GitHubPullRequestCloseOperation,
     GitHubPullRequestFacts,
@@ -835,21 +836,40 @@ def test_merge_request_expected_head_mismatch_is_the_documented_409_outcome() ->
 
 def test_merge_request_other_definitive_rejections_are_github_owned_policy() -> None:
     # 405 (not mergeable) and 422 (validation) are documented definitive
-    # rejections GitHub owns; the merge applied nothing in either case.
-    for status in (405, 422):
-        fetch = FakeFetcher([_json(status, {}, {"message": "rejected"})])
+    # rejections GitHub owns; the merge applied nothing in either case. The
+    # documented 405 class carries the bounded not-mergeable refusal
+    # classification (issue #617); every other definitive rejection stays
+    # the explicit unknown — never a guessed provider diagnosis, and no
+    # response content ever leaves the adapter.
+    fetch = FakeFetcher([_json(405, {}, {"message": "rejected"})])
 
-        result = _client(fetch).merge_pull_request(
-            credential=_user_credential(),
-            github_installation_id=4242,
-            owner_login="octocat",
-            repository_name="hello-world",
-            pull_number=_PULL_NUMBER,
-            expected_head_sha=_HEAD_SHA,
-        )
+    result = _client(fetch).merge_pull_request(
+        credential=_user_credential(),
+        github_installation_id=4242,
+        owner_login="octocat",
+        repository_name="hello-world",
+        pull_number=_PULL_NUMBER,
+        expected_head_sha=_HEAD_SHA,
+    )
 
-        assert result.outcome is GitHubMergeRequestOutcome.REJECTED
-        assert result.merge_commit_sha is None
+    assert result.outcome is GitHubMergeRequestOutcome.REJECTED
+    assert result.merge_commit_sha is None
+    assert result.rejection_reason is GitHubMergeRejectionReason.NOT_MERGEABLE
+
+    fetch = FakeFetcher([_json(422, {}, {"message": "rejected"})])
+
+    result = _client(fetch).merge_pull_request(
+        credential=_user_credential(),
+        github_installation_id=4242,
+        owner_login="octocat",
+        repository_name="hello-world",
+        pull_number=_PULL_NUMBER,
+        expected_head_sha=_HEAD_SHA,
+    )
+
+    assert result.outcome is GitHubMergeRequestOutcome.REJECTED
+    assert result.merge_commit_sha is None
+    assert result.rejection_reason is None
 
 
 def test_merge_request_access_rejections_are_classified() -> None:

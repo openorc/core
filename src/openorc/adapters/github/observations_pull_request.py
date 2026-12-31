@@ -609,18 +609,39 @@ class GitHubMergeRequestOutcome(Enum):
     REJECTED = "rejected"
 
 
+class GitHubMergeRejectionReason(Enum):
+    """The bounded documented refusal classes of one exact-head merge request (issue #617).
+
+    ``NOT_MERGEABLE`` is the merge endpoint's documented 405 answer: the
+    pull request is not mergeable under GitHub's current merge policy or
+    state (required checks, conflicts, branch protection — GitHub owns the
+    policy, and the class deliberately does not diagnose which one).
+    Every other definitive rejection stays unclassified: the adapter reports
+    no reason rather than guessing provider policy or parsing provider
+    content, and the workflow layers treat the absence as the explicit
+    unknown. The classification is derived from the documented response
+    status only — never from response bodies, which never leave the adapter.
+    """
+
+    NOT_MERGEABLE = "not_mergeable"
+
+
 @dataclass(frozen=True, slots=True)
 class GitHubMergeRequestResult:
     """Normalized result of one exact-head merge request.
 
     ``merge_commit_sha`` is present only for the documented successful
     merge; the known rejections carry none because GitHub applied nothing.
+    ``rejection_reason`` (issue #617) is the bounded documented refusal
+    classification for the ``REJECTED`` outcome — ``None`` when the
+    definitive rejection matches no documented class (the explicit unknown).
     Authentication/access absence, rate limits, and uncertain outcomes raise
     the adapter's classified errors instead of a result.
     """
 
     outcome: GitHubMergeRequestOutcome
     merge_commit_sha: str | None
+    rejection_reason: GitHubMergeRejectionReason | None = None
 
 
 def parse_merge_response_payload(payload: object) -> GitHubMergeRequestResult:
