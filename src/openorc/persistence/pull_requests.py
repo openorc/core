@@ -64,12 +64,14 @@ __all__ = [
     "TaskPullRequestReconcileOutcome",
     "TaskPullRequestReconcileResult",
     "create_task_pull_request",
+    "find_current_task_pull_request_by_number",
     "find_task_pull_request_by_github_identity",
     "find_task_pull_request_by_number",
     "get_task_pull_request",
     "get_task_pull_request_for_task",
     "get_task_pull_request_for_task_for_update",
     "get_task_pull_requests_for_tasks",
+    "list_current_task_pull_requests_for_repository",
     "list_task_pull_requests_for_repository",
     "reconcile_task_pull_request_observed",
     "update_task_pull_request_observed",
@@ -81,6 +83,25 @@ _TASK_PULL_REQUEST_COLUMNS = (
     "title, body, html_url, user_id, user_login, draft, "
     "provider_created_at, provider_updated_at, provider_closed_at, base_sha, "
     "mergeable, merge_state_status, pr_mergeability_observed_at, pr_mergeability_head_sha"
+)
+
+
+# The column projection of the current-only (issue #606) selections: the same
+# record mapping over a joined read, so every column is table-qualified.
+_TASK_PULL_REQUEST_CURRENT_COLUMNS = ", ".join(
+    f"task_pull_requests.{column}" for column in _TASK_PULL_REQUEST_COLUMNS.split(", ")
+)
+
+# The current-Task join shared by the current-only selections (issue #606):
+# the composite foreign key ``(task_id, workspace_id)`` keeps the joined Task
+# provably the record's own Workspace-scoped owner, and the archival test is
+# ``archived_at IS NULL`` only — never primary status — so a terminalized
+# Task that has not yet been archived remains part of the current work set.
+_CURRENT_TASK_JOIN = (
+    "join openorc.tasks "
+    "on tasks.id = task_pull_requests.task_id "
+    "and tasks.workspace_id = task_pull_requests.workspace_id "
+    "and tasks.archived_at is null"
 )
 
 
@@ -507,6 +528,35 @@ def find_task_pull_request_by_number(
     return None if row is None else _task_pull_request_from_row(row)
 
 
+def find_current_task_pull_request_by_number(
+    pool: DatabasePool, *, workspace_id: UUID, repository_id: UUID, github_pr_number: int
+) -> TaskPullRequest | None:
+    """Find the Workspace Repository's canonical record for one PR number, current only.
+
+    The ordinary webhook dispatch selection (issue #606): the exact-PR-number
+    lookup of :func:`find_task_pull_request_by_number` restricted to canonical
+    records whose owning Task is still current (``archived_at is null``) in
+    the addressed Workspace — an archived attempt's PR is no current
+    reconciliation subject and the caller declines without any provider read.
+    Historical list/detail consumers keep the unfiltered lookup; the
+    restriction lives in this scoped query, never in an application loop.
+    """
+    _require_uuid(workspace_id, "workspace_id")
+    _require_uuid(repository_id, "repository_id")
+    _require_positive_int(github_pr_number, "github_pr_number")
+    with transaction(pool) as conn:
+        row = conn.execute(
+            f"select {_TASK_PULL_REQUEST_CURRENT_COLUMNS} from openorc.task_pull_requests "
+            f"{_CURRENT_TASK_JOIN} "
+            "where task_pull_requests.workspace_id = %s "
+            "and task_pull_requests.repository_id = %s "
+            "and task_pull_requests.github_pr_number = %s "
+            "order by task_pull_requests.task_id limit 1",
+            (workspace_id, repository_id, github_pr_number),
+        ).fetchone()
+    return None if row is None else _task_pull_request_from_row(row)
+
+
 def list_task_pull_requests_for_repository(
     pool: DatabasePool, *, workspace_id: UUID, repository_id: UUID
 ) -> list[TaskPullRequest]:
@@ -522,6 +572,35 @@ def list_task_pull_requests_for_repository(
         rows = conn.execute(
             f"select {_TASK_PULL_REQUEST_COLUMNS} from openorc.task_pull_requests "
             "where workspace_id = %s and repository_id = %s order by task_id",
+            (workspace_id, repository_id),
+        ).fetchall()
+    return [_task_pull_request_from_row(row) for row in rows]
+
+
+def list_current_task_pull_requests_for_repository(
+    pool: DatabasePool, *, workspace_id: UUID, repository_id: UUID
+) -> list[TaskPullRequest]:
+    """List one Workspace Repository's canonical PR records of current Tasks only.
+
+    The ordinary webhook fan-out selection (issue #606): the repository-scoped
+    enumeration of :func:`list_task_pull_requests_for_repository` restricted
+    to canonical records whose owning Task is still current
+    (``archived_at is null``) in the addressed Workspace, deterministically
+    ordered by ``task_id`` as before. Push/check/status notifications carry no
+    PR identity, so dispatch reconciles only this bounded current work set —
+    the work performed is independent of the archived-attempt count. The
+    restriction lives in this scoped query, never in an application loop, and
+    historical list/detail consumers keep the unfiltered listing.
+    """
+    _require_uuid(workspace_id, "workspace_id")
+    _require_uuid(repository_id, "repository_id")
+    with transaction(pool) as conn:
+        rows = conn.execute(
+            f"select {_TASK_PULL_REQUEST_CURRENT_COLUMNS} from openorc.task_pull_requests "
+            f"{_CURRENT_TASK_JOIN} "
+            "where task_pull_requests.workspace_id = %s "
+            "and task_pull_requests.repository_id = %s "
+            "order by task_pull_requests.task_id",
             (workspace_id, repository_id),
         ).fetchall()
     return [_task_pull_request_from_row(row) for row in rows]

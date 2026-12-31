@@ -36,9 +36,11 @@ from openorc.persistence.pool import DatabasePool
 from openorc.persistence.pull_requests import (
     TaskPullRequestReconcileOutcome,
     create_task_pull_request,
+    find_current_task_pull_request_by_number,
     find_task_pull_request_by_github_identity,
     get_task_pull_request,
     get_task_pull_request_for_task,
+    list_current_task_pull_requests_for_repository,
     reconcile_task_pull_request_observed,
     update_task_pull_request_observed,
 )
@@ -325,6 +327,74 @@ def test_find_by_github_identity_keys_on_the_stable_identity() -> None:
     assert empty_conn.executed == []
 
 
+def test_the_current_only_by_number_lookup_joins_the_owning_current_task() -> None:
+    # Issue #606: the ordinary webhook dispatch selection addresses the
+    # repository-local number through the owning current (non-archived)
+    # Task — the archival restriction lives in the scoped query, never in
+    # an application loop.
+    row = _pull_request_row()
+    fake_conn = FakeConnection(row)
+    pool = cast(DatabasePool, FakePool(fake_conn))
+
+    record = find_current_task_pull_request_by_number(
+        pool, workspace_id=row[1], repository_id=row[3], github_pr_number=row[5]
+    )
+    assert record is not None
+    assert record.task_id == row[2]
+
+    sql, params = fake_conn.executed[0]
+    assert "join openorc.tasks" in sql
+    assert "tasks.archived_at is null" in sql
+    assert "where task_pull_requests.workspace_id = %s" in sql
+    assert "and task_pull_requests.repository_id = %s" in sql
+    assert "and task_pull_requests.github_pr_number = %s" in sql
+    assert "limit 1" in sql
+    assert params == (row[1], row[3], row[5])
+
+    # Invalid payloads are caller errors before any SQL runs.
+    empty_conn = FakeConnection()
+    empty_pool = cast(DatabasePool, FakePool(empty_conn))
+    with pytest.raises(TaskPullRequestDomainError):
+        find_current_task_pull_request_by_number(
+            empty_pool, workspace_id=row[1], repository_id=row[3], github_pr_number=0
+        )
+    assert empty_conn.executed == []
+
+
+def test_the_current_only_repository_listing_joins_the_owning_current_task() -> None:
+    # Issue #606: the push/check/status fan-out work set is the
+    # repository's canonical records of current Tasks, deterministically
+    # ordered, with the archival restriction in the scoped query itself.
+    rows = [_pull_request_row(), _pull_request_row(task_id=uuid.uuid4())]
+    fake_conn = FakeConnection(rows=rows)
+    pool = cast(DatabasePool, FakePool(fake_conn))
+
+    listed = list_current_task_pull_requests_for_repository(
+        pool, workspace_id=rows[0][1], repository_id=rows[0][3]
+    )
+    assert [record.task_id for record in listed] == [rows[0][2], rows[1][2]]
+
+    sql, params = fake_conn.executed[0]
+    assert "join openorc.tasks" in sql
+    assert "tasks.archived_at is null" in sql
+    assert "where task_pull_requests.workspace_id = %s" in sql
+    assert "and task_pull_requests.repository_id = %s" in sql
+    assert "order by task_pull_requests.task_id" in sql
+    assert "limit" not in sql
+    assert params == (rows[0][1], rows[0][3])
+
+    # Invalid payloads are caller errors before any SQL runs.
+    empty_conn = FakeConnection()
+    empty_pool = cast(DatabasePool, FakePool(empty_conn))
+    with pytest.raises(TaskPullRequestDomainError):
+        list_current_task_pull_requests_for_repository(
+            empty_pool,
+            workspace_id="not-a-uuid",  # type: ignore[arg-type]
+            repository_id=rows[0][3],
+        )
+    assert empty_conn.executed == []
+
+
 def test_update_observed_replaces_the_full_observed_snapshot() -> None:
     # Reconciliation presents what GitHub currently reports: the whole
     # observed snapshot is replaced in one statement, ``updated_at``
@@ -483,12 +553,14 @@ def test_the_module_surface_carries_only_the_pr_repositories() -> None:
         "TaskPullRequestReconcileOutcome",
         "TaskPullRequestReconcileResult",
         "create_task_pull_request",
+        "find_current_task_pull_request_by_number",
         "find_task_pull_request_by_github_identity",
         "find_task_pull_request_by_number",
         "get_task_pull_request",
         "get_task_pull_request_for_task",
         "get_task_pull_request_for_task_for_update",
         "get_task_pull_requests_for_tasks",
+        "list_current_task_pull_requests_for_repository",
         "list_task_pull_requests_for_repository",
         "reconcile_task_pull_request_observed",
         "update_task_pull_request_observed",

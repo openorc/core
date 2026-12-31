@@ -987,3 +987,163 @@ def test_the_repository_listing_is_deterministic_and_workspace_scoped(
         )
         == []
     )
+
+
+def _archive_task_attempt(conn: Connection[Any], task_id: uuid.UUID) -> None:
+    """Archive one Task attempt directly with its terminal status (CHECK agrees)."""
+    conn.execute(
+        "update openorc.tasks set status = 'completed', archived_at = now() where id = %s",
+        (task_id,),
+    )
+
+
+def test_the_current_only_listing_returns_only_current_task_records(
+    conn: Connection[Any],
+) -> None:
+    # Issue #606: the ordinary webhook fan-out work set covers only the
+    # canonical records of current (non-archived) Tasks — its size is
+    # independent of the archived-attempt count — while the historical
+    # listing keeps every canonical record and the Workspace/Repository
+    # scope is unchanged.
+    workspace_id, repository_id, task_id, pool = _fresh_task(conn)
+    current = _canonical_pull_request(
+        pool, workspace_id=workspace_id, task_id=task_id, repository_id=repository_id
+    )
+    archived_task = _insert_task(
+        conn, workspace_id=workspace_id, repository_id=repository_id, github_issue_id=7502
+    )
+    archived_record = pull_request_repositories.create_task_pull_request(
+        pool,
+        workspace_id=workspace_id,
+        task_id=archived_task,
+        repository_id=repository_id,
+        github_pr_id=555_002,
+        github_pr_number=43,
+        head_ref="openorc/task-43",
+        base_ref="main",
+        head_sha=_HEAD_A,
+    )
+    _archive_task_attempt(conn, archived_task)
+    second_current_task = _insert_task(
+        conn, workspace_id=workspace_id, repository_id=repository_id, github_issue_id=7503
+    )
+    second_current = pull_request_repositories.create_task_pull_request(
+        pool,
+        workspace_id=workspace_id,
+        task_id=second_current_task,
+        repository_id=repository_id,
+        github_pr_id=555_003,
+        github_pr_number=44,
+        head_ref="openorc/task-44",
+        base_ref="main",
+        head_sha=_HEAD_A,
+    )
+
+    listed = pull_request_repositories.list_current_task_pull_requests_for_repository(
+        pool, workspace_id=workspace_id, repository_id=repository_id
+    )
+    again = pull_request_repositories.list_current_task_pull_requests_for_repository(
+        pool, workspace_id=workspace_id, repository_id=repository_id
+    )
+
+    assert {record.id for record in listed} == {current.id, second_current.id}
+    assert {record.task_id for record in listed} == {task_id, second_current_task}
+    # Deterministic order across repeated reads.
+    assert [record.id for record in again] == [record.id for record in listed]
+
+    # The historical listing keeps every canonical record, archived or not.
+    historical = pull_request_repositories.list_task_pull_requests_for_repository(
+        pool, workspace_id=workspace_id, repository_id=repository_id
+    )
+    assert {record.id for record in historical} == {
+        current.id,
+        archived_record.id,
+        second_current.id,
+    }
+
+    # An archived-only repository has an empty current work set while its
+    # historical record stays listed.
+    archived_only_workspace, archived_only_repository = _ownership_chain(
+        conn, github_repository_id=70_100_003
+    )
+    archived_only_task = _insert_task(
+        conn,
+        workspace_id=archived_only_workspace,
+        repository_id=archived_only_repository,
+        github_issue_id=7504,
+    )
+    pull_request_repositories.create_task_pull_request(
+        pool,
+        workspace_id=archived_only_workspace,
+        task_id=archived_only_task,
+        repository_id=archived_only_repository,
+        github_pr_id=555_004,
+        github_pr_number=42,
+        head_ref="openorc/task-45",
+        base_ref="main",
+        head_sha=_HEAD_A,
+    )
+    _archive_task_attempt(conn, archived_only_task)
+    assert (
+        pull_request_repositories.list_current_task_pull_requests_for_repository(
+            pool, workspace_id=archived_only_workspace, repository_id=archived_only_repository
+        )
+        == []
+    )
+    assert (
+        pull_request_repositories.list_task_pull_requests_for_repository(
+            pool, workspace_id=archived_only_workspace, repository_id=archived_only_repository
+        )
+        != []
+    )
+
+    # Another Workspace Repository's records never leak into the listing.
+    other_workspace, other_repository = _ownership_chain(conn, github_repository_id=70_100_004)
+    assert (
+        pull_request_repositories.list_current_task_pull_requests_for_repository(
+            pool, workspace_id=other_workspace, repository_id=other_repository
+        )
+        == []
+    )
+
+
+def test_the_current_only_by_number_lookup_resolves_only_current_attempts(
+    conn: Connection[Any],
+) -> None:
+    # Issue #606: the ordinary exact-PR-number webhook selection resolves
+    # the canonical record through its owning current Task only — an
+    # archived attempt's repository-local number is no current subject,
+    # while the historical lookup keeps resolving the record.
+    workspace_id, repository_id, task_id, pool = _fresh_task(conn)
+    created = _canonical_pull_request(
+        pool, workspace_id=workspace_id, task_id=task_id, repository_id=repository_id
+    )
+
+    found = pull_request_repositories.find_current_task_pull_request_by_number(
+        pool, workspace_id=workspace_id, repository_id=repository_id, github_pr_number=42
+    )
+    assert found is not None
+    assert found.id == created.id
+    assert found.task_id == task_id
+
+    _archive_task_attempt(conn, task_id)
+    assert (
+        pull_request_repositories.find_current_task_pull_request_by_number(
+            pool, workspace_id=workspace_id, repository_id=repository_id, github_pr_number=42
+        )
+        is None
+    )
+    # The historical lookup keeps resolving the archived attempt's record.
+    historical = pull_request_repositories.find_task_pull_request_by_number(
+        pool, workspace_id=workspace_id, repository_id=repository_id, github_pr_number=42
+    )
+    assert historical is not None and historical.id == created.id
+
+    # Another Workspace Repository's number namespace never resolves.
+    other_workspace, other_repository = _ownership_chain(conn, github_repository_id=70_100_005)
+    assert (
+        pull_request_repositories.find_current_task_pull_request_by_number(
+            pool, workspace_id=other_workspace, repository_id=other_repository, github_pr_number=42
+        )
+        is None
+    )

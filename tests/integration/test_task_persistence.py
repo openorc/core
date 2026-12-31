@@ -794,3 +794,39 @@ def test_task_round_trip_and_instants_are_utc_normalized(conn: Connection[Any]) 
         assert isinstance(instant, datetime)
         assert instant.tzinfo is not None
         assert instant.utcoffset() == timedelta(0)
+
+
+def test_is_current_task_revalidates_only_the_scoped_current_attempt(
+    conn: Connection[Any],
+) -> None:
+    # Issue #606: the ordinary-work currentness revalidation proves the
+    # exact Workspace-scoped subject is still non-archived — an archived
+    # attempt, a foreign-Workspace id, or an absent Task is ``False``. The
+    # archival test is ``archived_at IS NULL`` only, never primary status.
+    workspace_id, repository_id = _ownership_chain(conn, github_repository_id=50_060_606)
+    pool = cast(DatabasePool, _SingleConnectionPool(conn))
+    created = task_repositories.create_task(
+        pool,
+        workspace_id=workspace_id,
+        repository_id=repository_id,
+        github_issue_id=9606,
+        github_issue_number=42,
+        source_requirements_fingerprint="a" * 64,
+    )
+    assert task_repositories.is_current_task(pool, workspace_id=workspace_id, task_id=created.id)
+
+    conn.execute(
+        "update openorc.tasks set status = 'completed', archived_at = now() where id = %s",
+        (created.id,),
+    )
+    assert not task_repositories.is_current_task(
+        pool, workspace_id=workspace_id, task_id=created.id
+    )
+    # A foreign-Workspace id never revalidates the subject.
+    assert not task_repositories.is_current_task(
+        pool, workspace_id=uuid.uuid4(), task_id=created.id
+    )
+    # An absent Task is ``False`` as well.
+    assert not task_repositories.is_current_task(
+        pool, workspace_id=workspace_id, task_id=uuid.uuid4()
+    )

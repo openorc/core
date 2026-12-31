@@ -35,6 +35,7 @@ from openorc.persistence.tasks import (
     find_current_task_for_issue,
     get_task,
     get_task_planning_bootstrap_claim,
+    is_current_task,
     list_current_repository_tasks,
     list_issue_attempts,
     list_issue_tasks_page,
@@ -337,6 +338,31 @@ def test_find_current_task_by_branch_uses_ownership_lookup() -> None:
     assert "canonical_feature_branch = %s" in sql
     assert "and archived_at is null" in sql
     assert params == (row[2], "openorc/task-42/prod")
+
+
+def test_is_current_task_revalidates_the_scoped_non_archived_subject() -> None:
+    # Issue #606: the ordinary-work currentness revalidation proves the
+    # exact Workspace-scoped subject is still non-archived; the archival
+    # test is ``archived_at IS NULL`` only, never primary status.
+    row = _task_row()
+    fake_conn = FakeConnection((1,))
+    pool = cast(DatabasePool, FakePool(fake_conn))
+
+    assert is_current_task(pool, workspace_id=row[1], task_id=row[0]) is True
+    sql, params = fake_conn.executed[0]
+    assert "where id = %s and workspace_id = %s and archived_at is null" in sql
+    assert "limit 1" in sql
+    assert params == (row[0], row[1])
+
+    # An archived attempt, a foreign-Workspace id, or an absent Task is
+    # ``False`` — the caller's skip/decline observation.
+    fake_conn = FakeConnection(None)
+    assert (
+        is_current_task(
+            cast(DatabasePool, FakePool(fake_conn)), workspace_id=row[1], task_id=row[0]
+        )
+        is False
+    )
 
 
 def test_update_task_status_is_conditional_and_rotates_the_token() -> None:
