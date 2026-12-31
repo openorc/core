@@ -40,6 +40,7 @@ from openorc.adapters.agent_runtime.errors import (
     AgentRuntimeUnavailableError,
 )
 from openorc.adapters.agent_runtime.results import AgentSessionCreationRequest
+from openorc.adapters.cline.errors import ClineRemoteAttachmentUnavailableError
 from openorc.domain.connections import WorkflowRole
 from openorc.domain.pending_interactions import PendingTaskRuntimeInteractionOperation
 from openorc.domain.sessions import TaskSessionLifecycleStatus
@@ -54,6 +55,7 @@ from openorc.observability import (
 from openorc.persistence.pool import DatabasePool
 from openorc.protocol.interaction import PrepareWorkspaceInteraction
 from openorc.protocol.models import WORKSPACE_RESULT_FAMILY
+from openorc.services.cline_planning_bootstrap import ClineBootstrapRuntimeComposition
 from openorc.services.errors import (
     ConflictError,
     ExternalOperationFailedError,
@@ -85,7 +87,14 @@ from openorc.services.task_workflow_operation_coordinator import (
     coordinate_task_workflow_operation,
 )
 from tests.fakes.agent_runtime import FakeAgentRuntimeAdapter, session_ready_candidate
+from tests.fakes.cline_sdk_backend import FakeClineSdkBackend
 from tests.fakes.task_rows import task_row
+from tests.test_services_cline_attachment import _SECRET as _ATTACH_SECRET
+from tests.test_services_cline_attachment import _auth_reference as _attach_auth_reference
+from tests.test_services_cline_attachment import _binding_row as _attach_binding_row
+from tests.test_services_cline_attachment import _connection_row as _attach_connection_row
+from tests.test_services_cline_attachment import _route_row as _attach_route_row
+from tests.test_services_cline_attachment import _selected_config as _attach_selected_config
 from tests.test_services_task_pr_review_decision import _event_returned_row
 
 _OBSERVED = datetime(2026, 10, 19, 12, 0, 0, tzinfo=UTC)
@@ -2783,12 +2792,12 @@ def _handoff_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecor
 def test_production_attachment_failure_reaches_the_shared_handoff(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A pre-session attachment failure drives the PRODUCTION bootstrap
-    (one-shot claim, detached establishment dispatch) through the shared
-    Level 2 handoff and the REAL F4 disposition: the ordinary warning and
-    the resulting TaskBlock diagnostics carry the exact identifiers, the
-    failing call's Producer/initialization annotations, and the bounded
-    detail (issue #612)."""
+    """A pre-session ATTACHMENT failure — the real Cline composition's
+    connect call inside the production ``establishment_lease`` — drives the
+    production bootstrap (one-shot claim, fresh establishment) through the
+    shared Level 2 handoff and the REAL F4 disposition: the ordinary warning
+    and the resulting TaskBlock diagnostics receive the normalized details
+    before any receipt is recorded (issue #612)."""
     caplog.set_level(logging.WARNING)
     env = _Bootstrap()
     episode_id = uuid.uuid4()
@@ -2820,6 +2829,14 @@ def test_production_attachment_failure_reaches_the_shared_handoff(
         None,
         _OBSERVED,
     )
+    # The real Cline attachment composition's scripted reads, then the
+    # scripted backend's connect failure.
+    connection_id = uuid.uuid4()
+    reference = _attach_auth_reference(uuid.uuid4())
+    selected = _attach_selected_config()
+    runtime = ClineBootstrapRuntimeComposition(backend_factory=cast(Any, lambda: backend))
+    backend = FakeClineSdkBackend()
+    backend.queue_connect(ClineRemoteAttachmentUnavailableError())
 
     # The minted fresh claim's evidence read (the coordinator's post-failure
     # re-read and the real F4's stage verification) resolves the token the
@@ -2840,18 +2857,36 @@ def test_production_attachment_failure_reaches_the_shared_handoff(
         _minted_evidence,
     )
     results = [
-        # The fresh one-shot claim (claim=None mints it), then the producer's
-        # detached dispatch phase: the allocation — the pre-session attachment
-        # boundary — fails before any receipt.
+        # The fresh one-shot claim (claim=None mints it).
         *env.entry_results(),
-        *_dispatch_phase_results(env, env.producer_connecting_row, receipt_row=None),
+        # The PRODUCTION establishment lease's attachment reads, then the
+        # scripted backend's connect failure — before any receipt.
+        _attach_binding_row(env.workspace_id, env.task_id, connection_id),
+        _attach_connection_row(
+            env.workspace_id,
+            connection_id,
+            safe_config=selected,
+            auth_reference=reference,
+        ),
+        _attach_route_row(
+            env.workspace_id,
+            connection_id,
+            runtime_config={
+                "cline": {"provider": "configured-provider", "model": "configured-model"}
+            },
+        ),
+        _attach_connection_row(
+            env.workspace_id,
+            connection_id,
+            safe_config=selected,
+            auth_reference=reference,
+        ),
+        (_ATTACH_SECRET,),
         # The REAL F4 disposition's locked decision flow and BLOCKED
         # installation (its evidence reads resolve through the patched read).
         planning_task_row,  # get_task_for_update
         None,  # no episode rooted at the claim yet
         None,  # no attempt by the reporting source
-        # The prepare family's stage verification and the applicable binding
-        # read resolve through the patched evidence read (no canned row).
         env.producer_connecting_row,  # the applicable producer binding
         episode_row,  # the episode insert
         planning_task_row,  # the F3 composition's task re-lock
@@ -2876,19 +2911,6 @@ def test_production_attachment_failure_reaches_the_shared_handoff(
         (*episode_row[:7], block_id, _OBSERVED),  # the episode's escalation stamp
     ]
     conn = ScriptedConnection(results)
-    runtime = env.runtime()
-    producer = runtime.fake_adapter(WorkflowRole.PRODUCER)
-    producer.queue_detached_allocation(
-        AgentRuntimeUnavailableError(
-            "the runtime was unreachable before any effect",
-            failure_detail=AgentRuntimeFailureDetail(
-                operation="connect",
-                reason="connect_failed",
-                elapsed_ms=741.0,
-                diagnostic_owner="task_workflow_handoff",
-            ),
-        )
-    )
     dispositions: list[Any] = []
 
     def invoke_level_one(evidence: InvocationAttemptEvidence) -> None:
@@ -2900,8 +2922,6 @@ def test_production_attachment_failure_reaches_the_shared_handoff(
             profile_id=env.owner_profile_id,
             expected_state_token=env.pre_claim_token,
             attempt_evidence=evidence,
-            observation_registrar=_RecordingRegistrar(),
-            completion_handoff=_RecordingCompletionHandoff(),
         )
 
     def recording_triage(pool: Any, **kwargs: Any) -> Any:
@@ -2924,8 +2944,18 @@ def test_production_attachment_failure_reaches_the_shared_handoff(
     # The real F4 disposition escalated to the BLOCKED installation.
     assert len(dispositions) == 1
     assert dispositions[0].kind is DispositionKind.BLOCKED
+    # The failure happened at the attachment boundary, before any receipt.
+    assert not any(
+        "insert into openorc.task_hub_run_receipts" in " ".join(sql.split())
+        for sql, _ in conn.executed
+    )
+    # No admission-seam emission: a connect failure is not an enqueue.
+    assert not any(
+        "runtime_admission_uncertain" in record.getMessage() for record in caplog.records
+    )
     # The shared ordinary warning carries the exact identifiers, the failing
-    # call's Producer/initialization annotations, and the handoff-owned detail.
+    # call's Producer/initialization annotations, and the normalized details
+    # the attachment boundary forwarded.
     warnings = _handoff_warnings(caplog)
     assert len(warnings) == 1
     message = warnings[0].getMessage()
@@ -2934,15 +2964,14 @@ def test_production_attachment_failure_reaches_the_shared_handoff(
     assert f"task_id={env.task_id}" in message
     assert "operation=planning_bootstrap_prepare" in message
     assert "attempt_kind=planning_bootstrap_claim" in message
-    # The attempt id is the one-shot claim the continuation actually minted.
     minted_claim_token = _claim_token_from_written_claims(conn)[0]
     assert f"attempt_id={minted_claim_token}" in message
     assert "workflow_role=producer" in message
     assert "runtime_context=session_initialization" in message
     assert "runtime_stage=connect" in message
     assert "runtime_reason=connect_failed" in message
-    assert "runtime_elapsed_ms=741" in message
-    assert "runtime_admission_uncertain" not in message
+    elapsed = warnings[0].__dict__["openorc.runtime_failure_elapsed_ms"]
+    assert type(elapsed) is int and elapsed >= 0
     # The resulting TaskBlock's persisted context carries the same bounded
     # fields inside its sanitized diagnostics.
     block_inserts = [
@@ -2957,7 +2986,8 @@ def test_production_attachment_failure_reaches_the_shared_handoff(
     diagnostics = context["diagnostics"]
     assert diagnostics["runtime_stage"] == "connect"
     assert diagnostics["runtime_reason"] == "connect_failed"
-    assert diagnostics["runtime_elapsed_ms"] == 741
+    persisted_elapsed = diagnostics["runtime_elapsed_ms"]
+    assert type(persisted_elapsed) is int and persisted_elapsed >= 0
     assert diagnostics["workflow_role"] == "producer"
     assert diagnostics["runtime_context"] == "session_initialization"
     assert diagnostics["phase"] == "planning_bootstrap_prepare"
