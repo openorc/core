@@ -561,6 +561,32 @@ def test_task_outside_the_enforcement_phases_is_not_current(
     assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_blocks" in sql)
 
 
+def test_an_archived_task_never_receives_the_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The archival boundary (issue #608): an archived Task is immutable
+    # historical evidence, never an accounting subject. The classification
+    # happens under the Task row lock strictly before any write, so a late
+    # usage observation can neither checkpoint the archived session's
+    # retained cost nor compose any threshold action.
+    conn = ScriptedConnection()
+    archived_row = _budgeted_task_row(status="cancelled")
+    archived_row = (*archived_row[:6], _OBSERVED, *archived_row[7:])
+    _wire_budgeted_task(conn, monkeypatch, task_row=archived_row)
+
+    observation = _observe(conn)
+
+    assert observation.kind is SessionCostObservationKind.TASK_ARCHIVED
+    assert observation.task is not None and observation.task.archived_at is not None
+    # No checkpoint, no threshold evaluation, and no blocking composition.
+    assert not _sql_of_kind(conn, lambda sql: "update openorc.task_agent_sessions" in sql)
+    assert not _sql_of_kind(conn, lambda sql: "select sum(retained_cost_usd)" in sql)
+    assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_blocks" in sql)
+    assert not _sql_of_kind(conn, lambda sql: _TASK_BLOCK_UPDATE(sql, None))
+    assert not _sql_of_kind(conn, lambda sql: "insert into openorc.task_interrupt_intents" in sql)
+    assert not _event_types(conn)
+
+
 def test_foreign_task_observation_is_refused_before_any_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

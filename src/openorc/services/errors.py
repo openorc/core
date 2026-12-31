@@ -22,6 +22,7 @@ from enum import StrEnum
 
 __all__ = [
     "ApplicationError",
+    "ArchivedSubjectError",
     "AuthenticationError",
     "AuthorizationError",
     "ConflictError",
@@ -97,6 +98,23 @@ class StaleOperationError(ConflictError):
     execution, PR head, runtime request, or equivalent) no longer matches
     current durable state. The operation is stale: it is never applied and
     never blindly retried; recovery context is surfaced instead.
+    """
+
+
+class ArchivedSubjectError(StaleOperationError):
+    """The operation addressed a subject whose owning Task is archived.
+
+    The positively proven archival boundary (issue #608): the addressed
+    Task's committed ``archived_at`` was observed, so the operation is
+    operational work for an archived attempt — never applied, never
+    retried, and never a trigger for further Task work; an archived Task
+    is immutable historical evidence, not an operational subject.
+
+    A distinct subtype of :class:`StaleOperationError` so callers that must
+    separate confirmed archival from the other stale classifications (a
+    moved-on token, a superseded subject) can do so by type only — never by
+    inspecting messages. Ordinary staleness keeps the superclass; only a
+    positively observed archived subject raises this class.
     """
 
 

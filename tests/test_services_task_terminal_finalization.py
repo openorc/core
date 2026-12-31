@@ -282,6 +282,7 @@ def test_an_archive_only_finalization_archives_the_committed_terminalization(
             _committed_row(),
             (True,),
             _committed_row(),
+            None,  # the close-intent archival-boundary read: none pending
             _archived_row(),
             _ended_session_row(role="producer"),
             _ended_session_row(role="reviewer"),
@@ -324,6 +325,76 @@ def test_an_archive_only_finalization_archives_the_committed_terminalization(
     )
 
 
+def test_a_still_pending_close_intent_settles_unknown_at_the_archival_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Issue #608: a pending close-intent record proves nothing about
+    # delivery — the obligation stays pending through the close request and
+    # its confirmation read, so a crash between the send and its settlement
+    # is indistinguishable from a crash before it. The archival-boundary
+    # settlement inside the atomic archival commit therefore records
+    # UNKNOWN ("delivery cannot be established") — never a fabricated
+    # non-delivery — and the attempt is never replayed.
+    event = _install_seams(monkeypatch)
+    pending_intent = (
+        uuid4(),
+        _WORKSPACE_ID,
+        _TASK_ID,
+        uuid4(),
+        900_719_925_474_099,
+        7,
+        _OWNER_PROFILE_ID,
+        "pending",
+        {},
+        _OBSERVED,
+        _OBSERVED,
+    )
+    settled_intent = (
+        *pending_intent[:7],
+        "unknown",
+        {"close": "unresolved_at_archival"},
+        _OBSERVED,
+        _OBSERVED,
+    )
+    pool, conn = _pool(
+        [
+            _committed_row(),
+            (True,),
+            _committed_row(),
+            pending_intent,
+            settled_intent,
+            _archived_row(),
+            None,
+            None,
+            None,
+            None,
+        ]
+    )
+
+    outcome = finalize_task_terminalization(
+        pool, None, workspace_id=_WORKSPACE_ID, task_id=_TASK_ID
+    )
+
+    assert outcome.kind is TerminalFinalizationKind.ARCHIVED
+    assert event.calls != []
+    settlement = next(
+        (sql, params)
+        for sql, params in conn.executed
+        if "update openorc.task_pull_request_close_intents" in sql
+    )
+    assert settlement[1] is not None
+    # The truthful unknown outcome, recorded exactly once on the pending
+    # record — and strictly before the archival write, inside the same
+    # transaction.
+    assert settlement[1][0] == "unknown"
+    assert settlement[1][1].obj == {"close": "unresolved_at_archival"}
+    assert _archive_update_index(conn) > next(
+        index
+        for index, (sql, _params) in enumerate(conn.executed)
+        if "update openorc.task_pull_request_close_intents" in sql
+    )
+
+
 def test_a_task_without_active_bindings_archives_with_no_release_fact(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -333,6 +404,7 @@ def test_a_task_without_active_bindings_archives_with_no_release_fact(
             _committed_row(),
             (True,),
             _committed_row(),
+            None,  # the close-intent archival-boundary read: none pending
             _archived_row(),
             None,
             None,
@@ -358,6 +430,7 @@ def test_the_trusted_closed_unmerged_origin_archives_with_the_canonical_terminal
             _committed_row(origin="github_closed_unmerged"),
             (True,),
             _committed_row(origin="github_closed_unmerged"),
+            None,  # the close-intent archival-boundary read: none pending
             _archived_row(origin="github_closed_unmerged"),
             None,
             None,
@@ -386,6 +459,7 @@ def test_the_confirmed_merge_origin_archives_completed_with_the_openorc_actor(
             _committed_row(outcome="completed", origin="github_confirmed_merged"),
             (True,),
             _committed_row(outcome="completed", origin="github_confirmed_merged"),
+            None,  # the close-intent archival-boundary read: none pending
             _archived_row(outcome="completed", origin="github_confirmed_merged"),
             None,
             None,
@@ -503,6 +577,7 @@ def test_a_past_deadline_unsettled_claim_stops_waiting_and_archives(
             (True,),
             _committed_row(claimed=_OBSERVED),  # the locked re-read: still unsettled
             _committed_row(claimed=_OBSERVED, settled=_OBSERVED),  # the inline claim settle
+            None,  # the close-intent archival-boundary read: none pending
             _archived_row(),
             None,
             None,
@@ -539,6 +614,7 @@ def test_a_known_refused_submission_falls_back_to_the_archive_only_finalization(
             _committed_row(),
             (True,),
             _committed_row(),
+            None,  # the close-intent archival-boundary read: none pending
             _archived_row(),
             None,
             None,
@@ -567,6 +643,7 @@ def test_the_fallback_release_arranges_one_post_commit_wake(
             _committed_row(),
             (True,),
             _committed_row(),
+            None,  # the close-intent archival-boundary read: none pending
             _archived_row(),
             _ended_session_row(role="producer"),
             _ended_session_row(role="reviewer"),
@@ -599,6 +676,7 @@ def test_the_fallback_release_without_occupancy_arranges_no_wake(
             _committed_row(),
             (True,),
             _committed_row(),
+            None,  # the close-intent archival-boundary read: none pending
             _archived_row(),
             None,
             None,
@@ -631,6 +709,7 @@ def test_an_unwired_seam_falls_back_to_the_archive_only_finalization(
             _committed_row(),
             (True,),
             _committed_row(),
+            None,  # the close-intent archival-boundary read: none pending
             _archived_row(),
             None,
             None,

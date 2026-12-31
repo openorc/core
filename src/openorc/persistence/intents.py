@@ -10,7 +10,12 @@ Resume commands register:
   still unsettled with a safe dispatch fact).
 - ``openorc.task_pull_request_close_intents`` — the Task cancellation's
   one-shot PR-close obligation, created pending and advanced exactly once
-  to a terminal outcome record.
+  to a terminal outcome record. The attempt runs before the final archival
+  and every branch settles truthfully (issue #608); the terminal
+  finalizer's archival commit settles a hypothetically still-pending
+  record as ``unknown`` — never a fabricated non-delivery — and no path
+  replays the attempt after archival. Historical records, including a
+  legacy pending one, are retained exactly as committed.
 - ``openorc.task_resume_intents`` (F8g, issue #292) — the one-shot
   session-resume authorization of one Owner Resume decision, created
   ``authorized`` with its immutable routing context and advanced exactly

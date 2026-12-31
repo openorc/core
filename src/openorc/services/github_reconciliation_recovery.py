@@ -101,6 +101,7 @@ from openorc.services import (
 )
 from openorc.services.errors import (
     ApplicationError,
+    ArchivedSubjectError,
     AuthorizationError,
     ExternalOperationUncertainError,
     InvalidCommandError,
@@ -809,6 +810,20 @@ def _sweep_branch_unit(
             github_issue_id=None,
             delivery_guid=None,
         )
+    except ArchivedSubjectError:
+        # Issue #608: the Task was positively observed archived — including an
+        # archival that committed while the repository-access read was in
+        # flight. Stopping work at the archival boundary is the clean typed
+        # decline, never a known failure; unrelated stale errors keep their
+        # classification below.
+        return _declined_outcome(
+            GitHubReconciliationSweepFamily.BRANCH,
+            workspace_id=workspace_id,
+            repository_id=task.repository_id,
+            task_id=task.id,
+            github_issue_id=None,
+            delivery_guid=None,
+        )
     except AuthorizationError:
         return _access_lost_outcome(
             GitHubReconciliationSweepFamily.BRANCH,
@@ -873,6 +888,20 @@ def _sweep_pull_request_unit(
             pool, github, workspace_id=workspace_id, task_id=task_id
         )
     except NotFoundError:
+        return _declined_outcome(
+            GitHubReconciliationSweepFamily.PULL_REQUEST,
+            workspace_id=workspace_id,
+            repository_id=repository_id,
+            task_id=task_id,
+            github_issue_id=None,
+            delivery_guid=None,
+        )
+    except ArchivedSubjectError:
+        # Issue #608: the subject's Task was positively observed archived —
+        # including an archival that committed inline (a raced merge/closure
+        # consequence) before this unit started. The clean typed decline,
+        # never a known failure; unrelated stale errors keep their
+        # classification below.
         return _declined_outcome(
             GitHubReconciliationSweepFamily.PULL_REQUEST,
             workspace_id=workspace_id,
@@ -1052,6 +1081,20 @@ def _sweep_checks_unit(
             pool, github, workspace_id=workspace_id, task_id=task_id
         )
     except NotFoundError:
+        return _declined_outcome(
+            GitHubReconciliationSweepFamily.CHECKS,
+            workspace_id=workspace_id,
+            repository_id=repository_id,
+            task_id=task_id,
+            github_issue_id=None,
+            delivery_guid=None,
+        )
+    except ArchivedSubjectError:
+        # Issue #608: the subject's Task was positively observed archived —
+        # including an archival that committed inline (the PR unit's merge or
+        # closure consequence) before this unit started. The clean typed
+        # decline, never a known failure; unrelated stale errors keep their
+        # classification below.
         return _declined_outcome(
             GitHubReconciliationSweepFamily.CHECKS,
             workspace_id=workspace_id,

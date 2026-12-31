@@ -339,8 +339,12 @@ def _script_send_phase(
     conn.on(_PR_READ, _pr_row())
     conn.on(_REPOSITORY_ROW_READ, _repository_row())
     conn.on(_INSTALLATION_READ, _installation_row())
+    # The between-reads archival re-proof (issue #608).
+    conn.on(_ARCHIVAL_PROOF, (1,))
     conn.on(_WORKSPACE_READ, _ws_row())
     conn.on(_ACCOUNT_BARRIER, _ACCOUNT_OPERATIONAL_ROW)
+    # The write phase's Task-row-first archival boundary (issue #608).
+    conn.on(_TASK_READ_LOCKED, _task_row())
     conn.on(_REPOSITORY_ROW_LOCKED, _repository_row())
     conn.on(_PR_READ_LOCKED, _pr_row())
     conn.on(_PR_UPDATE, _pr_row(head_sha=observed_head))
@@ -348,6 +352,7 @@ def _script_send_phase(
 
 _REPOSITORY_ROW_READ = _sql_has("from openorc.repositories where id")
 _REPOSITORY_ROW_LOCKED = _sql_has("from openorc.repositories where id", "for update")
+_ARCHIVAL_PROOF = _sql_has("archived_at is null limit 1")
 _INSTALLATION_READ = _sql_has("from openorc.github_installations where id")
 
 
@@ -575,8 +580,12 @@ def _verification_pool_setup(
         conn.on(_PR_READ, _pr_row(head_sha=durable_head))
         conn.on(_REPOSITORY_ROW_READ, _repository_row())
         conn.on(_INSTALLATION_READ, _installation_row())
+        # The between-reads archival re-proof (issue #608).
+        conn.on(_ARCHIVAL_PROOF, (1,))
         conn.on(_WORKSPACE_READ, _ws_row())
         conn.on(_ACCOUNT_BARRIER, _ACCOUNT_OPERATIONAL_ROW)
+        # The write phase's Task-row-first archival boundary (issue #608).
+        conn.on(_TASK_READ_LOCKED, _task_row())
         conn.on(_REPOSITORY_ROW_LOCKED, _repository_row())
         conn.on(_PR_READ_LOCKED, _pr_row(head_sha=durable_head))
         conn.on(_PR_UPDATE, update_row or _pr_row(head_sha=observed_head))

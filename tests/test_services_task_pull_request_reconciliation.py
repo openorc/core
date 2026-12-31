@@ -44,6 +44,7 @@ from openorc.observability import (
 from openorc.persistence.pool import DatabasePool
 from openorc.services import task_pull_request_reconciliation
 from openorc.services.errors import (
+    ArchivedSubjectError,
     AuthorizationError,
     ConflictError,
     ExternalOperationFailedError,
@@ -393,21 +394,32 @@ def _reconcile_scripts(
     locked_row: tuple[Any, ...],
     updated_row: tuple[Any, ...] | None,
     write_phase_route: Any = _INSTALLATION_RECORD,
+    task_row: tuple[Any, ...] | None = None,
+    current: bool = True,
 ) -> None:
     """Script one full reconcile: reads, then the load-bearing write phase.
 
     The handler order mirrors the service's exact execute order: Task read,
-    canonical-PR read, route resolution (repository, installation), then the
-    write phase (Workspace read, Profile barrier read, Repository FOR UPDATE
-    route revalidation, TaskPullRequest FOR UPDATE locked pre-image, and —
-    only for a changed observation — the observed-snapshot update).
+    canonical-PR read, route resolution (repository, installation), the
+    between-reads archival re-proof (issue #608), then the write phase
+    (Workspace read, Profile barrier read, Task FOR UPDATE archival
+    boundary, Repository FOR UPDATE route revalidation, TaskPullRequest FOR
+    UPDATE locked pre-image, and — only for a changed observation — the
+    observed-snapshot update).
     """
-    conn.on("from openorc.tasks", _task_row())
+    task = task_row if task_row is not None else _task_row()
+    conn.on("from openorc.tasks", task)
     conn.on("from openorc.task_pull_requests where task_id", locked_row)
     conn.on("from openorc.repositories where id", _repository_row())
     conn.on("from openorc.github_installations", _installation_row())
+    # The between-reads archival re-proof (issue #608): a current Task is
+    # positively proven; an archived subject stops the sequence before the
+    # PR read.
+    conn.on("archived_at is null limit 1", (1,) if current else None)
     conn.on("from openorc.workspaces", _workspace_row())
     conn.on("from openorc.profiles", (None, None, None))
+    # The write phase's Task-row-first archival boundary (issue #608).
+    conn.on("from openorc.tasks where id = %s for update", task)
     conn.on("from openorc.repositories where id", _repository_row()[:11] + (write_phase_route,))
     conn.on("for update", locked_row)
     if updated_row is not None:
@@ -448,7 +460,7 @@ def test_a_head_change_reconciliation_reports_the_new_review_subject() -> None:
             "pull_number": _PR_NUMBER,
         }
     ]
-    assert len(conn.executed) == 9
+    assert len(conn.executed) == 11
 
 
 def test_a_base_only_change_with_the_same_head_does_not_change_the_review_subject() -> None:
@@ -493,7 +505,7 @@ def test_an_unchanged_observation_is_a_true_durable_no_op() -> None:
     assert result.base_changed is False
     assert result.state_changed is False
     # No update statement ran at all.
-    assert len(conn.executed) == 8
+    assert len(conn.executed) == 10
     assert not any(sql.startswith("update") for sql, _ in conn.executed)
 
 
@@ -533,7 +545,7 @@ def test_a_different_stable_identity_is_a_conflict_never_a_rebind() -> None:
         )
 
     # The conflict classifies before the write phase: only the four reads ran.
-    assert len(conn.executed) == 4
+    assert len(conn.executed) == 5
 
 
 def test_a_missing_canonical_record_is_the_uniform_not_found_with_no_github_call() -> None:
@@ -583,8 +595,10 @@ def test_a_missing_row_at_the_write_phase_is_the_uniform_not_found() -> None:
     conn.on("from openorc.task_pull_requests where task_id", locked)
     conn.on("from openorc.repositories where id", _repository_row())
     conn.on("from openorc.github_installations", _installation_row())
+    conn.on("archived_at is null limit 1", (1,))
     conn.on("from openorc.workspaces", _workspace_row())
     conn.on("from openorc.profiles", (None, None, None))
+    conn.on("from openorc.tasks where id = %s for update", _task_row())
     conn.on("from openorc.repositories where id", _repository_row())
     conn.on("for update", None)
     github = FakeGitHubAppClient(
@@ -598,7 +612,7 @@ def test_a_missing_row_at_the_write_phase_is_the_uniform_not_found() -> None:
             _pool(conn), github, workspace_id=_WORKSPACE_ID, task_id=_TASK_ID
         )
 
-    assert len(conn.executed) == 8
+    assert len(conn.executed) == 10
 
 
 def test_provider_conditions_classify_exactly_like_the_reconciliation_boundary() -> None:
@@ -609,6 +623,9 @@ def test_provider_conditions_classify_exactly_like_the_reconciliation_boundary()
         conn.on("from openorc.task_pull_requests where task_id", locked)
         conn.on("from openorc.repositories where id", _repository_row())
         conn.on("from openorc.github_installations", _installation_row())
+        # The between-reads archival re-proof (issue #608) precedes the PR
+        # read; the provider-failure cases classify at or before it.
+        conn.on("archived_at is null limit 1", (1,))
 
     conn = ScriptedConnection()
     _reads(conn)
@@ -707,3 +724,79 @@ def test_telemetry_uses_only_the_sanctioned_attribute_vocabulary() -> None:
     assert attributes[WORKSPACE_ID] == str(_WORKSPACE_ID)
     assert attributes[TASK_ID] == str(_TASK_ID)
     assert attributes[GITHUB_PULL_REQUEST_NUMBER] == _PR_NUMBER
+
+
+def test_an_archived_task_is_refused_before_any_provider_read() -> None:
+    # The archival boundary (issue #608): an archived Task is immutable
+    # historical evidence, never an operational subject. The typed refusal
+    # precedes every provider read and every durable write.
+    conn = ScriptedConnection()
+    conn.on(
+        "from openorc.tasks",
+        task_row(
+            id=_TASK_ID, workspace_id=_WORKSPACE_ID, status="cancelled", archived_at=_OBSERVED
+        ),
+    )
+    github = FakeGitHubAppClient(pool=FakePool(conn))
+
+    with pytest.raises(ArchivedSubjectError):
+        task_pull_request_reconciliation.reconcile_task_pull_request(
+            _pool(conn), github, workspace_id=_WORKSPACE_ID, task_id=_TASK_ID
+        )
+
+    assert github.repository_calls == []
+    assert github.pull_request_calls == []
+    assert len(conn.executed) == 1
+
+
+def test_an_archival_between_the_reads_stops_the_sequence_before_the_pr_read() -> None:
+    # Issue #608: an archival committed while the repository-access read was
+    # in flight stops the read sequence — the PR read is never started, so
+    # no further provider work happens for the archived subject.
+    conn = ScriptedConnection()
+    locked = _pull_request_row()
+    _reconcile_scripts(conn, locked_row=locked, updated_row=None, current=False)
+    github = FakeGitHubAppClient(
+        pool=FakePool(conn),
+        repository_observation=_repository_observation(),
+        pull_request_observation=_pr_observation(),
+    )
+
+    with pytest.raises(ArchivedSubjectError):
+        task_pull_request_reconciliation.reconcile_task_pull_request(
+            _pool(conn), github, workspace_id=_WORKSPACE_ID, task_id=_TASK_ID
+        )
+
+    assert len(github.repository_calls) == 1
+    assert github.pull_request_calls == []
+    assert not any(sql.startswith("update") for sql, _ in conn.executed)
+
+
+def test_an_archival_before_the_write_phase_applies_nothing() -> None:
+    # Issue #608: the write phase serializes against the archival commit
+    # under the Task row lock — an archival that committed while the reads
+    # were in flight applies nothing, and the observed snapshot write never
+    # lands after ``archived_at``.
+    conn = ScriptedConnection()
+    locked = _pull_request_row()
+    updated = _pull_request_row(head_sha=_REMEDIATED_SHA)
+    _reconcile_scripts(
+        conn,
+        locked_row=locked,
+        updated_row=updated,
+        task_row=task_row(
+            id=_TASK_ID, workspace_id=_WORKSPACE_ID, status="cancelled", archived_at=_OBSERVED
+        ),
+    )
+    github = FakeGitHubAppClient(
+        pool=FakePool(conn),
+        repository_observation=_repository_observation(),
+        pull_request_observation=_pr_observation(head_sha=_REMEDIATED_SHA),
+    )
+
+    with pytest.raises(ArchivedSubjectError):
+        task_pull_request_reconciliation.reconcile_task_pull_request(
+            _pool(conn), github, workspace_id=_WORKSPACE_ID, task_id=_TASK_ID
+        )
+
+    assert not any(sql.startswith("update") for sql, _ in conn.executed)

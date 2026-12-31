@@ -94,6 +94,7 @@ from openorc.adapters.agent_runtime.errors import (
     AgentRuntimeUncertainOutcomeError,
 )
 from openorc.domain.connections import WorkflowRole
+from openorc.domain.intents import TaskPullRequestCloseIntentStatus
 from openorc.domain.operational_failures import OriginalAttemptKind
 from openorc.domain.pending_interactions import PendingTaskRuntimeInteractionOperation
 from openorc.domain.sessions import TaskSessionLifecycleStatus
@@ -104,6 +105,7 @@ from openorc.domain.tasks import (
 )
 from openorc.observability import annotate_span, application_span
 from openorc.persistence import detached_turns as turn_records
+from openorc.persistence import intents as intent_records
 from openorc.persistence import sessions as session_records
 from openorc.persistence import tasks as task_records
 from openorc.persistence.ownership import get_workspace
@@ -1098,6 +1100,32 @@ def _archive_committed_terminalization(
                     task=locked,
                     released_session_bindings=(),
                 )
+        # The close-intent archival boundary (issue #608): a still-pending
+        # one-shot PR-close obligation settles truthfully in this same
+        # atomic archival commit. A pending record proves nothing about
+        # delivery — the obligation stays pending through the close request
+        # and its confirmation read, so a crash between the send and its
+        # settlement is indistinguishable from a crash before it — so the
+        # outcome is UNKNOWN ("delivery cannot be established"), never a
+        # fabricated non-delivery, and the attempt is never replayed. The
+        # CAS write (``where status = 'pending'``) under the Task row lock
+        # held since the reproof means a hypothetically racing settlement
+        # can never overwrite this outcome; the archival rollback (a
+        # deferred cleanup window) rolls the settlement back with it, so a
+        # not-yet-archived Task keeps its truthful pending record.
+        pending_close_intent = intent_records.get_task_pull_request_close_intent_for_task(
+            transaction_pool, task_id=task_id
+        )
+        if (
+            pending_close_intent is not None
+            and pending_close_intent.status is TaskPullRequestCloseIntentStatus.PENDING
+        ):
+            intent_records.record_task_pull_request_close_intent_outcome(
+                transaction_pool,
+                task_pull_request_close_intent_id=pending_close_intent.id,
+                status=TaskPullRequestCloseIntentStatus.UNKNOWN,
+                outcome={"close": "unresolved_at_archival"},
+            )
         archived = task_records.archive_task(
             transaction_pool,
             task_id,

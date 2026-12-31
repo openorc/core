@@ -42,9 +42,10 @@ from openorc.adapters.github import (
 from openorc.domain.pull_requests import TaskPullRequest
 from openorc.observability import annotate_span, application_span
 from openorc.persistence.pool import DatabasePool
-from openorc.persistence.tasks import get_task
+from openorc.persistence.tasks import get_task, is_current_task
 from openorc.services.errors import (
     ApplicationError,
+    ArchivedSubjectError,
     AuthorizationError,
     ExternalOperationFailedError,
     ExternalOperationUncertainError,
@@ -121,14 +122,19 @@ def project_commit_checks(
     Phase 1 (short database reads): the Task must exist in the Workspace and
     carry its one canonical TaskPullRequest record (uniform
     ``NotFoundError`` otherwise); the durable route is resolved. The
-    projection head is the record's current reconciled ``head_sha``.
+    projection head is the record's current reconciled ``head_sha``. An
+    archived Task is rejected here — the typed archival refusal — before
+    any provider I/O: an archived attempt's checks are retained history
+    presented from stored facts, never a fresh provider read (issue #608).
 
     Phase 2 (no database transaction open): the repository access
     observation through the exact routed installation, then the two
     documented reads addressed by that exact head — the exhaustively
     paginated check-run listing and the exhaustively paginated combined
-    status. No database transaction is open at any point during the reads,
-    and nothing durable is written: the projection is a typed read model.
+    status — with the archival boundary re-proven before each subsequent
+    provider call. No database transaction is open at any point during the
+    reads, and nothing durable is written: the projection is a typed read
+    model.
     """
     if not isinstance(workspace_id, UUID):
         raise InvalidCommandError("workspace_id must be a UUID")
@@ -146,6 +152,13 @@ def project_commit_checks(
         task = get_task(pool, task_id)
         if task is None or task.workspace_id != workspace_id:
             raise NotFoundError("the requested task is not available in this workspace")
+        if task.archived_at is not None:
+            # The archival boundary (issue #608): an archived attempt's
+            # checks/status surfaces are retained history, never fresh
+            # provider work.
+            raise ArchivedSubjectError(
+                "the addressed task has already been archived; the projection is stale"
+            )
         pull_request = require_canonical_task_pull_request(pool, task=task)
         route = resolve_system_repository_installation_route(
             pool, workspace_id=workspace_id, repository_id=task.repository_id
@@ -166,12 +179,27 @@ def project_commit_checks(
                     github_repository_id=route.repository.identity.github_repository_id,
                 )
             )
+            # The archival boundary re-proven between provider calls (issue
+            # #608): each short transactional check runs with no other
+            # database lock held, so an archival committed while the
+            # previous read was in flight stops the sequence before the
+            # next read becomes fresh provider work for an archived
+            # attempt. A transiently failing check never fabricates
+            # archival and keeps the existing failure classification.
+            if not is_current_task(pool, workspace_id=workspace_id, task_id=task_id):
+                raise ArchivedSubjectError(
+                    "the addressed task has already been archived; the projection is stale"
+                )
             check_runs = github.get_commit_check_runs(
                 github_installation_id=route.github_installation_id,
                 owner_login=repository_observation.owner_login,
                 repository_name=repository_observation.name,
                 head_sha=head_sha,
             )
+            if not is_current_task(pool, workspace_id=workspace_id, task_id=task_id):
+                raise ArchivedSubjectError(
+                    "the addressed task has already been archived; the projection is stale"
+                )
             combined_status: GitHubCommitStatusesProjection = github.get_commit_combined_status(
                 github_installation_id=route.github_installation_id,
                 owner_login=repository_observation.owner_login,

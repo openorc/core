@@ -162,6 +162,7 @@ from openorc.persistence.sessions import (
     get_task_agent_session_by_id,
     list_task_agent_sessions,
 )
+from openorc.persistence.tasks import is_current_task
 from openorc.services.cline_usage_observation import (
     InterruptDispatch,
     SessionCostEvaluationDriver,
@@ -290,6 +291,11 @@ class ObservationRegistrationRefusalReason(StrEnum):
     # failure that is not one of the host's own classified refusals
     # (issue #324): the same proven pre-effect condition, one safe token.
     OBSERVATION_REGISTRATION_FAILED = "observation_registration_failed"
+    # The archival boundary (issue #608): the addressed session's owning
+    # Task was positively observed archived — immutable historical
+    # evidence — so its ended sessions are never registered for
+    # operational observation.
+    TASK_NOT_CURRENT = "task_not_current"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1035,6 +1041,22 @@ class DetachedTurnObservationHost:
                     connection_id,
                 )
                 raise self._refusal(ObservationRegistrationRefusalReason.SESSION_BINDING_UNRESOLVED)
+            # The archival boundary (issue #608): the owning Task must still
+            # be a current (non-archived) Task — an archived attempt is
+            # immutable historical evidence and its ended sessions are
+            # never registered for operational observation. A stale
+            # delivery, an old registration, or a restart-recovery
+            # candidate cannot authorize this registration either way.
+            if not is_current_task(
+                self._pool_provider(), workspace_id=workspace_id, task_id=task_id
+            ):
+                logger.warning(
+                    "detached-turn observation registration refused an archived "
+                    "task's session (task %s, task session %s)",
+                    task_id,
+                    task_agent_session_id,
+                )
+                raise self._refusal(ObservationRegistrationRefusalReason.TASK_NOT_CURRENT)
             # The registration's receipt-epoch resolution (issue #341): the
             # exact outstanding receipt this observation belongs to. The
             # dispatch flow commits the receipt companion strictly before
@@ -1130,6 +1152,20 @@ class DetachedTurnObservationHost:
                     connection_id,
                 )
                 raise self._refusal(ObservationRegistrationRefusalReason.SESSION_BINDING_UNRESOLVED)
+            # The archival boundary (issue #608): the owning Task must still
+            # be a current (non-archived) Task — an archived attempt is
+            # immutable historical evidence and its ended sessions are
+            # never registered for operational observation.
+            if not is_current_task(
+                self._pool_provider(), workspace_id=workspace_id, task_id=task_id
+            ):
+                logger.warning(
+                    "establishment observation registration refused an archived "
+                    "task's session (task %s, task session %s)",
+                    task_id,
+                    task_agent_session_id,
+                )
+                raise self._refusal(ObservationRegistrationRefusalReason.TASK_NOT_CURRENT)
             self._register_proven_session(
                 workspace_id=workspace_id,
                 task_id=task_id,
@@ -2061,6 +2097,23 @@ class DetachedTurnObservationHost:
                 "for a registered task session; it is not routed"
             )
             return
+        if self._task_subject_archived(entry):
+            # The archival boundary (issue #608): the owning Task was
+            # positively observed archived — immutable historical evidence,
+            # never an operational subject. Task-scoped operational
+            # observation ceases here: the session's observation entry is
+            # released (a successor registration that renewed it in the
+            # meantime is left in place and re-proves its own subject), no
+            # cost evaluation is triggered, and no terminal or start
+            # evidence is routed into workflow seams for the archived
+            # subject. No runtime intervention is invented and other
+            # current Tasks' sessions are untouched; the correlation
+            # services' own currentness re-proofs remain the authority for
+            # anything already in flight.
+            released = self._detach_renewed_entry(entry, lease)
+            if released is not None:
+                self._release_lease_quietly(released)
+            return
         if driver is not None and evidence.family is TurnEvidenceFamily.TURN_USAGE:
             # One coalesced cumulative cost evaluation per usage signal
             # (issue #341), driven from the process-resident observation
@@ -2131,6 +2184,31 @@ class DetachedTurnObservationHost:
             if epoch.receipt_id is None:
                 return None
             return epoch.receipt_id
+
+    def _task_subject_archived(self, entry: _SessionObservation) -> bool:
+        """Whether the entry's owning Task was positively observed archived.
+
+        One short transactional currentness read (issue #608): the archival
+        test is the committed ``archived_at`` only — never primary status —
+        so a terminalized Task that has not yet been archived keeps its
+        authorized observation lifecycle. A read failure never fabricates
+        archival and never disrupts ingestion: the caller proceeds exactly
+        as before and the seams' own currentness re-proofs remain the
+        authority.
+        """
+        try:
+            return not is_current_task(
+                self._pool_provider(),
+                workspace_id=entry.workspace_id,
+                task_id=entry.task_id,
+            )
+        except Exception as error:  # noqa: BLE001 - archival is never guessed
+            logger.warning(
+                "the observation boundary's archival check failed (%s) for task session %s",
+                type(error).__name__,
+                entry.task_agent_session_id,
+            )
+            return False
 
     def _route_terminal_observation(
         self,
@@ -2408,6 +2486,16 @@ class DetachedTurnObservationHost:
         for entry in entries:
             if entry.observed:
                 continue
+            # The archival boundary re-proven at the runtime call boundary
+            # (issue #608): a Task archived while the connection was down
+            # need not deliver another event to cease its observation — the
+            # archived entry is retired here without re-observing it, while
+            # a current session sharing the connection still reconnects.
+            if self._task_subject_archived(entry):
+                released = self._detach_entry(entry)
+                if released is not None:
+                    self._release_lease_quietly(released)
+                continue
             try:
                 lease = self._source.observe_session(
                     connection_id=connection_id,
@@ -2455,6 +2543,16 @@ class DetachedTurnObservationHost:
             return
         if receipt.status is not TaskDetachedTurnReceiptStatus.ADMITTED:
             return  # still claimed: the acknowledgement attach owns any staged completion
+        # The archival boundary re-proven immediately before the runtime call
+        # (issue #608): an archival committed during the outstanding-receipt
+        # lookup still stops here — the retained admitted receipt leads to no
+        # new status-only consultation or follow-up work, and the archived
+        # entry is retired without any runtime intervention.
+        if self._task_subject_archived(entry):
+            released = self._detach_entry(entry)
+            if released is not None:
+                self._release_lease_quietly(released)
+            return
         try:
             status_evidence = self._source.consult_status_evidence(
                 connection_id=entry.connection_id,

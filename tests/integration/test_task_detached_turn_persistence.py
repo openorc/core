@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import uuid
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -50,6 +51,7 @@ from openorc.persistence.detached_turns import (
     create_task_detached_turn_receipt,
     get_outstanding_task_detached_turn_receipt,
     get_task_detached_turn_early_completion_for_update,
+    list_outstanding_turn_observation_candidates,
     list_stranded_initialization_recovery_candidates,
     list_task_detached_turn_receipts_for_original_attempt,
     mark_task_detached_turn_admission_attempted,
@@ -739,3 +741,57 @@ def test_the_stranded_initialization_maintenance_enumeration_is_scoped_and_curre
         )
         == []
     )
+
+
+def test_the_restart_candidate_selection_excludes_archived_subjects_before_the_limit(
+    conn: Connection[Any],
+) -> None:
+    """Issue #608: the owning Task's archival predicate is applied in the same
+    selection that bounds the restart-reconciliation candidates, so a
+    deliberately retained abandoned claimed receipt (issue #575) of an
+    archived Task can never consume the host's bounded startup budget while
+    a current Task's eligible receipt is still recovered."""
+    archived_task_id, archived_workspace_id = _insert_task_chain(conn)
+    current_task_id, current_workspace_id = _insert_task_chain(conn)
+    archived_session = _insert_producer_session(conn, archived_workspace_id, archived_task_id)
+    current_session = _insert_producer_session(conn, current_workspace_id, current_task_id)
+    pool = _SingleConnectionPool(conn)
+    archived_receipt = _create_receipt(
+        pool, archived_workspace_id, archived_task_id, archived_session
+    )
+    current_receipt = _create_receipt(pool, current_workspace_id, current_task_id, current_session)
+    # Deterministic claimed_at ordering: the archived attempt's retained
+    # receipt is deliberately the OLDER candidate.
+    conn.execute(
+        "update openorc.task_hub_run_receipts set claimed_at = %s where id = %s",
+        (datetime.now(UTC) - timedelta(minutes=10), archived_receipt.id),
+    )
+    conn.execute(
+        "update openorc.task_hub_run_receipts set claimed_at = %s where id = %s",
+        (datetime.now(UTC), current_receipt.id),
+    )
+    conn.execute(
+        "update openorc.tasks set status = 'cancelled', archived_at = now() where id = %s",
+        (archived_task_id,),
+    )
+
+    # One bounded slot selects the exact eligible current receipt; the older
+    # archived attempt's receipt is excluded by the selection itself and can
+    # never occupy (or starve) the budget.
+    candidates = list_outstanding_turn_observation_candidates(pool, limit=1)
+    assert [candidate.receipt_id for candidate in candidates] == [current_receipt.id]
+    assert candidates[0].task_id == current_task_id
+    assert candidates[0].task_agent_session_id == current_session
+
+    # The archival test is archived_at only: unarchive the Task (restoring a
+    # current nonterminal state) and both receipts are candidates again,
+    # oldest first.
+    conn.execute(
+        "update openorc.tasks set status = 'planning', archived_at = null where id = %s",
+        (archived_task_id,),
+    )
+    both = list_outstanding_turn_observation_candidates(pool, limit=10)
+    assert [candidate.receipt_id for candidate in both] == [
+        archived_receipt.id,
+        current_receipt.id,
+    ]

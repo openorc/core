@@ -122,7 +122,9 @@ class SessionCostObservationKind(StrEnum):
     not-higher and matched no checkpointable row; ``budget_disabled`` and
     ``task_not_current`` retained the truthful reading but no standing
     policy applies; ``already_blocked`` found the Task already blocked and
-    never duplicated any blocking fact.
+    never duplicated any blocking fact; ``task_archived`` (issue #608)
+    found the Task already archived — immutable historical evidence — and
+    neither checkpointed the reading nor evaluated any policy.
     """
 
     CHECKPOINTED = "checkpointed"
@@ -132,6 +134,7 @@ class SessionCostObservationKind(StrEnum):
     BUDGET_DISABLED = "budget_disabled"
     TASK_NOT_CURRENT = "task_not_current"
     ALREADY_BLOCKED = "already_blocked"
+    TASK_ARCHIVED = "task_archived"
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +255,11 @@ def observe_session_usage(
     receipt — checkpoints its truthful spend and defers enforcement to the
     next active autonomous turn. No status alone, no reserved claim, and no
     legacy activity fact is ever proof of an active turn.
+
+    The archival boundary (issue #608) is classified under the same Task row
+    lock, strictly before any write: an archived Task never receives the
+    checkpoint or any threshold action, while a terminalized Task that has
+    not yet been archived keeps its already-authorized checkpoint.
     """
     _require_uuid_command(workspace_id, "workspace_id")
     _require_uuid_command(task_id, "task_id")
@@ -288,6 +296,18 @@ def observe_session_usage(
             locked = task_records.get_task_for_update(transaction_pool, task_id)
             if locked is None or locked.workspace_id != workspace_id:
                 return SessionCostObservation(kind=SessionCostObservationKind.IGNORED_FOREIGN)
+            if locked.archived_at is not None:
+                # The archival boundary (issue #608): an archived Task is
+                # immutable historical evidence, never an accounting
+                # subject. The checkpoint below must never run for it —
+                # classification happens under the Task row lock, strictly
+                # before any write — and no threshold action is composed.
+                # A terminalized Task that has not yet been archived stays
+                # on the existing path: its checkpoint is already
+                # authorized retained-cost accounting.
+                return SessionCostObservation(
+                    kind=SessionCostObservationKind.TASK_ARCHIVED, task=locked
+                )
             if aggregate_total_cost is None:
                 # An absent or unusable aggregate reading is unknown —
                 # never zero, never blocking, and nothing is written.

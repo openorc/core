@@ -53,6 +53,7 @@ from openorc.services import (
 from openorc.services.canonical_branch import CanonicalBranchObservation
 from openorc.services.commit_checks_projection import CommitChecksProjection
 from openorc.services.errors import (
+    ArchivedSubjectError,
     AuthorizationError,
     ExternalOperationFailedError,
     ExternalOperationUncertainError,
@@ -1711,3 +1712,40 @@ def test_an_unclaimable_refresh_record_is_a_stale_operation(harness_factory) -> 
     # Nothing ran: no capability invocation, no completion stamp.
     assert harness.issue_reconcile.calls == []
     assert harness.refresh_completions.calls == []
+
+
+def test_a_branch_subject_archiving_at_the_capability_is_a_clean_decline(
+    harness_factory,
+) -> None:
+    """Issue #608: the branch sweep unit maps the typed archival refusal —
+    including an archival that committed while the repository-access read was
+    in flight — to the existing clean typed decline, so stopping work at the
+    archival boundary never makes an otherwise successful Refresh report an
+    error; unrelated stale errors keep their classification."""
+    harness = harness_factory()
+    harness.branch_observation.errors = {
+        0: ArchivedSubjectError(
+            "the addressed task has already been archived; the branch verification is stale"
+        )
+    }
+    conn = harness.conn
+    conn.on("from openorc.repositories", [_repository_row()])
+    conn.on("from openorc.github_issues", [])
+    conn.on("from openorc.tasks", [])
+    conn.on(
+        "from openorc.tasks",
+        [_task_row(canonical_feature_branch="openorc/task-1")],
+    )
+    conn.on("where task_id = %s", None)
+    conn.on("order by received_at, id limit %s", [])
+
+    result = run_github_reconciliation_sweep(harness.pool, _github_client(), refresh_id=_REFRESH_ID)
+
+    branch_outcome = next(
+        outcome
+        for outcome in result.outcomes
+        if outcome.family is GitHubReconciliationSweepFamily.BRANCH
+    )
+    assert branch_outcome.status is GitHubReconciliationSweepUnitStatus.DECLINED
+    assert branch_outcome.task_id == _TASK_A
+    _assert_no_durable_writes(harness)

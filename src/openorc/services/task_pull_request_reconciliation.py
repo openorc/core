@@ -62,9 +62,10 @@ from openorc.persistence.pull_requests import (
     TaskPullRequestReconcileOutcome,
     reconcile_task_pull_request_observed,
 )
-from openorc.persistence.tasks import get_task
+from openorc.persistence.tasks import get_task, get_task_for_update, is_current_task
 from openorc.services.errors import (
     ApplicationError,
+    ArchivedSubjectError,
     AuthorizationError,
     ConflictError,
     ExternalOperationFailedError,
@@ -142,8 +143,11 @@ def _translate_github_outcome(error: Exception) -> ApplicationError:
 
 
 def _observe_authoritative_pull_request(
+    pool: DatabasePool,
     github: GitHubAppClient,
     *,
+    workspace_id: UUID,
+    task_id: UUID,
     github_installation_id: int,
     github_repository_id: int,
     pull_number: int,
@@ -156,11 +160,23 @@ def _observe_authoritative_pull_request(
     that fresh owner/name — never stored mutable metadata — so a rename or
     ownership transfer is reconciled instead of breaking the read. The
     caller must hold no database transaction.
+
+    The owning Task's archival boundary is re-proven between the two
+    provider calls (issue #608): before starting the second read, one short
+    transactional currentness check confirms the subject is still a current
+    (non-archived) Task, so an archival committed while the repository read
+    was in flight can never turn the PR read into fresh provider work for an
+    archived attempt. No database lock is ever held across the I/O; a
+    transiently failing check never fabricates archival.
     """
     repository_observation = github.get_installation_repository(
         github_installation_id=github_installation_id,
         github_repository_id=github_repository_id,
     )
+    if not is_current_task(pool, workspace_id=workspace_id, task_id=task_id):
+        raise ArchivedSubjectError(
+            "the addressed task has already been archived; the reconciliation is stale"
+        )
     pull_request_observation = github.get_repository_pull_request(
         github_installation_id=github_installation_id,
         owner_login=repository_observation.owner_login,
@@ -182,11 +198,15 @@ def reconcile_task_pull_request(
     Phase 1 (short database reads): the Task must exist in the Workspace and
     carry its one canonical TaskPullRequest record (both uniformly
     ``NotFoundError`` otherwise — this primitive never creates or adopts a
-    record); the durable route is resolved.
+    record); the durable route is resolved. An archived Task is rejected
+    here — the typed archival refusal — before any provider I/O: an
+    archived attempt is immutable historical evidence, never an
+    operational subject (issue #608).
 
     Phase 2 (no database transaction open): the repository access
     observation through the exact routed installation, then the documented
-    PR read addressed by the freshly observed owner/name. The observation
+    PR read addressed by the freshly observed owner/name, with the archival
+    boundary re-proven between the two reads. The observation
     binds to the addressed record's stable ``github_pr_id``; a different
     stable identity under the repository-local number is a ``ConflictError``
     — never a silent rebind, never a replacement row.
@@ -214,6 +234,14 @@ def reconcile_task_pull_request(
         task = get_task(pool, task_id)
         if task is None or task.workspace_id != workspace_id:
             raise NotFoundError("the requested task is not available in this workspace")
+        if task.archived_at is not None:
+            # The archival boundary (issue #608): an archived attempt is
+            # immutable historical evidence, never an operational subject.
+            # The typed refusal precedes every provider read and every
+            # durable write.
+            raise ArchivedSubjectError(
+                "the addressed task has already been archived; the reconciliation is stale"
+            )
         pull_request = require_canonical_task_pull_request(pool, task=task)
         route = resolve_system_repository_installation_route(
             pool, workspace_id=workspace_id, repository_id=task.repository_id
@@ -227,7 +255,10 @@ def reconcile_task_pull_request(
         )
         try:
             _, pull_request_observation = _observe_authoritative_pull_request(
+                pool,
                 github,
+                workspace_id=workspace_id,
+                task_id=task_id,
                 github_installation_id=route.github_installation_id,
                 github_repository_id=route.repository.identity.github_repository_id,
                 pull_number=pull_request.github_pr_number,
@@ -271,7 +302,10 @@ def _apply_reconciled_state(
     """Apply the serialized durable write phase inside one short transaction.
 
     Order matters and is load-bearing: the derived account-deletion barrier
-    is the first lock acquisition; the Repository row is then re-loaded
+    is the first lock acquisition; the owning Task row is then locked
+    (issue #608: the archival boundary, serialized against the archival
+    commit — an archived or in-flight-archival subject applies nothing);
+    the Repository row is re-loaded
     under lock and the exact route revalidated, so an observation read
     through installation A can never be committed after the route moved to
     B (a moved or unbound route is stale and applies nothing); and the
@@ -287,6 +321,20 @@ def _apply_reconciled_state(
         # Workspace ownership rather than an authenticated caller: the FIRST
         # lock acquisition of this write phase.
         require_account_operational(tx_pool, profile_id=workspace.owner_profile_id)
+        # The archival boundary serialized under the Task row lock (issue
+        # #608), acquired FIRST per the canonical Task-row-first lock order:
+        # the owning Task must still be a current (non-archived) Task of
+        # this Workspace, and the exclusive row lock holds through the
+        # observed-snapshot write so an archival commit can never interleave
+        # — a late result whose reads were in flight at archival applies
+        # nothing, and a write can never land after ``archived_at``.
+        locked_task = get_task_for_update(tx_pool, task_id)
+        if locked_task is None or locked_task.workspace_id != workspace_id:
+            raise NotFoundError("the requested task is not available in this workspace")
+        if locked_task.archived_at is not None:
+            raise ArchivedSubjectError(
+                "the addressed task has already been archived; the reconciliation is stale"
+            )
         reloaded = get_repository_for_update(tx_pool, read_repository_id)
         if reloaded is None or reloaded.workspace_id != workspace_id:
             raise NotFoundError("the requested repository is not available in this workspace")

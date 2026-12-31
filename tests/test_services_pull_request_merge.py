@@ -501,8 +501,12 @@ def _merge_success_scripts(conn: ScriptedConnection) -> None:
         conn.on("from openorc.task_pull_requests where task_id", _pull_request_row())
         conn.on("from openorc.repositories where id", _repository_row())
         conn.on("from openorc.github_installations", _installation_row())
+        # The between-reads archival re-proof (issue #608) precedes each PR
+        # read; the write phase's Task-row boundary follows.
+        conn.on("archived_at is null limit 1", (1,))
     conn.on("from openorc.workspaces", _workspace_row())
     conn.on("from openorc.profiles", (None, None, None))
+    conn.on("from openorc.tasks where id = %s for update", _task_row())
     conn.on("from openorc.repositories where id", _repository_row())
     # The locked pre-image is still the open PR; the merged facts are what
     # this invocation's update establishes.
@@ -554,7 +558,7 @@ def test_the_known_success_reconciles_the_durable_merged_facts() -> None:
     assert result.reconciliation.updated is True
     # Phase 1 now composes the account barrier + Workspace Owner
     # authorization reads before the guard reads (issue #143).
-    assert len(conn.executed) == 15
+    assert len(conn.executed) == 17
 
 
 def test_a_stale_caller_head_is_rejected_before_anything_external() -> None:
@@ -743,8 +747,11 @@ def test_a_confirmed_merge_whose_reconciliation_does_not_confirm_is_pending() ->
         conn.on("from openorc.task_pull_requests where task_id", _pull_request_row())
         conn.on("from openorc.repositories where id", _repository_row())
         conn.on("from openorc.github_installations", _installation_row())
+        # The between-reads archival re-proof (issue #608).
+        conn.on("archived_at is null limit 1", (1,))
     conn.on("from openorc.workspaces", _workspace_row())
     conn.on("from openorc.profiles", (None, None, None))
+    conn.on("from openorc.tasks where id = %s for update", _task_row())
     conn.on("from openorc.repositories where id", _repository_row())
     conn.on("for update", _pull_request_row())
     # The reconciliation succeeds but the authoritative observation still

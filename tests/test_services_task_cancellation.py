@@ -16,12 +16,16 @@ paths:
   bounded external cleanup interaction), and the one-shot PR-close intent
   atomically; the terminal finalization handoff follows strictly after the
   commit;
-- the one-shot post-archival closure attempt: already closed-unmerged
-  records no-action with no write; a PR observed merged after terminal
-  cancellation preserves the archived outcome; an open PR is closed exactly
-  once under the recorded Profile's credential; definitive rejections
-  record ``failed`` and uncertain outcomes record ``unknown`` — never
-  blindly replayed; pre-delivery conditions keep the obligation pending;
+- the one bounded pre-archival closure attempt (issue #608): already
+  closed-unmerged records no-action with no write; a PR observed merged
+  after terminal cancellation preserves the terminalization outcome; an
+  open PR is closed exactly once under the recorded Profile's credential;
+  definitive rejections record ``failed`` and uncertain outcomes record
+  ``unknown`` — never blindly replayed; positively proven non-deliveries
+  (a failed authoritative read or a pre-delivery condition) record
+  ``failed`` with their ``delivery: not_sent`` evidence instead of
+  retaining a pending obligation, and the finalizer's archival commit
+  settles a hypothetically still-pending intent as ``unknown``;
 - the accounted-runtime veto (unsettled interrupts, open executions,
   pending runtime requests) and the inapplicable/stale classifications
   mutate nothing;
@@ -64,6 +68,7 @@ from openorc.domain.executions import ExecutionStatus
 from openorc.domain.gates import OwnerGateStatus
 from openorc.domain.intents import (
     TaskInterruptIntentStatus,
+    TaskPullRequestCloseIntent,
     TaskPullRequestCloseIntentStatus,
     TaskResumeIntentStatus,
 )
@@ -750,6 +755,10 @@ def _script_blocked_cancel_with_close_intent(
     conn.on(_CLOSE_INTENT_INSERT, _close_intent_row())
     # Phase C's archived-Task read for the close-attempt routing.
     conn.on(_TASK_READ, _committed_cancelled_row())
+    # The outcome recording's archival-boundary serialization (issue #608):
+    # the still-current terminalized-but-unarchived Task under the row lock
+    # before every close-intent outcome write.
+    conn.on(_TASK_READ_LOCKED, _committed_cancelled_row())
 
 
 def _wire_open_pr(monkeypatch: pytest.MonkeyPatch, reconcile: _ReconcileStub) -> None:
@@ -898,7 +907,7 @@ def test_an_already_closed_unmerged_pr_records_no_action_with_no_write(
     assert len(reconcile.calls) == 1
 
 
-def test_a_read_failure_still_cancels_with_a_durable_unresolved_obligation(
+def test_a_read_failure_records_truthful_non_delivery_and_still_cancels(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     conn = ScriptedConnection()
@@ -906,18 +915,26 @@ def test_a_read_failure_still_cancels_with_a_durable_unresolved_obligation(
     reconcile = _ReconcileStub(AuthorizationError("access lost"), AuthorizationError("access lost"))
     _wire_open_pr(monkeypatch, reconcile)
     github = _CloseGithub()
+    conn.on(
+        _CLOSE_INTENT_UPDATE,
+        _close_intent_row(
+            status="failed", outcome={"delivery": "not_sent", "stage": "observation"}
+        ),
+    )
 
     outcome = _cancel_call(_pool(conn), github)
 
     assert outcome.kind is TaskCancellationOutcomeKind.CANCELLED
     assert outcome.task.terminalization_outcome is TaskStatus.CANCELLED
-    # The unresolved obligation is durably observable and stays pending: no
-    # outcome is fabricated and no blind replay happens here.
+    # The authoritative read failed before any close request was sent: the
+    # non-delivery is positively proven, so the truthful terminal outcome is
+    # recorded before the archival (issue #608) — no outcome fact about the
+    # PR itself is fabricated and no blind replay happens.
     assert outcome.close_intent is not None
-    assert outcome.close_intent.status is TaskPullRequestCloseIntentStatus.PENDING
+    assert outcome.close_intent.status is TaskPullRequestCloseIntentStatus.FAILED
     assert github.close_calls == []
     assert _count(conn, _CLOSE_INTENT_INSERT) == 1
-    assert _count(conn, _CLOSE_INTENT_UPDATE) == 0
+    assert _count(conn, _CLOSE_INTENT_UPDATE) == 1
 
 
 # --- the one-shot closure attempt outcome classes ----------------------------------
@@ -1007,7 +1024,7 @@ def test_a_known_success_without_durable_confirmation_records_unknown(
     assert len(github.close_calls) == 1
 
 
-def test_a_pre_delivery_credential_failure_keeps_the_obligation_pending(
+def test_a_pre_delivery_credential_failure_records_truthful_non_delivery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     conn = ScriptedConnection()
@@ -1024,20 +1041,100 @@ def test_a_pre_delivery_credential_failure_keeps_the_obligation_pending(
     )
     _credential_stub(monkeypatch, error=AuthorizationError("user authorization unavailable"))
     github = _CloseGithub()
+    conn.on(
+        _CLOSE_INTENT_UPDATE,
+        _close_intent_row(
+            status="failed", outcome={"delivery": "not_sent", "stage": "pre_delivery"}
+        ),
+    )
 
     outcome = _cancel_call(_pool(conn), github)
 
     assert outcome.task.terminalization_outcome is TaskStatus.CANCELLED
-    # The admitted close request never went out: the pending obligation
-    # stays observable for the later reconciliation machinery.
+    # The admitted close request never went out: the non-delivery is
+    # positively proven, so the truthful terminal outcome is recorded before
+    # the archival (issue #608) — no actionable pending obligation survives,
+    # and the Owner manages a remaining open PR directly in GitHub.
     assert outcome.close_intent is not None
-    assert outcome.close_intent.status is TaskPullRequestCloseIntentStatus.PENDING
+    assert outcome.close_intent.status is TaskPullRequestCloseIntentStatus.FAILED
     assert github.close_calls == []
     assert github.repository_calls == []
-    assert _count(conn, _CLOSE_INTENT_UPDATE) == 0
+    assert _count(conn, _CLOSE_INTENT_UPDATE) == 1
+
+
+def test_a_late_close_settlement_cannot_rewrite_archived_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Issue #608 serialization regression: the outcome recording is
+    # serialized against the archival commit under the Task row lock. A
+    # settlement branch that would land after the archival — a result that
+    # returns after the Task archived — observes the committed archival
+    # under the lock and applies nothing: the archived attempt's
+    # close-intent record is retained history, and the archival-boundary
+    # settlement owns any still-pending outcome.
+    conn = ScriptedConnection()
+    conn.on(_TASK_READ_LOCKED, _task_values(status="cancelled", archived=True))
+    intent = TaskPullRequestCloseIntent(  # type: ignore[call-arg]
+        id=uuid4(),
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        task_pull_request_id=_PR_ID,
+        github_pr_id=_GITHUB_PR_ID,
+        github_pr_number=_PR_NUMBER,
+        requested_by_profile_id=_OWNER_PROFILE_ID,
+        status=TaskPullRequestCloseIntentStatus.PENDING,
+        outcome={},
+        created_at=_OBSERVED,
+        updated_at=_OBSERVED,
+    )
+
+    recorded = task_cancellation._record_close_outcome(
+        cast(DatabasePool, _pool(conn)),
+        intent,
+        status=TaskPullRequestCloseIntentStatus.CLOSE_REQUESTED,
+        outcome={"confirmed": True},
+    )
+
+    assert recorded is intent
+    assert not any(
+        "update openorc.task_pull_request_close_intents" in sql for sql, _ in conn.executed
+    )
 
 
 # --- the accounted-runtime veto and inapplicable classifications -------------------
+
+
+def test_a_concurrent_cancel_loser_never_sends_or_records_a_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Issue #608 one-shot authorization regression: the decision
+    # transaction's terminalization commitment plus the unique per-Task
+    # close-intent row is the durable authorization for the single close
+    # delivery. A concurrent Cancel with the same valid state token loses
+    # the Task row lock, finds the terminalization committed, and exits
+    # through the typed stale refusal — with zero close requests and zero
+    # close-intent writes — so two Cancels can never both send.
+    conn = ScriptedConnection()
+    blocked = _task_values(status="blocked")
+    _script_authorization(conn, row=blocked)
+    reconcile = _ReconcileStub(
+        _reconciled(pull_request=_pull_request(state=TaskPullRequestState.OPEN))
+    )
+    _wire_open_pr(monkeypatch, reconcile)
+    _script_authorization(conn, row=blocked)
+    # The winner's conditional terminalization write committed first: the
+    # loser's guarded write rejects and the locked re-read proves it.
+    conn.on(_COMMIT_WRITE, None)
+    conn.on(_TASK_READ_LOCKED, _committed_cancelled_row())
+    github = _CloseGithub()
+
+    with pytest.raises(StaleOperationError, match="terminalization was committed"):
+        _cancel_call(_pool(conn), github)
+
+    assert github.close_calls == []
+    assert github.repository_calls == []
+    assert _count(conn, _CLOSE_INTENT_INSERT) == 0
+    assert _count(conn, _CLOSE_INTENT_UPDATE) == 0
 
 
 def test_an_unsettled_interruption_vetoes_cancel(monkeypatch: pytest.MonkeyPatch) -> None:

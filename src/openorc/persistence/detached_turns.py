@@ -529,6 +529,15 @@ def list_outstanding_turn_observation_candidates(
     to re-prove, never proven identities. Deterministically ordered; the hard
     ``limit`` (the host's own registry bound) keeps the read bounded — never
     a table scan and never a poll.
+
+    The owning Task's archival boundary is applied in the same WHERE clause,
+    BEFORE the limit (issue #608): a receipt whose owning Task is archived —
+    including the deliberately retained claimed/admitted receipts of a
+    controlled abandonment (issue #575) — is immutable historical evidence,
+    never a restart-reconciliation candidate, and can never consume the
+    host's bounded budget. The test is ``archived_at IS NULL`` only — never
+    primary status — so a terminalized Task that has not yet been archived
+    keeps its exact eligible receipts recoverable.
     """
     if type(limit) is not int or limit < 1:
         raise ValueError(
@@ -543,6 +552,10 @@ def list_outstanding_turn_observation_candidates(
             "join openorc.task_agent_sessions s "
             "on s.id = r.task_agent_session_id "
             "and s.task_id = r.task_id and s.workspace_id = r.workspace_id "
+            "join openorc.tasks t "
+            "on t.id = r.task_id "
+            "and t.workspace_id = r.workspace_id "
+            "and t.archived_at is null "
             "where r.status in ('claimed', 'admitted') "
             "order by r.claimed_at, r.id "
             "limit %s",

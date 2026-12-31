@@ -512,7 +512,9 @@ def _script_execution_lock(conn: ScriptedConnection, row: Any) -> None:
     conn.on(_sql_has("from openorc.executions", "for update"), row)
 
 
-def _script_task_lock(conn: ScriptedConnection, *, status: str = "implementing") -> None:
+def _script_task_lock(
+    conn: ScriptedConnection, *, status: str = "implementing", archived: bool = False
+) -> None:
     conn.on(
         _sql_has("from openorc.tasks where id = %s for update"),
         task_row(
@@ -522,6 +524,7 @@ def _script_task_lock(conn: ScriptedConnection, *, status: str = "implementing")
             state_token=_STATE_TOKEN,
             source_requirements_fingerprint="a" * 64,
             current_plan_revision_id=_REVISION_ID,
+            archived_at=_OBSERVED if archived else None,
         ),
     )
 
@@ -2771,6 +2774,7 @@ def test_establishment_status_only_failed_record_routes_the_establishment_failur
     )
     _script_settle(conn, _settled_initialization_row(SETTLEMENT_OBSERVED_FAILURE, marker=None))
     _script_current_task(conn, status="planning")
+    _script_task_lock(conn, status="planning")
     classification = classify_acknowledged_turn_status(
         _pool(conn),
         workspace_id=_WORKSPACE_ID,
@@ -2802,6 +2806,7 @@ def test_maintenance_settles_status_confirmed_terminal_without_attributable_resu
     _script_staged(conn, None)
     _script_settle(conn, _settled_initialization_row(SETTLEMENT_OBSERVED_FAILURE, marker=None))
     _script_current_task(conn, status="planning")
+    _script_task_lock(conn, status="planning")
     classification = settle_status_confirmed_initialization_outcome(
         _pool(conn),
         workspace_id=_WORKSPACE_ID,
@@ -2839,6 +2844,7 @@ def test_maintenance_routes_status_confirmed_failure_evidence(
     _script_staged(conn, None)
     _script_settle(conn, _settled_initialization_row(SETTLEMENT_OBSERVED_FAILURE, marker=None))
     _script_current_task(conn, status="planning")
+    _script_task_lock(conn, status="planning")
     classification = settle_status_confirmed_initialization_outcome(
         _pool(conn),
         workspace_id=_WORKSPACE_ID,
@@ -2900,6 +2906,7 @@ def test_maintenance_yields_to_a_moved_on_receipt(triage: _RecordingTriage) -> N
         _sql_has("from openorc.task_hub_run_receipts", "where id = %s"),
         _initialization_receipt_row(),
     )
+    _script_task_lock(conn, status="planning")
     conn.on(
         _sql_has("from openorc.task_hub_run_receipts", "where id = %s for update"),
         _settled_initialization_row(SETTLEMENT_VALIDATED_RESULT),
@@ -2935,6 +2942,7 @@ def test_maintenance_never_settles_over_a_staged_durable_completion(
         _sql_has("from openorc.task_hub_run_receipts", "where id = %s"),
         _initialization_receipt_row(),
     )
+    _script_task_lock(conn, status="planning")
     _script_staged(conn, _staged_row(candidate=_RESULT_CANDIDATE))
     classification = settle_status_confirmed_initialization_outcome(
         _pool(conn),
@@ -5288,3 +5296,71 @@ def test_a_terminalized_subject_leaves_a_superseded_observation_unstaged(
     )
     assert not any("set status = 'settled'" in sql for sql in executed)
     assert triage.calls == []
+
+
+def test_a_late_terminal_observation_after_archival_leaves_the_retained_receipt_unchanged(
+    triage: _RecordingTriage,
+) -> None:
+    """Issue #608: the settlement seam's archival boundary is proven under the
+    same Task row lock that serializes against the archival commit. A late or
+    in-flight terminal observation for an archived attempt — including the
+    terminal-cleanup family after the finalizer expired its window and
+    archived — stages nothing and settles nothing: the retained receipt stays
+    exactly as committed and no workflow consequence follows."""
+    conn = ScriptedConnection()
+    _script_binding_lookup(conn)
+    _script_task_lock(conn, status="cancelled", archived=True)
+    outcome = settle_observed_turn_completion(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        connection_id=_CONNECTION_ID,
+        classifier=_CLASSIFIER,
+        evidence=_terminal_evidence(marker=None, candidate=None),
+    )
+
+    assert outcome.kind is TurnSettlementKind.LEFT_UNRESOLVED
+    assert outcome.receipt is None
+    assert triage.calls == []
+    executed = [" ".join(sql.split()) for sql, _ in conn.executed]
+    # The retained receipt was never read, staged, or settled: no receipt
+    # write of any kind ran after the archived Task row was observed under
+    # the lock.
+    assert not any("task_hub_run_receipts" in sql and sql.startswith("update") for sql in executed)
+    assert not any("set status = 'settled'" in sql for sql in executed)
+    assert not any(
+        sql.startswith("insert into openorc.task_hub_run_early_completions") for sql in executed
+    )
+
+
+def test_a_retained_admitted_initialization_receipt_is_never_settled_after_archival(
+    triage: _RecordingTriage,
+) -> None:
+    """Issue #608: the provisional-identity resolution path proves the same
+    under-lock archival boundary. A retained admitted initialization receipt
+    of an archived attempt — including one deliberately kept by a controlled
+    abandonment — is immutable history: late failure or interruption evidence
+    resolved by the provisional external identity settles nothing, stages
+    nothing, and leaves the receipt exactly as committed."""
+    conn = ScriptedConnection()
+    _script_binding_lookup(conn, found=False)
+    _script_initialization_receipt_lookup(conn, _initialization_receipt_row())
+    _script_task_lock(conn, status="cancelled", archived=True)
+
+    outcome = settle_observed_turn_completion(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        connection_id=_CONNECTION_ID,
+        classifier=_CLASSIFIER,
+        evidence=_establishment_evidence(kind=DetachedTurnObservationKind.FAILED),
+    )
+
+    assert outcome.kind is TurnSettlementKind.LEFT_UNRESOLVED
+    assert outcome.receipt is None
+    assert triage.calls == []
+    executed = [" ".join(sql.split()) for sql, _ in conn.executed]
+    # The retained receipt was never locked, staged, or settled.
+    assert not any(
+        "from openorc.task_hub_run_receipts" in sql and "for update" in sql for sql in executed
+    )
+    assert not any("set status = 'settled'" in sql for sql in executed)
+    assert not any("update openorc.task_agent_sessions" in sql for sql in executed)
