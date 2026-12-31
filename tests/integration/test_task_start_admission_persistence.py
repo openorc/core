@@ -947,14 +947,14 @@ def test_eligibility_contradicted_candidate_is_never_advanced(conn: Connection[A
     task_id, state_token = _insert_task(
         conn, workspace_id=workspace_id, repository_id=repository_id
     )
-    _insert_issue_projection(
-        conn,
-        workspace_id=workspace_id,
-        repository_id=repository_id,
-        github_issue_id=100000,
-        issue_number=100,
-        state="closed",
+    # Issue #610: the candidate's OWN Task-owned evidence reports the issue
+    # closed — the durable eligibility guard reads the evidence, not the
+    # retired mirror.
+    writer_closed = conn.execute(
+        "update openorc.task_issue_evidence set state = 'closed' where task_id = %s",
+        (task_id,),
     )
+    assert writer_closed.rowcount == 1
     queued = _queue_task(conn, task_id, state_token)
     pool = cast(DatabasePool, _SingleConnectionPool(conn))
 

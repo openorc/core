@@ -288,14 +288,15 @@ def test_mirror_writes_publish_nothing_and_evidence_writes_publish_task_hints(
     assert collector.quiesce(timeout=1.0) == []
 
     # The evidence row's scope and identity derive from the parent Task: a
-    # row for a nonexistent parent Task is REJECTED by the parent foreign
-    # key — the binder has no parent to derive from — never silently
-    # accepted.
-    from psycopg.errors import ForeignKeyViolation  # noqa: PLC0415
+    # row for a nonexistent parent Task is REJECTED by the BEFORE binder
+    # (it has no parent row to derive the scope/identity from — the binder
+    # raises before the foreign key is consulted), never silently accepted.
+    from psycopg.errors import RaiseException  # noqa: PLC0415
 
-    with pytest.raises(ForeignKeyViolation):
+    with pytest.raises(RaiseException):
         writer.execute(
-            "insert into openorc.task_issue_evidence (task_id, title, state) values (%s, %s, %s)",
+            "insert into openorc.task_issue_evidence (task_id, title, state, provenance) "
+            "values (%s, %s, %s, 'observed')",
             (uuid4(), "orphan evidence", "open"),
         )
     assert collector.quiesce(timeout=1.0) == []

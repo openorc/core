@@ -155,14 +155,41 @@ def _seed_task(
     fingerprint: str | None,
 ) -> uuid.UUID:
     task_id = uuid.uuid4()
-    conn.execute(
-        "insert into openorc.tasks "
-        "(id, workspace_id, repository_id, github_issue_id, github_issue_number, status, "
-        "source_requirements_fingerprint) values (%s, %s, %s, %s, %s, %s, %s)",
-        (task_id, workspace_id, repository_id, github_issue_id, issue_number, status, fingerprint),
-    )
     if status in ("completed", "cancelled"):
-        conn.execute("update openorc.tasks set archived_at = now() where id = %s", (task_id,))
+        # The lifecycle CHECK requires archived_at non-null exactly on the
+        # terminal statuses, and the fingerprint-status CHECK requires a
+        # non-NULL accepted baseline on them: one valid statement, never an
+        # update-after-insert.
+        conn.execute(
+            "insert into openorc.tasks "
+            "(id, workspace_id, repository_id, github_issue_id, github_issue_number, status, "
+            "source_requirements_fingerprint, archived_at) "
+            "values (%s, %s, %s, %s, %s, %s, %s, now())",
+            (
+                task_id,
+                workspace_id,
+                repository_id,
+                github_issue_id,
+                issue_number,
+                status,
+                fingerprint if fingerprint is not None else _FINGERPRINT_BASE,
+            ),
+        )
+    else:
+        conn.execute(
+            "insert into openorc.tasks "
+            "(id, workspace_id, repository_id, github_issue_id, github_issue_number, status, "
+            "source_requirements_fingerprint) values (%s, %s, %s, %s, %s, %s, %s)",
+            (
+                task_id,
+                workspace_id,
+                repository_id,
+                github_issue_id,
+                issue_number,
+                status,
+                fingerprint,
+            ),
+        )
     return task_id
 
 
