@@ -32,6 +32,7 @@ from openorc.adapters.github import (
     GitHubIssueObservation,
     GitHubRepositoryObservation,
 )
+from openorc.adapters.github.observations import GitHubRepositoryIssuePage
 from openorc.domain.github_issues import (
     GitHubIssueObservedFacts,
     GitHubIssueState,
@@ -477,6 +478,17 @@ class _FakeGitHubClient:
         repository_name: str,
     ) -> Any:
         raise AssertionError("this fake must not observe the open-issue listing")
+
+    def get_repository_issue_page(
+        self,
+        *,
+        github_installation_id: int,
+        owner_login: str,
+        repository_name: str,
+        state: str,
+        page: int,
+    ) -> GitHubRepositoryIssuePage:
+        raise AssertionError("get_repository_issue_page is not expected by this test")
 
     def __init__(
         self,

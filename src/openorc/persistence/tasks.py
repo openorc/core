@@ -59,6 +59,7 @@ __all__ = [
     "create_task",
     "find_current_task_by_branch",
     "find_current_task_for_issue",
+    "find_current_tasks_for_issues",
     "get_task",
     "get_task_for_update",
     "get_task_planning_bootstrap_claim",
@@ -414,6 +415,34 @@ def find_current_task_for_issue(
             (repository_id, github_issue_id),
         ).fetchone()
     return None if row is None else _task_from_row(row)
+
+
+def find_current_tasks_for_issues(
+    pool: DatabasePool, *, repository_id: UUID, github_issue_ids: Sequence[int]
+) -> dict[int, Task]:
+    """Return the current Tasks of the addressed stable issue identities, batched.
+
+    The bounded batched current-Task join behind the on-demand issue-page
+    composition (issue #610): ONE query over the page's stable issue
+    identities scoped to the exact Repository, never a per-row fan-out.
+    An identity without a current Task is the honest absent fact; the
+    current (non-archived) uniqueness is served by the same partial unique
+    index ``tasks_repository_issue_current_uniq``.
+    """
+    distinct_ids = list(dict.fromkeys(github_issue_ids))
+    if not distinct_ids:
+        return {}
+    for issue_id in distinct_ids:
+        if isinstance(issue_id, bool) or not isinstance(issue_id, int) or issue_id <= 0:
+            raise TaskDomainError("github_issue_ids must all be positive integers")
+    with transaction(pool) as conn:
+        rows = conn.execute(
+            f"select {_TASK_COLUMNS} from openorc.tasks "
+            "where repository_id = %s and github_issue_id = any(%s) "
+            "and archived_at is null order by github_issue_id, id",
+            (repository_id, distinct_ids),
+        ).fetchall()
+    return {task.github_issue_id: task for task in map(_task_from_row, rows)}
 
 
 def list_queued_tasks(

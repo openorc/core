@@ -90,13 +90,19 @@ from openorc.adapters.github import (
 )
 from openorc.domain.events import WorkflowEventActor, WorkflowEventType
 from openorc.domain.github_issues import GitHubIssueProjection, GitHubIssueState
+from openorc.domain.task_issue_evidence import (
+    TaskIssueEvidence,
+    TaskIssueEvidenceProvenance,
+    TaskIssueEvidenceState,
+)
 from openorc.domain.tasks import Task, TaskStatus
 from openorc.observability import annotate_span, application_span
 from openorc.persistence.events import record_workflow_event
-from openorc.persistence.github_issues import find_github_issue_by_id
 from openorc.persistence.ownership import get_repository_for_update, get_workspace
 from openorc.persistence.pool import DatabasePool
+from openorc.persistence.task_issue_evidence import create_task_issue_evidence
 from openorc.persistence.tasks import create_task, find_current_task_for_issue
+from openorc.persistence.transactions import transaction
 from openorc.services import github_reconciliation
 from openorc.services.errors import (
     ConflictError,
@@ -121,7 +127,6 @@ __all__ = [
     "TaskIntakeConfirmationRequired",
     "durably_eligible_for_create_task_action",
     "intake_repository_task",
-    "intake_repository_task_for_issue_projection_for_owner",
     "intake_repository_task_for_owner",
 ]
 
@@ -375,6 +380,7 @@ def intake_repository_task(
     workspace_id: UUID,
     repository_id: UUID,
     issue_number: int,
+    expected_github_issue_id: int | None = None,
     dependencies_acknowledgement: TaskDependencyAcknowledgement | None = None,
 ) -> RepositoryTaskIntake | TaskIntakeConfirmationRequired:
     """Create a Task only after a fresh authoritative GitHub check.
@@ -385,16 +391,19 @@ def intake_repository_task(
     uniformly. Raises ``NotFoundError`` uniformly for an absent or
     foreign-Workspace repository, an unconfigured route, or a fresh
     authoritative check reporting the issue closed; ``ConflictError`` when
-    the addressed number is a pull request, the dependencies summary
-    addresses a different stable identity, or an intake write could not be
-    serialized against current durable state; ``StaleOperationError`` when
-    the repository's installation route moved during the invocation;
-    ``AuthorizationError``/``ExternalOperationFailedError``/
-    ``ExternalOperationUncertainError`` for the classified GitHub outcomes
-    of the hard prerequisite reads. A positive outstanding dependency count
-    or an explicitly unknown dependency status — with no matching
-    acknowledgement — is the structured ``TaskIntakeConfirmationRequired``
-    advisory decision, never an error and never durable state.
+    the addressed number is a pull request, the fresh provider issue does
+    not match the caller's expected stable ``github_issue_id`` (issue #610:
+    the number alone can never silently rebind a Task or confirmation), the
+    dependencies summary addresses a different stable identity, or an
+    intake write could not be serialized against current durable state;
+    ``StaleOperationError`` when the repository's installation route moved
+    during the invocation; ``AuthorizationError``/
+    ``ExternalOperationFailedError``/``ExternalOperationUncertainError`` for
+    the classified GitHub outcomes of the hard prerequisite reads. A
+    positive outstanding dependency count or an explicitly unknown
+    dependency status — with no matching acknowledgement — is the structured
+    ``TaskIntakeConfirmationRequired`` advisory decision, never an error and
+    never durable state.
 
     The created Task carries NO source requirements baseline: issue
     title/body edits while it remains ``ready_to_plan`` are not source
@@ -423,6 +432,22 @@ def intake_repository_task(
             # The fresh authoritative check: a closed issue is not startable.
             raise NotFoundError("the addressed GitHub issue is not open")
         github_issue_id = projection.identity.github_issue_id
+        if expected_github_issue_id is not None:
+            if (
+                isinstance(expected_github_issue_id, bool)
+                or not isinstance(expected_github_issue_id, int)
+                or expected_github_issue_id <= 0
+            ):
+                raise InvalidCommandError("expected_github_issue_id must be a positive integer")
+            if github_issue_id != expected_github_issue_id:
+                # Issue #610: the fresh provider issue must match BOTH the
+                # addressed number and the caller's expected stable identity
+                # before admission — the number alone can never silently
+                # rebind a Task or a confirmation.
+                raise ConflictError(
+                    "the addressed github issue number resolves to a different "
+                    "stable issue identity"
+                )
         # (2) The current-Task pre-check: an existing current Task converges
         # onto the winner before any dependency consultation.
         current = find_current_task_for_issue(
@@ -468,6 +493,7 @@ def intake_repository_task(
             github_issue_id=github_issue_id,
             github_issue_number=projection.issue_number,
             read_installation_id=reconciliation.installation_id,
+            observed_projection=projection,
         )
         return RepositoryTaskIntake(task=task, created=created)
 
@@ -480,6 +506,7 @@ def _apply_intake_creation(
     github_issue_id: int,
     github_issue_number: int,
     read_installation_id: UUID,
+    observed_projection: GitHubIssueProjection,
 ) -> tuple[Task, bool]:
     """Re-prove the route under lock and create the Task in one short transaction.
 
@@ -489,9 +516,10 @@ def _apply_intake_creation(
     no acknowledgement can bypass), then the current-Task re-check, then
     the race-classified insert — with NO source baseline, because Owner
     Start (not intake) is the commitment point that freezes it (issue
-    #233) — and the ``task_created`` event. A lost current-Task uniqueness
-    race is classified from re-read durable state, never from the
-    constraint name.
+    #233) — the Task-owned current issue evidence created from the same
+    fresh authoritative observation in the same transaction (issue #610),
+    and the ``task_created`` event. A lost current-Task uniqueness race is
+    classified from re-read durable state, never from the constraint name.
     """
     with composed_transaction(pool) as tx_pool:
         _revalidate_intake_route(
@@ -527,6 +555,30 @@ def _apply_intake_creation(
                     "the Task creation could not be serialized against current durable state"
                 ) from None
             return winner, False
+        # The Task-owned current issue evidence (issue #610): created with
+        # the new Task in this same short transaction, from the same fresh
+        # authoritative observation that admitted it — the last observed
+        # title, native link, state, and computed fingerprint, with truthful
+        # `observed` provenance. The Owner-accepted baseline stays NULL
+        # until successful Start.
+        with transaction(tx_pool) as evidence_conn:
+            create_task_issue_evidence(
+                evidence_conn,
+                evidence=TaskIssueEvidence(
+                    task_id=task.id,
+                    workspace_id=workspace_id,
+                    repository_id=repository_id,
+                    github_issue_id=github_issue_id,
+                    issue_number=observed_projection.issue_number,
+                    title=observed_projection.title,
+                    state=TaskIssueEvidenceState(observed_projection.state.value),
+                    provenance=TaskIssueEvidenceProvenance.OBSERVED,
+                    html_url=observed_projection.html_url,
+                    latest_requirements_fingerprint=observed_projection.requirements_fingerprint,
+                    observed_at=observed_projection.updated_at,
+                    provider_updated_at=observed_projection.provider_updated_at,
+                ),
+            )
         record_workflow_event(
             tx_pool,
             workspace_id=workspace_id,
@@ -546,6 +598,7 @@ def intake_repository_task_for_owner(
     workspace_id: UUID,
     repository_id: UUID,
     issue_number: int,
+    expected_github_issue_id: int | None = None,
     dependencies_acknowledgement: TaskDependencyAcknowledgement | None = None,
 ) -> RepositoryTaskIntake | TaskIntakeConfirmationRequired:
     """Intake a Task under the authenticated Owner authorization boundary."""
@@ -553,6 +606,12 @@ def intake_repository_task_for_owner(
     _require_uuid_command(workspace_id, "workspace_id")
     _require_uuid_command(repository_id, "repository_id")
     _require_issue_number_command(issue_number)
+    if expected_github_issue_id is not None and (
+        isinstance(expected_github_issue_id, bool)
+        or not isinstance(expected_github_issue_id, int)
+        or expected_github_issue_id <= 0
+    ):
+        raise InvalidCommandError("expected_github_issue_id must be a positive integer")
     acknowledgement = _validated_acknowledgement(dependencies_acknowledgement)
     with application_span(_SERVICE_TRACER_SCOPE, _OWNER_INTAKE_SPAN_NAME) as span:
         annotate_span(span, operation=_OWNER_INTAKE_SPAN_NAME, workspace_id=str(workspace_id))
@@ -565,62 +624,39 @@ def intake_repository_task_for_owner(
             workspace_id=workspace_id,
             repository_id=repository_id,
             issue_number=issue_number,
+            expected_github_issue_id=expected_github_issue_id,
             dependencies_acknowledgement=acknowledgement,
         )
 
 
-def intake_repository_task_for_issue_projection_for_owner(
-    pool: DatabasePool,
-    github: GitHubAppClient,
-    *,
-    profile_id: UUID,
-    workspace_id: UUID,
-    repository_id: UUID,
-    issue_id: UUID,
-    dependencies_acknowledgement: TaskDependencyAcknowledgement | None = None,
-) -> RepositoryTaskIntake | TaskIntakeConfirmationRequired:
-    """Intake a Task addressed by the exact issue projection UUID (issue #378).
+def page_level_create_task_eligibility(
+    pool: DatabasePool, *, workspace_id: UUID, repository_id: UUID
+) -> bool:
+    """Assess the page-level ``create_task`` prerequisites (issue #610).
 
-    The public issue-level ``create_task`` command's Owner boundary: the G2a
-    projection UUID is the only issue address, resolved strictly within the
-    authenticated Workspace and the addressed Repository — the same scoped
-    resolution the authorized issue reads compose — before delegating
-    unchanged to the authoritative :func:`intake_repository_task_for_owner`,
-    which independently revalidates the account barrier, the exact
-    Workspace/Repository ownership, and the full fresh GitHub eligibility at
-    the command boundary. An absent or foreign projection (another
-    Workspace, or another Repository of the same Workspace) is the uniform
-    not-found outcome, never a probing oracle, and no GitHub call or intake
-    write happens for an unresolvable address.
+    The batched, read-side prerequisite half of the offered-action
+    composition behind the on-demand issue page: the Repository has an
+    explicit currently usable installation route and the owning Workspace's
+    account is operational (the account-deletion barrier). Per-issue facts
+    (open state, no current Task) are composed separately from the batched
+    current-Task join, so the whole page costs exactly one route/workspace
+    assessment — never a per-row fan-out. Expected prerequisite refusals are
+    ordinary ineligibility; unexpected operational failures still propagate.
+    The offered action is never fresh eligibility: the existing intake
+    command boundary revalidates everything freshly and authoritatively at
+    invocation.
     """
-    _require_uuid_command(profile_id, "profile_id")
-    _require_uuid_command(workspace_id, "workspace_id")
-    _require_uuid_command(repository_id, "repository_id")
-    _require_uuid_command(issue_id, "issue_id")
-    acknowledgement = _validated_acknowledgement(dependencies_acknowledgement)
-    with application_span(_SERVICE_TRACER_SCOPE, _OWNER_INTAKE_PROJECTION_SPAN_NAME) as span:
-        annotate_span(
-            span,
-            operation=_OWNER_INTAKE_PROJECTION_SPAN_NAME,
-            workspace_id=str(workspace_id),
+    workspace = get_workspace(pool, workspace_id)
+    if workspace is None:
+        return False
+    try:
+        require_account_operational(pool, profile_id=workspace.owner_profile_id)
+        resolve_system_repository_installation_route(
+            pool, workspace_id=workspace_id, repository_id=repository_id
         )
-        require_workspace_repository(
-            pool, profile_id=profile_id, workspace_id=workspace_id, repository_id=repository_id
-        )
-        projection = find_github_issue_by_id(
-            pool, workspace_id=workspace_id, repository_id=repository_id, issue_id=issue_id
-        )
-        if projection is None:
-            raise NotFoundError("the requested github issue is not available in this repository")
-        return intake_repository_task_for_owner(
-            pool,
-            github,
-            profile_id=profile_id,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
-            issue_number=projection.issue_number,
-            dependencies_acknowledgement=acknowledgement,
-        )
+    except (ConflictError, NotFoundError):
+        return False
+    return True
 
 
 def durably_eligible_for_create_task_action(

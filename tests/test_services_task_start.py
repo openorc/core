@@ -50,6 +50,7 @@ from openorc.adapters.github import (
     GitHubIssueObservation,
     GitHubRepositoryObservation,
 )
+from openorc.adapters.github.observations import GitHubRepositoryIssuePage
 from openorc.domain.tasks import TaskStatus
 from openorc.persistence.pool import DatabasePool
 from openorc.services import task_start
@@ -388,6 +389,17 @@ class FakeGitHubAppClient:
     many pool connections were checked out at that moment: any value above
     zero means a database transaction was open across external I/O.
     """
+
+    def get_repository_issue_page(
+        self,
+        *,
+        github_installation_id: int,
+        owner_login: str,
+        repository_name: str,
+        state: str,
+        page: int,
+    ) -> GitHubRepositoryIssuePage:
+        raise AssertionError("get_repository_issue_page is not expected by this test")
 
     def __init__(self, *, pool: Any = None) -> None:
         self._pool = pool

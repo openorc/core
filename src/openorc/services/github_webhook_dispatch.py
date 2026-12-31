@@ -413,11 +413,14 @@ def dispatch_github_webhook_delivery(
         # itself. The unscoped path stamps every route exactly as its
         # all-routes rule requires; the scoped path stamps only its own.
         for persisted_route, outcome in zip(selected_routes, route_outcomes, strict=True):
-            if outcome.status in (
-                GitHubWebhookDispatchRouteStatus.RECONCILED,
-                GitHubWebhookDispatchRouteStatus.DECLINED,
-            ):
-                mark_github_webhook_delivery_route_resolved(pool, route_id=persisted_route.id)
+            if outcome.status is GitHubWebhookDispatchRouteStatus.RECONCILED:
+                mark_github_webhook_delivery_route_resolved(
+                    pool, route_id=persisted_route.id, settlement_outcome="reconciled"
+                )
+            elif outcome.status is GitHubWebhookDispatchRouteStatus.DECLINED:
+                mark_github_webhook_delivery_route_resolved(
+                    pool, route_id=persisted_route.id, settlement_outcome="declined"
+                )
         # The delivery leaves the recovery set only when nothing remains
         # outstanding across its whole routed fan-out — never solely because
         # one selected route completed.

@@ -1,19 +1,19 @@
-"""Wire DTOs for the authorized GitHub issue read surface (issue #375).
+"""Wire DTOs for the authorized on-demand GitHub issue read surface (issue #610).
 
 Thin transport models only: the Owner-authorized read services own every
-semantic rule (Workspace ownership, DB-only action eligibility) and these
+semantic rule (Workspace ownership, the fresh route-bound provider address,
+the batched current-Task join and DB-only action eligibility) and these
 models never duplicate it.
 
 The ownership separation is structural: the ``github`` block carries the
 GitHub-owned facts with native names/types/nullability, while the
-``openorc`` block carries OpenOrc identity and workflow facts (the internal
-projection UUID, current-Task identity, and the backend-generated actions).
-Issue #609: GitHub owns issue hierarchy and dependencies, so the retained
-legacy ``parent``/``sub_issues``/``blocked_by`` fields (and their totals)
-are transitional compatibility only and present as ``null``/unavailable —
-never stale edges, never invented empty observed sets — until issue #610
-removes them. List items deliberately carry no issue body; the detail
-resource carries the full nullable GitHub body.
+``openorc`` block carries the OpenOrc scope and workflow facts (Workspace/
+Repository scope, nullable current Task, backend-generated actions). There
+is no internal issue UUID and no mirror-only/hierarchy/dependency field
+(issue #610): the stable provider-native ``github.id`` and the
+repository-local ``github.number`` are the only issue identities. List
+items deliberately carry no issue body; the detail resource carries the
+full nullable GitHub body.
 """
 
 from __future__ import annotations
@@ -24,7 +24,6 @@ from uuid import UUID
 from pydantic import BaseModel, StrictInt, StrictStr
 
 __all__ = [
-    "GitHubIssueBlockedByRefRead",
     "GitHubIssueDetailBlockRead",
     "GitHubIssueDetailRead",
     "GitHubIssueLabelRead",
@@ -32,8 +31,6 @@ __all__ = [
     "GitHubIssueListItemRead",
     "GitHubIssueListRead",
     "GitHubIssueMilestoneRead",
-    "GitHubIssueParentRefRead",
-    "GitHubIssueSubIssueRefRead",
     "GitHubIssueUserRefRead",
     "OpenOrcCurrentTaskRead",
     "OpenOrcIssueBlockRead",
@@ -68,43 +65,14 @@ class GitHubIssueMilestoneRead(BaseModel):
     due_on: datetime | None
 
 
-class GitHubIssueParentRefRead(BaseModel):
-    """One composed relation reference with its native presentation facts.
-
-    The stable numeric endpoints always identify the relation; the native
-    ``number``/``title``/``state``/``html_url`` facts resolve only through
-    the same authorized Workspace's own projections and stay ``null``
-    otherwise (never resolved through another Workspace).
-    """
-
-    github_repository_id: StrictInt
-    github_issue_id: StrictInt
-    number: StrictInt | None
-    title: StrictStr | None
-    state: StrictStr | None
-    html_url: StrictStr | None
-
-
-class GitHubIssueSubIssueRefRead(GitHubIssueParentRefRead):
-    """One composed sub-issue reference."""
-
-
-class GitHubIssueBlockedByRefRead(GitHubIssueParentRefRead):
-    """One composed blocked-by dependency reference."""
-
-
 class GitHubIssueDetailBlockRead(BaseModel):
     """The ``github`` block of the detail resource (full nullable body).
 
     Native names/types/meaning preserved, including nested objects and
-    GitHub nulls. Issue #609: the retained legacy
-    ``parent``/``sub_issues``/``blocked_by`` fields (and
-    ``sub_issues_total``/``blocked_by_total``) are transitional
-    compatibility only and present as ``null``/unavailable — never stale
-    edges, never invented empty observed sets — until issue #610 removes
-    them from the public read schemas.
-    ``html_url`` is the provider-supplied link carried verbatim for
-    "View on GitHub"; it is navigation, never authority.
+    GitHub nulls. ``id`` is the stable positive GitHub issue ID and
+    ``number`` the repository-local issue number — the only identities
+    (issue #610). ``html_url`` is the provider-supplied link carried
+    verbatim for "View on GitHub"; it is navigation, never authority.
     """
 
     id: StrictInt
@@ -121,20 +89,13 @@ class GitHubIssueDetailBlockRead(BaseModel):
     labels: list[GitHubIssueLabelRead] | None
     assignees: list[GitHubIssueUserRefRead] | None
     milestone: GitHubIssueMilestoneRead | None
-    parent: GitHubIssueParentRefRead | None
-    sub_issues: list[GitHubIssueSubIssueRefRead] | None
-    sub_issues_total: int | None
-    blocked_by: list[GitHubIssueBlockedByRefRead] | None
-    blocked_by_total: int | None
 
 
 class GitHubIssueListItemBlockRead(BaseModel):
     """The ``github`` block of one list item (no full issue body).
 
     Identical native fact set to the detail block except that the full body
-    is deliberately absent: the bounded list never carries issue bodies. The
-    retained legacy relationship fields follow the same transitional
-    null/unavailable presentation as the detail block (issue #609).
+    is deliberately absent: the bounded list never carries issue bodies.
     """
 
     id: StrictInt
@@ -150,11 +111,6 @@ class GitHubIssueListItemBlockRead(BaseModel):
     labels: list[GitHubIssueLabelRead] | None
     assignees: list[GitHubIssueUserRefRead] | None
     milestone: GitHubIssueMilestoneRead | None
-    parent: GitHubIssueParentRefRead | None
-    sub_issues: list[GitHubIssueSubIssueRefRead] | None
-    sub_issues_total: int | None
-    blocked_by: list[GitHubIssueBlockedByRefRead] | None
-    blocked_by_total: int | None
 
 
 class OpenOrcCurrentTaskRead(BaseModel):
@@ -165,19 +121,18 @@ class OpenOrcCurrentTaskRead(BaseModel):
 
 
 class OpenOrcIssueBlockRead(BaseModel):
-    """The ``openorc`` block: OpenOrc identity and workflow facts.
+    """The ``openorc`` block: OpenOrc scope and workflow facts.
 
-    ``id`` is the internal projection UUID (the detail address);
-    ``current_task`` is the current non-archived Task or ``null``;
-    ``actions`` is the backend-generated action vocabulary — the single
-    ``create_task`` token when the durable intake prerequisites positively
-    support creation (observed open state, positively observed-empty
-    dependencies, no current Task, usable route, operational account), and
-    empty otherwise. The action is a hint revalidated freshly at the intake
-    command boundary; it is never persisted and never fresh eligibility.
+    ``current_task`` is the current non-archived Task or ``null`` (an issue
+    with no Task has no durable row anywhere — issue #610); ``actions`` is
+    the backend-generated action vocabulary — the single ``create_task``
+    token when exact known hard eligibility positively supports creation
+    (observed open state, no current Task, usable route, operational
+    account), and empty otherwise. The action is a hint revalidated freshly
+    at the intake command boundary; it is never persisted and never fresh
+    eligibility.
     """
 
-    id: UUID
     workspace_id: UUID
     repository_id: UUID
     current_task: OpenOrcCurrentTaskRead | None
@@ -199,7 +154,7 @@ class GitHubIssueListItemRead(BaseModel):
 
 
 class GitHubIssueListRead(BaseModel):
-    """The bounded list envelope with its opaque deterministic cursor."""
+    """The bounded live-page list envelope with its opaque continuation."""
 
     items: list[GitHubIssueListItemRead]
     next_cursor: StrictStr | None

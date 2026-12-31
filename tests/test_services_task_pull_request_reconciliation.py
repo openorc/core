@@ -33,6 +33,7 @@ from openorc.adapters.github import (
     GitHubRateLimitedError,
     GitHubRepositoryObservation,
 )
+from openorc.adapters.github.observations import GitHubRepositoryIssuePage
 from openorc.domain.pull_requests import TaskPullRequestState
 from openorc.observability import (
     GITHUB_PULL_REQUEST_NUMBER,
@@ -284,6 +285,17 @@ class FakeGitHubAppClient:
         raise AssertionError("this fake must not observe the open-issue listing")
 
     """The adapter Protocol fake recording the exact routing arguments."""
+
+    def get_repository_issue_page(
+        self,
+        *,
+        github_installation_id: int,
+        owner_login: str,
+        repository_name: str,
+        state: str,
+        page: int,
+    ) -> GitHubRepositoryIssuePage:
+        raise AssertionError("get_repository_issue_page is not expected by this test")
 
     def __init__(
         self,

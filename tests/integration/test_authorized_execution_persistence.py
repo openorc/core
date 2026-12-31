@@ -43,6 +43,7 @@ from openorc.adapters.github import (
     GitHubIssueObservation,
     GitHubRepositoryObservation,
 )
+from openorc.adapters.github.observations import GitHubRepositoryIssuePage
 from openorc.domain.connections import WorkflowRole
 from openorc.domain.executions import ExecutionDomainError, ExecutionStatus
 from openorc.domain.github_issues import github_issue_requirements_fingerprint
@@ -87,6 +88,17 @@ class _FakeGitHubAppClient:
         raise AssertionError("this fake must not observe the open-issue listing")
 
     """A local fixed-observation client for the durable-composition checks."""
+
+    def get_repository_issue_page(
+        self,
+        *,
+        github_installation_id: int,
+        owner_login: str,
+        repository_name: str,
+        state: str,
+        page: int,
+    ) -> GitHubRepositoryIssuePage:
+        raise AssertionError("get_repository_issue_page is not expected by this test")
 
     def get_installation_repository(
         self, *, github_installation_id: int, github_repository_id: int

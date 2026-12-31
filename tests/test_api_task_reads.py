@@ -246,18 +246,19 @@ def test_the_issue_attempts_list_defaults_to_all_archival(
 ) -> None:
     workspace_id = uuid.uuid4()
     repository_id = uuid.uuid4()
-    issue_id = uuid.uuid4()
+    github_issue_id = 6550419907
     seam = service_seam()
     client = _client(settings_factory(), owner_profile)
 
     response = client.get(
-        f"/api/v1/workspaces/{workspace_id}/repositories/{repository_id}/issues/{issue_id}/tasks"
+        f"/api/v1/workspaces/{workspace_id}/repositories/{repository_id}"
+        f"/issues/by-id/{github_issue_id}/tasks"
     )
 
     assert response.status_code == 200
     assert seam["lists"][0]["kind"] == "issue"
     assert seam["lists"][0]["archival"] == "all"
-    assert seam["lists"][0]["issue_id"] == issue_id
+    assert seam["lists"][0]["github_issue_id"] == github_issue_id
 
 
 def test_the_repository_list_is_scoped_to_the_addressed_repository(

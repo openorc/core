@@ -50,6 +50,7 @@ from openorc.adapters.github import (
     GitHubIssueObservation,
     GitHubRepositoryObservation,
 )
+from openorc.adapters.github.observations import GitHubRepositoryIssuePage
 from openorc.domain.gates import OwnerGateStatus, OwnerGateType
 from openorc.domain.github_issues import github_issue_requirements_fingerprint
 from openorc.domain.operational_failures import (
@@ -535,6 +536,17 @@ class FakeGitHubAppClient:
         if self._issue_error is not None:
             raise self._issue_error
         return self._issue_observation
+
+    def get_repository_issue_page(
+        self,
+        *,
+        github_installation_id: int,
+        owner_login: str,
+        repository_name: str,
+        state: str,
+        page: int,
+    ) -> GitHubRepositoryIssuePage:
+        raise AssertionError("get_repository_issue_page is not expected by this test")
 
     def get_issue_dependencies_summary(self, **_kwargs: Any) -> Any:
         raise AssertionError("this fake must not consult dependencies")

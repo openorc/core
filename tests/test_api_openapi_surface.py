@@ -72,11 +72,15 @@ _TASK_EVENTS_PATH = "/api/v1/workspaces/{workspace_id}/tasks/{task_id}/events"
 _WORKSPACE_STREAM_PATH = "/api/v1/workspaces/{workspace_id}/stream"
 _REPOSITORY_TASKS_PATH = "/api/v1/workspaces/{workspace_id}/repositories/{repository_id}/tasks"
 _ISSUE_TASKS_PATH = (
-    "/api/v1/workspaces/{workspace_id}/repositories/{repository_id}/issues/{issue_id}/tasks"
+    "/api/v1/workspaces/{workspace_id}/repositories/{repository_id}"
+    "/issues/by-id/{github_issue_id}/tasks"
+)
+_ISSUE_CREATE_TASK_PATH = (
+    "/api/v1/workspaces/{workspace_id}/repositories/{repository_id}"
+    "/issues/by-number/{issue_number}/tasks"
 )
 _PROJECT_PATH = "/api/v1/workspaces/{workspace_id}/projects/{project_id}"
 _ISSUES_PATH = "/api/v1/workspaces/{workspace_id}/repositories/{repository_id}/issues"
-_ISSUE_PATH = _ISSUES_PATH + "/{issue_id}"
 _ISSUE_BY_NUMBER_PATH = _ISSUES_PATH + "/by-number/{issue_number}"
 _WORKSPACE_REFRESH_PATH = "/api/v1/workspaces/{workspace_id}/refresh"
 _REPOSITORY_REFRESH_PATH = "/api/v1/workspaces/{workspace_id}/repositories/{repository_id}/refresh"
@@ -125,7 +129,7 @@ _PUBLIC_V1_OPERATIONS: dict[tuple[str, str], str] = {
     (_TASKS_PATH, "get"): "list_workspace_tasks",
     (_REPOSITORY_TASKS_PATH, "get"): "list_repository_tasks",
     (_ISSUE_TASKS_PATH, "get"): "list_repository_issue_tasks",
-    (_ISSUE_TASKS_PATH, "post"): "create_repository_issue_task",
+    (_ISSUE_CREATE_TASK_PATH, "post"): "create_repository_issue_task",
     (_TASK_PATH, "get"): "get_task",
     (_TASK_HISTORY_PATH, "get"): "get_task_history",
     (_TASK_START_PATH, "post"): "start_task",
@@ -144,7 +148,6 @@ _PUBLIC_V1_OPERATIONS: dict[tuple[str, str], str] = {
     (_TASK_PATH, "delete"): "purge_archived_task",
     (_ACCOUNT_DELETION_PATH, "delete"): "delete_account",
     (_ISSUES_PATH, "get"): "list_repository_github_issues",
-    (_ISSUE_PATH, "get"): "get_repository_github_issue",
     (_ISSUE_BY_NUMBER_PATH, "get"): "get_repository_github_issue_by_number",
     (_WORKSPACE_REFRESH_PATH, "post"): "request_workspace_github_refresh",
     (_REPOSITORY_REFRESH_PATH, "post"): "request_repository_github_refresh",
@@ -194,7 +197,7 @@ _OPERATION_TAGS: dict[tuple[str, str], str] = {
     (_TASKS_PATH, "get"): "tasks",
     (_REPOSITORY_TASKS_PATH, "get"): "tasks",
     (_ISSUE_TASKS_PATH, "get"): "tasks",
-    (_ISSUE_TASKS_PATH, "post"): "tasks",
+    (_ISSUE_CREATE_TASK_PATH, "post"): "tasks",
     (_TASK_PATH, "get"): "tasks",
     (_TASK_HISTORY_PATH, "get"): "tasks",
     (_TASK_START_PATH, "post"): "tasks",
@@ -213,7 +216,6 @@ _OPERATION_TAGS: dict[tuple[str, str], str] = {
     (_TASK_PATH, "delete"): "tasks",
     (_ACCOUNT_DELETION_PATH, "delete"): "account",
     (_ISSUES_PATH, "get"): "github-issues",
-    (_ISSUE_PATH, "get"): "github-issues",
     (_ISSUE_BY_NUMBER_PATH, "get"): "github-issues",
     (_WORKSPACE_REFRESH_PATH, "post"): "github-refresh",
     (_REPOSITORY_REFRESH_PATH, "post"): "github-refresh",
@@ -262,7 +264,7 @@ _DOCUMENTED_ERROR_STATUSES: dict[tuple[str, str], set[str]] = {
     (_TASKS_PATH, "get"): {"401", "404", "422", "503"},
     (_REPOSITORY_TASKS_PATH, "get"): {"401", "404", "422", "503"},
     (_ISSUE_TASKS_PATH, "get"): {"401", "404", "422", "503"},
-    (_ISSUE_TASKS_PATH, "post"): {"401", "404", "409", "422", "503"},
+    (_ISSUE_CREATE_TASK_PATH, "post"): {"401", "404", "409", "422", "503"},
     (_TASK_PATH, "get"): {"401", "404", "503"},
     (_TASK_HISTORY_PATH, "get"): {"401", "404", "422", "503"},
     (_TASK_START_PATH, "post"): {"401", "404", "409", "422", "503"},
@@ -277,7 +279,6 @@ _DOCUMENTED_ERROR_STATUSES: dict[tuple[str, str], set[str]] = {
     (_TASK_PATH, "delete"): {"401", "404", "409", "503"},
     (_ACCOUNT_DELETION_PATH, "delete"): {"401", "409", "503"},
     (_ISSUES_PATH, "get"): {"401", "404", "422", "503"},
-    (_ISSUE_PATH, "get"): {"401", "404", "422", "503"},
     (_ISSUE_BY_NUMBER_PATH, "get"): {"401", "404", "422", "503"},
     (_WORKSPACE_REFRESH_PATH, "post"): {"401", "404", "409", "422", "503"},
     (_REPOSITORY_REFRESH_PATH, "post"): {"401", "404", "409", "422", "503"},

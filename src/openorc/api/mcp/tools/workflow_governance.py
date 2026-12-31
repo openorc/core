@@ -299,59 +299,34 @@ def _github_issue_milestone(milestone: GitHubIssueMilestone | None) -> dict[str,
     }
 
 
-def _github_issue_relations(
-    item: github_issue_reads.RepositoryIssueListItem,
-) -> tuple[None, None, None, None, None]:
-    """Present the retained legacy relation fields as null/unavailable (issue #609).
-
-    GitHub owns issue hierarchy and dependencies, so no relationship mirror
-    is read or presented: the retained parent/sub_issues/blocked_by fields
-    stay null with null totals — never stale edges, never invented empty
-    observed sets — until issue #610 removes them from the tool schemas.
-    """
-    return None, None, None, None, None
-
-
 def _github_issue_block(
-    item: github_issue_reads.RepositoryIssueListItem, *, with_body: bool
+    item: github_issue_reads.RepositoryIssueListItem,
+    *,
+    with_body: bool,
+    body: str | None = None,
 ) -> dict[str, object]:
     """Map one composed item to the GitHub block (the detail adds the body).
 
-    Both read addresses project through this one mapping, so the UUID- and
-    number-addressed reads emit the identical canonical detail read model.
+    The list items never carry an issue body; the canonical by-number detail
+    carries the full nullable body verbatim (issue #610).
     """
-    projection = item.projection
-    parent, sub_issues, sub_total, blocked_by, blocked_total = _github_issue_relations(item)
     block: dict[str, object] = {
-        "id": projection.identity.github_issue_id,
-        "number": projection.issue_number,
-        "title": projection.title,
-        "state": projection.state.value,
-        "state_reason": projection.state_reason,
-        "html_url": projection.html_url,
-        "created_at": optional_iso(projection.provider_created_at),
-        "updated_at": optional_iso(projection.provider_updated_at),
-        "closed_at": optional_iso(projection.provider_closed_at),
-        "user": _github_issue_user(projection.user),
-        "labels": (
-            None
-            if projection.labels is None
-            else [_github_issue_label(label) for label in projection.labels]
-        ),
-        "assignees": (
-            None
-            if projection.assignees is None
-            else [_github_issue_user(assignee) for assignee in projection.assignees]
-        ),
-        "milestone": _github_issue_milestone(projection.milestone),
-        "parent": parent,
-        "sub_issues": sub_issues,
-        "sub_issues_total": sub_total,
-        "blocked_by": blocked_by,
-        "blocked_by_total": blocked_total,
+        "id": item.github_issue_id,
+        "number": item.issue_number,
+        "title": item.title,
+        "state": item.state,
+        "state_reason": None,
+        "html_url": item.html_url,
+        "created_at": optional_iso(item.created_at),
+        "updated_at": optional_iso(item.updated_at),
+        "closed_at": optional_iso(item.closed_at),
+        "user": None,
+        "labels": None,
+        "assignees": None,
+        "milestone": None,
     }
     if with_body:
-        block = {"body": projection.body, **block}
+        block = {"body": body, **block}
     return block
 
 
@@ -361,11 +336,9 @@ def _openorc_issue_block(
     workspace_id: UUID,
     repository_id: UUID,
 ) -> dict[str, object]:
-    """Map the ownership-separated OpenOrc block: the canonical command
-    address and the offered navigation, never granted authority."""
-    projection = item.projection
+    """Map the ownership-separated OpenOrc block: scope, current Task and the
+    offered navigation, never granted authority (no internal issue UUID)."""
     return {
-        "id": str(projection.id),
         "workspace_id": str(workspace_id),
         "repository_id": str(repository_id),
         "current_task": (
@@ -384,7 +357,7 @@ def _issue_detail(
     repository_id: UUID,
 ) -> dict[str, object]:
     return {
-        "github": _github_issue_block(detail.item, with_body=True),
+        "github": _github_issue_block(detail.item, with_body=True, body=detail.body),
         "openorc": _openorc_issue_block(
             detail.item, workspace_id=workspace_id, repository_id=repository_id
         ),
@@ -1096,6 +1069,7 @@ async def _list_issues(call: Any, arguments: dict[str, object]) -> dict[str, obj
     items, next_cursor = await asyncio.to_thread(
         github_issue_reads.list_repository_issues_for_owner,
         call.pool,
+        resolve_github_app_client(call.settings),
         profile_id=call.profile_id,
         workspace_id=workspace_id,
         repository_id=repository_id,
@@ -1119,32 +1093,22 @@ async def _list_issues(call: Any, arguments: dict[str, object]) -> dict[str, obj
 
 
 async def _get_issue(call: Any, arguments: dict[str, object]) -> dict[str, object]:
-    """Dispatch exclusively on the explicit lookup selector — never inferred.
+    """Read one issue's exact detail by its repository-local number (issue #610).
 
-    Both selectors resolve the identical canonical detail read model; the
-    number is only an alternate read address and the internal projection
-    UUID stays the canonical command identity.
+    GitHub's targeted issue-number read through the fresh route-bound
+    address — no listing scan, no prerequisite mirror, no projection UUID.
     """
     workspace_id = uuid_argument(arguments, "workspace_id")
     repository_id = uuid_argument(arguments, "repository_id")
-    if arguments.get("lookup_by") == "issue_id":
-        detail = await asyncio.to_thread(
-            github_issue_reads.get_repository_issue_for_owner,
-            call.pool,
-            profile_id=call.profile_id,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
-            issue_id=uuid_argument(arguments, "issue_id"),
-        )
-    else:
-        detail = await asyncio.to_thread(
-            github_issue_reads.get_repository_issue_for_owner_by_number,
-            call.pool,
-            profile_id=call.profile_id,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
-            issue_number=int_argument(arguments, "issue_number"),
-        )
+    detail = await asyncio.to_thread(
+        github_issue_reads.get_repository_issue_for_owner_by_number,
+        call.pool,
+        resolve_github_app_client(call.settings),
+        profile_id=call.profile_id,
+        workspace_id=workspace_id,
+        repository_id=repository_id,
+        issue_number=int_argument(arguments, "issue_number"),
+    )
     return _issue_detail(detail, workspace_id=workspace_id, repository_id=repository_id)
 
 
@@ -1180,7 +1144,7 @@ async def _list_tasks(call: Any, arguments: dict[str, object]) -> dict[str, obje
                 profile_id=call.profile_id,
                 workspace_id=workspace_id,
                 repository_id=uuid_argument(arguments, "repository_id"),
-                issue_id=uuid_argument(arguments, "issue_id"),
+                github_issue_id=int_argument(arguments, "github_issue_id"),
                 statuses=statuses,
                 archival=_archival_argument(arguments, "issue"),
                 cursor=_cursor_argument(arguments),
@@ -1392,16 +1356,18 @@ async def _create_task(call: Any, arguments: dict[str, object]) -> dict[str, obj
     """
     workspace_id = uuid_argument(arguments, "workspace_id")
     repository_id = uuid_argument(arguments, "repository_id")
-    issue_id = uuid_argument(arguments, "issue_id")
+    issue_number = int_argument(arguments, "issue_number")
+    expected_github_issue_id = int_argument(arguments, "github_issue_id")
     settings: Settings = call.settings
     intake = await asyncio.to_thread(
-        task_intake.intake_repository_task_for_issue_projection_for_owner,
+        task_intake.intake_repository_task_for_owner,
         call.pool,
         resolve_github_app_client(settings),
         profile_id=call.profile_id,
         workspace_id=workspace_id,
         repository_id=repository_id,
-        issue_id=issue_id,
+        issue_number=issue_number,
+        expected_github_issue_id=expected_github_issue_id,
         dependencies_acknowledgement=_dependency_acknowledgement_argument(arguments),
     )
     if isinstance(intake, TaskIntakeConfirmationRequired):

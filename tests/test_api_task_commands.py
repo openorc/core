@@ -152,9 +152,7 @@ def command_seam(monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(
             task_commands_router, "resolve_github_app_client", _fake_resolve_github_app_client
         )
-        monkeypatch.setattr(
-            task_intake, "intake_repository_task_for_issue_projection_for_owner", _intake
-        )
+        monkeypatch.setattr(task_intake, "intake_repository_task_for_owner", _intake)
         monkeypatch.setattr(task_start, "start_task_for_owner", _start)
         return seam
 
@@ -176,7 +174,7 @@ def test_the_create_task_command_returns_the_created_snapshot(
 
     response = client.post(
         f"/api/v1/workspaces/{_WORKSPACE_ID}/repositories/{_REPOSITORY_ID}"
-        f"/issues/{_ISSUE_PROJECTION_ID}/tasks"
+        f"/issues/by-number/{_ISSUE_NUMBER}/tasks"
     )
 
     assert response.status_code == 200
@@ -200,7 +198,8 @@ def test_the_create_task_command_returns_the_created_snapshot(
             "profile_id": owner_profile.id,
             "workspace_id": _WORKSPACE_ID,
             "repository_id": _REPOSITORY_ID,
-            "issue_id": _ISSUE_PROJECTION_ID,
+            "issue_number": _ISSUE_NUMBER,
+            "expected_github_issue_id": None,
             "dependencies_acknowledgement": None,
         }
     ]
@@ -229,7 +228,7 @@ def test_a_converged_duplicate_intake_preserves_the_existing_task_status(
 
     response = client.post(
         f"/api/v1/workspaces/{_WORKSPACE_ID}/repositories/{_REPOSITORY_ID}"
-        f"/issues/{_ISSUE_PROJECTION_ID}/tasks"
+        f"/issues/by-number/{_ISSUE_NUMBER}/tasks"
     )
 
     assert response.status_code == 200
@@ -257,7 +256,7 @@ def test_a_positive_outstanding_dependency_warning_returns_the_advisory_decision
 
     response = client.post(
         f"/api/v1/workspaces/{_WORKSPACE_ID}/repositories/{_REPOSITORY_ID}"
-        f"/issues/{_ISSUE_PROJECTION_ID}/tasks"
+        f"/issues/by-number/{_ISSUE_NUMBER}/tasks"
     )
 
     # The advisory decision is a 200-level discriminated outcome — not an
@@ -291,7 +290,7 @@ def test_an_unknown_dependency_warning_carries_no_invented_count(
 
     response = client.post(
         f"/api/v1/workspaces/{_WORKSPACE_ID}/repositories/{_REPOSITORY_ID}"
-        f"/issues/{_ISSUE_PROJECTION_ID}/tasks"
+        f"/issues/by-number/{_ISSUE_NUMBER}/tasks"
     )
 
     assert response.status_code == 200
@@ -313,7 +312,7 @@ def test_the_matching_explicit_acknowledgement_is_passed_through_to_the_service(
 
     response = client.post(
         f"/api/v1/workspaces/{_WORKSPACE_ID}/repositories/{_REPOSITORY_ID}"
-        f"/issues/{_ISSUE_PROJECTION_ID}/tasks",
+        f"/issues/by-number/{_ISSUE_NUMBER}/tasks",
         json={
             "dependencies_acknowledgement": {
                 "kind": "outstanding",
@@ -346,7 +345,7 @@ def test_an_unknown_acknowledgement_body_is_passed_through_to_the_service(
 
     response = client.post(
         f"/api/v1/workspaces/{_WORKSPACE_ID}/repositories/{_REPOSITORY_ID}"
-        f"/issues/{_ISSUE_PROJECTION_ID}/tasks",
+        f"/issues/by-number/{_ISSUE_NUMBER}/tasks",
         json={"dependencies_acknowledgement": {"kind": "unknown"}},
     )
 
@@ -364,7 +363,7 @@ def test_an_inconsistent_acknowledgement_body_is_rejected_before_the_service(
     client = _client(settings_factory(), owner_profile)
     intake_path = (
         f"/api/v1/workspaces/{_WORKSPACE_ID}/repositories/{_REPOSITORY_ID}"
-        f"/issues/{_ISSUE_PROJECTION_ID}/tasks"
+        f"/issues/by-number/{_ISSUE_NUMBER}/tasks"
     )
 
     missing_count = client.post(
@@ -517,7 +516,7 @@ def test_the_command_error_vocabulary_maps_onto_the_uniform_http_outcomes(
 
     intake_response = intake_client.post(
         f"/api/v1/workspaces/{_WORKSPACE_ID}/repositories/{_REPOSITORY_ID}"
-        f"/issues/{_ISSUE_PROJECTION_ID}/tasks"
+        f"/issues/by-number/{_ISSUE_NUMBER}/tasks"
     )
     assert intake_response.status_code == expected_status
 
@@ -541,7 +540,7 @@ def test_an_unconfigured_github_identity_fails_closed(
 
     response = client.post(
         f"/api/v1/workspaces/{_WORKSPACE_ID}/repositories/{_REPOSITORY_ID}"
-        f"/issues/{_ISSUE_PROJECTION_ID}/tasks"
+        f"/issues/by-number/{_ISSUE_NUMBER}/tasks"
     )
 
     assert response.status_code == 503

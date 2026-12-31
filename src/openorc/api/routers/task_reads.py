@@ -109,7 +109,7 @@ _TASK_PATH = "/workspaces/{workspace_id}/tasks/{task_id}"
 _TASK_HISTORY_PATH = "/workspaces/{workspace_id}/tasks/{task_id}/history"
 _REPOSITORY_TASKS_PATH = "/workspaces/{workspace_id}/repositories/{repository_id}/tasks"
 _ISSUE_TASKS_PATH = (
-    "/workspaces/{workspace_id}/repositories/{repository_id}/issues/{issue_id}/tasks"
+    "/workspaces/{workspace_id}/repositories/{repository_id}/issues/by-id/{github_issue_id}/tasks"
 )
 
 _READ_RESPONSES: dict[int | str, dict[str, Any]] = {
@@ -376,7 +376,7 @@ def list_repository_issue_tasks(
     profile: AuthenticatedProfile,
     workspace_id: UUID,
     repository_id: UUID,
-    issue_id: UUID,
+    github_issue_id: int,
     status: Annotated[
         str | None, Query(description="Comma-separated canonical TaskStatus values")
     ] = None,
@@ -385,7 +385,7 @@ def list_repository_issue_tasks(
         str | None, Query(description="The previous page's opaque next_cursor")
     ] = None,
 ) -> TaskListRead:
-    """List every Task attempt recorded for one GitHub issue projection.
+    """List every Task attempt recorded for one stable GitHub issue identity.
 
     Each Task is one attempt — there is no separate Attempt entity — and the
     list includes archived attempts by default. Bounded, deterministically
@@ -399,7 +399,7 @@ def list_repository_issue_tasks(
             profile_id=profile.id,
             workspace_id=workspace_id,
             repository_id=repository_id,
-            issue_id=issue_id,
+            github_issue_id=github_issue_id,
             **kwargs,
         ),
         workspace_id=workspace_id,

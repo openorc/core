@@ -49,6 +49,7 @@ from openorc.adapters.github import (
     GitHubOutcomeUncertainError,
     GitHubRepositoryObservation,
 )
+from openorc.adapters.github.observations import GitHubRepositoryIssuePage
 from openorc.domain.github_issues import (
     GitHubIssueIdentity,
     GitHubIssueProjection,
@@ -249,6 +250,17 @@ class FakeGitHubAppClient:
     def list_repository_open_issues(self, **_kwargs: Any) -> Any:
         raise AssertionError("this fake must not observe the open-issue listing")
 
+    def get_repository_issue_page(
+        self,
+        *,
+        github_installation_id: int,
+        owner_login: str,
+        repository_name: str,
+        state: str,
+        page: int,
+    ) -> GitHubRepositoryIssuePage:
+        raise AssertionError("get_repository_issue_page is not expected by this test")
+
     def validate_installation_repository_access(self, **_kwargs: Any) -> Any:
         raise AssertionError("the service must not compose raw #58 validation operations")
 
@@ -422,6 +434,7 @@ def _script_current_task_check(conn: ScriptedConnection, *, task: tuple[Any, ...
 
 def _script_creation_insert(conn: ScriptedConnection) -> None:
     conn.on("insert into openorc.tasks", _task_row())
+    conn.on("insert into openorc.task_issue_evidence", None)
     conn.on("insert into openorc.workflow_events", _event_row())
 
 
@@ -1045,25 +1058,18 @@ class _ResolutionComposition:
     def __init__(self) -> None:
         self.order: list[str] = []
         self.gate_kwargs: list[dict[str, Any]] = []
-        self.resolution_kwargs: list[dict[str, Any]] = []
         self.delegation_kwargs: list[dict[str, Any]] = []
 
 
-def _install_resolution_stubs(
+def _install_owner_stubs(
     monkeypatch: pytest.MonkeyPatch,
     composition: _ResolutionComposition,
     *,
-    resolution: GitHubIssueProjection | None,
     intake_result: RepositoryTaskIntake | TaskIntakeConfirmationRequired,
 ) -> None:
     def fake_gate(pool: Any, **kwargs: Any) -> None:
         composition.order.append("gate")
         composition.gate_kwargs.append(kwargs)
-
-    def fake_scoped_read(pool: Any, **kwargs: Any) -> GitHubIssueProjection | None:
-        composition.order.append("resolution")
-        composition.resolution_kwargs.append(kwargs)
-        return resolution
 
     def fake_delegation(pool: Any, github: Any, **kwargs: Any) -> Any:
         composition.order.append("delegation")
@@ -1071,8 +1077,7 @@ def _install_resolution_stubs(
         return intake_result
 
     monkeypatch.setattr(task_intake, "require_workspace_repository", fake_gate)
-    monkeypatch.setattr(task_intake, "find_github_issue_by_id", fake_scoped_read)
-    monkeypatch.setattr(task_intake, "intake_repository_task_for_owner", fake_delegation)
+    monkeypatch.setattr(task_intake, "intake_repository_task", fake_delegation)
 
 
 def _command_intake_result(*, status: TaskStatus) -> RepositoryTaskIntake:
@@ -1099,104 +1104,87 @@ def _command_intake_result(*, status: TaskStatus) -> RepositoryTaskIntake:
     )
 
 
-def test_the_projection_command_resolves_within_the_addressed_scope_and_delegates(
+def test_the_owner_command_forwards_the_expected_stable_issue_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Issue #610: the create_task command carries the expected stable ID."""
     composition = _ResolutionComposition()
     intake_result = _command_intake_result(status=TaskStatus.READY_TO_PLAN)
-    _install_resolution_stubs(
-        monkeypatch, composition, resolution=_action_projection(), intake_result=intake_result
-    )
-    issue_id = uuid.uuid4()
+    _install_owner_stubs(monkeypatch, composition, intake_result=intake_result)
 
-    result = task_intake.intake_repository_task_for_issue_projection_for_owner(
+    result = task_intake.intake_repository_task_for_owner(
         _pool(ScriptedConnection()),
         FakeGitHubAppClient(summary=_summary(outstanding=0, total=0)),  # never invoked
         profile_id=_OWNER_PROFILE_ID,
         workspace_id=_WORKSPACE_ID,
         repository_id=_REPOSITORY_ID,
-        issue_id=issue_id,
+        issue_number=_ISSUE_NUMBER,
+        expected_github_issue_id=_GITHUB_ISSUE_ID,
     )
 
-    # The authoritative intake outcome is propagated verbatim.
     assert result is intake_result
-    # Composition order: the ownership gate FIRST, then the scoped
-    # resolution, then the authoritative delegation.
-    assert composition.order == ["gate", "resolution", "delegation"]
-    # The scoped read carries EXACTLY the authenticated Workspace and the
-    # addressed Repository — the resolution can never widen past them.
-    assert composition.resolution_kwargs == [
-        {
-            "workspace_id": _WORKSPACE_ID,
-            "repository_id": _REPOSITORY_ID,
-            "issue_id": issue_id,
-        }
-    ]
-    # The delegation addresses the resolved issue number under the same
-    # authenticated boundary, with no acknowledgement by default — the full
-    # fresh eligibility stays the authoritative intake's own revalidation.
+    assert composition.order == ["gate", "delegation"]
     assert composition.delegation_kwargs == [
         {
-            "profile_id": _OWNER_PROFILE_ID,
             "workspace_id": _WORKSPACE_ID,
             "repository_id": _REPOSITORY_ID,
             "issue_number": _ISSUE_NUMBER,
+            "expected_github_issue_id": _GITHUB_ISSUE_ID,
             "dependencies_acknowledgement": None,
         }
     ]
 
 
-def test_the_projection_command_passes_the_acknowledgement_through(
+def test_the_owner_command_passes_the_acknowledgement_through(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     composition = _ResolutionComposition()
     acknowledgement = TaskDependencyAcknowledgement(
         kind=DependencyWarningKind.OUTSTANDING, outstanding_count=2
     )
-    _install_resolution_stubs(
+    _install_owner_stubs(
         monkeypatch,
         composition,
-        resolution=_action_projection(),
         intake_result=_command_intake_result(status=TaskStatus.READY_TO_PLAN),
     )
 
-    task_intake.intake_repository_task_for_issue_projection_for_owner(
+    task_intake.intake_repository_task_for_owner(
         _pool(ScriptedConnection()),
         FakeGitHubAppClient(summary=_summary(outstanding=0, total=0)),  # never invoked
         profile_id=_OWNER_PROFILE_ID,
         workspace_id=_WORKSPACE_ID,
         repository_id=_REPOSITORY_ID,
-        issue_id=uuid.uuid4(),
+        issue_number=_ISSUE_NUMBER,
         dependencies_acknowledgement=acknowledgement,
     )
 
     assert composition.delegation_kwargs[0]["dependencies_acknowledgement"] is acknowledgement
 
 
-def test_an_unresolvable_projection_address_refuses_before_any_delegation(
+def test_an_out_of_domain_expected_identity_fails_closed_before_delegation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     composition = _ResolutionComposition()
-    intake_result = _command_intake_result(status=TaskStatus.READY_TO_PLAN)
     github = FakeGitHubAppClient(summary=_summary(outstanding=0, total=0))
-    _install_resolution_stubs(
-        monkeypatch, composition, resolution=None, intake_result=intake_result
+    _install_owner_stubs(
+        monkeypatch,
+        composition,
+        intake_result=_command_intake_result(status=TaskStatus.READY_TO_PLAN),
     )
 
-    with pytest.raises(NotFoundError):
-        task_intake.intake_repository_task_for_issue_projection_for_owner(
+    with pytest.raises(InvalidCommandError):
+        task_intake.intake_repository_task_for_owner(
             _pool(ScriptedConnection()),
             github,  # never invoked: nothing delegates
             profile_id=_OWNER_PROFILE_ID,
             workspace_id=_WORKSPACE_ID,
             repository_id=_REPOSITORY_ID,
-            issue_id=uuid.uuid4(),
+            issue_number=_ISSUE_NUMBER,
+            expected_github_issue_id=0,
         )
 
-    # The uniform not-found happens strictly after the ownership gate and
-    # the scoped read, and before any authoritative delegation — a foreign
-    # or absent projection is never a probing oracle, never reaches the
-    # intake critical path, and never triggers a GitHub call.
-    assert composition.order == ["gate", "resolution"]
+    # The malformed expected identity fails closed on shape validation —
+    # before any authorization, delegation, or GitHub call.
+    assert composition.order == []
     assert composition.delegation_kwargs == []
     assert github.calls == []

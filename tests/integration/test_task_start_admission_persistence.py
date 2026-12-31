@@ -47,6 +47,7 @@ from openorc.adapters.github import (
     GitHubIssueObservation,
     GitHubRepositoryObservation,
 )
+from openorc.adapters.github.observations import GitHubRepositoryIssuePage
 from openorc.domain.connections import WorkflowRole
 from openorc.domain.github_issues import github_issue_requirements_fingerprint
 from openorc.domain.tasks import TaskStatus
@@ -101,6 +102,17 @@ class _ScriptedGitHub:
         raise AssertionError("this fake must not observe the open-issue listing")
 
     """Minimal canned adapter for the start path's fresh B3 revalidation."""
+
+    def get_repository_issue_page(
+        self,
+        *,
+        github_installation_id: int,
+        owner_login: str,
+        repository_name: str,
+        state: str,
+        page: int,
+    ) -> GitHubRepositoryIssuePage:
+        raise AssertionError("get_repository_issue_page is not expected by this test")
 
     def get_installation_repository(
         self, *, github_installation_id: int, github_repository_id: int

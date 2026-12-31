@@ -78,7 +78,6 @@ from openorc.domain.github_refreshes import (
 from openorc.domain.pull_requests import TaskPullRequestState
 from openorc.domain.tasks import Task
 from openorc.observability import annotate_span, application_span
-from openorc.persistence.github_issues import list_open_repository_github_issues
 from openorc.persistence.github_refreshes import (
     claim_github_refresh,
     complete_github_refresh,
@@ -539,137 +538,6 @@ def _sweep_issue_unit(
         issue_presentation_changed=reconciliation.issue_presentation_changed,
         task_baseline_drift=drift,
     )
-
-
-def _sweep_issue_listing_unit(
-    pool: DatabasePool, github: GitHubAppClient, *, workspace_id: UUID, repository_id: UUID
-) -> tuple[GitHubReconciliationSweepOutcome, list[GitHubReconciliationSweepOutcome]]:
-    """Synchronize one repository's bounded open-issue listing (issue #375).
-
-    Returns the listing observation's own outcome plus one ISSUE-family
-    outcome per synchronized entry. The listing observation is one-way
-    GitHub-authoritative synchronization through the existing primitive's
-    guarded internals: discovery is the insertion outcome, closure is never
-    inferred from absence, and a bounded (incomplete) listing is a typed
-    partial fact — the unit reconciles what it observed and reports the
-    incompleteness truthfully.
-    """
-    try:
-        synchronization = github_reconciliation.synchronize_repository_open_issue_listing(
-            pool, github, workspace_id=workspace_id, repository_id=repository_id
-        )
-    except AuthorizationError:
-        return (
-            _access_lost_outcome(
-                GitHubReconciliationSweepFamily.ISSUE_LISTING,
-                workspace_id=workspace_id,
-                repository_id=repository_id,
-                task_id=None,
-                github_issue_id=None,
-                delivery_guid=None,
-            ),
-            [],
-        )
-    except ApplicationError as error:
-        return (
-            _known_failure_outcome(
-                GitHubReconciliationSweepFamily.ISSUE_LISTING,
-                workspace_id=workspace_id,
-                repository_id=repository_id,
-                task_id=None,
-                github_issue_id=None,
-                delivery_guid=None,
-                error=error,
-            ),
-            [],
-        )
-    except Exception as error:  # noqa: BLE001 - contained with safe classification
-        return (
-            _unexpected_failure_outcome(
-                GitHubReconciliationSweepFamily.ISSUE_LISTING,
-                workspace_id=workspace_id,
-                repository_id=repository_id,
-                task_id=None,
-                github_issue_id=None,
-                delivery_guid=None,
-                error=error,
-            ),
-            [],
-        )
-    listing_outcome = GitHubReconciliationSweepOutcome(
-        family=GitHubReconciliationSweepFamily.ISSUE_LISTING,
-        status=GitHubReconciliationSweepUnitStatus.RECONCILED,
-        workspace_id=workspace_id,
-        repository_id=repository_id,
-        issue_listing_complete=synchronization.listing_complete,
-        issue_listing_pr_entries_skipped=synchronization.pull_request_entries_skipped,
-    )
-    entry_status = {
-        github_reconciliation.RepositoryIssueListingEntryOutcome.RECONCILED: (
-            GitHubReconciliationSweepUnitStatus.RECONCILED
-        ),
-        github_reconciliation.RepositoryIssueListingEntryOutcome.DECLINED: (
-            GitHubReconciliationSweepUnitStatus.DECLINED
-        ),
-        github_reconciliation.RepositoryIssueListingEntryOutcome.FAILED_KNOWN: (
-            GitHubReconciliationSweepUnitStatus.FAILED_KNOWN
-        ),
-        github_reconciliation.RepositoryIssueListingEntryOutcome.FAILED_UNCERTAIN: (
-            GitHubReconciliationSweepUnitStatus.FAILED_UNCERTAIN
-        ),
-        github_reconciliation.RepositoryIssueListingEntryOutcome.FAILED_UNEXPECTED: (
-            GitHubReconciliationSweepUnitStatus.FAILED_UNEXPECTED
-        ),
-        github_reconciliation.RepositoryIssueListingEntryOutcome.ACCESS_LOST: (
-            GitHubReconciliationSweepUnitStatus.ACCESS_LOST
-        ),
-    }
-    entry_outcomes = [
-        GitHubReconciliationSweepOutcome(
-            family=GitHubReconciliationSweepFamily.ISSUE,
-            status=entry_status[entry.outcome],
-            workspace_id=workspace_id,
-            repository_id=repository_id,
-            github_issue_id=(
-                entry.reconciliation.issue.identity.github_issue_id
-                if entry.reconciliation is not None
-                else None
-            ),
-            issue_created=(
-                entry.reconciliation.issue_created if entry.reconciliation is not None else False
-            ),
-            issue_state_changed=(
-                entry.reconciliation.issue_state_changed
-                if entry.reconciliation is not None
-                else False
-            ),
-            issue_requirements_changed=(
-                entry.reconciliation.requirements_changed
-                if entry.reconciliation is not None
-                else False
-            ),
-            issue_previous_fingerprint=(
-                entry.reconciliation.previous_fingerprint
-                if entry.reconciliation is not None
-                else None
-            ),
-            issue_current_fingerprint=(
-                entry.reconciliation.issue.requirements_fingerprint
-                if entry.reconciliation is not None
-                else None
-            ),
-            issue_previous_state=(
-                entry.reconciliation.previous_state if entry.reconciliation is not None else None
-            ),
-            issue_presentation_changed=(
-                entry.reconciliation.issue_presentation_changed
-                if entry.reconciliation is not None
-                else False
-            ),
-        )
-        for entry in synchronization.entries
-    ]
-    return listing_outcome, entry_outcomes
 
 
 def _sweep_branch_unit(
@@ -1147,25 +1015,18 @@ def _repository_issue_work_set(
 ) -> list[tuple[int, int, Task | None]]:
     """Derive one repository's bounded issue work set from durable current state.
 
-    The set is the union of the open tracked issue projections and the
-    issues of the repository's current (non-archived) Tasks — the issues the
-    current workflow actually needs reconciled — deduplicated, resolved to
-    their durable address numbers (the projection's when tracked, otherwise
-    the current Task's), ordered by stable issue identity, and paired with
-    the backing current Task (for the immutable-baseline drift comparison).
-    Closed historical issues with no current Task never enter the set, so
-    sweep cost cannot grow with repository history.
+    The set is exactly the issues of the repository's current (non-archived)
+    Tasks — the issues the current workflow actually needs reconciled
+    (issue #610): no open-issue listing synchronization, no union with all
+    mirrored open issue rows, no backlog enumeration. Sweep cost follows
+    current Tasks, never backlog size or accumulated archives, and closure
+    or deletion is never inferred from any listing absence.
     """
-    open_projections = list_open_repository_github_issues(
-        pool, workspace_id=workspace_id, repository_id=repository_id
-    )
     current_tasks = list_current_repository_tasks(
         pool, workspace_id=workspace_id, repository_id=repository_id
     )
     issue_numbers: dict[int, int] = {}
     current_task_by_issue: dict[int, Task] = {}
-    for projection in open_projections:
-        issue_numbers.setdefault(projection.identity.github_issue_id, projection.issue_number)
     for task in current_tasks:
         issue_numbers.setdefault(task.github_issue_id, task.github_issue_number)
         current_task_by_issue[task.github_issue_id] = task
@@ -1343,19 +1204,11 @@ def run_github_reconciliation_sweep(
                 )
             )
 
-        # Family 2 — the bounded open-issue listing synchronization (one-way,
-        # through the existing identity-guarded primitive), then the
-        # known-relevant issue + relations units. Closure is established only
-        # by the explicit fresh per-issue reads — never by listing absence.
+        # Family 2 — the known-relevant issue + relations units over the
+        # current-Tasks work set (issue #610): no open-issue listing
+        # synchronization, no mirror union, and no backlog enumeration.
+        # Closure is established only by the explicit fresh per-issue reads.
         for repository in repositories:
-            listing_outcome, entry_outcomes = _sweep_issue_listing_unit(
-                pool,
-                github,
-                workspace_id=repository.workspace_id,
-                repository_id=repository.id,
-            )
-            outcomes.append(listing_outcome)
-            outcomes.extend(entry_outcomes)
             for github_issue_id, issue_number, current_task in _repository_issue_work_set(
                 pool, workspace_id=repository.workspace_id, repository_id=repository.id
             ):

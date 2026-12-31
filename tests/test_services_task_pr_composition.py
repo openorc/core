@@ -56,6 +56,7 @@ from openorc.adapters.github import (
     GitHubPullRequestObservation,
     GitHubRepositoryObservation,
 )
+from openorc.adapters.github.observations import GitHubRepositoryIssuePage
 from openorc.domain.connections import WorkflowRole
 from openorc.domain.send_claims import (
     TaskRuntimeSendClaim,
@@ -504,6 +505,17 @@ class _FakeGitHub:
     Every method the E8 seams must never call raises ``AssertionError``; the
     reconciliation path's reads are scripted observations.
     """
+
+    def get_repository_issue_page(
+        self,
+        *,
+        github_installation_id: int,
+        owner_login: str,
+        repository_name: str,
+        state: str,
+        page: int,
+    ) -> GitHubRepositoryIssuePage:
+        raise AssertionError("get_repository_issue_page is not expected by this test")
 
     def __init__(
         self,

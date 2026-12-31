@@ -91,7 +91,7 @@ from openorc.adapters.github.errors import (
 )
 from openorc.adapters.github.observations import (
     GitHubIssueObservation,
-    GitHubRepositoryIssueListing,
+    GitHubRepositoryIssuePage,
     GitHubRepositoryObservation,
     parse_installation_repository_entry,
     parse_issue_payload,
@@ -158,7 +158,7 @@ _TRACER_SCOPE = "openorc.adapters.github.client"
 _INSTALLATION_LOOKUP_SPAN_NAME = "github.get_installation_capabilities"
 _LISTING_SPAN_NAME = "github.list_installation_repositories"
 _ISSUE_SPAN_NAME = "github.get_repository_issue"
-_ISSUE_LISTING_SPAN_NAME = "github.list_repository_open_issues"
+_ISSUE_PAGE_SPAN_NAME = "github.get_repository_issue_page"
 _DEPENDENCIES_SUMMARY_SPAN_NAME = "github.get_issue_dependencies_summary"
 _BRANCH_SPAN_NAME = "github.get_repository_branch"
 _PULL_REQUEST_SPAN_NAME = "github.get_repository_pull_request"
@@ -273,14 +273,28 @@ class GitHubAppClient(Protocol):
         """Return the normalized current observation of one repository issue."""
         ...
 
-    def list_repository_open_issues(
+    def get_repository_issue_page(
         self,
         *,
         github_installation_id: int,
         owner_login: str,
         repository_name: str,
-    ) -> GitHubRepositoryIssueListing:
-        """Return the bounded open-issue listing observation of one repository."""
+        state: str,
+        page: int,
+    ) -> GitHubRepositoryIssuePage:
+        """Return ONE bounded page of the repository's provider issue listing.
+
+        The documented ``GET /repos/{owner}/{repo}/issues`` operation under
+        the installation access token (issue #610), requested with the
+        caller's ``state`` filter and exactly one page number — no walk, no
+        synchronization, and no per-entry second read. A documented
+        ``pull_request`` entry is GitHub's own discriminator and is counted
+        and skipped, never projected as a pseudo-issue. ``has_more`` is the
+        provider's own ``Link`` ``next`` fact for this page, so a filtered
+        empty page can still continue. Transport and pagination failures
+        raise the adapter's classified errors — never a successful complete
+        empty listing.
+        """
         ...
 
     def get_repository_branch(
@@ -642,79 +656,71 @@ class HttpGitHubAppClient:
                 issue_number=issue_number,
             )
 
-    def list_repository_open_issues(
+    def get_repository_issue_page(
         self,
         *,
         github_installation_id: int,
         owner_login: str,
         repository_name: str,
-    ) -> GitHubRepositoryIssueListing:
-        """Return the bounded open-issue listing observation (issue #375).
+        state: str,
+        page: int,
+    ) -> GitHubRepositoryIssuePage:
+        """Return ONE bounded page of the repository's provider issue listing.
 
         The documented ``GET /repos/{owner}/{repo}/issues`` operation under
-        the installation access token, requested with ``state=open`` and
-        walked through GitHub's documented ``Link`` pagination within a
-        bounded page count. Every entry binds to the addressed repository
-        through its own documented ``repository_url`` (the shared
-        issue-object parser) and carries the full documented fact set. A
-        documented ``pull_request`` entry is GitHub's own discriminator that
-        the number is a pull request viewed through the issues endpoint: it
-        is counted and skipped, never projected as a pseudo-issue.
-
-        ``complete`` is ``True`` only when the walk observed the provider
-        report the end of its pagination chain; exhausting the bounded page
-        count returns the successfully observed entries with
-        ``complete=False`` — a deliberately partial observation the caller
-        must never present as complete discovery, and from which closure or
-        deletion of unlisted issues is never inferred. Transport and
-        pagination failures raise the adapter's classified errors.
+        the installation access token (issue #610), requested with the
+        caller's ``state`` filter (``open``/``closed``/``all``) and exactly
+        one page number — no walk, no synchronization, and no per-entry
+        second read. Every entry binds to the addressed repository through
+        its own documented ``repository_url`` (the shared issue-object
+        parser); a documented ``pull_request`` entry is GitHub's own
+        discriminator and is counted and skipped, never projected as a
+        pseudo-issue. ``has_more`` is the provider's own ``Link`` ``next``
+        fact for this page, so a filtered empty page can still continue.
+        Transport and pagination failures raise the adapter's classified
+        errors — never a successful complete empty listing.
         """
         require_positive_int(github_installation_id, "github_installation_id")
         _require_non_empty_command_str(owner_login, "owner_login")
         _require_non_empty_command_str(repository_name, "repository_name")
-        with application_span(_TRACER_SCOPE, _ISSUE_LISTING_SPAN_NAME) as span:
+        if state not in ("open", "closed", "all"):
+            raise ValueError("state must be one of open, closed, all")
+        if isinstance(page, bool) or not isinstance(page, int) or page <= 0:
+            raise ValueError("page must be a positive integer")
+        with application_span(_TRACER_SCOPE, _ISSUE_PAGE_SPAN_NAME) as span:
             annotate_span(
                 span,
-                operation=_ISSUE_LISTING_SPAN_NAME,
+                operation=_ISSUE_PAGE_SPAN_NAME,
                 github_installation_id=str(github_installation_id),
             )
             path = (
                 GITHUB_REPOSITORY_ISSUES_COLLECTION_PATH.format(
                     owner=owner_login, repo=repository_name
                 )
-                + f"?state=open&per_page={_ISSUE_LISTING_PAGE_SIZE}"
+                + f"?state={state}&per_page={_ISSUE_LISTING_PAGE_SIZE}&page={page}"
             )
+            response = self._request_with_installation_token(github_installation_id, path)
+            entries = _json_array_body(response)
             issues: list[GitHubIssueObservation] = []
             pull_request_entries_skipped = 0
-            complete = False
-            page_count = 0
-            while page_count < _MAX_ISSUE_LISTING_PAGES:
-                response = self._request_with_installation_token(github_installation_id, path)
-                entries = _json_array_body(response)
-                for entry in entries:
-                    if not isinstance(entry, dict):
-                        raise GitHubOutcomeUncertainError(
-                            "the GitHub issue listing is not interpretable: "
-                            "a listing entry is malformed"
-                        )
-                    if entry.get("pull_request") is not None:
-                        pull_request_entries_skipped += 1
-                        continue
-                    issues.append(
-                        parse_repository_issue_list_entry(
-                            entry, owner_login=owner_login, repository_name=repository_name
-                        )
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    raise GitHubOutcomeUncertainError(
+                        "the GitHub issue listing is not interpretable: "
+                        "a listing entry is malformed"
                     )
-                next_url = self._next_page_url(response)
-                if next_url is None:
-                    complete = True
-                    break
-                path = next_url
-                page_count += 1
-            return GitHubRepositoryIssueListing(
+                if entry.get("pull_request") is not None:
+                    pull_request_entries_skipped += 1
+                    continue
+                issues.append(
+                    parse_repository_issue_list_entry(
+                        entry, owner_login=owner_login, repository_name=repository_name
+                    )
+                )
+            return GitHubRepositoryIssuePage(
                 issues=tuple(issues),
                 pull_request_entries_skipped=pull_request_entries_skipped,
-                complete=complete,
+                has_more=self._next_page_url(response) is not None,
             )
 
     def get_repository_branch(

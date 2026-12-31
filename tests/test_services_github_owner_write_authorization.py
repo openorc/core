@@ -31,6 +31,7 @@ from openorc.adapters.github import (
     GitHubRateLimitedError,
     GitHubUserAccessToken,
 )
+from openorc.adapters.github.observations import GitHubRepositoryIssuePage
 from openorc.domain.ownership import (
     GitHubRepositoryIdentity,
     Repository,
@@ -215,6 +216,17 @@ class FakeGitHubAppClient:
         raise AssertionError("this fake must not observe the open-issue listing")
 
     """Scripted fake proving the credential path and the no-transaction rule."""
+
+    def get_repository_issue_page(
+        self,
+        *,
+        github_installation_id: int,
+        owner_login: str,
+        repository_name: str,
+        state: str,
+        page: int,
+    ) -> GitHubRepositoryIssuePage:
+        raise AssertionError("get_repository_issue_page is not expected by this test")
 
     def __init__(self, pool: FakePool) -> None:
         self._pool = pool

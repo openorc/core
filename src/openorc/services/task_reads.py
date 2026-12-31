@@ -96,7 +96,6 @@ from openorc.persistence.detached_turns import (
 )
 from openorc.persistence.gates import list_owner_gates_by_ids
 from openorc.persistence.github_issues import (
-    find_github_issue_by_id,
     find_github_issue_projections_by_identity,
 )
 from openorc.persistence.pool import DatabasePool
@@ -1012,22 +1011,29 @@ def list_issue_tasks_for_owner(
     profile_id: UUID,
     workspace_id: UUID,
     repository_id: UUID,
-    issue_id: UUID,
+    github_issue_id: int,
     statuses: Sequence[TaskStatus],
     archival: str = "all",
     cursor: str | None = None,
 ) -> tuple[list[TaskSummaryItem], str | None]:
-    """List every attempt for one G2a issue projection (issue #376).
+    """List every Task attempt for one stable GitHub issue identity (issue #610).
 
-    The exact G2a issue projection UUID is the only address; a foreign
-    Workspace or absent projection is the uniform not-found outcome. Every
-    Task is one attempt — there is no separate Attempt entity — and the
-    list includes archived attempts by default.
+    The authorized DB-only attempt history address: the exact
+    Workspace/Repository and the stable GitHub issue ID — no provider
+    lookup, no mirror projection, and no projection UUID. Every Task is one
+    attempt — there is no separate Attempt entity — and the list includes
+    archived attempts by default. An authorized absent attempt set is
+    empty, never a claim that the issue exists or does not exist in GitHub.
     """
     _require_uuid_command(profile_id, "profile_id")
     _require_uuid_command(workspace_id, "workspace_id")
     _require_uuid_command(repository_id, "repository_id")
-    _require_uuid_command(issue_id, "issue_id")
+    if (
+        isinstance(github_issue_id, bool)
+        or not isinstance(github_issue_id, int)
+        or github_issue_id <= 0
+    ):
+        raise InvalidCommandError("github_issue_id must be a positive integer")
     _validate_page_filters(statuses, archival)
     after = _validate_page_cursor(cursor)
     with application_span(_READS_TRACER_SCOPE, _LIST_SPAN_NAME) as span:
@@ -1036,18 +1042,11 @@ def list_issue_tasks_for_owner(
             pool, profile_id=profile_id, workspace_id=workspace_id, repository_id=repository_id
         )
         with composed_read_transaction(pool) as tx_view:
-            projection = find_github_issue_by_id(
-                tx_view, workspace_id=workspace_id, repository_id=repository_id, issue_id=issue_id
-            )
-            if projection is None:
-                raise NotFoundError(
-                    "the requested github issue is not available in this repository"
-                )
             tasks = list_issue_tasks_page(
                 tx_view,
                 workspace_id=workspace_id,
                 repository_id=repository_id,
-                github_issue_id=projection.identity.github_issue_id,
+                github_issue_id=github_issue_id,
                 statuses=statuses,
                 archival=archival,
                 after_created_at=None if after is None else after[0],

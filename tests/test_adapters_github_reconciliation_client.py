@@ -577,71 +577,97 @@ def test_a_malformed_presentation_shape_classifies_the_whole_answer_uncertain() 
             )
 
 
-def test_the_open_issue_listing_walks_the_documented_path_and_binds_entries() -> None:
+def test_the_issue_page_read_requests_one_bounded_page() -> None:
+    """Issue #610: the listing surface is ONE bounded page with native filter."""
     fetch = FakeFetcher(
         [
             _mint_response(),
-            _json(200, {}, [_full_issue_payload(), _issue_payload(issue_id=504, number=43)]),
+            _json(
+                200,
+                {
+                    "Link": (
+                        f"<{GITHUB_API_BASE_URL}/repos/octocat/hello-world/issues"
+                        '?state=open&page=2>; rel="next"'
+                    )
+                },
+                [_full_issue_payload(), _issue_payload(issue_id=504, number=43)],
+            ),
         ]
     )
 
-    listing = _client(fetch).list_repository_open_issues(
+    page = _client(fetch).get_repository_issue_page(
         github_installation_id=4242,
         owner_login="octocat",
         repository_name="hello-world",
+        state="open",
+        page=1,
     )
 
-    assert listing.complete is True
-    assert listing.pull_request_entries_skipped == 0
-    assert [observation.issue_number for observation in listing.issues] == [42, 43]
+    assert page.pull_request_entries_skipped == 0
+    assert [observation.issue_number for observation in page.issues] == [42, 43]
+    assert page.has_more is True
     assert fetch.calls[1][0] == (
-        f"{GITHUB_API_BASE_URL}/repos/octocat/hello-world/issues?state=open&per_page=100"
+        f"{GITHUB_API_BASE_URL}/repos/octocat/hello-world/issues?state=open&per_page=100&page=1"
     )
     assert fetch.calls[1][2]["Authorization"].startswith("Bearer ghs_")
 
 
-def test_the_open_issue_listing_skips_documented_pull_request_entries() -> None:
-    pseudo_issue = _issue_payload(issue_id=999, number=77, is_pull_request=True)
+def test_the_issue_page_skips_pull_request_entries_and_reports_continuation() -> None:
     fetch = FakeFetcher(
         [
             _mint_response(),
-            _json(200, {}, [_full_issue_payload(), pseudo_issue]),
+            _json(
+                200,
+                {
+                    "Link": (
+                        f"<{GITHUB_API_BASE_URL}/repos/octocat/hello-world/issues"
+                        '?state=all&page=3>; rel="next"'
+                    )
+                },
+                [
+                    _full_issue_payload(),
+                    _issue_payload(issue_id=504, number=43, is_pull_request=True),
+                ],
+            ),
         ]
     )
 
-    listing = _client(fetch).list_repository_open_issues(
+    page = _client(fetch).get_repository_issue_page(
         github_installation_id=4242,
         owner_login="octocat",
         repository_name="hello-world",
+        state="all",
+        page=2,
     )
 
-    assert listing.complete is True
-    assert listing.pull_request_entries_skipped == 1
-    assert [observation.issue_number for observation in listing.issues] == [42]
+    # The documented PR pseudo-issue is counted and skipped, never projected,
+    # and a filtered page can still carry the provider's own continuation.
+    assert [observation.issue_number for observation in page.issues] == [42]
+    assert page.pull_request_entries_skipped == 1
+    assert page.has_more is True
 
 
-def test_the_open_issue_listing_is_deliberately_partial_at_the_page_bound() -> None:
-    next_page_link = f'<{GITHUB_API_BASE_URL}/repos/octocat/hello-world/issues?page=2>; rel="next"'
-    # Every page reports a further page, so the bounded walk exhausts its page
-    # cap while the provider chain continues: the observation stays partial.
+def test_a_final_issue_page_reports_the_honest_end() -> None:
     fetch = FakeFetcher(
         [
             _mint_response(),
-            *[_json(200, {"Link": next_page_link}, [_full_issue_payload()]) for _ in range(10)],
+            _json(200, {}, [_full_issue_payload()]),
         ]
     )
 
-    listing = _client(fetch).list_repository_open_issues(
+    page = _client(fetch).get_repository_issue_page(
         github_installation_id=4242,
         owner_login="octocat",
         repository_name="hello-world",
+        state="open",
+        page=1,
     )
 
-    assert listing.complete is False
-    assert len(listing.issues) == 10
+    assert [observation.issue_number for observation in page.issues] == [42]
+    assert page.has_more is False
 
 
-def test_a_malformed_listing_entry_classifies_the_page_uncertain() -> None:
+def test_a_malformed_page_entry_classifies_the_page_uncertain() -> None:
     fetch = FakeFetcher(
         [
             _mint_response(),
@@ -650,34 +676,39 @@ def test_a_malformed_listing_entry_classifies_the_page_uncertain() -> None:
     )
 
     with pytest.raises(GitHubOutcomeUncertainError):
-        _client(fetch).list_repository_open_issues(
+        _client(fetch).get_repository_issue_page(
             github_installation_id=4242,
             owner_login="octocat",
             repository_name="hello-world",
+            state="open",
+            page=1,
         )
 
 
-def test_a_listing_entry_for_another_repository_does_not_bind() -> None:
+def test_a_page_entry_for_another_repository_does_not_bind() -> None:
     fetch = FakeFetcher(
         [
             _mint_response(),
             _json(
                 200,
                 {},
-                [_full_issue_payload(repository_url=f"{GITHUB_API_BASE_URL}/repos/other/repo")],
+                [
+                    _full_issue_payload(
+                        repository_url="https://api.github.com/repos/other/other-repo"
+                    )
+                ],
             ),
         ]
     )
 
     with pytest.raises(GitHubOutcomeUncertainError):
-        _client(fetch).list_repository_open_issues(
+        _client(fetch).get_repository_issue_page(
             github_installation_id=4242,
             owner_login="octocat",
             repository_name="hello-world",
+            state="open",
+            page=1,
         )
-
-
-# --- Dependencies-summary GraphQL query emission (issue #609) -----------------
 
 
 def test_the_emitted_dependencies_summary_query_is_syntactically_valid_graphql() -> None:
