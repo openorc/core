@@ -22,10 +22,13 @@ from openorc.domain.connections import WorkflowRole
 from openorc.domain.pending_interactions import (
     PendingTaskRuntimeInteractionOperation,
 )
+from openorc.domain.reviews import ReviewLoopPurpose
 from openorc.persistence.pool import DatabasePool
 from openorc.services.errors import InvalidCommandError, NotFoundError
 from openorc.services.task_pending_runtime_interactions import (
+    TaskCurrentWork,
     list_pending_task_runtime_interactions,
+    list_task_current_work,
 )
 from tests.fakes.task_rows import task_row
 
@@ -367,6 +370,355 @@ def _script_projection(
         conn.on_repeat(_ITERATIONS_LIST, iterations)
     conn.on_repeat(_EXECUTIONS_LIST, executions or [])
     conn.on_repeat(_PR_READ, pr_row)
+
+
+# The focused current-work composition (issue #605): SQL-scoped reads that
+# never load a full claim/execution/iteration history or a finalized review
+# payload. The predicates key on the focused statements' distinctive
+# fragments so they cannot silently match the full-history reads.
+_CLAIMED_CLAIMS_LIST = _sql_has("from openorc.task_runtime_send_claims", "status = 'claimed'")
+_RUNNING_EXECUTIONS_LIST = _sql_has("from openorc.executions", "status = 'running'")
+_CURRENT_ITERATION_READ = _sql_has("max_iteration_number", "outcome is null")
+_ITERATION_METADATA_READ = _sql_has("from openorc.review_iterations where id = %s")
+_LOOP_BY_ID_READ = _sql_has("from openorc.review_loops where id = %s")
+_LATER_ATTEMPT_EXISTS = _sql_has("iteration_number > %s")
+
+
+def _iteration_metadata_row(
+    *,
+    iteration_id: Any = _ITERATION_ID,
+    number: int = 1,
+    plan_revision_id: Any = None,
+    task_pull_request_id: Any = None,
+    reviewed_head_sha: Any = None,
+) -> tuple[Any, ...]:
+    """The focused metadata-only iteration row: identity, numbering, and the
+    exact subject binding — never the finalized review payload columns."""
+    return (
+        iteration_id,
+        _LOOP_ID,
+        number,
+        plan_revision_id,
+        task_pull_request_id,
+        reviewed_head_sha,
+    )
+
+
+def _script_current_work(
+    conn: ScriptedConnection,
+    *,
+    task: tuple[Any, ...],
+    evidence: Any = None,
+    claims: list[tuple[Any, ...]] | None = None,
+    loops: list[tuple[Any, ...]] | None = None,
+    current_iteration: Any = None,
+    bound_iteration_metadata: Any = None,
+    later_attempt_exists: bool = False,
+    executions: list[tuple[Any, ...]] | None = None,
+    pr_row: Any = None,
+    producer_session: Any = None,
+    loop_by_id: Any = None,
+    receipt_reads: Sequence[Any] | None = None,
+) -> None:
+    """Script one focused current-work composition, in call order."""
+    conn.on(_TASK_READ, task)
+    conn.on_repeat(_EVIDENCE_READ, evidence)
+    conn.on_repeat(_CLAIMED_CLAIMS_LIST, claims or [])
+    if receipt_reads is not None:
+        conn.on_repeat(_RECEIPT_OUTSTANDING_READ, _receipt_read_sequence(receipt_reads))
+    if producer_session is not None:
+        conn.on_repeat(_role_is(_SESSION_READ), producer_session)
+    conn.on_repeat(_LOOPS_LIST, loops or [])
+    if current_iteration is not None:
+        conn.on_repeat(_CURRENT_ITERATION_READ, current_iteration)
+    conn.on_repeat(_ITERATION_METADATA_READ, bound_iteration_metadata)
+    if loop_by_id is not None:
+        conn.on_repeat(_LOOP_BY_ID_READ, loop_by_id)
+    conn.on_repeat(_LATER_ATTEMPT_EXISTS, (later_attempt_exists,))
+    conn.on_repeat(_RUNNING_EXECUTIONS_LIST, executions or [])
+    conn.on_repeat(_PR_READ, pr_row)
+
+
+def test_current_work_reports_the_reviewers_exact_iteration() -> None:
+    conn = ScriptedConnection()
+    current_revision = uuid4()
+    _script_current_work(
+        conn,
+        task=_task_row(status="planning", current_plan_revision_id=current_revision),
+        loops=[_loop_row(purpose="planning")],
+        current_iteration=(
+            *_iteration_metadata_row(
+                iteration_id=_ITERATION_ID,
+                number=2,
+                plan_revision_id=current_revision,
+            ),
+            2,
+        ),
+    )
+
+    assert list_task_current_work(_pool(conn), workspace_id=_WORKSPACE_ID, task_id=_TASK_ID) == [
+        TaskCurrentWork(
+            operation=PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
+            role=WorkflowRole.REVIEWER,
+            review_purpose=ReviewLoopPurpose.PLANNING,
+            review_iteration_number=2,
+        )
+    ]
+
+
+def test_current_work_reports_the_current_pr_review_iteration() -> None:
+    conn = ScriptedConnection()
+    _script_current_work(
+        conn,
+        task=_task_row(status="reviewing"),
+        loops=[_loop_row(purpose="pr_review")],
+        current_iteration=(
+            *_iteration_metadata_row(
+                iteration_id=_ITERATION_ID,
+                number=1,
+                task_pull_request_id=_PR_ID,
+                reviewed_head_sha=_HEAD_SHA,
+            ),
+            1,
+        ),
+        pr_row=_pr_row(),
+    )
+
+    assert list_task_current_work(_pool(conn), workspace_id=_WORKSPACE_ID, task_id=_TASK_ID) == [
+        TaskCurrentWork(
+            operation=PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
+            role=WorkflowRole.REVIEWER,
+            review_purpose=ReviewLoopPurpose.PR_REVIEW,
+            review_iteration_number=1,
+        )
+    ]
+
+
+def test_current_work_binds_the_planning_revision_to_the_preceding_review() -> None:
+    conn = ScriptedConnection()
+    current_revision = uuid4()
+    _script_current_work(
+        conn,
+        task=_task_row(status="planning", current_plan_revision_id=current_revision),
+        claims=[_claim_row(kind="planning_revise_dispatch", review_iteration_id=_ITERATION_ID)],
+        bound_iteration_metadata=(
+            _iteration_metadata_row(
+                iteration_id=_ITERATION_ID,
+                number=2,
+                plan_revision_id=current_revision,
+            )
+        ),
+        later_attempt_exists=False,
+        loop_by_id=_loop_row(purpose="planning"),
+    )
+
+    assert list_task_current_work(_pool(conn), workspace_id=_WORKSPACE_ID, task_id=_TASK_ID) == [
+        TaskCurrentWork(
+            operation=PendingTaskRuntimeInteractionOperation.PLANNING_REVISE_DISPATCH,
+            role=WorkflowRole.PRODUCER,
+            review_purpose=ReviewLoopPurpose.PLANNING,
+            review_iteration_number=2,
+        )
+    ]
+
+
+def test_current_work_never_lists_a_superseded_or_moved_on_revision() -> None:
+    current_revision = uuid4()
+    stale_revision = uuid4()
+
+    # A later iteration addressing the same exact revision supersedes the
+    # claimed planning REVISE: the ``exists`` scalar decides, never a
+    # loaded history.
+    conn = ScriptedConnection()
+    _script_current_work(
+        conn,
+        task=_task_row(status="planning", current_plan_revision_id=current_revision),
+        claims=[_claim_row(kind="planning_revise_dispatch", review_iteration_id=_ITERATION_ID)],
+        bound_iteration_metadata=(
+            _iteration_metadata_row(
+                iteration_id=_ITERATION_ID,
+                number=2,
+                plan_revision_id=current_revision,
+            )
+        ),
+        later_attempt_exists=True,
+        loop_by_id=_loop_row(purpose="planning"),
+    )
+    assert list_task_current_work(_pool(conn), workspace_id=_WORKSPACE_ID, task_id=_TASK_ID) == []
+
+    # The bound iteration addresses a revision that is no longer current.
+    conn2 = ScriptedConnection()
+    _script_current_work(
+        conn2,
+        task=_task_row(status="planning", current_plan_revision_id=current_revision),
+        claims=[_claim_row(kind="planning_revise_dispatch", review_iteration_id=_ITERATION_ID)],
+        bound_iteration_metadata=(
+            _iteration_metadata_row(
+                iteration_id=_ITERATION_ID,
+                number=2,
+                plan_revision_id=stale_revision,
+            )
+        ),
+        loop_by_id=_loop_row(purpose="planning"),
+    )
+    assert list_task_current_work(_pool(conn2), workspace_id=_WORKSPACE_ID, task_id=_TASK_ID) == []
+
+
+def test_current_work_reports_pr_remediation_with_its_bound_iteration() -> None:
+    conn = ScriptedConnection()
+    _script_current_work(
+        conn,
+        task=_task_row(status="reviewing"),
+        executions=[_execution_row(status="running", review_iteration_id=_ITERATION_ID)],
+        bound_iteration_metadata=(
+            _iteration_metadata_row(
+                iteration_id=_ITERATION_ID,
+                number=2,
+                task_pull_request_id=_PR_ID,
+                reviewed_head_sha=_HEAD_SHA,
+            )
+        ),
+        loop_by_id=_loop_row(purpose="pr_review"),
+    )
+
+    assert list_task_current_work(_pool(conn), workspace_id=_WORKSPACE_ID, task_id=_TASK_ID) == [
+        TaskCurrentWork(
+            operation=PendingTaskRuntimeInteractionOperation.PR_REMEDIATION_EXECUTION,
+            role=WorkflowRole.PRODUCER,
+            review_purpose=ReviewLoopPurpose.PR_REVIEW,
+            review_iteration_number=2,
+        )
+    ]
+
+
+def test_unknown_review_association_keeps_the_operation_listed() -> None:
+    """An exact review association that cannot be established leaves the
+    context honestly unknown — it never removes an otherwise-current
+    operation."""
+    conn = ScriptedConnection()
+    _script_current_work(
+        conn,
+        task=_task_row(status="reviewing"),
+        executions=[_execution_row(status="running", review_iteration_id=_ITERATION_ID)],
+        bound_iteration_metadata=None,
+    )
+    assert list_task_current_work(_pool(conn), workspace_id=_WORKSPACE_ID, task_id=_TASK_ID) == [
+        TaskCurrentWork(
+            operation=PendingTaskRuntimeInteractionOperation.PR_REMEDIATION_EXECUTION,
+            role=WorkflowRole.PRODUCER,
+            review_purpose=None,
+            review_iteration_number=None,
+        )
+    ]
+
+
+def test_current_work_never_fabricates_review_context() -> None:
+    """Initial planning and authorized implementation carry no review
+    context: the collection reports the operations without a fabricated
+    iteration number or purpose."""
+    conn = ScriptedConnection()
+    _script_current_work(
+        conn,
+        task=_task_row(status="planning"),
+        claims=[_claim_row(kind="initial_plan_dispatch")],
+    )
+    assert list_task_current_work(_pool(conn), workspace_id=_WORKSPACE_ID, task_id=_TASK_ID) == [
+        TaskCurrentWork(
+            operation=PendingTaskRuntimeInteractionOperation.INITIAL_PLAN_DISPATCH,
+            role=WorkflowRole.PRODUCER,
+            review_purpose=None,
+            review_iteration_number=None,
+        )
+    ]
+
+    conn2 = ScriptedConnection()
+    _script_current_work(
+        conn2,
+        task=_task_row(status="implementing", current_plan_revision_id=uuid4()),
+        executions=[_execution_row(status="running")],
+    )
+    assert list_task_current_work(_pool(conn2), workspace_id=_WORKSPACE_ID, task_id=_TASK_ID) == [
+        TaskCurrentWork(
+            operation=PendingTaskRuntimeInteractionOperation.IMPLEMENTATION_EXECUTION,
+            role=WorkflowRole.PRODUCER,
+            review_purpose=None,
+            review_iteration_number=None,
+        )
+    ]
+
+    # The PR compose dispatch at the waiting-for-owner point: no review
+    # context either.
+    conn3 = ScriptedConnection()
+    _script_current_work(
+        conn3,
+        task=_task_row(status="waiting_for_owner", current_plan_revision_id=uuid4()),
+        claims=[
+            _claim_row(
+                kind="pr_compose_dispatch",
+                owner_gate_id=uuid4(),
+                subject_head_sha="3" * 40,
+            )
+        ],
+        pr_row=None,
+    )
+    assert list_task_current_work(_pool(conn3), workspace_id=_WORKSPACE_ID, task_id=_TASK_ID) == [
+        TaskCurrentWork(
+            operation=PendingTaskRuntimeInteractionOperation.PR_COMPOSE_DISPATCH,
+            role=WorkflowRole.PRODUCER,
+            review_purpose=None,
+            review_iteration_number=None,
+        )
+    ]
+
+
+def test_current_work_lists_the_bootstrap_interaction_without_review_context() -> None:
+    conn = ScriptedConnection()
+    _script_current_work(
+        conn,
+        task=_task_row(status="planning"),
+        evidence=(_STATE_TOKEN, _OBSERVED, None, None),
+        producer_session=_session_row("producer", _PRODUCER_SESSION_ID),
+        receipt_reads=[[]],
+    )
+    assert list_task_current_work(_pool(conn), workspace_id=_WORKSPACE_ID, task_id=_TASK_ID) == [
+        TaskCurrentWork(
+            operation=PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE,
+            role=WorkflowRole.PRODUCER,
+            review_purpose=None,
+            review_iteration_number=None,
+        )
+    ]
+
+
+def test_archived_blocked_and_terminal_tasks_list_no_current_work() -> None:
+    for row in (
+        _task_row(status="blocked"),
+        _task_row(status="cancelled", archived=True),
+        _task_row(status="completed", archived=True),
+    ):
+        conn = ScriptedConnection()
+        conn.on(_TASK_READ, row)
+        assert (
+            list_task_current_work(_pool(conn), workspace_id=_WORKSPACE_ID, task_id=_TASK_ID) == []
+        )
+
+
+def test_current_work_command_validation() -> None:
+    conn = ScriptedConnection()
+    with pytest.raises(InvalidCommandError):
+        list_task_current_work(
+            _pool(conn),
+            workspace_id="not-a-uuid",  # type: ignore[arg-type]
+            task_id=_TASK_ID,
+        )
+    with pytest.raises(NotFoundError):
+        conn.on(_TASK_READ, None)
+        list_task_current_work(_pool(conn), workspace_id=_WORKSPACE_ID, task_id=_TASK_ID)
+    with pytest.raises(NotFoundError):
+        other_task = _task_row()
+        foreign_row = (other_task[0], uuid4()) + other_task[2:]
+        conn.on(_TASK_READ, foreign_row)
+        list_task_current_work(_pool(conn), workspace_id=_WORKSPACE_ID, task_id=_TASK_ID)
 
 
 def test_idle_ready_producer_session_lists_empty() -> None:

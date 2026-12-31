@@ -118,7 +118,9 @@ from openorc.services.task_cancellation import cancellation_durably_offered
 from openorc.services.task_owner_abandon import abandon_durably_offered
 from openorc.services.task_owner_resume import blocked_continuation_durably_offered
 from openorc.services.task_pending_runtime_interactions import (
+    TaskCurrentWork,
     list_pending_task_runtime_interactions,
+    list_task_current_work,
 )
 from openorc.services.task_source_change_ignore import ignore_durably_offered
 from openorc.services.task_start import start_durably_offered
@@ -135,6 +137,7 @@ __all__ = [
     "TASK_PAGE_LIMIT",
     "TaskBlockSummary",
     "TaskCostFacts",
+    "TaskCurrentWorkFacts",
     "TaskDetail",
     "TaskExecutionFacts",
     "TaskGateSummary",
@@ -269,7 +272,9 @@ class TaskSummaryItem:
     selected G2a native-field summary (``None`` fields honestly
     unprojected), the canonical TaskPullRequest when it exists, the derived
     cost block, the exact current gate/block, the Task-level actions, and
-    the durable queue context when queued.
+    the durable queue context when queued, and the compact current-work
+    collection (issue #605): the Task's current outstanding workflow
+    operations with their nullable exact review context.
     """
 
     task: Task
@@ -278,8 +283,27 @@ class TaskSummaryItem:
     cost: TaskCostFacts
     current_gate: TaskGateSummary | None
     current_block: TaskBlockSummary | None
+    current_work: tuple[TaskCurrentWorkFacts, ...]
     actions: tuple[str, ...]
     queue_position: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class TaskCurrentWorkFacts:
+    """One current outstanding workflow operation's compact facts (#605).
+
+    The closed operation and role vocabulary values plus the nullable
+    review-loop purpose and the exact review iteration number when the
+    operation is positively bound to one current ReviewIteration. Unknown
+    review association reads ``None`` honestly and never removes an
+    otherwise-current operation; a listed entry is never proof of live
+    activity and an empty collection is never proof of inactivity.
+    """
+
+    operation: str
+    role: str
+    review_purpose: str | None
+    review_iteration_number: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -864,6 +888,25 @@ def _outstanding_intents(
     )
 
 
+def _current_work_facts(
+    entries: Sequence[TaskCurrentWork],
+) -> tuple[TaskCurrentWorkFacts, ...]:
+    """Project the focused current-work entries onto the summary facts (#605).
+
+    The closed operation/role vocabulary values and the nullable exact
+    review context — no subjects, no start instants, no history.
+    """
+    return tuple(
+        TaskCurrentWorkFacts(
+            operation=entry.operation.value,
+            role=entry.role.value,
+            review_purpose=(None if entry.review_purpose is None else entry.review_purpose.value),
+            review_iteration_number=entry.review_iteration_number,
+        )
+        for entry in entries
+    )
+
+
 def _compose_summary(
     tx_view: DatabasePool,
     *,
@@ -872,8 +915,15 @@ def _compose_summary(
     issue: TaskIssueFacts | None,
     pull_request: TaskPullRequest | None,
     account_operational: bool,
+    current_work: tuple[TaskCurrentWorkFacts, ...],
 ) -> TaskSummaryItem:
-    """Compose one ownership-separated Task summary (issue #376)."""
+    """Compose one ownership-separated Task summary (issue #376).
+
+    ``current_work`` (issue #605) is the compact current-work collection
+    composed from the same coherent snapshot the summary's other facts
+    read; the list and detail paths derive it from the shared focused
+    composition, never a per-row Task-detail assembly.
+    """
     sessions = observation.sessions
     gate = observation.current_gate
     gate_actions: tuple[str, ...] = ()
@@ -913,6 +963,7 @@ def _compose_summary(
         cost=_cost_facts(task, observation),
         current_gate=(None if gate is None else TaskGateSummary(gate=gate, actions=gate_actions)),
         current_block=current_block,
+        current_work=current_work,
         actions=actions,
         queue_position=queue_position,
     )
@@ -1158,6 +1209,9 @@ def _compose_list_item(
         issue=issue,
         pull_request=pull_request,
         account_operational=_account_operational(tx_view, profile_id=profile_id),
+        current_work=_current_work_facts(
+            list_task_current_work(tx_view, workspace_id=task.workspace_id, task_id=task.id)
+        ),
     )
 
 
@@ -1194,6 +1248,12 @@ def get_task_for_owner(
             pending_interactions = list_pending_task_runtime_interactions(
                 tx_view, workspace_id=workspace_id, task_id=task_id
             )
+            # The embedded summary's compact current-work collection (#605):
+            # the same focused composition the list items read, inside this
+            # one coherent durable observation.
+            current_work = _current_work_facts(
+                list_task_current_work(tx_view, workspace_id=workspace_id, task_id=task_id)
+            )
             summary = _compose_summary(
                 tx_view,
                 task=task,
@@ -1205,6 +1265,7 @@ def get_task_for_owner(
                 ),
                 pull_request=observation.pull_request,
                 account_operational=_account_operational(tx_view, profile_id=profile_id),
+                current_work=current_work,
             )
             current_plan = observation.current_plan
             session_facts = tuple(

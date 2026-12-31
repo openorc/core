@@ -60,6 +60,7 @@ __all__ = [
     "get_task_runtime_send_claim",
     "get_task_runtime_send_claim_for_subject",
     "get_task_runtime_send_claim_for_update",
+    "list_claimed_task_runtime_send_claims",
     "list_task_runtime_send_claims",
     "record_task_runtime_send_claim_known_failure",
     "record_task_runtime_send_claim_known_non_delivery",
@@ -389,6 +390,26 @@ def record_task_runtime_send_claim_known_failure(
             ),
         ).fetchone()
     return None if row is None else _claim_from_row(row)
+
+
+def list_claimed_task_runtime_send_claims(
+    pool: DatabasePool, *, task_id: UUID
+) -> list[TaskRuntimeSendClaim]:
+    """List the Task's still-claimed send claims only (issue #605).
+
+    The focused current-work read: SQL-scoped to the ``claimed`` status so
+    a Task's terminal claim history is never loaded for the compact Task
+    summary projection. The full claim history — terminal outcome records
+    included — stays available through :func:`list_task_runtime_send_claims`.
+    """
+    _require_uuid(task_id, "task_id")
+    with transaction(pool) as conn:
+        rows = conn.execute(
+            f"select {_CLAIM_COLUMNS} from openorc.task_runtime_send_claims "
+            "where task_id = %s and status = 'claimed' order by claimed_at, id",
+            (task_id,),
+        ).fetchall()
+    return [_claim_from_row(row) for row in rows]
 
 
 def list_task_runtime_send_claims(

@@ -339,6 +339,7 @@ def test_the_module_surface_is_history_shaped() -> None:
         "create_execution",
         "get_execution",
         "get_execution_for_update",
+        "list_running_task_executions",
         "list_task_executions",
         "update_execution_status",
     }

@@ -478,6 +478,15 @@ def _terminalization_wire(task: Task) -> dict[str, object] | None:
     }
 
 
+def _task_current_work(entry: task_reads.TaskCurrentWorkFacts) -> dict[str, object]:
+    return {
+        "operation": entry.operation,
+        "role": entry.role,
+        "review_purpose": entry.review_purpose,
+        "review_iteration_number": entry.review_iteration_number,
+    }
+
+
 def _task_summary_block(item: task_reads.TaskSummaryItem) -> dict[str, object]:
     task = item.task
     return {
@@ -490,6 +499,7 @@ def _task_summary_block(item: task_reads.TaskSummaryItem) -> dict[str, object]:
         "cost": _task_cost(item.cost),
         "current_owner_gate": _task_gate_summary(item.current_gate),
         "current_block": _task_block_summary(item.current_block),
+        "current_work": [_task_current_work(entry) for entry in item.current_work],
         "actions": list(item.actions),
         "queued_at": optional_iso(task.queued_at),
         "queue_position": item.queue_position,
