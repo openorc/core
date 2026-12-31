@@ -2486,6 +2486,16 @@ class DetachedTurnObservationHost:
         for entry in entries:
             if entry.observed:
                 continue
+            # The archival boundary re-proven at the runtime call boundary
+            # (issue #608): a Task archived while the connection was down
+            # need not deliver another event to cease its observation — the
+            # archived entry is retired here without re-observing it, while
+            # a current session sharing the connection still reconnects.
+            if self._task_subject_archived(entry):
+                released = self._detach_entry(entry)
+                if released is not None:
+                    self._release_lease_quietly(released)
+                continue
             try:
                 lease = self._source.observe_session(
                     connection_id=connection_id,
@@ -2513,6 +2523,14 @@ class DetachedTurnObservationHost:
 
     def _reconcile_session_receipt(self, entry: _SessionObservation) -> None:
         """Recheck one entry's outstanding receipt and consult status evidence."""
+        # The archival boundary re-proven at the runtime call boundary (issue
+        # #608): an archived attempt's session is retired without any
+        # status-only consultation or follow-up work.
+        if self._task_subject_archived(entry):
+            released = self._detach_entry(entry)
+            if released is not None:
+                self._release_lease_quietly(released)
+            return
         try:
             receipt = get_outstanding_task_detached_turn_receipt(
                 self._pool_provider(), task_agent_session_id=entry.task_agent_session_id

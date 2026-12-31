@@ -97,12 +97,20 @@ class ScriptedConnection:
     def on(self, sql_marker: str, result: tuple[Any, ...] | None | Exception) -> None:
         self._handlers.append((sql_marker.lower(), result))
 
+    def on_repeat(self, sql_marker: str, result: tuple[Any, ...] | None | Exception) -> None:
+        """Register a handler consumed only when a later ``on`` re-registers
+        the same marker (the archival re-proof default needs this)."""
+        self._handlers.append((sql_marker.lower(), result))
+        self._repeat_markers = getattr(self, "_repeat_markers", set())
+        self._repeat_markers.add(sql_marker.lower())
+
     def execute(self, sql: str, params: tuple[Any, ...] | None = None) -> FakeCursor:
         self.executed.append((sql, params))
         lowered = " ".join(sql.split()).lower()
         for index, (marker, result) in enumerate(self._handlers):
             if marker in lowered:
-                del self._handlers[index]
+                if marker not in getattr(self, "_repeat_markers", set()):
+                    del self._handlers[index]
                 if isinstance(result, Exception):
                     raise result
                 return FakeCursor(result)
@@ -340,6 +348,9 @@ def _verify_scripts_unbound(conn: ScriptedConnection) -> None:
 
 def test_a_verified_claim_binds_the_github_sourced_branch_and_head() -> None:
     conn = ScriptedConnection()
+    # The between-reads archival re-proof (issue #608): the canned Task is
+    # current for every scripted verification/observation.
+    conn.on_repeat("archived_at is null limit 1", (1,))
     _verify_scripts_unbound(conn)
     github = FakeGitHubAppClient(
         pool=FakePool(conn),
@@ -371,11 +382,14 @@ def test_a_verified_claim_binds_the_github_sourced_branch_and_head() -> None:
             "branch_name": _CLAIMED_BRANCH,
         }
     ]
-    assert len(conn.executed) == 5
+    assert len(conn.executed) == 6
 
 
 def test_the_exact_committed_sha_comes_from_github_not_the_caller() -> None:
     conn = ScriptedConnection()
+    # The between-reads archival re-proof (issue #608): the canned Task is
+    # current for every scripted verification/observation.
+    conn.on_repeat("archived_at is null limit 1", (1,))
     _verify_scripts_unbound(conn)
     github_sha = "fedcba9876543210fedcba9876543210fedcba98"
     github = FakeGitHubAppClient(
@@ -398,6 +412,9 @@ def test_the_exact_committed_sha_comes_from_github_not_the_caller() -> None:
 
 def test_a_missing_branch_is_the_normalized_access_condition() -> None:
     conn = ScriptedConnection()
+    # The between-reads archival re-proof (issue #608): the canned Task is
+    # current for every scripted verification/observation.
+    conn.on_repeat("archived_at is null limit 1", (1,))
     conn.on("from openorc.tasks", _task_row())
     conn.on("from openorc.repositories where id", _repository_row())
     conn.on("from openorc.github_installations", _installation_row())
@@ -424,6 +441,9 @@ def test_a_missing_branch_is_the_normalized_access_condition() -> None:
 
 def test_a_differing_claim_once_bound_is_a_conflict_and_no_github_call() -> None:
     conn = ScriptedConnection()
+    # The between-reads archival re-proof (issue #608): the canned Task is
+    # current for every scripted verification/observation.
+    conn.on_repeat("archived_at is null limit 1", (1,))
     conn.on("from openorc.tasks", _task_row(canonical_feature_branch=_CLAIMED_BRANCH))
     github = FakeGitHubAppClient(
         pool=FakePool(conn),
@@ -449,6 +469,9 @@ def test_a_differing_claim_once_bound_is_a_conflict_and_no_github_call() -> None
 
 def test_remediation_reverifies_the_bound_canonical_branch_head() -> None:
     conn = ScriptedConnection()
+    # The between-reads archival re-proof (issue #608): the canned Task is
+    # current for every scripted verification/observation.
+    conn.on_repeat("archived_at is null limit 1", (1,))
     conn.on("from openorc.tasks", _task_row(canonical_feature_branch=_CLAIMED_BRANCH))
     conn.on("from openorc.repositories where id", _repository_row())
     conn.on("from openorc.github_installations", _installation_row())
@@ -473,11 +496,14 @@ def test_remediation_reverifies_the_bound_canonical_branch_head() -> None:
     assert result.bound_now is False
     assert result.verified_head_sha == remediated_sha
     assert result.task.state_token == _TOKEN
-    assert len(conn.executed) == 3
+    assert len(conn.executed) == 4
 
 
 def test_stale_currentness_is_rejected_before_any_github_call() -> None:
     conn = ScriptedConnection()
+    # The between-reads archival re-proof (issue #608): the canned Task is
+    # current for every scripted verification/observation.
+    conn.on_repeat("archived_at is null limit 1", (1,))
     conn.on("from openorc.tasks", _task_row(state_token=_NEW_TOKEN))
     github = FakeGitHubAppClient(
         pool=FakePool(conn),
@@ -501,6 +527,9 @@ def test_stale_currentness_is_rejected_before_any_github_call() -> None:
 
 def test_branch_ownership_collision_is_a_conflict() -> None:
     conn = ScriptedConnection()
+    # The between-reads archival re-proof (issue #608): the canned Task is
+    # current for every scripted verification/observation.
+    conn.on_repeat("archived_at is null limit 1", (1,))
     conn.on("from openorc.tasks", _task_row())
     conn.on("from openorc.repositories where id", _repository_row())
     conn.on("from openorc.github_installations", _installation_row())
@@ -528,6 +557,9 @@ def test_branch_ownership_collision_is_a_conflict() -> None:
 
 def test_known_and_uncertain_provider_conditions_stay_distinct() -> None:
     conn = ScriptedConnection()
+    # The between-reads archival re-proof (issue #608): the canned Task is
+    # current for every scripted verification/observation.
+    conn.on_repeat("archived_at is null limit 1", (1,))
     conn.on("from openorc.tasks", _task_row())
     conn.on("from openorc.repositories where id", _repository_row())
     conn.on("from openorc.github_installations", _installation_row())
@@ -547,6 +579,9 @@ def test_known_and_uncertain_provider_conditions_stay_distinct() -> None:
         )
 
     conn = ScriptedConnection()
+    # The between-reads archival re-proof (issue #608): the canned Task is
+    # current for every scripted verification/observation.
+    conn.on_repeat("archived_at is null limit 1", (1,))
     conn.on("from openorc.tasks", _task_row())
     conn.on("from openorc.repositories where id", _repository_row())
     conn.on("from openorc.github_installations", _installation_row())
@@ -566,6 +601,9 @@ def test_known_and_uncertain_provider_conditions_stay_distinct() -> None:
         )
 
     conn = ScriptedConnection()
+    # The between-reads archival re-proof (issue #608): the canned Task is
+    # current for every scripted verification/observation.
+    conn.on_repeat("archived_at is null limit 1", (1,))
     conn.on("from openorc.tasks", _task_row())
     conn.on("from openorc.repositories where id", _repository_row())
     conn.on("from openorc.github_installations", _installation_row())
@@ -587,6 +625,9 @@ def test_known_and_uncertain_provider_conditions_stay_distinct() -> None:
 
 def test_malformed_commands_are_classified_before_any_state_is_touched() -> None:
     conn = ScriptedConnection()
+    # The between-reads archival re-proof (issue #608): the canned Task is
+    # current for every scripted verification/observation.
+    conn.on_repeat("archived_at is null limit 1", (1,))
     github = FakeGitHubAppClient(pool=FakePool(conn))
 
     with pytest.raises(InvalidCommandError):
@@ -612,6 +653,9 @@ def test_malformed_commands_are_classified_before_any_state_is_touched() -> None
 
 def test_telemetry_uses_only_the_sanctioned_attribute_vocabulary() -> None:
     conn = ScriptedConnection()
+    # The between-reads archival re-proof (issue #608): the canned Task is
+    # current for every scripted verification/observation.
+    conn.on_repeat("archived_at is null limit 1", (1,))
     _verify_scripts_unbound(conn)
     github = FakeGitHubAppClient(
         pool=FakePool(conn),
@@ -650,6 +694,9 @@ def test_telemetry_uses_only_the_sanctioned_attribute_vocabulary() -> None:
 
 def test_the_observation_reports_the_github_sourced_bound_branch_head() -> None:
     conn = ScriptedConnection()
+    # The between-reads archival re-proof (issue #608): the canned Task is
+    # current for every scripted verification/observation.
+    conn.on_repeat("archived_at is null limit 1", (1,))
     conn.on("from openorc.tasks", _task_row(canonical_feature_branch=_CLAIMED_BRANCH))
     conn.on("from openorc.repositories where id", _repository_row())
     conn.on("from openorc.github_installations", _installation_row())
@@ -669,11 +716,14 @@ def test_the_observation_reports_the_github_sourced_bound_branch_head() -> None:
     assert github.branch_calls[0]["branch_name"] == _CLAIMED_BRANCH
     # Database reads only: the task read plus the two durable route reads,
     # and no durable write, no binding, no state-token rotation.
-    assert len(conn.executed) == 3
+    assert len(conn.executed) == 4
 
 
 def test_an_unbound_task_is_a_typed_not_found_without_any_github_call() -> None:
     conn = ScriptedConnection()
+    # The between-reads archival re-proof (issue #608): the canned Task is
+    # current for every scripted verification/observation.
+    conn.on_repeat("archived_at is null limit 1", (1,))
     conn.on("from openorc.tasks", _task_row(canonical_feature_branch=None))
     github = FakeGitHubAppClient(pool=FakePool(conn))
 
@@ -693,6 +743,7 @@ def test_an_archived_or_foreign_task_is_a_uniform_not_found() -> None:
         _task_row(workspace_id=uuid.uuid4()),
     ):
         conn = ScriptedConnection()
+        conn.on_repeat("archived_at is null limit 1", (1,))
         conn.on("from openorc.tasks", row)
         github = FakeGitHubAppClient(pool=FakePool(conn))
 
@@ -707,6 +758,9 @@ def test_an_archived_or_foreign_task_is_a_uniform_not_found() -> None:
 
 def test_a_missing_branch_or_lost_access_is_the_normalized_access_condition() -> None:
     conn = ScriptedConnection()
+    # The between-reads archival re-proof (issue #608): the canned Task is
+    # current for every scripted verification/observation.
+    conn.on_repeat("archived_at is null limit 1", (1,))
     conn.on("from openorc.tasks", _task_row(canonical_feature_branch=_CLAIMED_BRANCH))
     conn.on("from openorc.repositories where id", _repository_row())
     conn.on("from openorc.github_installations", _installation_row())
@@ -723,6 +777,9 @@ def test_a_missing_branch_or_lost_access_is_the_normalized_access_condition() ->
 
 def test_an_uncertain_branch_read_stays_uncertain() -> None:
     conn = ScriptedConnection()
+    # The between-reads archival re-proof (issue #608): the canned Task is
+    # current for every scripted verification/observation.
+    conn.on_repeat("archived_at is null limit 1", (1,))
     conn.on("from openorc.tasks", _task_row(canonical_feature_branch=_CLAIMED_BRANCH))
     conn.on("from openorc.repositories where id", _repository_row())
     conn.on("from openorc.github_installations", _installation_row())
@@ -740,6 +797,9 @@ def test_an_uncertain_branch_read_stays_uncertain() -> None:
 
 def test_malformed_observation_commands_are_classified_before_any_work() -> None:
     conn = ScriptedConnection()
+    # The between-reads archival re-proof (issue #608): the canned Task is
+    # current for every scripted verification/observation.
+    conn.on_repeat("archived_at is null limit 1", (1,))
     github = FakeGitHubAppClient(pool=FakePool(conn))
 
     with pytest.raises(InvalidCommandError):

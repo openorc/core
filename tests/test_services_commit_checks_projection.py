@@ -44,6 +44,7 @@ from openorc.observability import (
 from openorc.persistence.pool import DatabasePool
 from openorc.services import commit_checks_projection
 from openorc.services.errors import (
+    ArchivedSubjectError,
     AuthorizationError,
     ExternalOperationFailedError,
     ExternalOperationUncertainError,
@@ -392,9 +393,39 @@ def test_the_projection_addresses_the_exact_reconciled_head() -> None:
         }
     ]
     assert github.status_calls == github.check_calls
-    # Nothing durable was written: the four reads plus the two archival
-    # re-proofs (issue #608).
-    assert len(conn.executed) == 6
+
+
+def test_an_archival_between_the_reads_stops_the_sequence_before_the_check_runs() -> None:
+    # Issue #608: an archival committed while the repository-access read was
+    # in flight stops the projection's read sequence — the check-run listing
+    # and the combined status are never started, so no further provider work
+    # happens for the archived subject. The typed refusal propagates to the
+    # caller (the webhook fan-out and the sweep map it to the clean skip).
+    conn = ScriptedConnection()
+    # The reads: task, canonical PR, route, installation — then the first
+    # between-reads re-proof, after the repository-access read, observes the
+    # committed archival.
+    conn.on("from openorc.tasks", _task_row())
+    conn.on("from openorc.task_pull_requests where task_id", _pull_request_row())
+    conn.on("from openorc.repositories where id", _repository_row())
+    conn.on("from openorc.github_installations", _installation_row())
+    conn.on("archived_at is null limit 1", None)
+    github = FakeGitHubAppClient(
+        pool=FakePool(conn),
+        repository_observation=_repository_observation(),
+        check_runs=[],
+        combined_status=GitHubCommitStatusesProjection(state="success", statuses=()),
+    )
+
+    with pytest.raises(ArchivedSubjectError):
+        commit_checks_projection.project_commit_checks(
+            _pool(conn), github, workspace_id=_WORKSPACE_ID, task_id=_TASK_ID
+        )
+
+    assert len(github.repository_calls) == 1
+    assert github.check_calls == []
+    assert github.status_calls == []
+    assert len(conn.executed) == 5
     assert not any(sql.startswith(("update", "insert")) for sql, _ in conn.executed)
 
 

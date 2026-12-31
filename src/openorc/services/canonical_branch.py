@@ -55,9 +55,10 @@ from openorc.adapters.github import (
 from openorc.domain.tasks import Task
 from openorc.observability import annotate_span, application_span
 from openorc.persistence.pool import DatabasePool
-from openorc.persistence.tasks import get_task
+from openorc.persistence.tasks import get_task, is_current_task
 from openorc.services.errors import (
     ApplicationError,
+    ArchivedSubjectError,
     AuthorizationError,
     ConflictError,
     ExternalOperationFailedError,
@@ -137,6 +138,7 @@ def _observe_routed_branch(
     workspace_id: UUID,
     repository_id: UUID,
     subject_branch: str,
+    task_id: UUID | None = None,
 ) -> GitHubBranchObservation:
     """Resolve the durable route and read the subject branch from GitHub.
 
@@ -144,6 +146,14 @@ def _observe_routed_branch(
     through the exact routed installation first, then the documented branch
     read addressed by the freshly observed owner/name. The verified head SHA
     comes from GitHub only. The caller holds no database transaction.
+
+    A Task-scoped caller supplies ``task_id`` (issue #608): the owning
+    Task's archival boundary is re-proven between the two provider calls,
+    so an archival committed while the repository-access read was in flight
+    stops the sequence before the branch read becomes fresh provider work
+    for an archived attempt. The check is one short transaction with no
+    other database lock held; a transiently failing check never fabricates
+    archival.
     """
     route = resolve_system_repository_installation_route(
         pool, workspace_id=workspace_id, repository_id=repository_id
@@ -153,6 +163,12 @@ def _observe_routed_branch(
             github_installation_id=route.github_installation_id,
             github_repository_id=route.repository.identity.github_repository_id,
         )
+        if task_id is not None and not is_current_task(
+            pool, workspace_id=workspace_id, task_id=task_id
+        ):
+            raise ArchivedSubjectError(
+                "the addressed task has already been archived; the branch verification is stale"
+            )
         branch_observation = github.get_repository_branch(
             github_installation_id=route.github_installation_id,
             owner_login=repository_observation.owner_login,
@@ -271,6 +287,7 @@ def verify_canonical_task_branch(
             workspace_id=workspace_id,
             repository_id=task.repository_id,
             subject_branch=subject_branch,
+            task_id=task_id,
         )
         if bound_branch is None:
             verified_task = bind_canonical_branch(
@@ -356,6 +373,7 @@ def observe_bound_canonical_task_branch(
             workspace_id=workspace_id,
             repository_id=task.repository_id,
             subject_branch=task.canonical_feature_branch,
+            task_id=task_id,
         )
         return CanonicalBranchObservation(
             task_id=task_id,

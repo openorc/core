@@ -3809,6 +3809,20 @@ def settle_observed_turn_completion(
                 return TurnSettlementOutcome(
                     kind=TurnSettlementKind.NO_OUTSTANDING_RUN, receipt=None
                 )
+            if locked_task.archived_at is not None:
+                # The archival boundary (issue #608), proven under the same
+                # Task row lock that serializes against the archival commit:
+                # an archived attempt is immutable historical evidence, so a
+                # late or in-flight terminal observation stages nothing and
+                # settles nothing — the retained receipt stays exactly as
+                # committed. The authorized between-terminalization-and-
+                # archival cleanup settlement is unaffected: a Task that has
+                # not yet been archived is still current here.
+                logger.info(
+                    "the observed terminal completion arrived after its task was "
+                    "archived; the retained receipt stays untouched"
+                )
+                return TurnSettlementOutcome(kind=TurnSettlementKind.LEFT_UNRESOLVED, receipt=None)
             receipt = turn_records.get_outstanding_task_detached_turn_receipt_for_update(
                 transaction_pool, task_agent_session_id=binding.id
             )
@@ -4051,6 +4065,24 @@ def classify_acknowledged_turn_status(
                 kind=TurnStatusClassificationKind.UNRESOLVED, receipt=receipt
             )
         with composed_transaction(pool) as transaction_pool:
+            # The archival boundary (issue #608), proven under the canonical
+            # Task-row-first lock order before the receipt lock: an archived
+            # attempt's retained receipt is immutable history, so a status-only
+            # failure classification settles nothing — not even the truthful
+            # failure route — and the classification stays honestly unresolved.
+            locked_task = task_records.get_task_for_update(transaction_pool, task_id=task_id)
+            if locked_task is None or locked_task.workspace_id != workspace_id:
+                return TurnStatusClassification(
+                    kind=TurnStatusClassificationKind.NOT_CLASSIFIABLE, receipt=receipt
+                )
+            if locked_task.archived_at is not None:
+                logger.info(
+                    "the status-only consultation's task is archived; the retained "
+                    "receipt stays untouched"
+                )
+                return TurnStatusClassification(
+                    kind=TurnStatusClassificationKind.UNRESOLVED, receipt=receipt
+                )
             locked = turn_records.get_task_detached_turn_receipt_for_update(
                 transaction_pool, receipt_id=receipt.id
             )
@@ -4183,6 +4215,23 @@ def settle_status_confirmed_initialization_outcome(
                 kind=TurnStatusClassificationKind.UNRESOLVED, receipt=receipt
             )
         with composed_transaction(pool) as transaction_pool:
+            # The archival boundary (issue #608), proven under the canonical
+            # Task-row-first lock order before the receipt lock: the
+            # maintenance's selection already excludes archived Tasks, and an
+            # archival racing the consultation settles nothing here.
+            locked_task = task_records.get_task_for_update(transaction_pool, task_id=task_id)
+            if locked_task is None or locked_task.workspace_id != workspace_id:
+                return TurnStatusClassification(
+                    kind=TurnStatusClassificationKind.NOT_CLASSIFIABLE, receipt=receipt
+                )
+            if locked_task.archived_at is not None:
+                logger.info(
+                    "the stranded-initialization maintenance's task is archived; the "
+                    "retained receipt stays untouched"
+                )
+                return TurnStatusClassification(
+                    kind=TurnStatusClassificationKind.UNRESOLVED, receipt=receipt
+                )
             locked = turn_records.get_task_detached_turn_receipt_for_update(
                 transaction_pool, receipt_id=receipt.id
             )
