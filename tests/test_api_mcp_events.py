@@ -67,6 +67,7 @@ class RecordedSubscriptionService:
         self.unsubscribe_calls: list[dict[str, Any]] = []
         self.subscribe_error: Exception | None = None
         self.unsubscribe_error: Exception | None = None
+        self.subscribe_renewed: bool = False
 
     def subscribe(self, _pool: object, **kwargs: Any) -> SubscriptionGrant:
         self.subscribe_calls.append(kwargs)
@@ -75,6 +76,7 @@ class RecordedSubscriptionService:
         return SubscriptionGrant(
             subscription_id="01234567-89ab-cdef-0123-456789abcdef",
             refresh_before=datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC),
+            renewed=self.subscribe_renewed,
         )
 
     def unsubscribe(self, _pool: object, **kwargs: Any) -> None:
@@ -166,6 +168,22 @@ def _b64(raw: bytes) -> str:
     import base64
 
     return base64.b64encode(raw).decode()
+
+
+_OUTCOME_LOGGER_NAME = "openorc.api.mcp.events.outcomes"
+
+
+def _outcome_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """The captured subscription-outcome diagnostics (issue #614)."""
+    return [record for record in caplog.records if record.name == _OUTCOME_LOGGER_NAME]
+
+
+def _assert_no_sensitive_material(message: str) -> None:
+    """No callback URL/host, secret material, or raw exception text ever
+    appears in a subscription-outcome diagnostic."""
+    assert "receiver.example.com" not in message
+    assert "whsec_" not in message
+    assert "hooks/mcp" not in message
 
 
 class TestNegotiation:
@@ -273,9 +291,11 @@ class TestSubscribe:
         settings_factory: Callable[..., Any],
         monkeypatch: pytest.MonkeyPatch,
         recorded_subscribe: RecordedSubscriptionService,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
         token = _client_token(key, aud=RESOURCE)
+        caplog.set_level(logging.WARNING)
         with client:
             payload = _post(
                 client, token, "events/subscribe", _subscribe_params(name="no_such_event")
@@ -283,6 +303,15 @@ class TestSubscribe:
             error = payload["error"]
             assert error["code"] == -32023
             assert error["data"] == {"kind": "event"}
+        # The handler's own handled refusal emits exactly one correlated
+        # outcome diagnostic (issue #614): fixed failure outcome, the
+        # method, and the existing pinned error code — no raw request data.
+        records = _outcome_records(caplog)
+        assert len(records) == 1
+        assert records[0].levelno == logging.WARNING
+        assert (
+            records[0].getMessage().startswith("events/subscribe refused: code=-32023 request_id=")
+        )
 
     def test_an_unsupported_delivery_mode_is_the_pinned_unsupported(
         self,
@@ -496,6 +525,256 @@ class TestUnsubscribe:
             )
             assert payload["error"]["code"] == -32023
             assert payload["error"]["data"] == {"kind": "subscription"}
+
+
+class TestSubscriptionOutcomeDiagnostics:
+    """The correlated subscription-outcome diagnostics (issue #614).
+
+    One concise ordinary-log diagnostic per handled outcome of the two
+    Events handlers: committed registration/renewal/removal successes
+    reported only after the committed service completion, and every handled
+    refusal with a fixed failure outcome, the method, and the existing MCP
+    error code. Correlation is the trusted server-side request id the
+    app-wide middleware attaches to every MCP request — verified against
+    the response's ``x-openorc-request-id`` header. Never logged: callback
+    URLs/hosts, secret/signature material, raw filters, or exception text.
+    """
+
+    def _post_with_correlation(
+        self,
+        client: TestClient,
+        token: str,
+        method: str,
+        params: dict[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        response = client.post(
+            "/mcp",
+            json=_events_request(method, token, params),
+            headers=_events_headers(token, method, name=params.get("name")),
+        )
+        return response.json(), response.headers["x-openorc-request-id"]
+
+    def test_a_committed_registration_diagnoses_the_created_outcome(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        caplog.set_level(logging.INFO)
+        with client:
+            payload, request_id = self._post_with_correlation(
+                client, token, "events/subscribe", _subscribe_params()
+            )
+            assert payload["result"]["resultType"] == "complete"
+        records = _outcome_records(caplog)
+        assert len(records) == 1
+        assert records[0].levelno == logging.INFO
+        assert records[0].getMessage() == (
+            f"events/subscribe committed: outcome=created request_id={request_id}"
+        )
+        _assert_no_sensitive_material(records[0].getMessage())
+
+    def test_a_committed_renewal_is_distinguished_from_a_registration(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        recorded_subscribe.subscribe_renewed = True
+        caplog.set_level(logging.INFO)
+        with client:
+            payload, request_id = self._post_with_correlation(
+                client, token, "events/subscribe", _subscribe_params()
+            )
+            # The pinned wire result is unchanged by the renewal disclosure.
+            assert payload["result"]["id"] == "01234567-89ab-cdef-0123-456789abcdef"
+            assert payload["result"]["resultType"] == "complete"
+        records = _outcome_records(caplog)
+        assert len(records) == 1
+        assert records[0].levelno == logging.INFO
+        assert records[0].getMessage() == (
+            f"events/subscribe committed: outcome=renewed request_id={request_id}"
+        )
+        _assert_no_sensitive_material(records[0].getMessage())
+
+    def test_a_committed_removal_diagnoses_the_unsubscribe_outcome(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        caplog.set_level(logging.INFO)
+        with client:
+            payload, request_id = self._post_with_correlation(
+                client,
+                token,
+                "events/unsubscribe",
+                {
+                    "name": "task_created",
+                    "delivery": {"url": "https://receiver.example.com/hooks/mcp"},
+                    "arguments": {"workspace_id": "11111111-1111-1111-1111-111111111111"},
+                },
+            )
+            assert payload["result"]["resultType"] == "complete"
+        records = _outcome_records(caplog)
+        assert len(records) == 1
+        assert records[0].levelno == logging.INFO
+        assert records[0].getMessage() == (
+            f"events/unsubscribe committed: outcome=removed request_id={request_id}"
+        )
+        _assert_no_sensitive_material(records[0].getMessage())
+
+    @pytest.mark.parametrize(
+        ("limit", "max_subscriptions", "expected_classification"),
+        [
+            ("challenge_attempts", None, " limit=challenge_attempts"),
+            ("subscriptions", 128, " limit=subscriptions max=128"),
+        ],
+    )
+    def test_a_typed_quota_refusal_classifies_the_limit(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+        caplog: pytest.LogCaptureFixture,
+        limit: str,
+        max_subscriptions: int | None,
+        expected_classification: str,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        recorded_subscribe.subscribe_error = SubscriptionQuotaExceededError(
+            "limit", limit=limit, max_subscriptions=max_subscriptions
+        )
+        caplog.set_level(logging.WARNING)
+        with client:
+            payload, request_id = self._post_with_correlation(
+                client, token, "events/subscribe", _subscribe_params()
+            )
+            assert payload["error"]["code"] == -32025
+            assert payload["error"]["data"]["limit"] == limit
+        records = _outcome_records(caplog)
+        assert len(records) == 1
+        assert records[0].levelno == logging.WARNING
+        assert records[0].getMessage() == (
+            f"events/subscribe refused: code=-32025 request_id={request_id}"
+            f"{expected_classification}"
+        )
+        # The raw exception message is never interpolated into the log.
+        _assert_no_sensitive_material(records[0].getMessage())
+
+    def test_a_callback_verification_refusal_classifies_the_reason(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        recorded_subscribe.subscribe_error = CallbackEndpointVerificationError(
+            "failed", reason="challenge_failed"
+        )
+        caplog.set_level(logging.WARNING)
+        with client:
+            payload, request_id = self._post_with_correlation(
+                client, token, "events/subscribe", _subscribe_params()
+            )
+            assert payload["error"]["code"] == -32027
+        records = _outcome_records(caplog)
+        assert len(records) == 1
+        assert records[0].levelno == logging.WARNING
+        assert records[0].getMessage() == (
+            f"events/subscribe refused: code=-32027 request_id={request_id} reason=challenge_failed"
+        )
+        _assert_no_sensitive_material(records[0].getMessage())
+
+    def test_a_handler_refused_unsubscribe_carries_no_service_classification(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        recorded_subscribe.unsubscribe_error = SubscriptionKeyNotFoundError(
+            "no subscription matches this key"
+        )
+        caplog.set_level(logging.WARNING)
+        with client:
+            payload, request_id = self._post_with_correlation(
+                client,
+                token,
+                "events/unsubscribe",
+                {
+                    "name": "task_created",
+                    "delivery": {"url": "https://receiver.example.com/hooks/mcp"},
+                },
+            )
+            assert payload["error"]["code"] == -32023
+            assert payload["error"]["data"] == {"kind": "subscription"}
+        records = _outcome_records(caplog)
+        assert len(records) == 1
+        assert records[0].levelno == logging.WARNING
+        assert records[0].getMessage() == (
+            f"events/unsubscribe refused: code=-32023 request_id={request_id}"
+        )
+        _assert_no_sensitive_material(records[0].getMessage())
+
+    @pytest.mark.parametrize(
+        ("error", "expected_code"),
+        [
+            # The exception fields accept arbitrary strings; the diagnostic
+            # allowlist is enforced, so an unexpected value emits no
+            # classification at all (issue #614) while the wire projection
+            # keeps its data unchanged.
+            (
+                SubscriptionQuotaExceededError("limit", limit="unexpected_limit"),
+                -32025,
+            ),
+            (
+                CallbackEndpointVerificationError("failed", reason="unexpected_reason"),
+                -32027,
+            ),
+        ],
+    )
+    def test_an_unrecognized_classification_value_never_reaches_the_log(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+        caplog: pytest.LogCaptureFixture,
+        error: Exception,
+        expected_code: int,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        recorded_subscribe.subscribe_error = error
+        caplog.set_level(logging.WARNING)
+        with client:
+            payload, request_id = self._post_with_correlation(
+                client, token, "events/subscribe", _subscribe_params()
+            )
+            assert payload["error"]["code"] == expected_code
+        records = _outcome_records(caplog)
+        assert len(records) == 1
+        assert records[0].levelno == logging.WARNING
+        assert records[0].getMessage() == (
+            f"events/subscribe refused: code={expected_code} request_id={request_id}"
+        )
+        assert "unexpected_limit" not in records[0].getMessage()
+        assert "unexpected_reason" not in records[0].getMessage()
+        _assert_no_sensitive_material(records[0].getMessage())
 
 
 class TestRoutingHeaders:

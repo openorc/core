@@ -21,6 +21,7 @@ from .destination import (
     parse_webhook_destination_url,
 )
 from .limiter import (
+    DEFAULT_WINDOW_ATTEMPTS,
     ChallengeAttemptLimiter,
     ChallengeAttemptLimitExceeded,
 )
@@ -69,6 +70,7 @@ __all__ = [
     "CATEGORY_TRANSPORT_FAILURE",
     "DEFAULT_ATTEMPT_DEADLINE_SECONDS",
     "DEFAULT_NONCE_TTL_SECONDS",
+    "DEFAULT_WINDOW_ATTEMPTS",
     "MAX_OUTGOING_BODY_BYTES",
     "MAX_RESPONSE_BODY_BYTES",
     "BoundedHostResolver",

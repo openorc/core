@@ -275,10 +275,18 @@ class SubscriptionGrant:
     ``refresh_before`` is the exact UTC expiry of the granted finite TTL.
     The approved event types are emit-only and live-from-now: the response
     cursor is null and ``truncated`` is false by construction — there is no
-    replay watermark and no replay promise."""
+    replay watermark and no replay promise.
+
+    ``renewed`` reports the actual service outcome for the transport's
+    diagnostics (issue #614): False for a new registration (the insert
+    branch), True for an existing key's committed refresh or reactivation.
+    It is internal composition data and never part of the pinned wire
+    result shape.
+    """
 
     subscription_id: str
     refresh_before: datetime
+    renewed: bool = False
 
 
 #: The verification seam the composition provides: prove the endpoint's
@@ -631,7 +639,7 @@ def subscribe_mcp_event_webhook(
                 activation_instant=server_now,
             )
             return SubscriptionGrant(
-                subscription_id=str(subscription_id), refresh_before=expires_at
+                subscription_id=str(subscription_id), refresh_before=expires_at, renewed=False
             )
 
         # Existing key: re-prove the row is exactly this key under the lock
@@ -675,7 +683,9 @@ def subscribe_mcp_event_webhook(
                 subscription_id=subscription_id,
                 activation_generation=new_generation,
             )
-        return SubscriptionGrant(subscription_id=str(subscription_id), refresh_before=expires_at)
+        return SubscriptionGrant(
+            subscription_id=str(subscription_id), refresh_before=expires_at, renewed=True
+        )
 
 
 def _require_same_key(
