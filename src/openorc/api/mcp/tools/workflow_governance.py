@@ -70,7 +70,6 @@ from openorc.domain.gates import OwnerGate
 from openorc.domain.github_issues import (
     GitHubIssueLabel,
     GitHubIssueMilestone,
-    GitHubIssueProjection,
     GitHubIssueUserRef,
 )
 from openorc.domain.intents import TaskInterruptIntent, TaskPullRequestCloseIntent, TaskResumeIntent
@@ -364,13 +363,13 @@ def _issue_detail(
     }
 
 
-def _task_issue_summary(projection: GitHubIssueProjection) -> dict[str, object]:
+def _task_issue_summary(issue: task_reads.TaskIssueFacts) -> dict[str, object]:
     return {
-        "id": projection.identity.github_issue_id,
-        "number": projection.issue_number,
-        "title": projection.title,
-        "state": projection.state.value,
-        "html_url": projection.html_url,
+        "id": issue.github_issue_id,
+        "number": issue.issue_number,
+        "title": issue.title,
+        "state": issue.state,
+        "html_url": issue.html_url,
     }
 
 

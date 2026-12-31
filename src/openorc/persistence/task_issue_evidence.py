@@ -159,6 +159,22 @@ def list_task_attempts_for_issue(
     return [_entry(row) for row in rows]
 
 
+def lock_task_issue_evidence(conn: Any, *, task_id: UUID) -> TaskIssueEvidence | None:
+    """Read one Task's evidence row under an exclusive row lock, or ``None``.
+
+    The authoritative observation write phase's before-image read (issue
+    #610): the caller owns the transaction and the currentness proof; the
+    locked evidence row is the true durable state the conditional update
+    compares against.
+    """
+    row = conn.execute(
+        f"select {_EVIDENCE_COLUMNS} from openorc.task_issue_evidence "
+        "where task_id = %s for update",
+        (task_id,),
+    ).fetchone()
+    return None if row is None else _evidence_from_row(row)
+
+
 def create_task_issue_evidence(conn: Any, *, evidence: TaskIssueEvidence) -> None:
     """Insert one evidence row inside the caller's intake transaction.
 
@@ -172,8 +188,8 @@ def create_task_issue_evidence(conn: Any, *, evidence: TaskIssueEvidence) -> Non
         "insert into openorc.task_issue_evidence "
         "(task_id, workspace_id, repository_id, github_issue_id, issue_number, "
         "title, html_url, state, latest_requirements_fingerprint, provenance, "
-        "observed_at, provider_updated_at) "
-        "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        "provider_updated_at) "
+        "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now(), %s)",
         (
             evidence.task_id,
             evidence.workspace_id,
@@ -185,7 +201,6 @@ def create_task_issue_evidence(conn: Any, *, evidence: TaskIssueEvidence) -> Non
             evidence.state.value,
             evidence.latest_requirements_fingerprint,
             evidence.provenance.value,
-            evidence.observed_at,
             evidence.provider_updated_at,
         ),
     )
@@ -202,34 +217,41 @@ def update_task_issue_evidence(
     state: TaskIssueEvidenceState,
     latest_requirements_fingerprint: str,
     html_url: str | None,
-    observed_at: Any,
     provider_updated_at: Any,
-) -> bool:
+) -> tuple[bool, bool]:
     """Apply one authoritative observation of the exact current Task, change-only.
 
     The caller owns the transaction and the currentness/lock proof: only an
     applicable authoritative observation of the exact CURRENT Task may call
     this, and the conditional write keeps same-value observations true no-ops
     (``updated_at``/``observed_at`` preserved). Scope and stable identity are
-    immutable; ``False`` means the evidence row is absent — a durable
-    invariant failure the caller fails closed on, never a fabricated row.
+    immutable; the update fires only while the owning Task is still current
+    (``archived_at is null``): an archived attempt's evidence can never be
+    mutated by an in-flight observation (issue #608). Returns ``(applied,
+    archived)``: ``applied`` is the change-only write fact; ``archived``
+    reports a positively observed archival — a moved-on Task whose evidence
+    this invocation correctly did not touch. A ``False``/``False`` pair
+    means the evidence row is absent — a durable invariant failure the
+    caller fails closed on, never a fabricated row.
     """
     row = conn.execute(
         "update openorc.task_issue_evidence set "
         "title = %s, state = %s, latest_requirements_fingerprint = %s, "
-        "html_url = %s, observed_at = %s, provider_updated_at = %s, "
+        "html_url = %s, observed_at = now(), provider_updated_at = %s, "
         "provenance = %s, updated_at = now() "
         "where task_id = %s and workspace_id = %s and repository_id = %s "
         "and github_issue_id = %s "
+        "and exists (select 1 from openorc.tasks t where t.id = task_issue_evidence.task_id "
+        "and t.archived_at is null) "
         "and (title, state, latest_requirements_fingerprint, html_url, "
         "provider_updated_at) is distinct from (%s, %s, %s, %s, %s) "
-        "returning task_id",
+        "returning task_id, (select archived_at is not null "
+        "from openorc.tasks where id = task_issue_evidence.task_id)",
         (
             title,
             state.value,
             latest_requirements_fingerprint,
             html_url,
-            observed_at,
             provider_updated_at,
             TaskIssueEvidenceProvenance.OBSERVED.value,
             task_id,
@@ -243,4 +265,6 @@ def update_task_issue_evidence(
             provider_updated_at,
         ),
     ).fetchone()
-    return row is not None
+    if row is None:
+        return False, False
+    return True, bool(row[1])

@@ -122,12 +122,13 @@ from openorc.adapters.github import GitHubAppClient
 from openorc.domain.connections import WorkflowRole
 from openorc.domain.events import WorkflowEventActor
 from openorc.domain.github_issues import GitHubIssueState
+from openorc.domain.task_issue_evidence import TaskIssueEvidenceState
 from openorc.domain.tasks import Task, TaskStatus
 from openorc.observability import annotate_span, application_span
 from openorc.persistence import tasks as task_records
-from openorc.persistence.github_issues import find_github_issue
 from openorc.persistence.ownership import get_workspace
 from openorc.persistence.pool import DatabasePool
+from openorc.persistence.task_issue_evidence import find_task_issue_evidence
 from openorc.persistence.tasks import lock_workspace_task_arbitration
 from openorc.services import event_coordination
 from openorc.services.errors import (
@@ -140,7 +141,7 @@ from openorc.services.event_coordination import WorkflowActorContext
 from openorc.services.github_installation_route import (
     resolve_system_repository_installation_route,
 )
-from openorc.services.github_reconciliation import reconcile_repository_issue
+from openorc.services.github_reconciliation import reconcile_current_task_issue
 from openorc.services.profile_lifecycle_guard import require_account_operational
 from openorc.services.session_admission import (
     AdmissionStatus,
@@ -399,21 +400,20 @@ def _require_durable_queue_eligibility(
     compared baseline (possible only for a never-started Task outside its
     own start) compares nothing.
     """
-    projection = find_github_issue(
-        transaction_pool, repository_id=task.repository_id, github_issue_id=task.github_issue_id
-    )
-    if projection is None or projection.repository_id != task.repository_id:
+    evidence = find_task_issue_evidence(transaction_pool, task_id=task.id)
+    if evidence is None or evidence.github_issue_id != task.github_issue_id:
         _contradicted(TaskEligibilityFailure.UNAVAILABLE)
-    if projection.identity.github_issue_id != task.github_issue_id:
-        _contradicted(TaskEligibilityFailure.IDENTITY_LOST)
-    if projection.state is not GitHubIssueState.OPEN:
+    if evidence.state is not TaskIssueEvidenceState.OPEN:
         _contradicted(TaskEligibilityFailure.CLOSED_IN_PROJECTION)
     compared_baseline = (
         source_requirements_fingerprint
         if source_requirements_fingerprint is not None
         else task.source_requirements_fingerprint
     )
-    if compared_baseline is not None and projection.requirements_fingerprint != compared_baseline:
+    if (
+        compared_baseline is not None
+        and evidence.latest_requirements_fingerprint != compared_baseline
+    ):
         _contradicted(TaskEligibilityFailure.FINGERPRINT_DRIFT)
 
 
@@ -642,22 +642,18 @@ def _revalidate_fresh_github_eligibility(
     resolve_system_repository_installation_route(
         pool, workspace_id=task.workspace_id, repository_id=task.repository_id
     )
-    reconciliation = reconcile_repository_issue(
+    reconciliation = reconcile_current_task_issue(
         pool,
         github,
-        workspace_id=task.workspace_id,
-        repository_id=task.repository_id,
+        task=task,
         issue_number=task.github_issue_number,
     )
-    projection = reconciliation.issue
-    if projection.state is not GitHubIssueState.OPEN:
+    if reconciliation.state is not GitHubIssueState.OPEN:
         # The fresh authoritative check: a closed issue is not startable.
         raise NotFoundError("the addressed GitHub issue is not open")
-    if projection.identity.github_issue_id != task.github_issue_id:
-        raise TaskSourceIdentityLossError(
-            "the fresh authoritative issue no longer carries the task's stable issue identity"
-        )
-    return projection.requirements_fingerprint
+    # The fresh observation was bound to the Task's stable issue identity by
+    # the primitive itself (issue #610) — a mismatch is its typed conflict.
+    return reconciliation.requirements_fingerprint
 
 
 def _require_startable_task(task: Task) -> None:

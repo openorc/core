@@ -48,7 +48,6 @@ from openorc.domain.detached_turns import (
 )
 from openorc.domain.executions import Execution, ExecutionStatus
 from openorc.domain.gates import OwnerGate
-from openorc.domain.github_issues import GitHubIssueProjection
 from openorc.domain.intents import (
     TaskInterruptIntent,
     TaskInterruptIntentStatus,
@@ -62,6 +61,7 @@ from openorc.domain.reviews import ReviewIteration, ReviewLoop
 from openorc.domain.runtime_requests import RuntimeRequest, RuntimeRequestStatus
 from openorc.domain.send_claims import TaskRuntimeSendClaim, TaskRuntimeSendClaimStatus
 from openorc.domain.sessions import TaskAgentSession
+from openorc.domain.task_issue_evidence import TaskIssueEvidence
 from openorc.domain.tasks import (
     Task,
     TaskDomainError,
@@ -75,10 +75,6 @@ from openorc.persistence.detached_turns import (
 )
 from openorc.persistence.executions import _EXECUTION_COLUMNS, _execution_from_row
 from openorc.persistence.gates import _OWNER_GATE_COLUMNS, _owner_gate_from_row
-from openorc.persistence.github_issues import (
-    _GITHUB_ISSUE_COLUMNS,
-    _github_issue_from_row,
-)
 from openorc.persistence.intents import (
     _TASK_INTERRUPT_INTENT_COLUMNS,
     _TASK_PULL_REQUEST_CLOSE_INTENT_COLUMNS,
@@ -157,7 +153,7 @@ class TaskObservationRecord:
     send_claims: tuple[TaskRuntimeSendClaim, ...]
     planning_bootstrap: TaskPlanningBootstrapEvidence | None
     pull_request: TaskPullRequest | None
-    issue_projection: GitHubIssueProjection | None
+    issue_facts: TaskIssueEvidence | None
     session_costs_known_total_usd: Decimal | None
     session_costs_has_unobserved: bool
 
@@ -464,13 +460,16 @@ def load_task_observation(
             ).fetchone(),
             _task_pull_request_from_row,
         )
-        issue_projection = _optional(
+        issue_facts = _optional(
             conn.execute(
-                f"select {_GITHUB_ISSUE_COLUMNS} from openorc.github_issues "
-                "where repository_id = %s and github_issue_id = %s",
-                (task.repository_id, task.github_issue_id),
+                "select task_id, workspace_id, repository_id, github_issue_id, "
+                "issue_number, title, html_url, state, "
+                "latest_requirements_fingerprint, provenance, observed_at, "
+                "provider_updated_at from openorc.task_issue_evidence "
+                "where task_id = %s",
+                (task_id,),
             ).fetchone(),
-            _github_issue_from_row,
+            _task_issue_evidence_from_row,
         )
         cost_row = conn.execute(
             "select sum(retained_cost_usd), "
@@ -505,7 +504,30 @@ def load_task_observation(
         send_claims=tuple(send_claims),
         planning_bootstrap=planning_bootstrap,
         pull_request=pull_request,
-        issue_projection=issue_projection,
+        issue_facts=issue_facts,
         session_costs_known_total_usd=cost_row[0],
         session_costs_has_unobserved=bool(cost_row[1]),
+    )
+
+
+def _task_issue_evidence_from_row(row: Any) -> TaskIssueEvidence:
+    """Map one Task-owned evidence row (issue #610)."""
+    from openorc.domain.task_issue_evidence import (
+        TaskIssueEvidenceProvenance,
+        TaskIssueEvidenceState,
+    )
+
+    return TaskIssueEvidence(
+        task_id=row[0],
+        workspace_id=row[1],
+        repository_id=row[2],
+        github_issue_id=row[3],
+        issue_number=row[4],
+        title=row[5],
+        state=TaskIssueEvidenceState(row[7]),
+        provenance=TaskIssueEvidenceProvenance(row[9]),
+        html_url=row[6],
+        latest_requirements_fingerprint=row[8],
+        observed_at=None if row[10] is None else normalize_utc(row[10]),
+        provider_updated_at=None if row[11] is None else normalize_utc(row[11]),
     )

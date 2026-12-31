@@ -205,3 +205,58 @@ drop trigger if exists notify_github_issues_changed on openorc.github_issues;
 drop function if exists openorc.notify_github_issue_changed ();
 drop trigger if exists notify_github_issue_hierarchy_changed on openorc.github_issue_hierarchy;
 drop trigger if exists notify_github_issue_dependencies_changed on openorc.github_issue_dependencies;
+drop trigger if exists notify_github_issue_sub_issues_changed on openorc.github_issue_sub_issues;
+drop function if exists openorc.notify_github_issue_relation_changed ();
+
+-- The evidence row's scope and identity are DERIVED from the parent Task
+-- (issue #610 review): a row can never reference a Task in one scope while
+-- recording a different valid scope or issue identity. The duplicated
+-- columns are filled from the parent row on every write; a missing parent
+-- fails the write.
+create function openorc.bind_task_issue_evidence_to_task () returns trigger
+language plpgsql
+as $binder$
+declare
+    v_parent openorc.tasks%rowtype;
+begin
+    select * into v_parent from openorc.tasks where id = new.task_id;
+    if v_parent.id is null then
+        raise exception 'task_issue_evidence requires an existing parent task';
+    end if;
+    new.workspace_id := v_parent.workspace_id;
+    new.repository_id := v_parent.repository_id;
+    new.github_issue_id := v_parent.github_issue_id;
+    new.issue_number := v_parent.github_issue_number;
+    return new;
+end;
+$binder$;
+
+create trigger bind_task_issue_evidence_to_task
+    before insert or update of task_id on openorc.task_issue_evidence
+    for each row execute function openorc.bind_task_issue_evidence_to_task ();
+
+-- Writes to Task-owned evidence emit the appropriate Task hint: the
+-- evidence is part of the Task aggregate, and consumers compose the issue
+-- intake scope from the repository hint the task publication carries.
+create function openorc.notify_task_issue_evidence_changed () returns trigger
+language plpgsql
+as $notifier$
+declare
+    v_workspace_id uuid;
+    v_task_id uuid;
+begin
+    if tg_op = 'DELETE' then
+        v_workspace_id := old.workspace_id;
+        v_task_id := old.task_id;
+    else
+        v_workspace_id := new.workspace_id;
+        v_task_id := new.task_id;
+    end if;
+    perform openorc.notify_data_changed(v_workspace_id, 'task', v_task_id);
+    return null;
+end;
+$notifier$;
+
+create trigger notify_task_issue_evidence_changed
+    after insert or update or delete on openorc.task_issue_evidence
+    for each row execute function openorc.notify_task_issue_evidence_changed ();

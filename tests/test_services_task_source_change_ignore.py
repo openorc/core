@@ -230,9 +230,9 @@ _EVENT_INSERT = _sql_has("insert into openorc.workflow_events")
 _REPO_READ = _sql_lacks(_sql_has("from openorc.repositories"), "for update")
 _REPO_READ_LOCKED = _sql_has("from openorc.repositories", "for update")
 _INSTALLATION_READ = _sql_has("from openorc.github_installations")
-_ISSUE_READ_LOCKED = _sql_has("from openorc.github_issues", "for update")
-_ISSUE_FIND = _sql_lacks(_sql_has("from openorc.github_issues"), "for update")
-_ISSUE_UPDATE = _sql_has("update openorc.github_issues set")
+_ISSUE_READ_LOCKED = _sql_has("from openorc.task_issue_evidence", "for update")
+_ISSUE_FIND = _sql_has("from openorc.task_issue_evidence where task_id = %s")
+_ISSUE_UPDATE = _sql_has("update openorc.task_issue_evidence set")
 
 _INSTALLATION_READ_ID = uuid.uuid4()
 
@@ -448,29 +448,20 @@ def _issue_row(
     fingerprint: str = _ACKNOWLEDGED_FINGERPRINT,
     title: str = "Found a bug v2",
 ) -> tuple[Any, ...]:
+    """One openorc.task_issue_evidence row in column order (issue #610)."""
     return (
-        uuid.uuid4(),
+        _TASK_ID,
         _WORKSPACE_ID,
         _REPOSITORY_ID,
         _GITHUB_ISSUE_ID,
         42,
         title,
-        "Requirements body",
+        "https://github.com/octocat/hello-world/issues/42",
         "open",
         fingerprint,
+        "observed",
         _OBSERVED,
         _OBSERVED,
-        _OBSERVED,
-        None,
-        "https://github.com/octocat/hello-world/issues/42",
-        _OBSERVED,
-        None,
-        None,
-        [],
-        [],
-        None,
-        None,
-        None,
     )
 
 
@@ -693,6 +684,7 @@ def _script_b3_reconciliation(conn: ScriptedConnection) -> None:
     conn.on(_INSTALLATION_READ, _installation_row())
     conn.on(_REPO_READ_LOCKED, _repository_row())
     conn.on(_ISSUE_READ_LOCKED, _issue_row())
+    conn.on(_ISSUE_UPDATE, (_TASK_ID, False))
 
 
 def _script_branch_observation(conn: ScriptedConnection) -> None:
@@ -973,6 +965,7 @@ def test_a_stale_observed_fingerprint_refuses_without_any_write() -> None:
     conn.on(_INSTALLATION_READ, _installation_row())
     conn.on(_REPO_READ_LOCKED, _repository_row())
     conn.on(_ISSUE_READ_LOCKED, _issue_row(fingerprint=_FINGERPRINT, title="Found a bug"))
+    conn.on(_ISSUE_UPDATE, (_TASK_ID, False))
     with pytest.raises(ConflictError, match="cannot acknowledge a stale observation"):
         _ignore_call(
             _pool(conn),

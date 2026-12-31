@@ -445,10 +445,10 @@ def test_the_service_boundary_fails_closed_on_an_unrouted_or_foreign_repository(
     never_called = cast(Any, object())
 
     # A Phase 1 Repository with no configured installation route is valid
-    # historical state, but reconciliation fails closed uniformly — the
-    # GitHub adapter is never constructed or invoked on this path.
+    # historical state, but the read-only observation fails closed uniformly
+    # — the GitHub adapter is never constructed or invoked on this path.
     with pytest.raises(NotFoundError):
-        reconciliation_services.reconcile_repository_issue(
+        reconciliation_services.observe_repository_issue(
             _pool(conn),
             never_called,
             workspace_id=workspace_id,
@@ -458,7 +458,7 @@ def test_the_service_boundary_fails_closed_on_an_unrouted_or_foreign_repository(
 
     # A foreign-Workspace repository address is the uniform not-found too.
     with pytest.raises(NotFoundError):
-        reconciliation_services.reconcile_repository_issue(
+        reconciliation_services.observe_repository_issue(
             _pool(conn),
             never_called,
             workspace_id=other_workspace,
@@ -611,7 +611,7 @@ def test_the_service_reconciles_an_issue_end_to_end_against_the_real_schema(
         ),
     )
 
-    result = reconciliation_services.reconcile_repository_issue(
+    observation = reconciliation_services.observe_repository_issue(
         _pool(conn),
         github,
         workspace_id=workspace_id,
@@ -619,16 +619,16 @@ def test_the_service_reconciles_an_issue_end_to_end_against_the_real_schema(
         issue_number=42,
     )
 
-    assert result.issue_created is True
-    assert result.requirements_changed is False
-    assert result.repository_metadata_changed is False
-    assert result.previous_fingerprint is None
-    durable = issue_repositories.find_github_issue(
-        _pool(conn), repository_id=repository_id, github_issue_id=503
+    # Issue #610: the observation is read-only — no mirror row is created,
+    # and the fresh facts compose from the authoritative read alone.
+    assert observation.issue_observation.github_issue_id == 503
+    assert observation.facts.requirements_fingerprint is not None
+    assert (
+        issue_repositories.find_github_issue(
+            _pool(conn), repository_id=repository_id, github_issue_id=503
+        )
+        is None
     )
-    assert durable is not None
-    assert durable.title == "Found a bug"
-    assert durable.state is GitHubIssueState.OPEN
 
 
 def test_the_service_fails_closed_on_number_reuse_without_rebinding_identity(
@@ -672,12 +672,44 @@ def test_the_service_fails_closed_on_number_reuse_without_rebinding_identity(
         ),
     )
 
+    task_id = uuid.uuid4()
+    conn.execute(
+        "insert into openorc.tasks (id, workspace_id, repository_id, github_issue_id, "
+        "github_issue_number, status, source_requirements_fingerprint) "
+        "values (%s, %s, %s, 503, 42, 'planning', %s)",
+        (task_id, workspace_id, repository_id, "a" * 64),
+    )
+    conn.execute(
+        "insert into openorc.task_issue_evidence (task_id, title, state, "
+        "latest_requirements_fingerprint) values (%s, 'Found a bug', 'open', %s)",
+        (task_id, "a" * 64),
+    )
+    task_row = conn.execute("select * from openorc.tasks where id = %s", (task_id,)).fetchone()
+    assert task_row is not None
+    from openorc.domain.tasks import Task, TaskStatus
+
+    task = Task(
+        id=task_row[0],
+        workspace_id=task_row[1],
+        repository_id=task_row[2],
+        github_issue_id=task_row[3],
+        github_issue_number=task_row[4],
+        status=TaskStatus.PLANNING,
+        archived_at=None,
+        queued_at=None,
+        canonical_feature_branch=None,
+        state_token=uuid.uuid4(),
+        current_plan_revision_id=None,
+        current_owner_gate_id=None,
+        source_requirements_fingerprint="a" * 64,
+        created_at=_OBSERVED,
+        updated_at=_OBSERVED,
+    )
     with pytest.raises(ConflictError):
-        reconciliation_services.reconcile_repository_issue(
+        reconciliation_services.reconcile_current_task_issue(
             _pool(conn),
             github,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
+            task=task,
             issue_number=42,
         )
 

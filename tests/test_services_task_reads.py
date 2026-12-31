@@ -100,7 +100,7 @@ def _observation(task: Any, **overrides: Any) -> TaskObservationRecord:
         "send_claims": (),
         "planning_bootstrap": None,
         "pull_request": None,
-        "issue_projection": None,
+        "issue_facts": None,
         "session_costs_known_total_usd": None,
         "session_costs_has_unobserved": False,
     }
@@ -1134,8 +1134,8 @@ def test_list_items_supply_the_discussion_evidence(
 
     monkeypatch.setattr(
         task_reads,
-        "find_github_issue_projections_by_identity",
-        lambda pool, *, repository_id, github_issue_ids: {},
+        "find_task_issue_evidence_by_ids",
+        lambda pool, *, repository_id, task_ids: {},
     )
     monkeypatch.setattr(task_reads, "get_task_pull_request_for_task", lambda pool, *, task_id: None)
     monkeypatch.setattr(

@@ -30,15 +30,15 @@ authoritative GitHub observations into durable OpenOrc state:
   GITHUB_SOURCE_CHANGED`` consequence belongs to the later Phase 2E
   workflow services.
 
-Two boundaries share one implementation:
+Issue #610 boundaries:
 
-- :func:`reconcile_repository_issue` is the trusted system primitive for the
-  later webhook-intake (#61) and repeatable-reconciliation/recovery (#62)
-  layers. It takes durably resolved Workspace/Repository identity — no
-  authenticated actor, no Owner masquerade — and fails closed uniformly.
-- :func:`reconcile_repository_issue_for_owner` composes the #52/#57
-  authenticated Owner authorization (anti-probing, uniform not-found) and
-  delegates to the primitive.
+- :func:`observe_repository_issue` is the read-only intake-verification
+  primitive: the fresh authoritative reads with no durable write of any
+  kind until admission.
+- :func:`reconcile_current_task_issue` is the trusted system primitive for
+  the webhook (#61) and recovery (#62) layers: it binds the fresh reads to
+  the exact current Task and applies the guarded Task-owned evidence
+  update — never a mirror write.
 - The account-deletion Owner-mutation barrier (#97) is derived from the
   owning Workspace's owner Profile inside the write transaction, so
   system-triggered reconciliation serializes against an in-flight account
@@ -69,27 +69,28 @@ from openorc.adapters.github import (
     GitHubRequestRejectedError,
 )
 from openorc.domain.github_issues import (
-    GitHubIssueIdentity,
     GitHubIssueObservedFacts,
-    GitHubIssueProjection,
     GitHubIssueState,
     github_issue_requirements_fingerprint,
 )
 from openorc.domain.ownership import Repository, RepositoryMetadata
+from openorc.domain.task_issue_evidence import TaskIssueEvidenceState
+from openorc.domain.tasks import Task
 from openorc.observability import annotate_span, application_span
-from openorc.persistence.github_issues import (
-    GitHubIssueReconcileOutcome,
-    GitHubIssueReconcileResult,
-    reconcile_github_issue,
-)
 from openorc.persistence.ownership import (
     get_repository_for_update,
     get_workspace,
     update_repository_metadata,
 )
 from openorc.persistence.pool import DatabasePool
+from openorc.persistence.task_issue_evidence import (
+    lock_task_issue_evidence,
+    update_task_issue_evidence,
+)
+from openorc.persistence.transactions import transaction
 from openorc.services.errors import (
     ApplicationError,
+    ArchivedSubjectError,
     AuthorizationError,
     ConflictError,
     ExternalOperationFailedError,
@@ -103,13 +104,13 @@ from openorc.services.github_installation_route import (
 )
 from openorc.services.profile_lifecycle_guard import require_account_operational
 from openorc.services.transaction_composition import composed_transaction
-from openorc.services.workspace_authorization import require_workspace_repository
 
 __all__ = [
-    "RepositoryIssueReconciliation",
+    "CurrentTaskIssueReconciliation",
+    "FreshIssueObservation",
     "RepositoryObservationReconciliation",
-    "reconcile_repository_issue",
-    "reconcile_repository_issue_for_owner",
+    "observe_repository_issue",
+    "reconcile_current_task_issue",
     "reconcile_repository_observation",
 ]
 
@@ -120,53 +121,63 @@ logger = logging.getLogger(__name__)
 # vocabulary is attachable, so credential material and provider content have
 # no supported path into telemetry.
 _SERVICE_TRACER_SCOPE = "openorc.services.github_reconciliation"
-_RECONCILE_SPAN_NAME = "github_reconciliation.reconcile_repository_issue"
-_OWNER_RECONCILE_SPAN_NAME = "github_reconciliation.reconcile_repository_issue_for_owner"
+_RECONCILE_SPAN_NAME = "github_reconciliation.reconcile_current_task_issue"
+_OBSERVE_SPAN_NAME = "github_reconciliation.observe_repository_issue"
 _OBSERVATION_SPAN_NAME = "github_reconciliation.reconcile_repository_observation"
 
 
 @dataclass(frozen=True, slots=True)
-class RepositoryIssueReconciliation:
-    """The normalized before/current facts of one reconciliation invocation.
+class FreshIssueObservation:
+    """The read-only fresh authoritative observation of one repository issue.
 
-    Every flag describes the durable transition this invocation actually
-    established after conflict serialization: ``issue_created`` is true only
-    for the invocation whose insert created the projection;
-    ``requirements_changed`` is true only when a prior projection existed
-    and its fingerprint differs (creation is by definition not a
-    requirements change); ``issue_state_changed`` is true only when the
-    authoritative open/closed ``GitHubIssueState`` changed between the
-    serialized pre-image and the post-write projection — a
-    requirements-only or provider-metadata-only durable write reports
-    false; ``repository_metadata_changed`` reports an actual durable
-    repository-metadata write. An unchanged or otherwise no-op
-    reconciliation reports false everywhere and performs no write.
+    Issue #610: intake verification observes WITHOUT writing — no mirror
+    upsert, no evidence write, and no repository-metadata write happens
+    until admission. The observation carries the exact route identity and
+    fresh address its reads were authorized through, so a follow-on
+    dependency consultation reuses the same authority instead of any second
+    lookup.
     """
 
-    repository: Repository
-    repository_metadata_changed: bool
-    issue: GitHubIssueProjection
-    issue_created: bool
-    issue_state_changed: bool
-    requirements_changed: bool
-    previous_fingerprint: str | None
-    # Issue #609: the verified installation-route identity and the fresh
-    # repository address this reconciliation's reads were authorized
-    # through — the exact facts a follow-on dependency consultation reuses
-    # instead of any second lookup, so route/access authority stays on the
-    # hard-prerequisite path.
     installation_id: UUID
     external_github_installation_id: int
     fresh_owner_login: str
     fresh_repository_name: str
-    # The serialized pre-image observed state (None for a creation): the
-    # direction of an open/closed transition (issue #375 summary counting).
-    previous_state: GitHubIssueState | None = None
-    # Issue #375: a durable write whose fingerprint and observed state did
-    # not change persisted presentation-fact changes only. It is a real
-    # durable observation change (updated_at advanced), never a requirements
-    # change and never source drift.
-    issue_presentation_changed: bool = False
+    repository_observation: GitHubRepositoryObservation
+    issue_observation: GitHubIssueObservation
+    facts: GitHubIssueObservedFacts
+
+
+@dataclass(frozen=True, slots=True)
+class CurrentTaskIssueReconciliation:
+    """The guarded before/current facts of one current Task's issue observation.
+
+    The authoritative read was bound to the exact current Task and its
+    evidence write serialized under the Task row lock. ``archived`` reports
+    a Task that positively archived while the reads were in flight — the
+    in-flight result is then ignored as a Task mutation (issue #608) and
+    nothing was written. ``issue_state_changed``/``requirements_changed``
+    compare the locked evidence pre-image with the applied observation; a
+    no-op observation writes nothing and reports false everywhere.
+    """
+
+    repository: Repository
+    repository_metadata_changed: bool
+    github_issue_id: int
+    issue_number: int
+    title: str
+    state: GitHubIssueState
+    requirements_fingerprint: str
+    html_url: str | None
+    previous_fingerprint: str | None
+    previous_state: GitHubIssueState | None
+    issue_state_changed: bool
+    requirements_changed: bool
+    issue_presentation_changed: bool
+    installation_id: UUID
+    external_github_installation_id: int
+    fresh_owner_login: str
+    fresh_repository_name: str
+    archived: bool = False
 
 
 def _require_uuid_command(value: object, name: str) -> None:
@@ -176,37 +187,45 @@ def _require_uuid_command(value: object, name: str) -> None:
 
 
 def _require_issue_number_command(value: object) -> None:
-    """Reject a malformed issue-number command argument (the durable address)."""
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise InvalidCommandError("issue_number must be a positive integer")
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0 or value > 2**63 - 1:
+        raise InvalidCommandError(
+            "issue_number must be a positive integer within the provider numeric domain"
+        )
 
 
-def _observe_authoritative_state(
+def _resolve_observation_route(
+    pool: DatabasePool, *, workspace_id: UUID, repository_id: UUID
+) -> tuple[Repository, UUID, int]:
+    """Resolve the durable installation route fail-closed (one resolution)."""
+    route = resolve_system_repository_installation_route(
+        pool, workspace_id=workspace_id, repository_id=repository_id
+    )
+    return route.repository, route.installation_id, route.github_installation_id
+
+
+def _fresh_issue_reads(
     github: GitHubAppClient,
     *,
-    github_installation_id: int,
-    github_repository_id: int,
+    external_installation_id: int,
+    repository: Repository,
     issue_number: int,
 ) -> tuple[GitHubRepositoryObservation, GitHubIssueObservation]:
     """Perform the authoritative GitHub reads with no database transaction open.
 
     The repository observation comes first: the documented stable-ID
     installation listing proves the access condition and observes the fresh
-    repository address in one walk, and the issue read is addressed through
+    repository address in one read, and the issue read is addressed through
     that fresh owner/name — never stored mutable metadata — so a rename or
-    ownership transfer is reconciled instead of breaking the read.
-
-    The caller must hold no database transaction: route resolution completes
-    its short transactions before this function runs, and the adapter
-    performs the external calls with none open (proven by the service
-    tests' pool seam).
+    ownership transfer is observed instead of breaking the read. The SAME
+    resolved route's installation authenticates both reads (issue #610):
+    the proof and the request never use different installations.
     """
     repository_observation = github.get_installation_repository(
-        github_installation_id=github_installation_id,
-        github_repository_id=github_repository_id,
+        github_installation_id=external_installation_id,
+        github_repository_id=repository.identity.github_repository_id,
     )
     issue_observation = github.get_repository_issue(
-        github_installation_id=github_installation_id,
+        github_installation_id=external_installation_id,
         owner_login=repository_observation.owner_login,
         repository_name=repository_observation.name,
         issue_number=issue_number,
@@ -245,165 +264,29 @@ def _translate_github_outcome(error: Exception) -> ApplicationError:
     )
 
 
-def _apply_reconciled_state(
-    pool: DatabasePool,
+def _translated_fresh_reads(
+    github: GitHubAppClient,
     *,
-    workspace_id: UUID,
-    repository_id: UUID,
-    read_installation_id: UUID,
-    external_github_installation_id: int,
-    repository_observation: GitHubRepositoryObservation,
-    identity: GitHubIssueIdentity,
-    facts: GitHubIssueObservedFacts,
-) -> RepositoryIssueReconciliation:
-    """Apply the serialized durable write phase inside one short transaction.
-
-    Order matters and is load-bearing: the derived account-deletion barrier
-    is the first lock acquisition; the Repository row is then re-loaded
-    under lock and the exact route revalidated, so an observation read
-    through installation A can never be committed after the route moved to
-    B (a moved or unbound route is stale and applies nothing); the mutable
-    repository metadata is updated only on actual difference; and the issue
-    projection is written through the lock-serialize-compute-write contract.
-    """
-    with composed_transaction(pool) as tx_pool:
-        workspace = get_workspace(tx_pool, workspace_id)
-        if workspace is None:
-            raise NotFoundError("the requested workspace is not available")
-        # Account-wide Owner-mutation barrier (#97), derived from durable
-        # Workspace ownership rather than an authenticated caller: the FIRST
-        # lock acquisition of this write phase.
-        require_account_operational(tx_pool, profile_id=workspace.owner_profile_id)
-        reloaded = get_repository_for_update(tx_pool, repository_id)
-        if reloaded is None or reloaded.workspace_id != workspace_id:
-            raise NotFoundError("the requested repository is not available in this workspace")
-        if reloaded.github_installation_id != read_installation_id:
-            # The route moved on while the authoritative reads were in
-            # flight: the observation was authorized through the superseded
-            # installation. Apply nothing — the next reconciliation under the
-            # current route re-reads authoritatively.
-            raise StaleOperationError(
-                "the repository's github installation route changed during reconciliation"
-            )
-        observed_metadata = RepositoryMetadata(
-            owner_login=repository_observation.owner_login,
-            name=repository_observation.name,
-            html_url=repository_observation.html_url,
-            is_private=repository_observation.is_private,
-            default_branch=repository_observation.default_branch,
-        )
-        if reloaded.metadata == observed_metadata:
-            current_repository = reloaded
-            metadata_changed = False
-        else:
-            updated = update_repository_metadata(tx_pool, reloaded.id, metadata=observed_metadata)
-            if updated is None:  # pragma: no cover - the row lock excludes deletion
-                raise NotFoundError("the requested repository is not available in this workspace")
-            current_repository = updated
-            metadata_changed = True
-        reconcile_result = reconcile_github_issue(
-            tx_pool,
-            workspace_id=workspace_id,
-            repository_id=reloaded.id,
-            github_issue_id=identity.github_issue_id,
-            facts=facts,
-        )
-        return _map_reconcile_result(
-            current_repository,
-            metadata_changed,
-            reconcile_result,
-            requirements_fingerprint=facts.requirements_fingerprint,
-            installation_id=read_installation_id,
-            external_github_installation_id=external_github_installation_id,
-            fresh_owner_login=repository_observation.owner_login,
-            fresh_repository_name=repository_observation.name,
-        )
-
-
-def _map_reconcile_result(
+    external_installation_id: int,
     repository: Repository,
-    metadata_changed: bool,
-    result: GitHubIssueReconcileResult,
-    *,
-    requirements_fingerprint: str,
-    installation_id: UUID,
-    external_github_installation_id: int,
-    fresh_owner_login: str,
-    fresh_repository_name: str,
-) -> RepositoryIssueReconciliation:
-    """Map the serialized persistence outcome into the typed facts.
-
-    Conflict outcomes fail closed without rebinding any identity; the
-    creation/update/no-op outcomes become the before/current facts describing
-    the durable transition this invocation established.
-    """
-    if result.outcome is GitHubIssueReconcileOutcome.NUMBER_CONFLICT:
-        raise ConflictError(
-            "the GitHub issue number durably maps to a different stable issue identity"
-        )
-    if result.outcome is GitHubIssueReconcileOutcome.IDENTITY_NUMBER_MISMATCH:
-        raise ConflictError(
-            "the stable GitHub issue identity is durably recorded under a different issue number"
-        )
-    if result.outcome is GitHubIssueReconcileOutcome.UNRESOLVABLE:
-        raise ConflictError(
-            "the issue projection write could not be serialized against current durable state"
-        )
-    assert result.projection is not None
-    if result.outcome is GitHubIssueReconcileOutcome.INSERTED:
-        return RepositoryIssueReconciliation(
+    issue_number: int,
+) -> tuple[GitHubRepositoryObservation, GitHubIssueObservation]:
+    """Run the fresh reads, translating the adapter's classified outcomes."""
+    try:
+        return _fresh_issue_reads(
+            github,
+            external_installation_id=external_installation_id,
             repository=repository,
-            repository_metadata_changed=metadata_changed,
-            issue=result.projection,
-            issue_created=True,
-            issue_state_changed=False,
-            requirements_changed=False,
-            previous_fingerprint=None,
-            installation_id=installation_id,
-            external_github_installation_id=external_github_installation_id,
-            fresh_owner_login=fresh_owner_login,
-            fresh_repository_name=fresh_repository_name,
-            previous_state=None,
+            issue_number=issue_number,
         )
-    if result.outcome is GitHubIssueReconcileOutcome.UPDATED:
-        state_changed = (
-            result.previous_state is not None
-            and result.previous_state is not result.projection.state
-        )
-        requirements_changed = result.previous_fingerprint != requirements_fingerprint
-        return RepositoryIssueReconciliation(
-            repository=repository,
-            repository_metadata_changed=metadata_changed,
-            issue=result.projection,
-            issue_created=False,
-            # Only a genuine open/closed transition is a state change: a
-            # requirements-only or provider-metadata-only write is not one.
-            issue_state_changed=state_changed,
-            requirements_changed=requirements_changed,
-            previous_fingerprint=result.previous_fingerprint,
-            installation_id=installation_id,
-            external_github_installation_id=external_github_installation_id,
-            fresh_owner_login=fresh_owner_login,
-            fresh_repository_name=fresh_repository_name,
-            previous_state=result.previous_state,
-            # A durable write with no state and no fingerprint change
-            # persisted presentation-fact changes only (issue #375).
-            issue_presentation_changed=not state_changed and not requirements_changed,
-        )
-    return RepositoryIssueReconciliation(
-        repository=repository,
-        repository_metadata_changed=metadata_changed,
-        issue=result.projection,
-        issue_created=False,
-        issue_state_changed=False,
-        requirements_changed=False,
-        previous_fingerprint=result.previous_fingerprint,
-        installation_id=installation_id,
-        external_github_installation_id=external_github_installation_id,
-        fresh_owner_login=fresh_owner_login,
-        fresh_repository_name=fresh_repository_name,
-        previous_state=result.previous_state,
-    )
+    except (
+        GitHubAuthorizationRejectedError,
+        GitHubRateLimitedError,
+        GitHubAuthenticationRejectedError,
+        GitHubRequestRejectedError,
+        GitHubOutcomeUncertainError,
+    ) as error:
+        raise _translate_github_outcome(error) from error
 
 
 def _observed_facts(
@@ -412,8 +295,7 @@ def _observed_facts(
     """Build the coherent observed-facts snapshot of one issue observation.
 
     The fingerprint stays exactly title+body; the #375 presentation facts
-    persist as presentation only. Shared by the single-issue primitive and
-    the listing synchronization so both write exactly the same fact set.
+    persist as presentation only.
     """
     state = GitHubIssueState(observation.state)
     return GitHubIssueObservedFacts(
@@ -436,116 +318,208 @@ def _observed_facts(
     )
 
 
-def reconcile_repository_issue(
+def observe_repository_issue(
     pool: DatabasePool,
     github: GitHubAppClient,
     *,
     workspace_id: UUID,
     repository_id: UUID,
     issue_number: int,
-) -> RepositoryIssueReconciliation:
-    """Reconcile one Workspace Repository's GitHub issue from fresh authority.
+) -> FreshIssueObservation:
+    """Observe one Workspace Repository's issue from fresh authority, read-only.
 
-    The trusted, system-capable primitive for the later webhook-intake and
-    repeatable-reconciliation layers. It takes durably resolved
-    Workspace/Repository identity (no authenticated actor), resolves the
-    configured installation route fail-closed, performs the authoritative
-    GitHub reads with no database transaction open, revalidates the exact
-    route under a row lock before writing, and returns the serialized
-    before/current facts.
+    Issue #610: the trusted intake-verification primitive — the fresh
+    authoritative reads with NO durable write of any kind (no mirror upsert,
+    no evidence write, no metadata write). Admission owns every write: the
+    creation transaction re-proves the exact route under lock and creates
+    the Task-owned evidence from this same observation. One resolved route
+    authenticates both fresh reads, so the address proof and the issue
+    request never run under different installations.
 
     Raises ``NotFoundError`` uniformly for an absent or foreign-Workspace
     repository, an unconfigured route, or a missing/foreign installation
-    record; ``ConflictError`` for issue-number reuse against a different
-    stable identity, an identity recorded under a different number, an
-    unserializable write, or a pull-request-shaped number;
-    ``StaleOperationError`` when the route moved during the reads;
-    ``AuthorizationError`` for the normalized access-loss condition;
-    ``ExternalOperationFailedError`` for other known provider failures;
-    ``ExternalOperationUncertainError`` for unknown outcomes.
+    record; ``ConflictError`` for a pull-request-shaped number;
+    ``AuthorizationError``/``ExternalOperationFailedError``/
+    ``ExternalOperationUncertainError`` for the classified GitHub outcomes.
     """
     _require_uuid_command(workspace_id, "workspace_id")
     _require_uuid_command(repository_id, "repository_id")
     _require_issue_number_command(issue_number)
-    with application_span(_SERVICE_TRACER_SCOPE, _RECONCILE_SPAN_NAME) as span:
-        # Attach only after the caller-supplied identifiers proved valid: a
-        # malformed command is classified without exporting its values.
-        annotate_span(span, operation=_RECONCILE_SPAN_NAME, workspace_id=str(workspace_id))
-        route = resolve_system_repository_installation_route(
+    with application_span(_SERVICE_TRACER_SCOPE, _OBSERVE_SPAN_NAME) as span:
+        annotate_span(span, operation=_OBSERVE_SPAN_NAME, workspace_id=str(workspace_id))
+        repository, installation_id, external_installation_id = _resolve_observation_route(
             pool, workspace_id=workspace_id, repository_id=repository_id
         )
-        repository, installation_id, external_installation_id = (
-            route.repository,
-            route.installation_id,
-            route.github_installation_id,
+        repository_observation, issue_observation = _translated_fresh_reads(
+            github,
+            external_installation_id=external_installation_id,
+            repository=repository,
+            issue_number=issue_number,
         )
-        try:
-            repository_observation, issue_observation = _observe_authoritative_state(
-                github,
-                github_installation_id=external_installation_id,
-                github_repository_id=repository.identity.github_repository_id,
-                issue_number=issue_number,
-            )
-        except (
-            GitHubAuthorizationRejectedError,
-            GitHubRateLimitedError,
-            GitHubAuthenticationRejectedError,
-            GitHubRequestRejectedError,
-            GitHubOutcomeUncertainError,
-        ) as error:
-            raise _translate_github_outcome(error) from error
         if issue_observation.is_pull_request:
             raise ConflictError("the addressed GitHub number is a pull request, not an issue")
-        identity = GitHubIssueIdentity(github_issue_id=issue_observation.github_issue_id)
-        # One coherent observed-facts snapshot: the #59 core facts plus the
-        # #375 presentation facts. The fingerprint stays exactly title+body;
-        # the presentation facts persist as presentation only.
-        facts = _observed_facts(issue_number, issue_observation)
-        return _apply_reconciled_state(
-            pool,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
-            read_installation_id=installation_id,
+        return FreshIssueObservation(
+            installation_id=installation_id,
             external_github_installation_id=external_installation_id,
+            fresh_owner_login=repository_observation.owner_login,
+            fresh_repository_name=repository_observation.name,
             repository_observation=repository_observation,
-            identity=identity,
-            facts=facts,
+            issue_observation=issue_observation,
+            facts=_observed_facts(issue_number, issue_observation),
         )
 
 
-def reconcile_repository_issue_for_owner(
+def reconcile_current_task_issue(
     pool: DatabasePool,
     github: GitHubAppClient,
     *,
-    profile_id: UUID,
-    workspace_id: UUID,
-    repository_id: UUID,
+    task: Task,
     issue_number: int,
-) -> RepositoryIssueReconciliation:
-    """Reconcile one issue under the authenticated Owner authorization boundary.
+) -> CurrentTaskIssueReconciliation:
+    """Observe one exact current Task's issue and apply guarded evidence.
 
-    Composes the #52/#57 ownership gate (anti-probing, uniform not-found for
-    an unowned Workspace, an absent repository, or an unconfigured route)
-    and delegates to the trusted primitive. The account-deletion barrier is
-    derived inside the primitive from durable Workspace ownership, so it is
-    never duplicated here.
+    Issue #610: the fresh authoritative reads are bound to the exact Task —
+    the observation must carry the Task's stable issue identity (a mismatch
+    is a typed fail-closed conflict that fabricates no drift) — and the
+    write phase applies the guarded Task-owned evidence update inside one
+    short transaction: the derived account-deletion barrier first, the
+    Repository row re-loaded under lock with the exact route revalidated
+    (an observation read through installation A can never commit after the
+    route moved to B), the mutable repository metadata updated only on
+    actual difference, the Task row re-proved current under its own lock
+    (a Task that archived while the reads were in flight is the typed
+    archived-subject outcome — the in-flight result is ignored as a Task
+    mutation, issue #608), and the evidence row updated change-only under
+    its lock keyed by the exact Task. Scope and stable identity are never
+    rewritten; the observation instant is the database clock.
     """
-    _require_uuid_command(profile_id, "profile_id")
-    _require_uuid_command(workspace_id, "workspace_id")
-    _require_uuid_command(repository_id, "repository_id")
+    _require_uuid_command(task.workspace_id, "task.workspace_id")
+    _require_uuid_command(task.repository_id, "task.repository_id")
     _require_issue_number_command(issue_number)
-    with application_span(_SERVICE_TRACER_SCOPE, _OWNER_RECONCILE_SPAN_NAME) as span:
-        annotate_span(span, operation=_OWNER_RECONCILE_SPAN_NAME, workspace_id=str(workspace_id))
-        require_workspace_repository(
-            pool, profile_id=profile_id, workspace_id=workspace_id, repository_id=repository_id
+    with application_span(_SERVICE_TRACER_SCOPE, _RECONCILE_SPAN_NAME) as span:
+        annotate_span(span, operation=_RECONCILE_SPAN_NAME, workspace_id=str(task.workspace_id))
+        repository, installation_id, external_installation_id = _resolve_observation_route(
+            pool, workspace_id=task.workspace_id, repository_id=task.repository_id
         )
-        return reconcile_repository_issue(
-            pool,
+        repository_observation, issue_observation = _translated_fresh_reads(
             github,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
+            external_installation_id=external_installation_id,
+            repository=repository,
             issue_number=issue_number,
         )
+        if issue_observation.is_pull_request:
+            raise ConflictError("the addressed GitHub number is a pull request, not an issue")
+        if issue_observation.github_issue_id != task.github_issue_id:
+            raise ConflictError(
+                "the addressed github issue number resolves to a different stable issue identity"
+            )
+        facts = _observed_facts(issue_number, issue_observation)
+        with composed_transaction(pool) as tx_pool:
+            workspace = get_workspace(tx_pool, task.workspace_id)
+            if workspace is None:
+                raise NotFoundError("the requested workspace is not available")
+            # Account-wide Owner-mutation barrier (#97): the FIRST lock
+            # acquisition of this write phase.
+            require_account_operational(tx_pool, profile_id=workspace.owner_profile_id)
+            reloaded = get_repository_for_update(tx_pool, task.repository_id)
+            if reloaded is None or reloaded.workspace_id != task.workspace_id:
+                raise NotFoundError("the requested repository is not available in this workspace")
+            if reloaded.github_installation_id != installation_id:
+                raise StaleOperationError(
+                    "the repository's github installation route changed during reconciliation"
+                )
+            observed_metadata = RepositoryMetadata(
+                owner_login=repository_observation.owner_login,
+                name=repository_observation.name,
+                html_url=repository_observation.html_url,
+                is_private=repository_observation.is_private,
+                default_branch=repository_observation.default_branch,
+            )
+            metadata_changed = reloaded.metadata != observed_metadata
+            if metadata_changed:
+                updated = update_repository_metadata(
+                    tx_pool, reloaded.id, metadata=observed_metadata
+                )
+                if updated is None:  # pragma: no cover - the row lock excludes deletion
+                    raise NotFoundError(
+                        "the requested repository is not available in this workspace"
+                    )
+                current_repository = updated
+            else:
+                current_repository = reloaded
+            # The guarded evidence write is conditional on the owning Task's
+            # currentness (no second lock: the arbitration/FIFO ordering
+            # invariants keep their documented first tasks-lock), so a Task
+            # that archived while the reads were in flight is the typed
+            # archived-subject outcome — nothing is written (issue #608).
+            with transaction(tx_pool) as conn:
+                locked_evidence = lock_task_issue_evidence(conn, task_id=task.id)
+                if locked_evidence is None:
+                    raise ConflictError(
+                        "the task's owned issue evidence is not available under its exact identity"
+                    )
+                applied, archived_now = update_task_issue_evidence(
+                    conn,
+                    task_id=task.id,
+                    workspace_id=locked_evidence.workspace_id,
+                    repository_id=locked_evidence.repository_id,
+                    github_issue_id=locked_evidence.github_issue_id,
+                    title=facts.title,
+                    state=TaskIssueEvidenceState(facts.state.value),
+                    latest_requirements_fingerprint=facts.requirements_fingerprint,
+                    html_url=facts.html_url,
+                    provider_updated_at=facts.provider_updated_at,
+                )
+            if archived_now:
+                raise ArchivedSubjectError(
+                    "the task archived while its issue observation was in flight"
+                )
+            if not applied:
+                # A true durable no-op: the observation matched the evidence.
+                return CurrentTaskIssueReconciliation(
+                    repository=current_repository,
+                    repository_metadata_changed=metadata_changed,
+                    github_issue_id=locked_evidence.github_issue_id,
+                    issue_number=locked_evidence.issue_number,
+                    title=locked_evidence.title,
+                    state=GitHubIssueState(locked_evidence.state.value),
+                    requirements_fingerprint=(
+                        locked_evidence.latest_requirements_fingerprint or ""
+                    ),
+                    html_url=locked_evidence.html_url,
+                    previous_fingerprint=locked_evidence.latest_requirements_fingerprint,
+                    previous_state=GitHubIssueState(locked_evidence.state.value),
+                    issue_state_changed=False,
+                    requirements_changed=False,
+                    issue_presentation_changed=False,
+                    installation_id=installation_id,
+                    external_github_installation_id=external_installation_id,
+                    fresh_owner_login=repository_observation.owner_login,
+                    fresh_repository_name=repository_observation.name,
+                )
+            previous_fingerprint = locked_evidence.latest_requirements_fingerprint
+            previous_state = GitHubIssueState(locked_evidence.state.value)
+            state_changed = previous_state is not facts.state
+            requirements_changed = previous_fingerprint != facts.requirements_fingerprint
+            return CurrentTaskIssueReconciliation(
+                repository=current_repository,
+                repository_metadata_changed=metadata_changed,
+                github_issue_id=locked_evidence.github_issue_id,
+                issue_number=locked_evidence.issue_number,
+                title=facts.title,
+                state=facts.state,
+                requirements_fingerprint=facts.requirements_fingerprint,
+                html_url=facts.html_url,
+                previous_fingerprint=previous_fingerprint,
+                previous_state=previous_state,
+                issue_state_changed=state_changed,
+                requirements_changed=requirements_changed,
+                issue_presentation_changed=(not state_changed and not requirements_changed),
+                installation_id=installation_id,
+                external_github_installation_id=external_installation_id,
+                fresh_owner_login=repository_observation.owner_login,
+                fresh_repository_name=repository_observation.name,
+            )
 
 
 @dataclass(frozen=True, slots=True)

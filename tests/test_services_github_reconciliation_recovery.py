@@ -61,7 +61,7 @@ from openorc.services.errors import (
     StaleOperationError,
 )
 from openorc.services.github_reconciliation import (
-    RepositoryIssueReconciliation,
+    CurrentTaskIssueReconciliation,
     RepositoryObservationReconciliation,
 )
 from openorc.services.github_reconciliation_recovery import (
@@ -293,7 +293,7 @@ def harness_factory(monkeypatch: pytest.MonkeyPatch):
             harness.refresh_completions,
         )
         monkeypatch.setattr(
-            github_reconciliation, "reconcile_repository_issue", harness.issue_reconcile
+            github_reconciliation, "reconcile_current_task_issue", harness.issue_reconcile
         )
         monkeypatch.setattr(
             canonical_branch,
@@ -544,15 +544,22 @@ def _issue_reconciliation(
     state_changed: bool = False,
     requirements_changed: bool = True,
     previous_fingerprint: str | None = _FINGERPRINT_BASE,
-) -> RepositoryIssueReconciliation:
-    return RepositoryIssueReconciliation(
+) -> CurrentTaskIssueReconciliation:
+    _ = created  # issue #610: evidence updates never create issues
+    return CurrentTaskIssueReconciliation(
         repository=_durable_repository(),
         repository_metadata_changed=False,
-        issue=_durable_issue_projection(fingerprint=fingerprint),
-        issue_created=created,
+        github_issue_id=501,
+        issue_number=51,
+        title="Tracked issue",
+        state=GitHubIssueState.OPEN,
+        requirements_fingerprint=fingerprint,
+        html_url=None,
+        previous_fingerprint=previous_fingerprint,
+        previous_state=None,
         issue_state_changed=state_changed,
         requirements_changed=requirements_changed,
-        previous_fingerprint=previous_fingerprint,
+        issue_presentation_changed=(not state_changed and not requirements_changed),
         installation_id=_INSTALLATION_A,
         external_github_installation_id=_EXTERNAL_INSTALLATION_ID,
         fresh_owner_login="octocat",

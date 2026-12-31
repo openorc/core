@@ -468,12 +468,24 @@ def _sweep_issue_unit(
     be absent through this primitive.
     """
     try:
-        reconciliation = github_reconciliation.reconcile_repository_issue(
+        assert current_task is not None  # the work set is current-Tasks only
+        reconciliation = github_reconciliation.reconcile_current_task_issue(
             pool,
             github,
+            task=current_task,
+            issue_number=issue_number,
+        )
+    except ArchivedSubjectError:
+        # Issue #608: the Task archived while the observation was in flight —
+        # the in-flight result is ignored as a Task mutation; a successful
+        # skip, never a failure and never an archive mutation.
+        return _declined_outcome(
+            GitHubReconciliationSweepFamily.ISSUE,
             workspace_id=workspace_id,
             repository_id=repository_id,
-            issue_number=issue_number,
+            task_id=current_task.id if current_task else None,
+            github_issue_id=github_issue_id,
+            delivery_guid=None,
         )
     except NotFoundError as error:
         return _known_failure_outcome(
@@ -520,8 +532,7 @@ def _sweep_issue_unit(
     drift: bool | None = (
         None
         if current_task is None or current_task.source_requirements_fingerprint is None
-        else reconciliation.issue.requirements_fingerprint
-        != current_task.source_requirements_fingerprint
+        else reconciliation.requirements_fingerprint != current_task.source_requirements_fingerprint
     )
     return GitHubReconciliationSweepOutcome(
         family=GitHubReconciliationSweepFamily.ISSUE,
@@ -529,11 +540,11 @@ def _sweep_issue_unit(
         workspace_id=workspace_id,
         repository_id=repository_id,
         github_issue_id=github_issue_id,
-        issue_created=reconciliation.issue_created,
+        issue_created=False,
         issue_state_changed=reconciliation.issue_state_changed,
         issue_requirements_changed=reconciliation.requirements_changed,
         issue_previous_fingerprint=reconciliation.previous_fingerprint,
-        issue_current_fingerprint=reconciliation.issue.requirements_fingerprint,
+        issue_current_fingerprint=reconciliation.requirements_fingerprint,
         issue_previous_state=reconciliation.previous_state,
         issue_presentation_changed=reconciliation.issue_presentation_changed,
         task_baseline_drift=drift,

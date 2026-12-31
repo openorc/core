@@ -77,7 +77,6 @@ from openorc.domain.blocks import TaskBlock
 from openorc.domain.detached_turns import TaskDetachedTurnReceipt
 from openorc.domain.executions import Execution
 from openorc.domain.gates import OwnerGate
-from openorc.domain.github_issues import GitHubIssueProjection
 from openorc.domain.intents import (
     TaskInterruptIntent,
     TaskPullRequestCloseIntent,
@@ -127,13 +126,13 @@ def _dec_str(value: Decimal | None) -> str | None:
     return None if value is None else format(value, "f")
 
 
-def _issue_summary_to_wire(projection: GitHubIssueProjection) -> GitHubTaskIssueSummaryRead:
+def _issue_summary_to_wire(issue: task_reads.TaskIssueFacts) -> GitHubTaskIssueSummaryRead:
     return GitHubTaskIssueSummaryRead(
-        id=projection.identity.github_issue_id,
-        number=projection.issue_number,
-        title=projection.title,
-        state=projection.state.value,
-        html_url=projection.html_url,
+        id=issue.github_issue_id,
+        number=issue.issue_number,
+        title=issue.title,
+        state=issue.state,
+        html_url=issue.html_url,
     )
 
 

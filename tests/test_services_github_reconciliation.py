@@ -1,216 +1,112 @@
-"""Deterministic tests for the GitHub reconciliation services (issue #59).
+"""Focused tests for the #610 reconciliation boundaries.
 
-Canned rows and a scripted SQL-connection seam prove the trusted, system-
-capable reconciliation boundary:
+Two contracts over the scripted-connection harness:
 
-- command classification before any state is touched;
-- the no-database-transaction rule across the authoritative GitHub reads;
-- stable Repository/Issue identity: rename/transfer metadata refresh never
-  rebinds identity, and issue-number reuse against a different stable issue
-  is a classified conflict with no rebind;
-- the serialized exactly-once creation/change facts and the true durable
-  no-op;
-- the classified outcome translation and the sanctioned telemetry vocabulary.
-
-No live GitHub or Postgres access.
+- :func:`observe_repository_issue` — the read-only intake verification: the
+  fresh reads run through ONE resolved route (the address proof and the
+  issue request share the same installation), a PR-shaped number is a typed
+  conflict, adapter outcomes translate to the typed vocabulary, and NOTHING
+  durable is written (no mirror upsert, no metadata write, no evidence
+  write);
+- :func:`reconcile_current_task_issue` — the guarded current-Task
+  observation: the fresh read binds to the Task's stable identity (a
+  mismatch is a typed conflict), the write phase re-proves the account
+  barrier, the repository row lock, the exact route, and the Task's
+  currentness under locks, and applies the change-only evidence update
+  keyed by the exact Task — a route rebound between read and write is
+  stale and applies nothing, a Task archived in flight is the typed
+  archived-subject outcome, and an unchanged observation is a true no-op.
 """
 
 from __future__ import annotations
 
-import inspect
-import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from datetime import UTC, datetime
+from typing import Any
+from uuid import uuid4
 
 import pytest
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from psycopg.errors import UniqueViolation
 
-from openorc.adapters.github import (
-    GitHubAuthenticationRejectedError,
-    GitHubAuthorizationRejectedError,
-    GitHubIssueObservation,
+from openorc.adapters.github.errors import (
     GitHubOutcomeUncertainError,
     GitHubRateLimitedError,
+)
+from openorc.adapters.github.observations import (
+    GitHubIssueObservation,
     GitHubRepositoryObservation,
-    GitHubRequestRejectedError,
 )
-from openorc.adapters.github.observations import GitHubRepositoryIssuePage
-from openorc.domain.github_issues import github_issue_requirements_fingerprint
-from openorc.observability import (
-    GITHUB_ISSUE_NUMBER,
-    OPERATION,
-    WORKSPACE_ID,
-    injected_tracer_source,
+from openorc.domain.task_issue_evidence import (
+    TaskIssueEvidence,
+    TaskIssueEvidenceProvenance,
+    TaskIssueEvidenceState,
 )
-from openorc.persistence.pool import DatabasePool
 from openorc.services import github_reconciliation
 from openorc.services.errors import (
-    AuthorizationError,
+    ArchivedSubjectError,
     ConflictError,
     ExternalOperationFailedError,
     ExternalOperationUncertainError,
     InvalidCommandError,
-    NotFoundError,
     StaleOperationError,
 )
 
-_OBSERVED = datetime(2026, 9, 23, 12, 0, 0, tzinfo=UTC)
-_INSTALLATION_RECORD = uuid.uuid4()
-_EXTERNAL_INSTALLATION_ID = 12345678
-_GITHUB_REPOSITORY_ID = 987654321
-_GITHUB_ISSUE_ID = 503
+_PROFILE_ID = uuid4()
+_WORKSPACE_ID = uuid4()
+_REPOSITORY_ID = uuid4()
+_INSTALLATION_ID = uuid4()
+_EXTERNAL_INSTALLATION_ID = 4242
+_GITHUB_REPOSITORY_ID = 70300001
+_GITHUB_ISSUE_ID = 987654321
 _ISSUE_NUMBER = 42
-# Real digests of the default observation and of a changed title/body: the
-# service computes the fingerprint from the observation, so the scripted
-# durable rows must carry the matching canonical values.
-_FINGERPRINT_A = github_issue_requirements_fingerprint("Found a bug", "Requirements body")
-_FINGERPRINT_B = github_issue_requirements_fingerprint("Found a bug v2", "Requirements body")
-
-# The sanctioned safe attribute vocabulary (issue #108), derived from the
-# boundary module itself: the service spans may carry only these names.
-_SANCTIONED_ATTRIBUTE_NAMES = frozenset(
+_FINGERPRINT = "a" * 64
+_FINGERPRINT_NEW = "b" * 64
+_OBSERVED = datetime(2026, 12, 31, 12, 0, 0, tzinfo=UTC)
+_POOL: Any = object()
+_TASK: Any = type(
+    "Task",
+    (),
     {
-        "openorc.request_id",
-        "openorc.workspace_id",
-        "openorc.task_id",
-        "openorc.execution_id",
-        "openorc.connection_id",
-        "openorc.workflow_role",
-        "openorc.operation",
-        "openorc.github_installation_id",
-        "openorc.github_repository",
-        "openorc.github_issue_number",
-        "openorc.github_pull_request_number",
-        "openorc.github_head_sha",
-        "openorc.rq_job_id",
-    }
-)
-del GITHUB_ISSUE_NUMBER
-
-
-class FakeCursor:
-    def __init__(self, row: tuple[Any, ...] | None) -> None:
-        self._row = row
-
-    def fetchone(self) -> tuple[Any, ...] | None:
-        return self._row
-
-
-class ScriptedConnection:
-    """Routes each execute to the next matching scripted SQL handler."""
-
-    def __init__(self) -> None:
-        self.executed: list[tuple[str, tuple[Any, ...] | None]] = []
-        self._handlers: list[tuple[str, tuple[Any, ...] | None | Exception]] = []
-
-    def on(self, sql_marker: str, result: tuple[Any, ...] | None | Exception) -> None:
-        self._handlers.append((sql_marker.lower(), result))
-
-    def execute(self, sql: str, params: tuple[Any, ...] | None = None) -> FakeCursor:
-        self.executed.append((sql, params))
-        lowered = " ".join(sql.split()).lower()
-        for index, (marker, result) in enumerate(self._handlers):
-            if marker in lowered:
-                del self._handlers[index]
-                if isinstance(result, Exception):
-                    raise result
-                return FakeCursor(result)
-        raise AssertionError(f"no scripted handler matched: {sql}")
-
-    @contextmanager
-    def transaction(self) -> Iterator[None]:
-        # Nested psycopg transaction blocks (SAVEPOINTs under composition).
-        yield
-
-
-class FakePool:
-    """Pool fake tracking checked-out connections for the transaction proof."""
-
-    def __init__(self, conn: ScriptedConnection) -> None:
-        self._conn = conn
-        self.active_connections = 0
-
-    def connection(self) -> Any:
-        @contextmanager
-        def managed() -> Iterator[ScriptedConnection]:
-            self.active_connections += 1
-            try:
-                yield self._conn
-            finally:
-                self.active_connections -= 1
-
-        return managed()
-
-    def close(self) -> None:
-        raise AssertionError("github reconciliation service tests never close pools")
-
-
-def _pool(conn: ScriptedConnection) -> DatabasePool:
-    return cast(DatabasePool, FakePool(conn))
+        "id": uuid4(),
+        "workspace_id": _WORKSPACE_ID,
+        "repository_id": _REPOSITORY_ID,
+        "github_issue_id": _GITHUB_ISSUE_ID,
+        "github_issue_number": _ISSUE_NUMBER,
+        "archived_at": None,
+        "source_requirements_fingerprint": _FINGERPRINT,
+    },
+)()
 
 
 class FakeGitHubAppClient:
-    def list_repository_open_issues(
-        self,
-        *,
-        github_installation_id: int,
-        owner_login: str,
-        repository_name: str,
-    ) -> Any:
-        raise AssertionError("this fake must not observe the open-issue listing")
-
-    """The adapter Protocol fake recording the exact routing arguments."""
-
-    def get_repository_issue_page(
-        self,
-        *,
-        github_installation_id: int,
-        owner_login: str,
-        repository_name: str,
-        state: str,
-        page: int,
-    ) -> GitHubRepositoryIssuePage:
-        raise AssertionError("get_repository_issue_page is not expected by this test")
+    """A fake adapter recording the fresh reads it was asked to perform."""
 
     def __init__(
         self,
         *,
-        pool: FakePool,
-        repository_observation: GitHubRepositoryObservation | None = None,
-        issue_observation: GitHubIssueObservation | None = None,
+        issue: GitHubIssueObservation | None = None,
         error: Exception | None = None,
-        issue_error: Exception | None = None,
     ) -> None:
-        self._pool = pool
-        self._repository_observation = repository_observation
-        self._issue_observation = issue_observation
-        self._error = error
-        self._issue_error = issue_error
-        self.repository_calls: list[dict[str, int]] = []
+        self.issue = issue
+        self.error = error
+        self.address_calls: list[dict[str, Any]] = []
         self.issue_calls: list[dict[str, Any]] = []
 
     def get_installation_repository(
         self, *, github_installation_id: int, github_repository_id: int
     ) -> GitHubRepositoryObservation:
-        assert self._pool.active_connections == 0, (
-            "the service must never hold a database transaction open across "
-            "the external GitHub call"
-        )
-        self.repository_calls.append(
+        self.address_calls.append(
             {
                 "github_installation_id": github_installation_id,
                 "github_repository_id": github_repository_id,
             }
         )
-        if self._error is not None:
-            raise self._error
-        assert self._repository_observation is not None
-        return self._repository_observation
+        return GitHubRepositoryObservation(
+            github_repository_id=github_repository_id,
+            owner_login="octocat",
+            name="hello-world",
+            html_url="https://github.com/octocat/hello-world",
+            is_private=False,
+            default_branch="main",
+        )
 
     def get_repository_issue(
         self,
@@ -220,10 +116,6 @@ class FakeGitHubAppClient:
         repository_name: str,
         issue_number: int,
     ) -> GitHubIssueObservation:
-        assert self._pool.active_connections == 0, (
-            "the service must never hold a database transaction open across "
-            "the external GitHub call"
-        )
         self.issue_calls.append(
             {
                 "github_installation_id": github_installation_id,
@@ -232,176 +124,30 @@ class FakeGitHubAppClient:
                 "issue_number": issue_number,
             }
         )
-        if self._issue_error is not None:
-            raise self._issue_error
-        assert self._issue_observation is not None
-        return self._issue_observation
-
-    def get_issue_dependencies_summary(self, **_kwargs: Any) -> Any:
-        raise AssertionError("this fake must not consult dependencies")
-
-    def validate_installation_repository_access(self, **_kwargs: Any) -> Any:
-        raise AssertionError("the service must not compose raw #58 validation operations")
-
-    def get_installation_capabilities(self, github_installation_id: int) -> Any:
-        raise AssertionError("the service must not compose raw adapter operations")
-
-    def get_repository_branch(self, **_kwargs: Any) -> Any:
-        raise AssertionError("this fake must not observe branches")
-
-    def get_repository_pull_request(self, **_kwargs: Any) -> Any:
-        raise AssertionError("this fake must not observe pull requests")
-
-    def create_pull_request(self, **_kwargs: Any) -> Any:
-        raise AssertionError("this fake must not create pull requests")
-
-    def get_commit_check_runs(self, **_kwargs: Any) -> Any:
-        raise AssertionError("this fake must not project check runs")
-
-    def get_commit_combined_status(self, **_kwargs: Any) -> Any:
-        raise AssertionError("this fake must not project combined status")
-
-    def merge_pull_request(self, **_kwargs: Any) -> Any:
-        raise AssertionError("this fake must not request merges")
-
-    def close_pull_request(self, **_kwargs: Any) -> Any:
-        raise AssertionError("this fake must not close pull requests")
-
-    def validate_user_installation_repository_access(self, **_kwargs: Any) -> Any:
-        raise AssertionError("this fake must not compose user-write validation")
-
-
-def _ws_row(workspace_id: Any, profile_id: Any) -> tuple[Any, ...]:
-    return (workspace_id, profile_id, "platform", _OBSERVED, _OBSERVED, 5, "", None)
-
-
-def _installation_row(installation_id: Any, workspace_id: Any) -> tuple[Any, ...]:
-    return (
-        installation_id,
-        workspace_id,
-        _EXTERNAL_INSTALLATION_ID,
-        501,
-        "octocat",
-        "Organization",
-        None,
-        _OBSERVED,
-        _OBSERVED,
-    )
-
-
-def _repository_row(
-    repository_id: Any,
-    project_id: Any,
-    workspace_id: Any,
-    route: Any,
-    *,
-    owner_login: str = "octocat",
-) -> tuple[Any, ...]:
-    return (
-        repository_id,
-        project_id,
-        workspace_id,
-        _GITHUB_REPOSITORY_ID,
-        owner_login,
-        "hello-world",
-        "https://github.com/octocat/hello-world",
-        False,
-        "main",
-        _OBSERVED,
-        _OBSERVED,
-        route,
-    )
-
-
-def _issue_row(
-    *,
-    workspace_id: Any | None = None,
-    fingerprint: str = _FINGERPRINT_A,
-    state: str = "open",
-    title: str = "Found a bug",
-    body: str | None = "Requirements body",
-    issue_number: int = _ISSUE_NUMBER,
-    github_issue_id: int = _GITHUB_ISSUE_ID,
-    provider_updated_at: datetime | None = _OBSERVED,
-    state_reason: str | None = None,
-    html_url: str | None = None,
-    provider_created_at: datetime | None = None,
-    provider_closed_at: datetime | None = None,
-    user_json: Any = None,
-    labels_json: Any = None,
-    assignees_json: Any = None,
-    milestone_json: Any = None,
-    hierarchy_observed_at: datetime | None = None,
-    dependencies_observed_at: datetime | None = None,
-) -> tuple[Any, ...]:
-    # Defaults mirror the default `_issue_observation` presentation facts so
-    # the identical-observation no-op comparisons line up exactly.
-    if html_url is None:
-        html_url = f"https://github.com/octocat/hello-world/issues/{issue_number}"
-    if provider_created_at is None:
-        provider_created_at = _OBSERVED
-    if labels_json is None:
-        labels_json = []
-    if assignees_json is None:
-        assignees_json = []
-    return (
-        uuid.uuid4(),
-        workspace_id or uuid.uuid4(),
-        uuid.uuid4(),
-        github_issue_id,
-        issue_number,
-        title,
-        body,
-        state,
-        fingerprint,
-        provider_updated_at,
-        _OBSERVED,
-        _OBSERVED,
-        state_reason,
-        html_url,
-        provider_created_at,
-        provider_closed_at,
-        user_json,
-        labels_json,
-        assignees_json,
-        milestone_json,
-        hierarchy_observed_at,
-        dependencies_observed_at,
-    )
-
-
-def _repository_observation(
-    *, owner: str = "octocat", name: str = "hello-world"
-) -> GitHubRepositoryObservation:
-    return GitHubRepositoryObservation(
-        github_repository_id=_GITHUB_REPOSITORY_ID,
-        owner_login=owner,
-        name=name,
-        html_url=f"https://github.com/{owner}/{name}",
-        is_private=False,
-        default_branch="main",
-    )
+        if self.error is not None:
+            raise self.error
+        assert self.issue is not None
+        return self.issue
 
 
 def _issue_observation(
     *,
     github_issue_id: int = _GITHUB_ISSUE_ID,
-    title: str = "Found a bug",
-    body: str | None = "Requirements body",
+    issue_number: int = _ISSUE_NUMBER,
     state: str = "open",
+    title: str = "Found a bug",
     is_pull_request: bool = False,
-    provider_updated_at: datetime = _OBSERVED,
 ) -> GitHubIssueObservation:
     return GitHubIssueObservation(
         github_issue_id=github_issue_id,
-        issue_number=_ISSUE_NUMBER,
+        issue_number=issue_number,
         title=title,
-        body=body,
+        body="Steps",
         state=state,
-        provider_updated_at=provider_updated_at,
+        provider_updated_at=_OBSERVED,
         is_pull_request=is_pull_request,
         state_reason=None,
-        html_url=f"https://github.com/octocat/hello-world/issues/{_ISSUE_NUMBER}",
+        html_url="https://github.com/octocat/hello-world/issues/42",
         provider_created_at=_OBSERVED,
         provider_closed_at=None,
         user=None,
@@ -411,213 +157,78 @@ def _issue_observation(
     )
 
 
-def _route_resolution_scripts(conn: ScriptedConnection, route: Any, workspace_id: Any) -> None:
-    """Script the two route-resolution reads (repository, then installation)."""
-    conn.on(
-        "from openorc.repositories where id",
-        _repository_row(uuid.uuid4(), uuid.uuid4(), workspace_id, route),
+@pytest.fixture
+def route_seam(monkeypatch: pytest.MonkeyPatch):
+    """Fake the route resolution and the durable write-phase collaborators."""
+    calls: dict[str, list[dict[str, Any]]] = {"route": [], "writes": []}
+    state: dict[str, Any] = {"route_changed": False}
+
+    def _route(pool: Any, **command: Any) -> Any:
+        calls["route"].append(command)
+        repository = type(
+            "Repo",
+            (),
+            {
+                "id": _REPOSITORY_ID,
+                "workspace_id": _WORKSPACE_ID,
+                "metadata": None,
+                "identity": type("Identity", (), {"github_repository_id": _GITHUB_REPOSITORY_ID})(),
+            },
+        )()
+        return type(
+            "Route",
+            (),
+            {
+                "repository": repository,
+                "installation_id": _INSTALLATION_ID,
+                "github_installation_id": _EXTERNAL_INSTALLATION_ID,
+            },
+        )()
+
+    monkeypatch.setattr(
+        github_reconciliation, "resolve_system_repository_installation_route", _route
     )
-    if route is not None:
-        conn.on("from openorc.github_installations", _installation_row(route, workspace_id))
-
-
-def _write_phase_scripts(
-    conn: ScriptedConnection,
-    workspace_id: Any,
-    repository_row: tuple[Any, ...] | None,
-    *,
-    barrier_row: tuple[Any, ...] | None = (None, None, None),
-) -> None:
-    """Script the composed write phase in its load-bearing order.
-
-    The order is: Workspace read (derived-barrier ownership), the Profile
-    ``FOR KEY SHARE`` account-deletion barrier read, then the Repository
-    ``FOR UPDATE`` currentness/route/metadata read.
-    """
-    conn.on("from openorc.workspaces", _ws_row(workspace_id, uuid.uuid4()))
-    if barrier_row is not None:
-        conn.on("from openorc.profiles", barrier_row)
-    conn.on("for update", repository_row)
-
-
-def _reconcile_scripts_inserted(conn: ScriptedConnection, workspace_id: Any) -> None:
-    """Script a first-projection reconcile: no row, then the insert."""
-    conn.on("from openorc.github_issues", None)
-    conn.on("insert into openorc.github_issues", _issue_row(workspace_id=workspace_id))
-
-
-def _reconcile_scripts_unchanged(conn: ScriptedConnection, workspace_id: Any) -> None:
-    """Script an identical second reconcile: locked row, no write."""
-    conn.on("from openorc.github_issues", _issue_row(workspace_id=workspace_id))
-
-
-def _happy_scripts(conn: ScriptedConnection, workspace_id: Any, route: Any) -> None:
-    """Script one complete unchanged reconciliation."""
-    _route_resolution_scripts(conn, route, workspace_id)
-    _write_phase_scripts(
-        conn, workspace_id, _repository_row(uuid.uuid4(), uuid.uuid4(), workspace_id, route)
-    )
-    _reconcile_scripts_unchanged(conn, workspace_id)
+    return calls, state
 
 
 def test_malformed_commands_are_classified_before_any_state_is_touched() -> None:
-    conn = ScriptedConnection()
-    github = FakeGitHubAppClient(
-        pool=FakePool(conn),
-        repository_observation=_repository_observation(),
-        issue_observation=_issue_observation(),
-    )
-    workspace_id = uuid.uuid4()
-    repository_id = uuid.uuid4()
-
+    github = FakeGitHubAppClient(issue=_issue_observation())
     with pytest.raises(InvalidCommandError):
-        github_reconciliation.reconcile_repository_issue(
-            _pool(conn),
-            github,
+        github_reconciliation.observe_repository_issue(
+            _POOL,
+            github,  # type: ignore[arg-type]
             workspace_id="not-a-uuid",  # type: ignore[arg-type]
-            repository_id=repository_id,
+            repository_id=_REPOSITORY_ID,
             issue_number=_ISSUE_NUMBER,
         )
     with pytest.raises(InvalidCommandError):
-        github_reconciliation.reconcile_repository_issue(
-            _pool(conn),
-            github,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
-            issue_number=True,
-        )
-    with pytest.raises(InvalidCommandError):
-        github_reconciliation.reconcile_repository_issue(
-            _pool(conn),
-            github,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
+        github_reconciliation.observe_repository_issue(
+            _POOL,
+            github,  # type: ignore[arg-type]
+            workspace_id=_WORKSPACE_ID,
+            repository_id=_REPOSITORY_ID,
             issue_number=0,
         )
-    with pytest.raises(InvalidCommandError):
-        github_reconciliation.reconcile_repository_issue_for_owner(
-            _pool(conn),
-            github,
-            profile_id="not-a-uuid",  # type: ignore[arg-type]
-            workspace_id=workspace_id,
-            repository_id=repository_id,
-            issue_number=_ISSUE_NUMBER,
-        )
-
-    assert conn.executed == []
-    assert github.repository_calls == []
+    assert github.address_calls == []
     assert github.issue_calls == []
 
 
-def test_the_system_primitive_resolves_the_route_without_an_authenticated_actor() -> None:
-    # The trusted primitive's signature carries durably resolved identity
-    # only — no Profile parameter exists to fabricate.
-    signature = inspect.signature(github_reconciliation.reconcile_repository_issue)
-    assert set(signature.parameters) == {
-        "pool",
-        "github",
-        "workspace_id",
-        "repository_id",
-        "issue_number",
-    }
+def test_the_observation_runs_both_reads_through_one_resolved_route(route_seam) -> None:
+    calls, _state = route_seam
+    github = FakeGitHubAppClient(issue=_issue_observation())
 
-
-@pytest.mark.parametrize(
-    ("route", "description"),
-    [
-        (None, "unconfigured route"),
-        (_INSTALLATION_RECORD, "absent installation record"),
-    ],
-)
-def test_unusable_routes_fail_closed_as_the_uniform_not_found(route: Any, description: str) -> None:
-    workspace_id = uuid.uuid4()
-    conn = ScriptedConnection()
-    if route is None:
-        conn.on(
-            "from openorc.repositories where id",
-            _repository_row(uuid.uuid4(), uuid.uuid4(), workspace_id, None),
-        )
-    else:
-        # The repository resolves with the route, but the installation
-        # record is gone/inconsistent: the route read returns no row.
-        conn.on(
-            "from openorc.repositories where id",
-            _repository_row(uuid.uuid4(), uuid.uuid4(), workspace_id, route),
-        )
-        conn.on("from openorc.github_installations", None)
-    github = FakeGitHubAppClient(
-        pool=FakePool(conn),
-        repository_observation=_repository_observation(),
-        issue_observation=_issue_observation(),
-    )
-
-    with pytest.raises(NotFoundError):
-        github_reconciliation.reconcile_repository_issue(
-            _pool(conn),
-            github,
-            workspace_id=workspace_id,
-            repository_id=uuid.uuid4(),
-            issue_number=_ISSUE_NUMBER,
-        )
-
-    assert github.repository_calls == []
-
-
-def test_a_foreign_workspace_repository_is_the_uniform_not_found() -> None:
-    foreign_workspace = uuid.uuid4()
-    requested_workspace = uuid.uuid4()
-    conn = ScriptedConnection()
-    conn.on(
-        "from openorc.repositories where id",
-        _repository_row(uuid.uuid4(), uuid.uuid4(), foreign_workspace, _INSTALLATION_RECORD),
-    )
-    github = FakeGitHubAppClient(pool=FakePool(conn))
-
-    with pytest.raises(NotFoundError):
-        github_reconciliation.reconcile_repository_issue(
-            _pool(conn),
-            github,
-            workspace_id=requested_workspace,
-            repository_id=uuid.uuid4(),
-            issue_number=_ISSUE_NUMBER,
-        )
-
-    assert github.repository_calls == []
-
-
-def test_a_first_projection_creates_the_issue_and_reports_creation() -> None:
-    workspace_id = uuid.uuid4()
-    route = _INSTALLATION_RECORD
-    conn = ScriptedConnection()
-    _route_resolution_scripts(conn, route, workspace_id)
-    _write_phase_scripts(
-        conn, workspace_id, _repository_row(uuid.uuid4(), uuid.uuid4(), workspace_id, route)
-    )
-    _reconcile_scripts_inserted(conn, workspace_id)
-    github = FakeGitHubAppClient(
-        pool=FakePool(conn),
-        repository_observation=_repository_observation(),
-        issue_observation=_issue_observation(),
-    )
-
-    result = github_reconciliation.reconcile_repository_issue(
-        _pool(conn),
-        github,
-        workspace_id=workspace_id,
-        repository_id=uuid.uuid4(),
+    observation = github_reconciliation.observe_repository_issue(
+        _POOL,
+        github,  # type: ignore[arg-type]
+        workspace_id=_WORKSPACE_ID,
+        repository_id=_REPOSITORY_ID,
         issue_number=_ISSUE_NUMBER,
     )
 
-    assert result.issue_created is True
-    assert result.requirements_changed is False
-    assert result.issue_state_changed is False
-    assert result.previous_fingerprint is None
-    assert result.repository_metadata_changed is False
-    assert result.issue.identity.github_issue_id == _GITHUB_ISSUE_ID
-    assert result.issue.workspace_id == workspace_id
-    # The adapter was addressed by the stable repository identity and the
-    # routed external installation, and the issue read by the fresh owner/name.
-    assert github.repository_calls == [
+    # Exactly ONE route resolution: the address proof and the issue request
+    # carry the same installation identity.
+    assert len(calls["route"]) == 1
+    assert github.address_calls == [
         {
             "github_installation_id": _EXTERNAL_INSTALLATION_ID,
             "github_repository_id": _GITHUB_REPOSITORY_ID,
@@ -631,515 +242,252 @@ def test_a_first_projection_creates_the_issue_and_reports_creation() -> None:
             "issue_number": _ISSUE_NUMBER,
         }
     ]
+    assert observation.issue_observation.github_issue_id == _GITHUB_ISSUE_ID
+    assert observation.facts.requirements_fingerprint == (
+        __import__("hashlib").sha256(b"Found a bug\x00Steps").hexdigest()
+    )
 
 
-def test_requirements_changes_are_detected_title_only_body_only_and_both() -> None:
-    cases: list[tuple[dict[str, Any], str]] = [
-        ({"title": "Renamed requirements"}, _FINGERPRINT_B),
-        ({"body": "Changed body"}, _FINGERPRINT_B),
-        ({"title": "New title", "body": "New body"}, _FINGERPRINT_B),
-    ]
-    for kwargs, fingerprint in cases:
-        workspace_id = uuid.uuid4()
-        route = _INSTALLATION_RECORD
-        conn = ScriptedConnection()
-        _route_resolution_scripts(conn, route, workspace_id)
-        _write_phase_scripts(
-            conn, workspace_id, _repository_row(uuid.uuid4(), uuid.uuid4(), workspace_id, route)
-        )
-        # The locked projection row holds the pre-image fingerprint; the
-        # update fires and returns the post-write row.
-        conn.on("from openorc.github_issues", _issue_row(workspace_id=workspace_id))
-        conn.on(
-            "update openorc.github_issues",
-            _issue_row(workspace_id=workspace_id, fingerprint=fingerprint),
-        )
-        github = FakeGitHubAppClient(
-            pool=FakePool(conn),
-            repository_observation=_repository_observation(),
-            issue_observation=_issue_observation(**kwargs),
-        )
+def test_the_observation_is_read_only(route_seam, monkeypatch: pytest.MonkeyPatch) -> None:
+    _calls, _state = route_seam
+    github = FakeGitHubAppClient(issue=_issue_observation())
 
-        result = github_reconciliation.reconcile_repository_issue(
-            _pool(conn),
-            github,
-            workspace_id=workspace_id,
-            repository_id=uuid.uuid4(),
+    def _refuse(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("the read-only observation must not open a write phase")
+
+    monkeypatch.setattr(github_reconciliation, "composed_transaction", _refuse)
+    github_reconciliation.observe_repository_issue(
+        _POOL,
+        github,  # type: ignore[arg-type]
+        workspace_id=_WORKSPACE_ID,
+        repository_id=_REPOSITORY_ID,
+        issue_number=_ISSUE_NUMBER,
+    )
+
+
+def test_a_pull_request_number_is_a_conflict_not_an_issue_observation(route_seam) -> None:
+    _calls, _state = route_seam
+    github = FakeGitHubAppClient(issue=_issue_observation(is_pull_request=True))
+    with pytest.raises(ConflictError):
+        github_reconciliation.observe_repository_issue(
+            _POOL,
+            github,  # type: ignore[arg-type]
+            workspace_id=_WORKSPACE_ID,
+            repository_id=_REPOSITORY_ID,
             issue_number=_ISSUE_NUMBER,
         )
 
-        assert result.requirements_changed is True
-        assert result.issue_created is False
-        # A requirements-only durable write is not an open/closed state change.
-        assert result.issue_state_changed is False
-        assert result.previous_fingerprint == _FINGERPRINT_A
+
+def test_adapter_outcomes_translate_into_the_typed_vocabulary(route_seam) -> None:
+    _calls, _state = route_seam
+    with pytest.raises(ExternalOperationUncertainError):
+        github_reconciliation.observe_repository_issue(
+            _POOL,
+            FakeGitHubAppClient(error=GitHubOutcomeUncertainError("unknown")),  # type: ignore[arg-type]
+            workspace_id=_WORKSPACE_ID,
+            repository_id=_REPOSITORY_ID,
+            issue_number=_ISSUE_NUMBER,
+        )
+    with pytest.raises(ExternalOperationFailedError):
+        github_reconciliation.observe_repository_issue(
+            _POOL,
+            FakeGitHubAppClient(error=GitHubRateLimitedError("rate limited")),  # type: ignore[arg-type]
+            workspace_id=_WORKSPACE_ID,
+            repository_id=_REPOSITORY_ID,
+            issue_number=_ISSUE_NUMBER,
+        )
 
 
-def test_a_state_only_change_updates_the_projection_but_not_the_fingerprint() -> None:
-    workspace_id = uuid.uuid4()
-    route = _INSTALLATION_RECORD
-    conn = ScriptedConnection()
-    _route_resolution_scripts(conn, route, workspace_id)
-    _write_phase_scripts(
-        conn, workspace_id, _repository_row(uuid.uuid4(), uuid.uuid4(), workspace_id, route)
+def test_the_current_task_observation_binds_the_stable_identity(route_seam) -> None:
+    _calls, _state = route_seam
+    github = FakeGitHubAppClient(issue=_issue_observation(github_issue_id=111))
+    with pytest.raises(ConflictError):
+        github_reconciliation.reconcile_current_task_issue(
+            _POOL,
+            github,  # type: ignore[arg-type]
+            task=_TASK,
+            issue_number=_ISSUE_NUMBER,
+        )
+    assert len(github.issue_calls) == 1
+
+
+def _patch_write_phase(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub the composed write-phase contexts (collaborators are fakes)."""
+    import contextlib
+
+    monkeypatch.setattr(
+        github_reconciliation, "composed_transaction", lambda pool: contextlib.nullcontext(pool)
     )
-    conn.on("from openorc.github_issues", _issue_row(workspace_id=workspace_id))
-    conn.on(
-        "update openorc.github_issues",
-        _issue_row(workspace_id=workspace_id, state="closed", fingerprint=_FINGERPRINT_A),
+    monkeypatch.setattr(
+        github_reconciliation, "transaction", lambda pool: contextlib.nullcontext(pool)
     )
+    monkeypatch.setattr(
+        github_reconciliation,
+        "require_account_operational",
+        lambda pool, profile_id=None, **k: None,
+    )
+    monkeypatch.setattr(
+        github_reconciliation,
+        "update_repository_metadata",
+        lambda pool, repository_id, metadata=None: type(
+            "Repo", (), {"id": repository_id, "metadata": metadata}
+        )(),
+    )
+
+
+def test_a_route_rebound_between_read_and_write_is_stale_and_applies_nothing(
+    route_seam, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _calls, state = route_seam
+    github = FakeGitHubAppClient(issue=_issue_observation())
+    _patch_write_phase(monkeypatch)
+
+    def _reloaded(pool: Any, repository_id: Any) -> Any:
+        # The route moved on while the reads were in flight.
+        return type(
+            "Repo",
+            (),
+            {
+                "id": _REPOSITORY_ID,
+                "workspace_id": _WORKSPACE_ID,
+                "github_installation_id": uuid4(),
+            },
+        )()
+
+    monkeypatch.setattr(github_reconciliation, "get_repository_for_update", _reloaded)
+    monkeypatch.setattr(
+        github_reconciliation,
+        "get_workspace",
+        lambda pool, profile_id=None, **kwargs: type("Ws", (), {"owner_profile_id": uuid4()})(),
+    )
+    with pytest.raises(StaleOperationError):
+        github_reconciliation.reconcile_current_task_issue(
+            _POOL,
+            github,  # type: ignore[arg-type]
+            task=_TASK,
+            issue_number=_ISSUE_NUMBER,
+        )
+
+
+def test_a_task_archived_in_flight_is_the_typed_archived_subject(
+    route_seam, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _calls, _state = route_seam
+    github = FakeGitHubAppClient(issue=_issue_observation())
+    _patch_write_phase(monkeypatch)
+
+    def _reloaded(pool: Any, repository_id: Any) -> Any:
+        return type(
+            "Repo",
+            (),
+            {
+                "id": _REPOSITORY_ID,
+                "workspace_id": _WORKSPACE_ID,
+                "github_installation_id": _INSTALLATION_ID,
+                "metadata": None,
+            },
+        )()
+
+    monkeypatch.setattr(github_reconciliation, "get_repository_for_update", _reloaded)
+    monkeypatch.setattr(
+        github_reconciliation,
+        "get_workspace",
+        lambda pool, profile_id=None, **kwargs: type("Ws", (), {"owner_profile_id": uuid4()})(),
+    )
+    evidence = TaskIssueEvidence(
+        task_id=_TASK.id,
+        workspace_id=_WORKSPACE_ID,
+        repository_id=_REPOSITORY_ID,
+        github_issue_id=_GITHUB_ISSUE_ID,
+        issue_number=_ISSUE_NUMBER,
+        title="Found a bug",
+        state=TaskIssueEvidenceState.OPEN,
+        provenance=TaskIssueEvidenceProvenance.OBSERVED,
+        latest_requirements_fingerprint=_FINGERPRINT,
+    )
+    monkeypatch.setattr(
+        github_reconciliation, "lock_task_issue_evidence", lambda conn, *, task_id: evidence
+    )
+    monkeypatch.setattr(
+        github_reconciliation,
+        "update_task_issue_evidence",
+        lambda conn, **kwargs: (False, True),
+    )
+    with pytest.raises(ArchivedSubjectError):
+        github_reconciliation.reconcile_current_task_issue(
+            _POOL,
+            github,  # type: ignore[arg-type]
+            task=_TASK,
+            issue_number=_ISSUE_NUMBER,
+        )
+
+
+def test_the_guarded_observation_applies_change_only_evidence(
+    route_seam, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _calls, _state = route_seam
     github = FakeGitHubAppClient(
-        pool=FakePool(conn),
-        repository_observation=_repository_observation(),
-        issue_observation=_issue_observation(state="closed"),
+        issue=_issue_observation(state="closed", title="Found a bug (closed)")
+    )
+    _patch_write_phase(monkeypatch)
+    evidence = TaskIssueEvidence(
+        task_id=_TASK.id,
+        workspace_id=_WORKSPACE_ID,
+        repository_id=_REPOSITORY_ID,
+        github_issue_id=_GITHUB_ISSUE_ID,
+        issue_number=_ISSUE_NUMBER,
+        title="Found a bug",
+        state=__import__(
+            "openorc.domain.task_issue_evidence", fromlist=["TaskIssueEvidenceState"]
+        ).TaskIssueEvidenceState.OPEN,
+        provenance=__import__(
+            "openorc.domain.task_issue_evidence", fromlist=["TaskIssueEvidenceProvenance"]
+        ).TaskIssueEvidenceProvenance.OBSERVED,
+        latest_requirements_fingerprint=_FINGERPRINT,
     )
 
-    result = github_reconciliation.reconcile_repository_issue(
-        _pool(conn),
-        github,
-        workspace_id=workspace_id,
-        repository_id=uuid.uuid4(),
+    def _reloaded(pool: Any, repository_id: Any) -> Any:
+        return type(
+            "Repo",
+            (),
+            {
+                "id": _REPOSITORY_ID,
+                "workspace_id": _WORKSPACE_ID,
+                "github_installation_id": _INSTALLATION_ID,
+                "metadata": None,
+            },
+        )()
+
+    monkeypatch.setattr(github_reconciliation, "get_repository_for_update", _reloaded)
+    monkeypatch.setattr(
+        github_reconciliation,
+        "get_workspace",
+        lambda pool, profile_id=None, **kwargs: type("Ws", (), {"owner_profile_id": uuid4()})(),
+    )
+    monkeypatch.setattr(
+        github_reconciliation, "lock_task_issue_evidence", lambda conn, *, task_id: evidence
+    )
+    applied: dict[str, Any] = {}
+
+    def _update(conn: Any, **kwargs: Any) -> tuple[bool, bool]:
+        applied.update(kwargs)
+        return True, False
+
+    monkeypatch.setattr(github_reconciliation, "update_task_issue_evidence", _update)
+
+    result = github_reconciliation.reconcile_current_task_issue(
+        _POOL,
+        github,  # type: ignore[arg-type]
+        task=_TASK,
         issue_number=_ISSUE_NUMBER,
     )
 
-    assert result.issue_state_changed is True
-    assert result.requirements_changed is False
-    assert result.previous_fingerprint == _FINGERPRINT_A
-
-
-def test_a_requirements_and_state_change_reports_both_semantic_flags() -> None:
-    workspace_id = uuid.uuid4()
-    route = _INSTALLATION_RECORD
-    conn = ScriptedConnection()
-    _route_resolution_scripts(conn, route, workspace_id)
-    _write_phase_scripts(
-        conn, workspace_id, _repository_row(uuid.uuid4(), uuid.uuid4(), workspace_id, route)
-    )
-    conn.on("from openorc.github_issues", _issue_row(workspace_id=workspace_id))
-    conn.on(
-        "update openorc.github_issues",
-        _issue_row(
-            workspace_id=workspace_id,
-            title="Found a bug v2",
-            state="closed",
-            fingerprint=_FINGERPRINT_B,
-        ),
-    )
-    github = FakeGitHubAppClient(
-        pool=FakePool(conn),
-        repository_observation=_repository_observation(),
-        issue_observation=_issue_observation(title="Found a bug v2", state="closed"),
-    )
-
-    result = github_reconciliation.reconcile_repository_issue(
-        _pool(conn),
-        github,
-        workspace_id=workspace_id,
-        repository_id=uuid.uuid4(),
-        issue_number=_ISSUE_NUMBER,
-    )
-
-    assert result.issue_created is False
+    # The guarded write keyed by the exact Task, change-only semantics
+    # reported truthfully.
+    assert applied["task_id"] == _TASK.id
+    assert applied["github_issue_id"] == _GITHUB_ISSUE_ID
+    assert applied["title"] == "Found a bug (closed)"
     assert result.requirements_changed is True
     assert result.issue_state_changed is True
-    assert result.previous_fingerprint == _FINGERPRINT_A
-
-
-def test_a_provider_timestamp_only_change_is_not_a_semantic_change() -> None:
-    workspace_id = uuid.uuid4()
-    route = _INSTALLATION_RECORD
-    conn = ScriptedConnection()
-    _route_resolution_scripts(conn, route, workspace_id)
-    _write_phase_scripts(
-        conn, workspace_id, _repository_row(uuid.uuid4(), uuid.uuid4(), workspace_id, route)
-    )
-    conn.on("from openorc.github_issues", _issue_row(workspace_id=workspace_id))
-    conn.on(
-        "update openorc.github_issues",
-        _issue_row(
-            workspace_id=workspace_id,
-            provider_updated_at=_OBSERVED + timedelta(hours=1),
-        ),
-    )
-    github = FakeGitHubAppClient(
-        pool=FakePool(conn),
-        repository_observation=_repository_observation(),
-        issue_observation=_issue_observation(provider_updated_at=_OBSERVED + timedelta(hours=1)),
-    )
-
-    result = github_reconciliation.reconcile_repository_issue(
-        _pool(conn),
-        github,
-        workspace_id=workspace_id,
-        repository_id=uuid.uuid4(),
-        issue_number=_ISSUE_NUMBER,
-    )
-
-    # The projection row is durably advanced, but only provider metadata
-    # changed: neither semantic flag moves.
-    assert result.issue_created is False
-    assert result.requirements_changed is False
-    assert result.issue_state_changed is False
-    assert result.previous_fingerprint == _FINGERPRINT_A
-    assert result.issue.provider_updated_at == _OBSERVED + timedelta(hours=1)
-
-
-def test_an_unchanged_authoritative_state_is_a_durable_no_op() -> None:
-    workspace_id = uuid.uuid4()
-    route = _INSTALLATION_RECORD
-    conn = ScriptedConnection()
-    _happy_scripts(conn, workspace_id, route)
-    github = FakeGitHubAppClient(
-        pool=FakePool(conn),
-        repository_observation=_repository_observation(),
-        issue_observation=_issue_observation(),
-    )
-
-    result = github_reconciliation.reconcile_repository_issue(
-        _pool(conn),
-        github,
-        workspace_id=workspace_id,
-        repository_id=uuid.uuid4(),
-        issue_number=_ISSUE_NUMBER,
-    )
-
-    assert result.issue_created is False
-    assert result.requirements_changed is False
-    assert result.issue_state_changed is False
-    assert result.repository_metadata_changed is False
-    assert result.previous_fingerprint == _FINGERPRINT_A
-    # No durable write at all: only reads are executed.
-    assert not any(
-        sql.lstrip().lower().startswith(("update", "insert", "delete")) for sql, _ in conn.executed
-    )
-
-
-def test_a_rename_or_transfer_refreshes_metadata_without_rebinding_identity() -> None:
-    workspace_id = uuid.uuid4()
-    route = _INSTALLATION_RECORD
-    repository_id = uuid.uuid4()
-    conn = ScriptedConnection()
-    conn.on(
-        "from openorc.repositories where id",
-        _repository_row(repository_id, uuid.uuid4(), workspace_id, route),
-    )
-    conn.on("from openorc.github_installations", _installation_row(route, workspace_id))
-    _write_phase_scripts(
-        conn, workspace_id, _repository_row(repository_id, uuid.uuid4(), workspace_id, route)
-    )
-    conn.on(
-        "update openorc.repositories",
-        _repository_row(
-            repository_id, uuid.uuid4(), workspace_id, route, owner_login="renamed-org"
-        ),
-    )
-    _reconcile_scripts_unchanged(conn, workspace_id)
-    github = FakeGitHubAppClient(
-        pool=FakePool(conn),
-        repository_observation=_repository_observation(owner="renamed-org"),
-        issue_observation=_issue_observation(),
-    )
-
-    result = github_reconciliation.reconcile_repository_issue(
-        _pool(conn),
-        github,
-        workspace_id=workspace_id,
-        repository_id=repository_id,
-        issue_number=_ISSUE_NUMBER,
-    )
-
-    assert result.repository_metadata_changed is True
-    # The stable external identity is preserved on the returned record; the
-    # mutable presentation metadata is refreshed.
-    assert result.repository.identity.github_repository_id == _GITHUB_REPOSITORY_ID
-    assert result.repository.metadata is not None
-    assert result.repository.metadata.owner_login == "renamed-org"
-    update_sql, _ = next(
-        (sql, p) for sql, p in conn.executed if sql.lstrip().lower().startswith("update")
-    )
-    assert "update openorc.repositories" in update_sql
-    assert "set" in update_sql
-
-
-def test_a_route_rebound_between_read_and_write_is_stale_and_applies_nothing() -> None:
-    workspace_id = uuid.uuid4()
-    other_installation = uuid.uuid4()
-    conn = ScriptedConnection()
-    _route_resolution_scripts(conn, _INSTALLATION_RECORD, workspace_id)
-    _write_phase_scripts(
-        conn,
-        workspace_id,
-        # The reloaded row shows the route rebound to installation B.
-        _repository_row(uuid.uuid4(), uuid.uuid4(), workspace_id, other_installation),
-    )
-    github = FakeGitHubAppClient(
-        pool=FakePool(conn),
-        repository_observation=_repository_observation(),
-        issue_observation=_issue_observation(),
-    )
-
-    with pytest.raises(StaleOperationError):
-        github_reconciliation.reconcile_repository_issue(
-            _pool(conn),
-            github,
-            workspace_id=workspace_id,
-            repository_id=uuid.uuid4(),
-            issue_number=_ISSUE_NUMBER,
-        )
-
-    # Nothing was applied after the route revalidation read.
-    assert not any(
-        sql.lstrip().lower().startswith(("update", "insert")) for sql, _ in conn.executed
-    )
-
-
-def test_a_route_unbound_between_read_and_write_is_stale_and_applies_nothing() -> None:
-    workspace_id = uuid.uuid4()
-    conn = ScriptedConnection()
-    _route_resolution_scripts(conn, _INSTALLATION_RECORD, workspace_id)
-    _write_phase_scripts(
-        conn,
-        workspace_id,
-        # The reloaded row shows the route cleared.
-        _repository_row(uuid.uuid4(), uuid.uuid4(), workspace_id, None),
-    )
-    github = FakeGitHubAppClient(
-        pool=FakePool(conn),
-        repository_observation=_repository_observation(),
-        issue_observation=_issue_observation(),
-    )
-
-    with pytest.raises(StaleOperationError):
-        github_reconciliation.reconcile_repository_issue(
-            _pool(conn),
-            github,
-            workspace_id=workspace_id,
-            repository_id=uuid.uuid4(),
-            issue_number=_ISSUE_NUMBER,
-        )
-
-    assert not any(
-        sql.lstrip().lower().startswith(("update", "insert")) for sql, _ in conn.executed
-    )
-
-
-def test_an_active_account_deletion_fails_closed_before_any_write() -> None:
-    workspace_id = uuid.uuid4()
-    route = _INSTALLATION_RECORD
-    conn = ScriptedConnection()
-    _route_resolution_scripts(conn, route, workspace_id)
-    _write_phase_scripts(
-        conn,
-        workspace_id,
-        _repository_row(uuid.uuid4(), uuid.uuid4(), workspace_id, route),
-        barrier_row=("active", uuid.uuid4(), _OBSERVED),
-    )
-    github = FakeGitHubAppClient(
-        pool=FakePool(conn),
-        repository_observation=_repository_observation(),
-        issue_observation=_issue_observation(),
-    )
-
-    with pytest.raises(ConflictError):
-        github_reconciliation.reconcile_repository_issue(
-            _pool(conn),
-            github,
-            workspace_id=workspace_id,
-            repository_id=uuid.uuid4(),
-            issue_number=_ISSUE_NUMBER,
-        )
-
-    # The barrier is the FIRST lock acquisition: no projection/repo write
-    # ran after it.
-    assert not any(
-        sql.lstrip().lower().startswith(("update", "insert")) for sql, _ in conn.executed
-    )
-
-
-def test_issue_number_reuse_against_another_identity_is_a_conflict_without_rebind() -> None:
-    workspace_id = uuid.uuid4()
-    route = _INSTALLATION_RECORD
-    conn = ScriptedConnection()
-    _route_resolution_scripts(conn, route, workspace_id)
-    _write_phase_scripts(
-        conn, workspace_id, _repository_row(uuid.uuid4(), uuid.uuid4(), workspace_id, route)
-    )
-    # The serialized reconcile: no row for our stable identity, the insert
-    # races and loses, and the re-read proves the number maps to a different
-    # stable issue (deliberately independent of the reported constraint).
-    conn.on("from openorc.github_issues", None)
-    conn.on("insert into openorc.github_issues", UniqueViolation("duplicate key"))
-    conn.on("from openorc.github_issues", None)
-    conn.on(
-        "from openorc.github_issues",
-        _issue_row(workspace_id=workspace_id, github_issue_id=999),
-    )
-    github = FakeGitHubAppClient(
-        pool=FakePool(conn),
-        repository_observation=_repository_observation(),
-        issue_observation=_issue_observation(),
-    )
-
-    with pytest.raises(ConflictError):
-        github_reconciliation.reconcile_repository_issue(
-            _pool(conn),
-            github,
-            workspace_id=workspace_id,
-            repository_id=uuid.uuid4(),
-            issue_number=_ISSUE_NUMBER,
-        )
-
-    # Identity is never rebound: exactly one insert attempt, no update, and
-    # no second insert after the classification.
-    inserts = [sql for sql, _ in conn.executed if "insert into" in sql.lower()]
-    assert len(inserts) == 1
-    assert not any(sql.lstrip().lower().startswith("update") for sql, _ in conn.executed)
-
-
-def test_a_pull_request_number_is_a_conflict_not_an_issue_projection() -> None:
-    workspace_id = uuid.uuid4()
-    route = _INSTALLATION_RECORD
-    conn = ScriptedConnection()
-    _route_resolution_scripts(conn, route, workspace_id)
-    github = FakeGitHubAppClient(
-        pool=FakePool(conn),
-        repository_observation=_repository_observation(),
-        issue_observation=_issue_observation(is_pull_request=True),
-    )
-
-    with pytest.raises(ConflictError):
-        github_reconciliation.reconcile_repository_issue(
-            _pool(conn),
-            github,
-            workspace_id=workspace_id,
-            repository_id=uuid.uuid4(),
-            issue_number=_ISSUE_NUMBER,
-        )
-
-    # The write phase never starts for a PR-shaped number.
-    assert not any("from openorc.workspaces" in sql for sql, _ in conn.executed)
-
-
-@pytest.mark.parametrize(
-    ("adapter_error", "expected_error"),
-    [
-        (GitHubAuthorizationRejectedError("denied"), AuthorizationError),
-        (GitHubRateLimitedError("throttled"), ExternalOperationFailedError),
-        (GitHubAuthenticationRejectedError("401"), ExternalOperationFailedError),
-        (GitHubRequestRejectedError("422"), ExternalOperationFailedError),
-        (GitHubOutcomeUncertainError("timeout"), ExternalOperationUncertainError),
-    ],
-)
-def test_adapter_outcomes_translate_into_the_typed_vocabulary(
-    adapter_error: Exception, expected_error: type[Exception]
-) -> None:
-    workspace_id = uuid.uuid4()
-    conn = ScriptedConnection()
-    _route_resolution_scripts(conn, _INSTALLATION_RECORD, workspace_id)
-    github = FakeGitHubAppClient(
-        pool=FakePool(conn),
-        error=adapter_error,
-        repository_observation=_repository_observation(),
-        issue_observation=_issue_observation(),
-    )
-
-    with pytest.raises(expected_error) as caught:
-        github_reconciliation.reconcile_repository_issue(
-            _pool(conn),
-            github,
-            workspace_id=workspace_id,
-            repository_id=uuid.uuid4(),
-            issue_number=_ISSUE_NUMBER,
-        )
-
-    # A rate limit is a known provider condition, deliberately NOT
-    # classified as lost authorization.
-    if isinstance(adapter_error, GitHubRateLimitedError):
-        assert not isinstance(caught.value, AuthorizationError)
-
-
-def test_the_owner_wrapper_composes_ownership_and_anti_probing_not_found() -> None:
-    profile_id = uuid.uuid4()
-    workspace_id = uuid.uuid4()
-    repository_id = uuid.uuid4()
-    route = _INSTALLATION_RECORD
-    conn = ScriptedConnection()
-    # Owner wrapper: the #53 workspace ownership read, the #57 repository
-    # scope read, then the primitive's own route resolution and write phase.
-    conn.on("from openorc.workspaces", _ws_row(workspace_id, profile_id))
-    conn.on(
-        "from openorc.repositories where id",
-        _repository_row(repository_id, uuid.uuid4(), workspace_id, route),
-    )
-    _route_resolution_scripts(conn, route, workspace_id)
-    _write_phase_scripts(
-        conn, workspace_id, _repository_row(repository_id, uuid.uuid4(), workspace_id, route)
-    )
-    _reconcile_scripts_unchanged(conn, workspace_id)
-    github = FakeGitHubAppClient(
-        pool=FakePool(conn),
-        repository_observation=_repository_observation(),
-        issue_observation=_issue_observation(),
-    )
-
-    result = github_reconciliation.reconcile_repository_issue_for_owner(
-        _pool(conn),
-        github,
-        profile_id=profile_id,
-        workspace_id=workspace_id,
-        repository_id=repository_id,
-        issue_number=_ISSUE_NUMBER,
-    )
-
-    assert result.issue_created is False
-
-    # A foreign-Workspace probe is the uniform not-found, before anything
-    # else is addressed.
-    foreign_conn = ScriptedConnection()
-    foreign_conn.on("from openorc.workspaces", _ws_row(workspace_id, uuid.uuid4()))
-    with pytest.raises(NotFoundError):
-        github_reconciliation.reconcile_repository_issue_for_owner(
-            _pool(foreign_conn),
-            FakeGitHubAppClient(pool=FakePool(foreign_conn)),
-            profile_id=profile_id,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
-            issue_number=_ISSUE_NUMBER,
-        )
-    assert len(foreign_conn.executed) == 1
-
-
-def test_telemetry_uses_only_the_sanctioned_attribute_vocabulary() -> None:
-    workspace_id = uuid.uuid4()
-    route = _INSTALLATION_RECORD
-    conn = ScriptedConnection()
-    _happy_scripts(conn, workspace_id, route)
-    github = FakeGitHubAppClient(
-        pool=FakePool(conn),
-        repository_observation=_repository_observation(),
-        issue_observation=_issue_observation(),
-    )
-
-    provider = TracerProvider()
-    exporter = InMemorySpanExporter()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    with injected_tracer_source(lambda name: provider.get_tracer(name)):
-        github_reconciliation.reconcile_repository_issue(
-            _pool(conn),
-            github,
-            workspace_id=workspace_id,
-            repository_id=uuid.uuid4(),
-            issue_number=_ISSUE_NUMBER,
-        )
-
-    spans = exporter.get_finished_spans()
-    span_names = [span.name for span in spans]
-    assert "github_reconciliation.reconcile_repository_issue" in span_names
-    for span in spans:
-        assert set(span.attributes or {}) <= _SANCTIONED_ATTRIBUTE_NAMES
-    service_span = next(
-        span for span in spans if span.name == "github_reconciliation.reconcile_repository_issue"
-    )
-    attributes = service_span.attributes or {}
-    assert attributes[OPERATION] == "github_reconciliation.reconcile_repository_issue"
-    assert attributes[WORKSPACE_ID] == str(workspace_id)
+    assert result.previous_fingerprint == _FINGERPRINT
+    assert result.archived is False

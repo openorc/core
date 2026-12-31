@@ -22,8 +22,9 @@ def test_the_listing_synchronization_seam_is_retired() -> None:
     assert not hasattr(github_reconciliation, "RepositoryIssueListingEntry")
     assert not hasattr(github_reconciliation, "RepositoryIssueListingEntryOutcome")
     assert not hasattr(github_reconciliation, "RepositoryIssueListingSynchronization")
-    # The authoritative observation path remains the issue reconciliation.
-    assert hasattr(github_reconciliation, "reconcile_repository_issue")
+    # The authoritative observation path remains, now bound to the exact
+    # current Task's owned evidence (issue #610).
+    assert hasattr(github_reconciliation, "reconcile_current_task_issue")
     assert hasattr(github_reconciliation, "reconcile_repository_observation")
 
 

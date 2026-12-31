@@ -172,10 +172,12 @@ class FakeGitHubAppClient:
         summary: GitHubIssueDependenciesSummaryObservation | None = None,
         summary_error: Exception | None = None,
         issue_error: Exception | None = None,
+        issue_state: str = "open",
     ) -> None:
         self._summary = summary
         self._summary_error = summary_error
         self._issue_error = issue_error
+        self._issue_state = issue_state
         self.calls: list[str] = []
 
     def get_installation_repository(
@@ -207,7 +209,7 @@ class FakeGitHubAppClient:
             issue_number=issue_number,
             title="Found a bug",
             body="Steps",
-            state="open",
+            state=self._issue_state,
             provider_updated_at=_OBSERVED,
             is_pull_request=False,
             state_reason=None,
@@ -419,10 +421,9 @@ def _script_route_resolution(conn: ScriptedConnection) -> None:
 
 
 def _script_reconciliation_write(conn: ScriptedConnection, *, state: str = "open") -> None:
-    _script_route_resolution(conn)  # the B3 reconciliation resolves the route
-    _script_write_phase(conn)
-    conn.on("select", _issue_projection_row(state=state))  # locked projection read
-    conn.on("update openorc.github_issues", _issue_projection_row(state=state))
+    # Issue #610: the intake verification is read-only — one route
+    # resolution; the fresh GitHub reads come from the test's fake adapter.
+    _script_route_resolution(conn)
 
 
 def _script_current_task_check(conn: ScriptedConnection, *, task: tuple[Any, ...] | None) -> None:
@@ -827,18 +828,18 @@ def test_the_route_guard_and_the_warning_decision_share_one_transaction() -> Non
     assert "for update" in decision_guard[1]
     assert "from openorc.tasks" in decision_recheck[1]
     assert decision_guard[0] == decision_recheck[0]
-    # The shared decision transaction is a distinct, dedicated checkout —
-    # never the B3 reconciliation's own write phase.
-    assert decision_guard[0] != guard_records[0][0]
+    # Issue #610: the verification is read-only, so the decision transaction
+    # is the ONLY write-phase checkout on this path.
+    assert len({record[0] for record in guard_records}) == 1
     # The pool is fully released afterwards.
     assert pool_fake.active_connections == 0
 
 
 def test_a_closed_issue_is_not_startable() -> None:
     conn = ScriptedConnection()
-    _script_reconciliation_write(conn, state="closed")
+    _script_reconciliation_write(conn)
     pool = _pool(conn)
-    github = FakeGitHubAppClient(summary=_summary(outstanding=0, total=0))
+    github = FakeGitHubAppClient(summary=_summary(outstanding=0, total=0), issue_state="closed")
     with pytest.raises(NotFoundError, match="not open"):
         task_intake.intake_repository_task(
             pool,

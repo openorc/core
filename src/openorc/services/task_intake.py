@@ -84,6 +84,7 @@ from openorc.adapters.github import (
     GitHubAppClient,
     GitHubAuthenticationRejectedError,
     GitHubAuthorizationRejectedError,
+    GitHubIssueObservation,
     GitHubOutcomeUncertainError,
     GitHubRateLimitedError,
     GitHubRequestRejectedError,
@@ -114,7 +115,7 @@ from openorc.services.event_coordination import WorkflowActorContext
 from openorc.services.github_installation_route import (
     resolve_system_repository_installation_route,
 )
-from openorc.services.github_reconciliation import RepositoryIssueReconciliation
+from openorc.services.github_reconciliation import FreshIssueObservation
 from openorc.services.profile_lifecycle_guard import require_account_operational
 from openorc.services.transaction_composition import composed_transaction
 from openorc.services.workspace_authorization import require_workspace_repository
@@ -289,7 +290,7 @@ def _revalidate_intake_route(
 def _consult_issue_dependencies(
     github: GitHubAppClient,
     *,
-    reconciliation: RepositoryIssueReconciliation,
+    observation: FreshIssueObservation,
     issue_number: int,
 ) -> int | None:
     """Consult GitHub's native dependencies summary for the exact issue.
@@ -307,10 +308,10 @@ def _consult_issue_dependencies(
     returned; the total relationship count is never conflated with it.
     """
     try:
-        observation = github.get_issue_dependencies_summary(
-            github_installation_id=reconciliation.external_github_installation_id,
-            owner_login=reconciliation.fresh_owner_login,
-            repository_name=reconciliation.fresh_repository_name,
+        summary = github.get_issue_dependencies_summary(
+            github_installation_id=observation.external_github_installation_id,
+            owner_login=observation.fresh_owner_login,
+            repository_name=observation.fresh_repository_name,
             issue_number=issue_number,
         )
     except (
@@ -330,31 +331,31 @@ def _consult_issue_dependencies(
         )
         return None
     if (
-        observation.github_repository_id != reconciliation.repository.identity.github_repository_id
-        or observation.github_issue_id != reconciliation.issue.identity.github_issue_id
+        summary.github_repository_id != observation.repository_observation.github_repository_id
+        or summary.github_issue_id != observation.issue_observation.github_issue_id
     ):
         raise ConflictError(
             "the GitHub dependencies summary addresses a different stable issue "
             "identity than the freshly reconciled subject"
         )
-    return observation.outstanding_blocked_by
+    return summary.outstanding_blocked_by
 
 
 def _dependency_warning(
-    outstanding: int | None, projection: GitHubIssueProjection
+    outstanding: int | None, issue_observation: GitHubIssueObservation
 ) -> TaskDependencyWarning | None:
     """Map the consultation outcome to the advisory warning, or ``None`` for zero."""
     if outstanding is None:
         return TaskDependencyWarning(
             kind=DependencyWarningKind.UNKNOWN,
             outstanding_count=None,
-            issue_html_url=projection.html_url,
+            issue_html_url=issue_observation.html_url,
         )
     if outstanding > 0:
         return TaskDependencyWarning(
             kind=DependencyWarningKind.OUTSTANDING,
             outstanding_count=outstanding,
-            issue_html_url=projection.html_url,
+            issue_html_url=issue_observation.html_url,
         )
     return None
 
@@ -420,18 +421,17 @@ def intake_repository_task(
         # reconciliation — route resolution and installation access
         # validation, stable repository/issue identity, open state, and the
         # requirements fingerprint — with no database transaction open.
-        reconciliation = github_reconciliation.reconcile_repository_issue(
+        observation = github_reconciliation.observe_repository_issue(
             pool,
             github,
             workspace_id=workspace_id,
             repository_id=repository_id,
             issue_number=issue_number,
         )
-        projection = reconciliation.issue
-        if projection.state is not GitHubIssueState.OPEN:
+        if observation.facts.state is not GitHubIssueState.OPEN:
             # The fresh authoritative check: a closed issue is not startable.
             raise NotFoundError("the addressed GitHub issue is not open")
-        github_issue_id = projection.identity.github_issue_id
+        github_issue_id = observation.issue_observation.github_issue_id
         if expected_github_issue_id is not None:
             if (
                 isinstance(expected_github_issue_id, bool)
@@ -457,7 +457,7 @@ def intake_repository_task(
             return RepositoryTaskIntake(task=current, created=False)
         # (3) The minimal authoritative dependency consultation.
         outstanding = _consult_issue_dependencies(
-            github, reconciliation=reconciliation, issue_number=issue_number
+            github, observation=observation, issue_number=issue_number
         )
         # (4) The guard and the advisory decision share ONE short
         # transaction: the account-deletion barrier is the first lock
@@ -471,9 +471,9 @@ def intake_repository_task(
                 tx_pool,
                 workspace_id=workspace_id,
                 repository_id=repository_id,
-                read_installation_id=reconciliation.installation_id,
+                read_installation_id=observation.installation_id,
             )
-            warning = _dependency_warning(outstanding, projection)
+            warning = _dependency_warning(outstanding, observation.issue_observation)
             current = find_current_task_for_issue(
                 tx_pool, repository_id=repository_id, github_issue_id=github_issue_id
             )
@@ -491,9 +491,9 @@ def intake_repository_task(
             workspace_id=workspace_id,
             repository_id=repository_id,
             github_issue_id=github_issue_id,
-            github_issue_number=projection.issue_number,
-            read_installation_id=reconciliation.installation_id,
-            observed_projection=projection,
+            github_issue_number=observation.facts.issue_number,
+            read_installation_id=observation.installation_id,
+            observed=observation,
         )
         return RepositoryTaskIntake(task=task, created=created)
 
@@ -506,7 +506,7 @@ def _apply_intake_creation(
     github_issue_id: int,
     github_issue_number: int,
     read_installation_id: UUID,
-    observed_projection: GitHubIssueProjection,
+    observed: FreshIssueObservation,
 ) -> tuple[Task, bool]:
     """Re-prove the route under lock and create the Task in one short transaction.
 
@@ -569,14 +569,14 @@ def _apply_intake_creation(
                     workspace_id=workspace_id,
                     repository_id=repository_id,
                     github_issue_id=github_issue_id,
-                    issue_number=observed_projection.issue_number,
-                    title=observed_projection.title,
-                    state=TaskIssueEvidenceState(observed_projection.state.value),
+                    issue_number=observed.facts.issue_number,
+                    title=observed.facts.title,
+                    state=TaskIssueEvidenceState(observed.facts.state.value),
                     provenance=TaskIssueEvidenceProvenance.OBSERVED,
-                    html_url=observed_projection.html_url,
-                    latest_requirements_fingerprint=observed_projection.requirements_fingerprint,
-                    observed_at=observed_projection.updated_at,
-                    provider_updated_at=observed_projection.provider_updated_at,
+                    html_url=observed.facts.html_url,
+                    latest_requirements_fingerprint=(observed.facts.requirements_fingerprint),
+                    observed_at=None,
+                    provider_updated_at=observed.facts.provider_updated_at,
                 ),
             )
         record_workflow_event(

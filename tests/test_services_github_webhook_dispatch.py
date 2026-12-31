@@ -330,6 +330,7 @@ class Harness:
         self.pool_fake = FakePool(conn)
         self.pool = cast(DatabasePool, self.pool_fake)
         self.issue_reconcile = RecordingCapability(self.pool_fake)
+        self.current_task_selection = RecordingCapability(self.pool_fake)
         self.repository_observation = RecordingCapability(self.pool_fake)
         self.pull_request_reconcile = RecordingCapability(self.pool_fake)
         self.checks_projection = RecordingCapability(self.pool_fake)
@@ -341,15 +342,25 @@ class Harness:
 def harness_factory(monkeypatch: pytest.MonkeyPatch):
     def _make() -> Harness:
         harness = Harness(ScriptedConnection())
-        # The issue-state route reconciles only (issues #233, #609): the
-        # recording fake stands in for the B3 issue reconciliation.
+        # Issue #610: the issue-state route selects the exact current Task
+        # from persistence BEFORE any provider read, then reconciles that
+        # Task's owned evidence. The selection fake returns the harness's
+        # current task (or None — the Task-less short-circuit).
+        monkeypatch.setattr(
+            github_webhook_dispatch,
+            "find_current_task_for_issue_number",
+            harness.current_task_selection,
+        )
         monkeypatch.setattr(
             github_webhook_dispatch.github_reconciliation,
-            "reconcile_repository_issue",
+            "reconcile_current_task_issue",
             harness.issue_reconcile,
         )
+        harness.current_task_selection.result = SimpleNamespace(
+            id=uuid.uuid4(), workspace_id=uuid.uuid4(), archived_at=None
+        )
         harness.issue_reconcile.result = SimpleNamespace(
-            issue=SimpleNamespace(identity=SimpleNamespace(github_issue_id=789))
+            requirements_fingerprint="f" * 64, archived=False
         )
         monkeypatch.setattr(
             github_webhook_dispatch.github_reconciliation,
@@ -507,13 +518,9 @@ def test_issue_state_dispatch_invokes_the_scoped_reconciliation_only(
     # reconciliation runs and NOTHING else — issue #609 removes the
     # relationship mirrors entirely, and no task-intake capability exists on
     # this route.
-    assert harness.issue_reconcile.calls == [
-        {
-            "workspace_id": _WORKSPACE_A,
-            "repository_id": _REPOSITORY_A,
-            "issue_number": 42,
-        }
-    ]
+    assert len(harness.issue_reconcile.calls) == 1
+    assert harness.issue_reconcile.calls[0]["issue_number"] == 42
+    assert harness.issue_reconcile.calls[0]["task"] is (harness.current_task_selection.result)
     assert not any(
         "github_issue_dependencies" in sql or "github_issue_hierarchy" in sql
         for sql, _ in harness.conn.executed
@@ -1264,9 +1271,8 @@ def test_a_replayed_dispatch_job_converges_idempotently(harness_factory) -> None
     )
 
     assert result.processed is True
-    assert harness.issue_reconcile.calls == [
-        {"workspace_id": _WORKSPACE_A, "repository_id": _REPOSITORY_A, "issue_number": 42}
-    ]
+    assert len(harness.issue_reconcile.calls) == 1
+    assert harness.issue_reconcile.calls[0]["issue_number"] == 42
 
 
 def test_an_unknown_delivery_guid_is_a_typed_safe_outcome(harness_factory) -> None:

@@ -174,13 +174,11 @@ _USER_ACCESS_SPAN_NAME = "github.validate_user_installation_repository_access"
 _LISTING_PAGE_SIZE = 100
 _MAX_LISTING_PAGES = 100
 
-# The repository open-issue listing (issue #375) requests the maximum
-# documented page size and is bounded so one synchronization observation's
-# provider work stays bounded regardless of repository history: exhausting
-# the page bound reports a deliberately partial listing (``complete=False``)
-# instead of looping or silently pretending completeness.
+# The on-demand issue-page read (issue #610) requests exactly the public
+# page bound (services.github_issue_reads.ISSUE_PAGE_LIMIT): ONE provider
+# page maps 1:1 onto ONE authorized page, so no provider entry is ever
+# discarded between the two bounds.
 _ISSUE_LISTING_PAGE_SIZE = 100
-_MAX_ISSUE_LISTING_PAGES = 10
 
 # The minimal documented GraphQL query for the one remaining relationship
 # read (issue #609): the documented ``Issue.issueDependenciesSummary``

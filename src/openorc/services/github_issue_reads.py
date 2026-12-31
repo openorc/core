@@ -70,8 +70,11 @@ __all__ = [
 ]
 
 # The bounded list page: one authorized list request returns at most this
-# many provider items, advanced by the opaque page cursor.
-ISSUE_PAGE_LIMIT = 50
+# many provider items, advanced by the opaque page cursor. The bound equals
+# the adapter's provider page size so ONE provider page maps 1:1 onto ONE
+# public page — no entry of a provider page is ever discarded (issue #610
+# review): a terminal page returns every non-PR entry it observed.
+ISSUE_PAGE_LIMIT = 100
 # The provider's numeric domain of a repository-local issue number: one
 # valid address, which the read address validation enforces without
 # touching persistence.
@@ -345,9 +348,10 @@ def list_repository_issues_for_owner(
             GitHubOutcomeUncertainError,
         ) as error:
             raise _translate_github_outcome(error) from error
-        # One bounded authorized page: slice the provider page to the page
-        # limit so one response stays bounded regardless of provider paging.
-        observations = page_observation.issues[:ISSUE_PAGE_LIMIT]
+        # One bounded authorized page: the provider page IS the public page —
+        # the adapter requests exactly ISSUE_PAGE_LIMIT entries per page, so
+        # every non-PR entry of the page is returned (issue #610 review).
+        observations = page_observation.issues
         items = _compose_page_items(
             pool,
             workspace_id=workspace_id,

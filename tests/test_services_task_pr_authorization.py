@@ -252,9 +252,9 @@ _BOOTSTRAP_EVIDENCE_READ = _sql_has("planning_bootstrap_stage", "from openorc.ta
 _REPO_READ = _sql_lacks(_sql_has("from openorc.repositories"), "for update")
 _REPO_READ_LOCKED = _sql_has("from openorc.repositories", "for update")
 _INSTALLATION_READ = _sql_has("from openorc.github_installations")
-_ISSUE_READ_LOCKED = _sql_has("from openorc.github_issues", "for update")
-_ISSUE_FIND = _sql_lacks(_sql_has("from openorc.github_issues"), "for update")
-_ISSUE_UPDATE = _sql_has("update openorc.github_issues set")
+_ISSUE_READ_LOCKED = _sql_has("from openorc.task_issue_evidence", "for update")
+_ISSUE_FIND = _sql_has("from openorc.task_issue_evidence where task_id = %s")
+_ISSUE_UPDATE = _sql_has("update openorc.task_issue_evidence set")
 _BRANCH_BIND = _sql_has("update openorc.tasks set canonical_feature_branch")
 _TASK_GATE_WRITE = _sql_has("update openorc.tasks set current_owner_gate_id")
 _STATUS_UPDATE = _sql_has("update openorc.tasks set status", "queued_at = case")
@@ -456,29 +456,20 @@ def _issue_row(
     state: str = "open",
     github_issue_id: int = _GITHUB_ISSUE_ID,
 ) -> tuple[Any, ...]:
+    """One openorc.task_issue_evidence row in column order (issue #610)."""
     return (
-        uuid.uuid4(),
+        _TASK_ID,
         _WORKSPACE_ID,
         _REPOSITORY_ID,
         github_issue_id,
         _ISSUE_NUMBER,
         "Found a bug",
-        "Requirements body",
+        "https://github.com/octocat/hello-world/issues/42",
         state,
         fingerprint,
+        "observed",
         _OBSERVED,
         _OBSERVED,
-        _OBSERVED,
-        None,
-        "https://github.com/octocat/hello-world/issues/42",
-        _OBSERVED,
-        None,
-        None,
-        [],
-        [],
-        None,
-        None,
-        None,
     )
 
 
@@ -851,8 +842,9 @@ def _script_b3_reconciliation(
     conn.on(_INSTALLATION_READ, _installation_row())
     conn.on(_REPO_READ_LOCKED, _repository_row())
     conn.on(_ISSUE_READ_LOCKED, locked_issue_row if locked_issue_row is not None else _issue_row())
-    if updated_issue_row is not None:
-        conn.on(_ISSUE_UPDATE, updated_issue_row)
+    # The guarded change-only update returns the applied/archived pair; the
+    # reconciliation result's before/current facts come from the locked row.
+    conn.on(_ISSUE_UPDATE, (_TASK_ID, False))
 
 
 def _script_branch_observation(conn: ScriptedConnection) -> None:

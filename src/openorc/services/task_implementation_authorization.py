@@ -109,7 +109,7 @@ from openorc.services.errors import (
     NotFoundError,
     StaleOperationError,
 )
-from openorc.services.github_reconciliation import reconcile_repository_issue
+from openorc.services.github_reconciliation import reconcile_current_task_issue
 from openorc.services.profile_lifecycle_guard import require_account_operational
 from openorc.services.task_cancellation import cancel_task_composition
 
@@ -461,17 +461,16 @@ def open_implementation_authorization(
                 )
         # --- Phase B: the shared fresh source-requirements comparison. ---
         try:
-            reconciliation = reconcile_repository_issue(
+            reconciliation = reconcile_current_task_issue(
                 pool,
                 github,
-                workspace_id=workspace_id,
-                repository_id=task.repository_id,
+                task=task,
                 issue_number=task.github_issue_number,
             )
             compare_source_fingerprint_or_block(
                 pool,
                 task=task,
-                projection=reconciliation.issue,
+                fresh_fingerprint=reconciliation.requirements_fingerprint,
                 profile_id=profile_id,
                 expected_state_token=expected_state_token,
             )

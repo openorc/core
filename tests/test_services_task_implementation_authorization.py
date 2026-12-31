@@ -229,9 +229,9 @@ _EVENT_INSERT = _sql_has("insert into openorc.workflow_events")
 _REPO_READ = _sql_lacks(_sql_has("from openorc.repositories"), "for update")
 _REPO_READ_LOCKED = _sql_has("from openorc.repositories", "for update")
 _INSTALLATION_READ = _sql_has("from openorc.github_installations")
-_ISSUE_READ_LOCKED = _sql_has("from openorc.github_issues", "for update")
-_ISSUE_FIND = _sql_lacks(_sql_has("from openorc.github_issues"), "for update")
-_ISSUE_UPDATE = _sql_has("update openorc.github_issues set")
+_ISSUE_READ_LOCKED = _sql_has("from openorc.task_issue_evidence", "for update")
+_ISSUE_FIND = _sql_has("from openorc.task_issue_evidence where task_id = %s")
+_ISSUE_UPDATE = _sql_has("update openorc.task_issue_evidence set")
 _BLOCK_INSERT = _sql_has("insert into openorc.task_blocks")
 _CURRENT_BLOCKS_READ = _sql_has("from openorc.task_blocks", "resolved_at is null")
 
@@ -383,29 +383,20 @@ def _issue_row(
     state: str = "open",
     github_issue_id: int = _GITHUB_ISSUE_ID,
 ) -> tuple[Any, ...]:
+    """One openorc.task_issue_evidence row in column order (issue #610)."""
     return (
-        uuid.uuid4(),
+        _TASK_ID,
         _WORKSPACE_ID,
         _REPOSITORY_ID,
         github_issue_id,
         42,
         "Found a bug",
-        "Requirements body",
+        "https://github.com/octocat/hello-world/issues/42",
         state,
         fingerprint,
+        "observed",
         _OBSERVED,
         _OBSERVED,
-        _OBSERVED,
-        None,
-        "https://github.com/octocat/hello-world/issues/42",
-        _OBSERVED,
-        None,
-        None,
-        [],
-        [],
-        None,
-        None,
-        None,
     )
 
 
@@ -635,8 +626,7 @@ def _script_b3_reconciliation(
     conn.on(_INSTALLATION_READ, _installation_row())
     conn.on(_REPO_READ_LOCKED, _repository_row())
     conn.on(_ISSUE_READ_LOCKED, locked_issue_row if locked_issue_row is not None else _issue_row())
-    if updated_issue_row is not None:
-        conn.on(_ISSUE_UPDATE, updated_issue_row)
+    conn.on(_ISSUE_UPDATE, (_TASK_ID, False))
 
 
 def _script_presentation(
@@ -1045,7 +1035,7 @@ def test_an_attributed_access_condition_becomes_the_applicable_operational_error
         raise AuthorizationError("the addressed repository is not accessible")
 
     monkeypatch.setattr(
-        task_implementation_authorization, "reconcile_repository_issue", _access_lost
+        task_implementation_authorization, "reconcile_current_task_issue", _access_lost
     )
 
     with pytest.raises(ExternalOperationFailedError) as excinfo:
@@ -1077,7 +1067,7 @@ def test_an_unattributed_access_condition_keeps_its_plain_refusal(
         raise AuthorizationError("the addressed repository is not accessible")
 
     monkeypatch.setattr(
-        task_implementation_authorization, "reconcile_repository_issue", _access_lost
+        task_implementation_authorization, "reconcile_current_task_issue", _access_lost
     )
 
     with pytest.raises(AuthorizationError):

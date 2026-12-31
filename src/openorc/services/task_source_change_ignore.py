@@ -76,11 +76,11 @@ from openorc.domain.reviews import ReviewLoopPurpose, ReviewLoopStatus
 from openorc.domain.tasks import Task, TaskStatus
 from openorc.observability import annotate_span, application_span
 from openorc.persistence import blocks as block_records
-from openorc.persistence import github_issues as issue_records
 from openorc.persistence import reviews as review_records
 from openorc.persistence import tasks as task_records
 from openorc.persistence.gates import resolve_owner_gate as resolve_gate_records
 from openorc.persistence.pool import DatabasePool
+from openorc.persistence.task_issue_evidence import find_task_issue_evidence
 from openorc.services import event_coordination
 from openorc.services.canonical_branch import observe_routed_repository_branch
 from openorc.services.errors import (
@@ -89,7 +89,7 @@ from openorc.services.errors import (
     NotFoundError,
     StaleOperationError,
 )
-from openorc.services.github_reconciliation import reconcile_repository_issue
+from openorc.services.github_reconciliation import reconcile_current_task_issue
 from openorc.services.profile_lifecycle_guard import require_account_operational
 from openorc.services.task_implementation_authorization import (
     ImplementationGateOpened,
@@ -358,19 +358,13 @@ def _verify_fresh_exactness(
     approval conditions place it.
     """
     task = verified.task
-    reconciliation = reconcile_repository_issue(
+    reconciliation = reconcile_current_task_issue(
         pool,
         github,
-        workspace_id=task.workspace_id,
-        repository_id=task.repository_id,
+        task=task,
         issue_number=task.github_issue_number,
     )
-    projection = reconciliation.issue
-    if projection.identity.github_issue_id != task.github_issue_id:
-        raise ConflictError(
-            "the addressed github issue number resolves to a different stable issue identity"
-        )
-    if projection.requirements_fingerprint != verified.observed_fingerprint:
+    if reconciliation.requirements_fingerprint != verified.observed_fingerprint:
         raise ConflictError(
             "the github source issue's requirements moved on since the observed change; "
             "the ignore action cannot acknowledge a stale observation"
@@ -456,24 +450,22 @@ def _apply_ignore(
             raise StaleOperationError(
                 "the observed fingerprint evidence moved on; the ignore action is stale"
             )
-        # The durable exactness re-proof: the freshly written projection must
-        # still carry the observed drift and nothing else.
-        projection = issue_records.find_github_issue(
+        # The durable exactness re-proof (issue #610): the Task's own
+        # evidence must still carry the observed drift and nothing else.
+        evidence = find_task_issue_evidence(
             transaction_pool,
-            repository_id=task.repository_id,
-            github_issue_id=task.github_issue_id,
+            task_id=task.id,
         )
-        if projection is None or projection.identity.github_issue_id != task.github_issue_id:
+        if evidence is None or evidence.github_issue_id != task.github_issue_id:
             raise ConflictError(
-                "the task's source issue projection is no longer available under its "
-                "stable identity"
+                "the task's source issue evidence is no longer available under its stable identity"
             )
-        if projection.requirements_fingerprint == task.source_requirements_fingerprint:
+        if evidence.latest_requirements_fingerprint == task.source_requirements_fingerprint:
             raise StaleOperationError(
                 "the durable source requirements no longer differ from the task's "
                 "baseline; the ignore action is stale"
             )
-        if projection.requirements_fingerprint != observed_fingerprint:
+        if evidence.latest_requirements_fingerprint != observed_fingerprint:
             raise ConflictError(
                 "the durable source requirements moved on since the ignore was verified; "
                 "the ignore action is stale"
