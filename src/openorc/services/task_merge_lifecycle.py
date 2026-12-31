@@ -25,6 +25,12 @@ consequences strictly outside, every exact subject re-proven under the lock):
   ``MERGE_REJECTED_BY_GITHUB``), and after an authoritative no-merge proof a
   NEW pending exact-head ``MERGE_DECISION`` gate requires fresh Owner
   authorization; an expected-head mismatch blocks ``STALE_OPERATION``; and
+  (issue #617) a GitHub-owned refusal's bounded, sanitized classification
+  plus the fresh exact-head PR merge-state support fact (only the documented
+  ``behind``) ride the typed outcome as explicit evidence — preserving the
+  actionable reason even when a fresh retry gate is installed, while a
+  proven pre-delivery failure carries no refusal evidence and unknown detail
+  stays explicitly unknown; and
   (F5d, issue #267) the merge mutation send's OWN unknown outcome is
   classified after one authoritative reconciliation — the fresh post-send
   read grounds every decision: a reconciled changed head or closed-unmerged
@@ -109,6 +115,7 @@ from openorc.services.errors import (
     ApplicationError,
     AuthorizationError,
     ConflictError,
+    ExternalMergeRejectionReason,
     ExternalOperationFailedError,
     ExternalOperationRejectedError,
     ExternalOperationUncertainError,
@@ -154,6 +161,7 @@ __all__ = [
     "TaskMergeCompletionOutcome",
     "TaskMergeOutcome",
     "TaskMergeOutcomeKind",
+    "TaskMergeRejectionEvidence",
     "complete_confirmed_task_merge",
     "request_task_merge",
 ]
@@ -166,6 +174,12 @@ _OPENORC_ACTOR: Final = event_coordination.WorkflowActorContext(WorkflowEventAct
 _GITHUB_ACTOR: Final = event_coordination.WorkflowActorContext(WorkflowEventActor.GITHUB, None)
 
 _GITHUB_ISSUE_OPEN_STATE: Final = "open"
+
+# The one recognized authoritative PR merge-state fact the rejection
+# recovery path uses (issue #617): GitHub's documented ``behind``
+# ``mergeable_state`` — the branch behind its base. Every other provider
+# value is omitted from the evidence, never normalized into a guess.
+_MERGE_STATE_SUPPORT_BEHIND: Final = "behind"
 
 
 class TaskMergeOutcomeKind(StrEnum):
@@ -194,6 +208,34 @@ class TaskMergeOutcomeKind(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class TaskMergeRejectionEvidence:
+    """The bounded, sanitized refusal evidence of a definitive GitHub merge rejection (issue #617).
+
+    ``reason`` is the bounded provider-refusal classification — the merge
+    primitive's machine-readable ``ExternalMergeRejectionReason`` (the
+    adapter's documented merge-endpoint class, or the explicit ``UNKNOWN``
+    when no documented class matched). It is present exactly when GitHub
+    itself received and refused the merge, never for a proven pre-delivery
+    failure or an uncertain outcome.
+
+    ``merge_state_support`` is the one recognized authoritative PR
+    merge-state fact supporting the manual recovery — ``behind``, observed
+    by the fresh exact-head reconciliation of the same open/unmerged PR at
+    the unchanged accepted head, bound to that observation's own head stamp
+    (``pr_mergeability_head_sha``). It is supporting evidence for the
+    Owner/Operator's branch-update recovery (update the branch — merge or
+    rebase as appropriate — and finish the merge directly in GitHub), never
+    the refusal's cause, never a fabricated provider diagnosis, and omitted
+    for every unrecognized, stale, or unavailable observation. A refusal
+    whose detail was unknown stays explicitly unknown and directs the Owner
+    to the actual PR.
+    """
+
+    reason: ExternalMergeRejectionReason
+    merge_state_support: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class TaskMergeOutcome:
     """The typed result of one Owner merge command.
 
@@ -202,7 +244,12 @@ class TaskMergeOutcome:
     ``retry_gate`` is the NEW pending exact-head ``MERGE_DECISION`` gate for
     the retry outcome; ``task_block`` is the applied blocking condition for
     the blocked outcomes; ``merge_commit_sha`` carries GitHub's confirmed
-    merge commit where the merge is known applied.
+    merge commit where the merge is known applied; ``merge_rejection``
+    (issue #617) carries the bounded, sanitized refusal evidence exactly
+    when GitHub received and refused the merge — including the
+    ``blocked_uncertain`` settlement whose reconciliation read failed — so
+    the actionable reason survives into the command's typed outcome even
+    when a fresh retry gate is installed.
     """
 
     kind: TaskMergeOutcomeKind
@@ -212,6 +259,7 @@ class TaskMergeOutcome:
     task_block: TaskBlock | None = None
     merge_commit_sha: str | None = None
     retry_attempt: OperationalFailureAttempt | None = None
+    merge_rejection: TaskMergeRejectionEvidence | None = None
 
 
 class TaskMergeCompletionKind(StrEnum):
@@ -945,7 +993,11 @@ def request_task_merge(
                 terminal_finalization_submission=terminal_finalization_submission,
             )
 
-        except ExternalOperationRejectedError:
+        except ExternalOperationRejectedError as error:
+            # A GitHub-owned definitive refusal of the merge itself (issue
+            # #617): the primitive always classifies it — the documented
+            # merge-endpoint class, or the explicit UNKNOWN — and the typed
+            # evidence rides every outcome this settlement returns.
             return _settle_after_definitive_no_merge(
                 pool,
                 github,
@@ -957,6 +1009,11 @@ def request_task_merge(
                 task_pull_request_id=pull_request.id,
                 subject_head_sha=reconciled.head_sha,
                 github_rejected=True,
+                rejection_reason=(
+                    error.rejection_reason
+                    if error.rejection_reason is not None
+                    else ExternalMergeRejectionReason.UNKNOWN
+                ),
                 terminal_finalization_submission=terminal_finalization_submission,
             )
         except (ExternalOperationFailedError, AuthorizationError):
@@ -1347,6 +1404,26 @@ def _classify_after_unconfirmed_merge(
     )
 
 
+def _merge_state_support(reconciled: TaskPullRequest, *, subject_head_sha: str) -> str | None:
+    """The one recognized branch-update support fact from the fresh reconciliation (issue #617).
+
+    Only GitHub's documented ``behind`` ``mergeable_state`` — observed on the
+    same open/unmerged PR at the unchanged accepted head and bound to that
+    observation's own head stamp — carries the Owner/Operator's branch-update
+    recovery evidence. Every other provider value, an observation bound to a
+    different head, and a moved subject are omitted: the existing PR snapshot
+    contract still projects the provider's own reading verbatim, while this
+    diagnostic admits only the one recognized value.
+    """
+    if reconciled.head_sha != subject_head_sha:
+        return None
+    if reconciled.merge_state_status == _MERGE_STATE_SUPPORT_BEHIND and (
+        reconciled.pr_mergeability_head_sha == reconciled.head_sha
+    ):
+        return _MERGE_STATE_SUPPORT_BEHIND
+    return None
+
+
 def _settle_after_definitive_no_merge(
     pool: DatabasePool,
     github: GitHubAppClient,
@@ -1359,6 +1436,7 @@ def _settle_after_definitive_no_merge(
     task_pull_request_id: UUID,
     subject_head_sha: str,
     github_rejected: bool,
+    rejection_reason: ExternalMergeRejectionReason | None = None,
     reconciliation_failure_context: dict[str, object] | None = None,
     terminal_finalization_submission: TerminalFinalizationSubmission | None = None,
 ) -> TaskMergeOutcome:
@@ -1385,6 +1463,18 @@ def _settle_after_definitive_no_merge(
     context such as the retry authorization's consumed state. A read failure
     is never authoritative same-head proof, and no merge mutation is
     repeated. The original accepted review evidence is preserved.
+
+    Issue #617: when ``github_rejected`` proves the GitHub-owned refusal,
+    every outcome this settlement returns carries the bounded
+    ``TaskMergeRejectionEvidence`` — the primitive's machine-readable
+    refusal classification (the explicit ``UNKNOWN`` when no documented
+    class matched) plus, only where the fresh exact-head reconciliation of
+    the unchanged accepted head observed GitHub's documented ``behind``
+    merge state, the branch-update support fact. A refusal with unknown
+    detail stays explicitly unknown and directs the Owner to the actual PR;
+    a proven pre-delivery failure carries no refusal evidence at all; the
+    failed-read fallback carries the classification without any merge-state
+    evidence or branch-update recommendation.
     """
     if github_rejected:
         event_coordination.record_merge_rejected_by_github_event(
@@ -1412,6 +1502,11 @@ def _settle_after_definitive_no_merge(
             "settlement": "definitive_no_merge_reconciliation_unavailable",
             "merge_mutation_attempted": github_rejected,
         }
+        if rejection_reason is not None:
+            # The bounded refusal classification survives the failed read as
+            # durable, safe diagnostic context — no provider content, and no
+            # merge-state fact (the failed read can never ground one).
+            settlement_context["merge_rejection_reason"] = rejection_reason.value
         if reconciliation_failure_context is not None:
             settlement_context.update(reconciliation_failure_context)
         uncertain_block, blocked = _apply_uncertain_merge_block(
@@ -1438,6 +1533,15 @@ def _settle_after_definitive_no_merge(
             task=blocked,
             pull_request=classified_pull_request,
             task_block=uncertain_block,
+            # Issue #617: the refusal classification is preserved on the
+            # typed outcome even though the reconciliation read failed —
+            # explicitly unknown detail, no merge-state evidence, and no
+            # branch-update recommendation.
+            merge_rejection=(
+                None
+                if rejection_reason is None
+                else TaskMergeRejectionEvidence(reason=rejection_reason, merge_state_support=None)
+            ),
         )
     reconciled = reconciliation.pull_request
     if _is_confirmed_merged(reconciled):
@@ -1474,6 +1578,14 @@ def _settle_after_definitive_no_merge(
             task=blocked,
             pull_request=reconciled,
             task_block=staleness_block,
+            # The refusal classification rides the stale consequence too,
+            # without any merge-state support: the head moved, so the
+            # rejected head's merge state is not this recovery's evidence.
+            merge_rejection=(
+                None
+                if rejection_reason is None
+                else TaskMergeRejectionEvidence(reason=rejection_reason, merge_state_support=None)
+            ),
         )
     retry_gate, updated = _install_retry_merge_gate(
         pool,
@@ -1489,6 +1601,21 @@ def _settle_after_definitive_no_merge(
         task=updated,
         pull_request=reconciled,
         retry_gate=retry_gate,
+        # Issue #617: the actionable refusal reason survives into the
+        # outcome even though a fresh retry gate is installed — the outcome
+        # token alone is not a user-facing explanation. The branch-update
+        # support fact rides only where the fresh exact-head observation
+        # grounds it.
+        merge_rejection=(
+            None
+            if rejection_reason is None
+            else TaskMergeRejectionEvidence(
+                reason=rejection_reason,
+                merge_state_support=_merge_state_support(
+                    reconciled, subject_head_sha=subject_head_sha
+                ),
+            )
+        ),
     )
 
 

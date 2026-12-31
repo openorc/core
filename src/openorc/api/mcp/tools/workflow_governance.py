@@ -1752,6 +1752,14 @@ async def _approve_and_merge_pr(call: Any, arguments: dict[str, object]) -> dict
                 "error_code": outcome.retry_attempt.error_code.value,
             }
         ),
+        "merge_rejection": (
+            None
+            if outcome.merge_rejection is None
+            else {
+                "reason": outcome.merge_rejection.reason.value,
+                "merge_state_support": outcome.merge_rejection.merge_state_support,
+            }
+        ),
     }
 
 

@@ -67,6 +67,7 @@ from openorc.services import (
 from openorc.services.errors import (
     AuthorizationError,
     ConflictError,
+    ExternalMergeRejectionReason,
     ExternalOperationFailedError,
     ExternalOperationRejectedError,
     ExternalOperationUncertainError,
@@ -166,6 +167,8 @@ def _domain_pull_request(
     state: TaskPullRequestState = TaskPullRequestState.OPEN,
     merged_at: datetime | None = None,
     head_sha: str = _HEAD_SHA,
+    merge_state_status: str | None = None,
+    pr_mergeability_head_sha: str | None = None,
 ) -> TaskPullRequest:
     return TaskPullRequest(
         id=_PR_ID,
@@ -181,6 +184,11 @@ def _domain_pull_request(
         merged_at=merged_at,
         created_at=_OBSERVED,
         updated_at=_OBSERVED,
+        merge_state_status=merge_state_status,
+        # The domain observation pair moves together: an observed head stamp
+        # always carries its observation instant.
+        pr_mergeability_head_sha=pr_mergeability_head_sha,
+        pr_mergeability_observed_at=_OBSERVED if pr_mergeability_head_sha is not None else None,
     )
 
 
@@ -1066,6 +1074,13 @@ def test_github_policy_rejection_installs_a_new_exact_head_gate(
     assert outcome.kind is TaskMergeOutcomeKind.RETRY_GATE_INSTALLED
     assert outcome.retry_gate is not None
     assert outcome.retry_gate.status is None or outcome.retry_gate.status.value == "pending"
+    # Issue #617: the refusal's bounded classification is preserved on the
+    # typed outcome even though a fresh retry gate was installed; an
+    # unclassified refusal is the explicit UNKNOWN and no merge-state
+    # support is asserted without grounding.
+    assert outcome.merge_rejection is not None
+    assert outcome.merge_rejection.reason is ExternalMergeRejectionReason.UNKNOWN
+    assert outcome.merge_rejection.merge_state_support is None
     # The GitHub-owned refusal is recorded; exactly one merge request was
     # sent; the fresh pending gate carries the same accepted head.
     assert _event_types(conn) == [
@@ -1076,6 +1091,167 @@ def test_github_policy_rejection_installs_a_new_exact_head_gate(
     ]
     assert len(merge.calls) == 1
     assert _count(conn, _BLOCK_INSERT) == 0
+
+
+def test_github_policy_rejection_preserves_the_branch_update_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = ScriptedConnection()
+    pool = _pool(conn)
+    _script_phase_a(conn)
+    _script_issue_guard(conn)
+    _script_phase_d(conn)
+    conn.on(_EVENT_INSERT, _event_returned_row("merge_rejected_by_github"))
+    _script_retry_gate(conn)
+    # The fresh exact-head reconciliation observed GitHub's documented
+    # ``behind`` mergeable_state, bound to the unchanged accepted head.
+    reconcile = _ReconcileStub(
+        _reconciled(
+            pull_request=_domain_pull_request(
+                merge_state_status="behind",
+                pr_mergeability_head_sha=_HEAD_SHA,
+            )
+        ),
+        _reconciled(
+            pull_request=_domain_pull_request(
+                merge_state_status="behind",
+                pr_mergeability_head_sha=_HEAD_SHA,
+            )
+        ),
+    )
+    merge = _MergePrimitiveStub(
+        ExternalOperationRejectedError(
+            "GitHub refused the merge",
+            rejection_reason=ExternalMergeRejectionReason.NOT_MERGEABLE,
+        )
+    )
+    _wire(monkeypatch, reconcile=reconcile, merge=merge)
+
+    outcome = request_task_merge(
+        pool,
+        _guard(issues=[_issue_observation()], repository=_repository_observation()),
+        _token_resolver(),
+        profile_id=_OWNER_PROFILE_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        owner_gate_id=_RETRY_GATE_ID,
+        expected_state_token=_STATE_TOKEN,
+        terminal_finalization_submission=_AcceptedFinalization(),
+    )
+
+    assert outcome.kind is TaskMergeOutcomeKind.RETRY_GATE_INSTALLED
+    # The actionable, bounded reason survives into the typed outcome: the
+    # documented not-mergeable refusal class plus the one recognized
+    # supporting branch-update fact — supporting evidence, never the
+    # refusal's cause, never a provider payload.
+    assert outcome.merge_rejection is not None
+    assert outcome.merge_rejection.reason is ExternalMergeRejectionReason.NOT_MERGEABLE
+    assert outcome.merge_rejection.merge_state_support == "behind"
+
+
+def test_an_unrecognized_merge_state_value_never_enters_the_rejection_diagnostic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = ScriptedConnection()
+    pool = _pool(conn)
+    _script_phase_a(conn)
+    _script_issue_guard(conn)
+    _script_phase_d(conn)
+    conn.on(_EVENT_INSERT, _event_returned_row("merge_rejected_by_github"))
+    _script_retry_gate(conn)
+    # An unexpected provider mergeable_state value is omitted from the new
+    # diagnostic entirely — only ``behind`` is recognized (issue #617).
+    reconcile = _ReconcileStub(
+        _reconciled(
+            pull_request=_domain_pull_request(
+                merge_state_status="weird_provider_state",
+                pr_mergeability_head_sha=_HEAD_SHA,
+            )
+        ),
+        _reconciled(
+            pull_request=_domain_pull_request(
+                merge_state_status="weird_provider_state",
+                pr_mergeability_head_sha=_HEAD_SHA,
+            )
+        ),
+    )
+    merge = _MergePrimitiveStub(
+        ExternalOperationRejectedError(
+            "GitHub refused the merge",
+            rejection_reason=ExternalMergeRejectionReason.NOT_MERGEABLE,
+        )
+    )
+    _wire(monkeypatch, reconcile=reconcile, merge=merge)
+
+    outcome = request_task_merge(
+        pool,
+        _guard(issues=[_issue_observation()], repository=_repository_observation()),
+        _token_resolver(),
+        profile_id=_OWNER_PROFILE_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        owner_gate_id=_RETRY_GATE_ID,
+        expected_state_token=_STATE_TOKEN,
+        terminal_finalization_submission=_AcceptedFinalization(),
+    )
+
+    assert outcome.kind is TaskMergeOutcomeKind.RETRY_GATE_INSTALLED
+    assert outcome.merge_rejection is not None
+    assert outcome.merge_rejection.reason is ExternalMergeRejectionReason.NOT_MERGEABLE
+    assert outcome.merge_rejection.merge_state_support is None
+    # The existing PR snapshot contract is untouched: the provider's own
+    # reading stays projected verbatim on the reconciled PR.
+    assert outcome.pull_request.merge_state_status == "weird_provider_state"
+
+
+def test_a_behind_observation_on_a_moved_head_is_not_branch_update_support(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = ScriptedConnection()
+    pool = _pool(conn)
+    _script_phase_a(conn)
+    _script_issue_guard(conn)
+    _script_phase_d(conn)
+    conn.on(_EVENT_INSERT, _event_returned_row("merge_rejected_by_github"))
+    _script_block(conn, token=_POST_APPROVAL_TOKEN)
+    # Phase B proves the same accepted head; the settlement reconciliation
+    # after the refusal observes the moved head.
+    reconcile = _ReconcileStub(
+        _reconciled(pull_request=_domain_pull_request()),
+        _reconciled(
+            pull_request=_domain_pull_request(
+                head_sha=_NEW_HEAD_SHA,
+                merge_state_status="behind",
+                pr_mergeability_head_sha=_NEW_HEAD_SHA,
+            )
+        ),
+    )
+    merge = _MergePrimitiveStub(
+        ExternalOperationRejectedError(
+            "GitHub refused the merge",
+            rejection_reason=ExternalMergeRejectionReason.NOT_MERGEABLE,
+        )
+    )
+    _wire(monkeypatch, reconcile=reconcile, merge=merge)
+
+    outcome = request_task_merge(
+        pool,
+        _guard(issues=[_issue_observation()], repository=_repository_observation()),
+        _token_resolver(),
+        profile_id=_OWNER_PROFILE_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        owner_gate_id=_RETRY_GATE_ID,
+        expected_state_token=_STATE_TOKEN,
+        terminal_finalization_submission=_AcceptedFinalization(),
+    )
+
+    assert outcome.kind is TaskMergeOutcomeKind.BLOCKED_STALE_OPERATION
+    # The refusal classification rides the stale consequence, but the new
+    # head's merge state is never this recovery's branch-update evidence.
+    assert outcome.merge_rejection is not None
+    assert outcome.merge_rejection.reason is ExternalMergeRejectionReason.NOT_MERGEABLE
+    assert outcome.merge_rejection.merge_state_support is None
 
 
 def test_pre_delivery_failure_records_no_github_refusal_but_installs_the_retry_gate(
@@ -1109,7 +1285,10 @@ def test_pre_delivery_failure_records_no_github_refusal_but_installs_the_retry_g
     assert outcome.kind is TaskMergeOutcomeKind.RETRY_GATE_INSTALLED
     # Proven non-delivery is NOT a GitHub-owned refusal: no
     # MERGE_REJECTED_BY_GITHUB is recorded; the retry gate still requires
-    # fresh Owner authorization.
+    # fresh Owner authorization. No refusal evidence is carried either — a
+    # pre-delivery failure is never described as GitHub's refusal (issue
+    # #617).
+    assert outcome.merge_rejection is None
     assert _event_types(conn) == ["owner_gate_resolved", "merge_requested", "owner_gate_created"]
     assert len(merge.calls) == 1
 
@@ -1154,6 +1333,14 @@ def test_github_refusal_with_failed_reconciliation_blocks_with_preserved_provena
     assert outcome.task_block is not None
     assert outcome.task_block.reason.value == "external_operation_uncertain"
     assert outcome.pull_request.id == _PR_ID
+    # Issue #617: the GitHub-owned refusal classification is preserved on
+    # the typed outcome even though the reconciliation read failed — the
+    # explicit UNKNOWN, with no merge-state evidence and no branch-update
+    # recommendation. A refusal with unknown detail is distinguishable from
+    # a proven pre-delivery failure (no refusal evidence at all).
+    assert outcome.merge_rejection is not None
+    assert outcome.merge_rejection.reason is ExternalMergeRejectionReason.UNKNOWN
+    assert outcome.merge_rejection.merge_state_support is None
     # The GitHub-owned refusal provenance survives the failed settlement
     # reconciliation; exactly one merge request was sent and no retry gate
     # is minted from a failed read.
@@ -1176,6 +1363,9 @@ def test_github_refusal_with_failed_reconciliation_blocks_with_preserved_provena
     block_context = block_inserts[0][3].obj
     assert block_context["settlement"] == "definitive_no_merge_reconciliation_unavailable"
     assert block_context["merge_mutation_attempted"] is True
+    # The bounded refusal classification survives the failed read as safe
+    # durable diagnostic context (issue #617) — no provider content.
+    assert block_context["merge_rejection_reason"] == "unknown"
     assert block_context["owner_gate_id"] == str(_RETRY_GATE_ID)
     assert block_context["task_pull_request_id"] == str(_PR_ID)
     assert block_context["expected_head_sha"] == _HEAD_SHA

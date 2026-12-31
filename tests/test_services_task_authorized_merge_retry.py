@@ -60,6 +60,7 @@ from openorc.services import pull_request_merge, task_merge_lifecycle
 from openorc.services.errors import (
     AuthorizationError,
     ConflictError,
+    ExternalMergeRejectionReason,
     ExternalOperationFailedError,
     ExternalOperationRejectedError,
     ExternalOperationUncertainError,
@@ -803,8 +804,29 @@ def test_a_send_rejection_keeps_the_e10a_definitive_settlement(
     assert len(harness.definitive_settlement.calls) == 1
     settled = harness.definitive_settlement.calls[0]["kwargs"]
     assert settled["github_rejected"] is True
+    # Issue #617: the unclassified refusal is threaded as the explicit
+    # UNKNOWN, exactly as in the E10a command.
+    assert settled["rejection_reason"] is ExternalMergeRejectionReason.UNKNOWN
     assert settled["reconciliation_failure_context"] == {"merge_retry_attempt_consumed": True}
     assert len(harness.triage.calls) == 0
+
+
+def test_a_send_rejection_threads_the_bounded_refusal_classification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = _Harness(monkeypatch)
+    harness.merge = _recording_error(
+        ExternalOperationRejectedError(
+            "GitHub rejected the merge request",
+            rejection_reason=ExternalMergeRejectionReason.NOT_MERGEABLE,
+        )
+    )
+    monkeypatch.setattr(pull_request_merge, "request_pull_request_merge", harness.merge)
+    outcome = harness.run()
+    assert outcome.kind is TaskMergeOutcomeKind.RETRY_GATE_INSTALLED
+    settled = harness.definitive_settlement.calls[0]["kwargs"]
+    assert settled["github_rejected"] is True
+    assert settled["rejection_reason"] is ExternalMergeRejectionReason.NOT_MERGEABLE
 
 
 def test_a_send_known_failure_keeps_the_e10a_definitive_settlement(

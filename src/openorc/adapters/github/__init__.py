@@ -92,6 +92,7 @@ from openorc.adapters.github.observations_checks import (
     parse_combined_status_page,
 )
 from openorc.adapters.github.observations_pull_request import (
+    GitHubMergeRejectionReason,
     GitHubMergeRequestOutcome,
     GitHubMergeRequestResult,
     GitHubPullRequestCloseOperation,
@@ -172,6 +173,7 @@ __all__ = [
     "GitHubInstallationCapabilities",
     "GitHubIssueObservation",
     "GitHubIssueParentObservation",
+    "GitHubMergeRejectionReason",
     "GitHubMergeRequestOutcome",
     "GitHubMergeRequestResult",
     "GitHubPullRequestCloseOperation",

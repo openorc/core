@@ -68,6 +68,7 @@ from openorc.adapters.github import (
     GitHubAppClient,
     GitHubAuthenticationRejectedError,
     GitHubAuthorizationRejectedError,
+    GitHubMergeRejectionReason,
     GitHubMergeRequestOutcome,
     GitHubMergeRequestResult,
     GitHubOutcomeUncertainError,
@@ -82,6 +83,7 @@ from openorc.persistence.pool import DatabasePool
 from openorc.services.errors import (
     ApplicationError,
     AuthorizationError,
+    ExternalMergeRejectionReason,
     ExternalOperationFailedError,
     ExternalOperationRejectedError,
     ExternalOperationUncertainError,
@@ -414,10 +416,21 @@ def request_pull_request_merge(
             # ``ExternalOperationFailedError`` raised for authentication,
             # authorization, rate-limit, and pre-delivery credential
             # failures — OpenOrc owns none of that policy and only reports
-            # the known failure.
+            # the known failure. The bounded documented refusal
+            # classification (issue #617) rides the subtype as explicit
+            # typed data — the adapter's 405 class, or the explicit UNKNOWN
+            # when no documented class matched — so the later workflow
+            # layers can preserve the actionable reason without ever
+            # inspecting messages or provider payloads.
+            rejection_reason = (
+                ExternalMergeRejectionReason.NOT_MERGEABLE
+                if merge_result.rejection_reason is GitHubMergeRejectionReason.NOT_MERGEABLE
+                else ExternalMergeRejectionReason.UNKNOWN
+            )
             raise ExternalOperationRejectedError(
                 "GitHub rejected the merge request: the pull request is not mergeable "
-                "under GitHub's current merge policy or state"
+                "under GitHub's current merge policy or state",
+                rejection_reason=rejection_reason,
             )
         assert (
             merge_result.outcome is GitHubMergeRequestOutcome.MERGED

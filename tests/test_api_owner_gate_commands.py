@@ -47,12 +47,17 @@ from openorc.services import (
 )
 from openorc.services.errors import (
     ConflictError,
+    ExternalMergeRejectionReason,
     IntegrationNotConfiguredError,
     NotFoundError,
     StaleOperationError,
 )
 from openorc.services.github_user_authorization import GitHubUserAccessTokenResolver
-from openorc.services.task_merge_lifecycle import TaskMergeOutcome, TaskMergeOutcomeKind
+from openorc.services.task_merge_lifecycle import (
+    TaskMergeOutcome,
+    TaskMergeOutcomeKind,
+    TaskMergeRejectionEvidence,
+)
 from openorc.services.task_pr_authorization import ApprovedPrAuthorization
 from openorc.workers.invocation import (
     OperationKind,
@@ -499,6 +504,8 @@ def test_the_merge_decision_approve_maps_the_direct_send_completion(
     assert body["retry_gate"] is None
     assert body["task_block"] is None
     assert body["retry_attempt"] is None
+    # A confirmed merge carries no refusal evidence (issue #617).
+    assert body["merge_rejection"] is None
     # The ONE Owner merge command received both external boundaries, the
     # exact command inputs, and the composed F10/F12 submission seams.
     recorded = seam["merges"][0]
@@ -572,6 +579,10 @@ def test_a_definitive_no_merge_outcome_maps_the_new_retry_gate(
                 task_pull_request_id=_PR_RECORD_ID,
             ),
             merge_commit_sha=None,
+            merge_rejection=TaskMergeRejectionEvidence(
+                reason=ExternalMergeRejectionReason.NOT_MERGEABLE,
+                merge_state_support="behind",
+            ),
         )
     )
     client = _client(settings_factory(), owner_profile)
@@ -587,6 +598,50 @@ def test_a_definitive_no_merge_outcome_maps_the_new_retry_gate(
     assert body["retry_gate"]["subject_head_sha"] == _HEAD_SHA
     assert body["retry_gate"]["task_pull_request_id"] == str(_PR_RECORD_ID)
     assert body["merge_commit_sha"] is None
+    # Issue #617: the actionable refusal reason is preserved through the
+    # public command surface even when a fresh retry gate is installed —
+    # the bounded classification plus the recognized branch-update support
+    # fact, never a provider payload.
+    assert body["merge_rejection"] == {
+        "reason": "not_mergeable",
+        "merge_state_support": "behind",
+    }
+
+
+def test_a_refusal_with_failed_reconciliation_projects_the_classification_without_support(
+    decision_seam, settings_factory, owner_profile
+) -> None:
+    # Issue #617: the blocked_uncertain settlement whose post-refusal
+    # authoritative reconciliation read failed still returns the bounded
+    # refusal classification on both public surfaces — here the explicit
+    # UNKNOWN — with no merge-state evidence and no branch-update
+    # recommendation, distinguishable from a proven pre-delivery failure
+    # (no refusal evidence) and from an uncertain send (likewise none).
+    decision_seam(
+        merge_result=TaskMergeOutcome(
+            kind=TaskMergeOutcomeKind.BLOCKED_UNCERTAIN,
+            task=_task(status=TaskStatus.BLOCKED),
+            pull_request=_pull_request(),
+            task_block=_block(TaskBlockReason.EXTERNAL_OPERATION_UNCERTAIN),
+            merge_commit_sha=None,
+            merge_rejection=TaskMergeRejectionEvidence(
+                reason=ExternalMergeRejectionReason.UNKNOWN,
+                merge_state_support=None,
+            ),
+        )
+    )
+    client = _client(settings_factory(), owner_profile)
+
+    response = client.post(_gate_path("approve-merge-decision"), json=_COMMAND_BODY)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["kind"] == "blocked_uncertain"
+    assert body["task_block"]["reason"] == "external_operation_uncertain"
+    assert body["merge_rejection"] == {
+        "reason": "unknown",
+        "merge_state_support": None,
+    }
 
 
 def test_an_authorized_merge_retry_maps_the_committed_attempt(

@@ -18,11 +18,14 @@ later capabilities are likewise required to hold only safe values.
 
 from __future__ import annotations
 
+from enum import StrEnum
+
 __all__ = [
     "ApplicationError",
     "AuthenticationError",
     "AuthorizationError",
     "ConflictError",
+    "ExternalMergeRejectionReason",
     "ExternalOperationFailedError",
     "ExternalOperationRejectedError",
     "ExternalOperationUncertainError",
@@ -119,6 +122,23 @@ class ExternalOperationUncertainError(ApplicationError):
     """
 
 
+class ExternalMergeRejectionReason(StrEnum):
+    """The bounded machine-readable vocabulary of a provider-owned merge refusal (issue #617).
+
+    Only a documented provider response class carries a member:
+    ``NOT_MERGEABLE`` is GitHub's documented merge-endpoint 405 answer (the
+    pull request is not mergeable under GitHub's current merge policy or
+    state). An unclassified refusal is the explicit ``UNKNOWN`` — never a
+    guessed provider diagnosis and never provider content. This vocabulary
+    is carried by :class:`ExternalOperationRejectedError` as explicit typed
+    data so the merge command's outcome can preserve the actionable refusal
+    classification without ever inspecting messages or provider payloads.
+    """
+
+    NOT_MERGEABLE = "not_mergeable"
+    UNKNOWN = "unknown"
+
+
 class ExternalOperationRejectedError(ExternalOperationFailedError):
     """A known failure the external system decided itself: it received and
     refused the addressed operation under its own policy or state.
@@ -133,7 +153,26 @@ class ExternalOperationRejectedError(ExternalOperationFailedError):
     distinction keep handling the superclass unchanged; the distinction is
     made by type only, never by inspecting messages or chained provider
     exceptions.
+
+    ``rejection_reason`` (issue #617) is the optional bounded machine-readable
+    classification of the refusal from
+    :class:`ExternalMergeRejectionReason` — ``None`` when the raising
+    operation does not classify its refusals. The merge primitive always
+    sets it for a GitHub-owned merge refusal (``UNKNOWN`` when no documented
+    response class matched), so the merge lifecycle can preserve the
+    actionable, bounded refusal classification through the command's typed
+    outcome without ever echoing provider payloads, credentials, or
+    unbounded exception text.
     """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        rejection_reason: ExternalMergeRejectionReason | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.rejection_reason = rejection_reason
 
 
 class MergeConfirmedReconciliationPendingError(ApplicationError):

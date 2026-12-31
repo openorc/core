@@ -127,6 +127,7 @@ from openorc.services.errors import (
     ApplicationError,
     AuthorizationError,
     ConflictError,
+    ExternalMergeRejectionReason,
     ExternalOperationFailedError,
     ExternalOperationRejectedError,
     ExternalOperationUncertainError,
@@ -962,11 +963,13 @@ def execute_authorized_merge_retry(
                 mutation_attempted=False,
                 phase=_PHASE_PREFLIGHT,
             )
-        except ExternalOperationRejectedError:
+        except ExternalOperationRejectedError as error:
             # A GitHub-owned definitive refusal keeps E10a's exact semantics:
             # the refusal provenance plus the fresh pending exact-head
             # MERGE_DECISION gate (fresh Owner authorization; the episode
-            # stays open-unescalated truthful history).
+            # stays open-unescalated truthful history). The bounded refusal
+            # classification (issue #617) rides the settlement's typed
+            # outcomes exactly as in the E10a command.
             return _settle_after_definitive_no_merge(
                 pool,
                 github,
@@ -978,6 +981,11 @@ def execute_authorized_merge_retry(
                 task_pull_request_id=consumed_admission.task_pull_request_id,
                 subject_head_sha=consumed_admission.subject_head_sha,
                 github_rejected=True,
+                rejection_reason=(
+                    error.rejection_reason
+                    if error.rejection_reason is not None
+                    else ExternalMergeRejectionReason.UNKNOWN
+                ),
                 reconciliation_failure_context={"merge_retry_attempt_consumed": True},
                 terminal_finalization_submission=terminal_finalization_submission,
             )

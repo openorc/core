@@ -104,6 +104,7 @@ from openorc.api.schemas.tasks import (
     GitHubTaskUserRefRead,
     ImplementationAuthorizationApprovalRead,
     MergeDecisionOutcomeRead,
+    MergeRejectionEvidenceRead,
     MergeRetryAttemptRead,
     OpenOrcTaskBlockSummaryRead,
     OpenOrcTaskTerminalizationRead,
@@ -822,8 +823,17 @@ def approve_merge_decision(
     durably authorized bounded retry, and the ``blocked_*`` kinds document
     the applied blocking condition. ``merge_commit_sha`` stays ``null``
     exactly when the merge was confirmed through authoritative
-    reconciliation without that SHA. Approval alone does not certify the
-    merge: an uncertain outcome blocks.
+    reconciliation without that SHA. ``merge_rejection`` (issue #617)
+    preserves the bounded, sanitized reason of a definitive GitHub merge
+    rejection — including when a fresh retry gate is installed: the bounded
+    refusal classification plus, where the fresh exact-head PR
+    reconciliation observed GitHub's documented ``behind`` merge state, the
+    branch-update support fact telling the Owner/Operator to update the
+    branch (merge or rebase as appropriate) and finish the merge directly
+    in GitHub. A refusal whose detail is unknown stays explicitly unknown
+    and directs the Owner to the actual PR; a proven pre-delivery failure
+    or an uncertain outcome carries no refusal evidence. Approval alone
+    does not certify the merge: an uncertain outcome blocks.
     """
     settings: Settings = request.app.state.settings
     submitter: OperationSubmitter = request.app.state.operation_submitter
@@ -859,6 +869,14 @@ def approve_merge_decision(
                 ordinal=outcome.retry_attempt.ordinal,
                 due=outcome.retry_attempt.not_before,
                 error_code=outcome.retry_attempt.error_code.value,
+            )
+        ),
+        merge_rejection=(
+            None
+            if outcome.merge_rejection is None
+            else MergeRejectionEvidenceRead(
+                reason=outcome.merge_rejection.reason.value,
+                merge_state_support=outcome.merge_rejection.merge_state_support,
             )
         ),
     )
