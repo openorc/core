@@ -731,6 +731,51 @@ class TestSubscriptionOutcomeDiagnostics:
         )
         _assert_no_sensitive_material(records[0].getMessage())
 
+    @pytest.mark.parametrize(
+        ("error", "expected_code"),
+        [
+            # The exception fields accept arbitrary strings; the diagnostic
+            # allowlist is enforced, so an unexpected value emits no
+            # classification at all (issue #614) while the wire projection
+            # keeps its data unchanged.
+            (
+                SubscriptionQuotaExceededError("limit", limit="unexpected_limit"),
+                -32025,
+            ),
+            (
+                CallbackEndpointVerificationError("failed", reason="unexpected_reason"),
+                -32027,
+            ),
+        ],
+    )
+    def test_an_unrecognized_classification_value_never_reaches_the_log(
+        self,
+        settings_factory: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        recorded_subscribe: RecordedSubscriptionService,
+        caplog: pytest.LogCaptureFixture,
+        error: Exception,
+        expected_code: int,
+    ) -> None:
+        client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+        token = _client_token(key, aud=RESOURCE)
+        recorded_subscribe.subscribe_error = error
+        caplog.set_level(logging.WARNING)
+        with client:
+            payload, request_id = self._post_with_correlation(
+                client, token, "events/subscribe", _subscribe_params()
+            )
+            assert payload["error"]["code"] == expected_code
+        records = _outcome_records(caplog)
+        assert len(records) == 1
+        assert records[0].levelno == logging.WARNING
+        assert records[0].getMessage() == (
+            f"events/subscribe refused: code={expected_code} request_id={request_id}"
+        )
+        assert "unexpected_limit" not in records[0].getMessage()
+        assert "unexpected_reason" not in records[0].getMessage()
+        _assert_no_sensitive_material(records[0].getMessage())
+
 
 class TestRoutingHeaders:
     def test_a_missing_name_header_is_the_pinned_header_mismatch(

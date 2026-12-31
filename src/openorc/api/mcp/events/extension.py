@@ -122,6 +122,14 @@ logger = logging.getLogger(__name__)
 # the trusted ``openorc.request_id`` attribute.
 _OUTCOME_LOGGER = logging.getLogger("openorc.api.mcp.events.outcomes")
 
+# The enforced classification allowlist for refusal diagnostics (issue
+# #614): only these fixed literal values may ever appear in a diagnostic.
+# The exception fields themselves accept arbitrary strings, so membership
+# is checked before logging and an unrecognized value emits no
+# classification at all.
+_SAFE_QUOTA_LIMITS = frozenset({"challenge_attempts", "subscriptions"})
+_SAFE_REASONS = frozenset({"challenge_failed", "connection_refused", "timeout", "tls_error"})
+
 # The official extension identifier (pinned SEP-3415 Beta).
 EVENTS_EXTENSION_IDENTIFIER = "io.modelcontextprotocol/events"
 
@@ -245,19 +253,21 @@ def _refuse_service_error(method: str, correlation: str, error: ApplicationError
     derived from the typed error: the literal ``data.limit`` value (the
     ``challenge_attempts`` limiter refusal versus the per-Profile live
     ``subscriptions`` quota) and the pinned callback-failure reason
-    categories. The safe typed exception message and every other field stay
-    out of the log; the raised error is exactly the projected wire outcome.
+    categories. The allowlist is enforced here, not assumed from the
+    exception type: an unrecognized field value emits no classification at
+    all (the method, request id, and pinned error code remain), so no
+    exception-carried string can ever reach the log. The safe typed
+    exception message and every other field stay out of the log; the raised
+    error is exactly the projected wire outcome.
     """
     projected = _project_service_error(error)
-    extra: str
-    if isinstance(error, SubscriptionQuotaExceededError):
+    extra = ""
+    if isinstance(error, SubscriptionQuotaExceededError) and error.limit in _SAFE_QUOTA_LIMITS:
         extra = f" limit={error.limit}"
         if error.max_subscriptions is not None:
             extra += f" max={error.max_subscriptions}"
-    elif isinstance(error, CallbackEndpointVerificationError):
+    elif isinstance(error, CallbackEndpointVerificationError) and error.reason in _SAFE_REASONS:
         extra = f" reason={error.reason}"
-    else:
-        extra = ""
     _OUTCOME_LOGGER.warning(
         "%s refused: code=%s request_id=%s%s",
         method,
