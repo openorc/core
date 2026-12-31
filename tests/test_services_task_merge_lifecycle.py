@@ -1093,6 +1093,63 @@ def test_github_policy_rejection_installs_a_new_exact_head_gate(
     assert _count(conn, _BLOCK_INSERT) == 0
 
 
+def test_github_policy_refusal_racing_a_confirmed_merge_keeps_the_classification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = ScriptedConnection()
+    pool = _pool(conn)
+    _script_phase_a(conn)
+    _script_issue_guard(conn)
+    _script_phase_d(conn)
+    conn.on(_EVENT_INSERT, _event_returned_row("merge_rejected_by_github"))
+    # The settlement's fresh reconciliation finds the PR already merged: the
+    # refusal raced an external merge, and the shared completion seam owns
+    # the Task's terminalization.
+    _script_completion(conn, task_token=_POST_APPROVAL_TOKEN)
+    reconcile = _ReconcileStub(
+        _reconciled(pull_request=_domain_pull_request()),
+        _reconciled(
+            pull_request=_domain_pull_request(
+                state=TaskPullRequestState.CLOSED, merged_at=_OBSERVED
+            )
+        ),
+    )
+    merge = _MergePrimitiveStub(
+        ExternalOperationRejectedError(
+            "GitHub refused the merge",
+            rejection_reason=ExternalMergeRejectionReason.NOT_MERGEABLE,
+        )
+    )
+    _wire(monkeypatch, reconcile=reconcile, merge=merge)
+
+    outcome = request_task_merge(
+        pool,
+        _guard(issues=[_issue_observation()], repository=_repository_observation()),
+        _token_resolver(),
+        profile_id=_OWNER_PROFILE_ID,
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+        owner_gate_id=_RETRY_GATE_ID,
+        expected_state_token=_STATE_TOKEN,
+        terminal_finalization_submission=_AcceptedFinalization(),
+    )
+
+    # The Task still completes through the shared completion seam, and the
+    # known refusal classification rides the completed outcome — without any
+    # merge-state support, which the merged PR no longer grounds (issue
+    # #617). A direct successful merge returns no evidence at all.
+    assert outcome.kind is TaskMergeOutcomeKind.COMPLETED
+    assert outcome.merge_rejection is not None
+    assert outcome.merge_rejection.reason is ExternalMergeRejectionReason.NOT_MERGEABLE
+    assert outcome.merge_rejection.merge_state_support is None
+    assert _event_types(conn) == [
+        "owner_gate_resolved",
+        "merge_requested",
+        "merge_rejected_by_github",
+        "pr_merged",
+    ]
+
+
 def test_github_policy_rejection_preserves_the_branch_update_reason(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

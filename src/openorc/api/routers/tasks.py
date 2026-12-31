@@ -831,9 +831,14 @@ def approve_merge_decision(
     branch-update support fact telling the Owner/Operator to update the
     branch (merge or rebase as appropriate) and finish the merge directly
     in GitHub. A refusal whose detail is unknown stays explicitly unknown
-    and directs the Owner to the actual PR; a proven pre-delivery failure
-    or an uncertain outcome carries no refusal evidence. Approval alone
-    does not certify the merge: an uncertain outcome blocks.
+    and directs the Owner to the actual PR. A proven pre-delivery failure
+    and an uncertain merge send carry no refusal evidence; uncertainty
+    about the post-refusal reconciliation read does not erase a known
+    refusal — a definitively refused merge whose follow-up reconciliation
+    read failed returns ``blocked_uncertain`` with the refusal
+    classification and no merge-state evidence or branch-update
+    recommendation. Approval alone does not certify the merge: an
+    uncertain outcome blocks.
     """
     settings: Settings = request.app.state.settings
     submitter: OperationSubmitter = request.app.state.operation_submitter

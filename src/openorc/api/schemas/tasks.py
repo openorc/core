@@ -1094,7 +1094,11 @@ class MergeRejectionEvidenceRead(BaseModel):
     update, CI, merge policy, and the actual merge. ``null`` means no such
     supporting fact is asserted: the supporting observation is deliberately
     separate from the refusal's cause and is never fabricated, and an
-    unexpected provider value is omitted rather than guessed.
+    unexpected provider value is omitted rather than guessed. Uncertainty
+    about the merge send itself carries no refusal evidence; uncertainty
+    about the post-refusal reconciliation read does not erase a known
+    refusal — the classification is still returned without the support
+    fact.
     """
 
     reason: StrictStr
@@ -1125,10 +1129,13 @@ class MergeDecisionOutcomeRead(BaseModel):
     confirmed through authoritative reconciliation without that SHA, never
     synthesized. ``merge_rejection`` (issue #617) preserves the bounded,
     sanitized reason of a definitive GitHub merge rejection — including
-    when a fresh retry gate is installed — so the outcome token alone is
-    never the user-facing explanation: a refusal whose detail is unknown
-    stays explicitly unknown and directs the Owner to the actual PR, and a
-    proven pre-delivery failure or uncertain outcome carries ``null``.
+    when a fresh retry gate is installed and when the post-refusal
+    reconciliation read failed (``blocked_uncertain`` keeps the
+    classification without merge-state evidence) — so the outcome token
+    alone is never the user-facing explanation: a refusal whose detail is
+    unknown stays explicitly unknown and directs the Owner to the actual
+    PR, and a proven pre-delivery failure or an uncertain merge send
+    carries ``null``.
     Hard precondition failures are typed HTTP errors, never a classified
     outcome; approval alone does not certify the merge (an uncertain
     outcome blocks) and subsequent state comes from the Task reads.

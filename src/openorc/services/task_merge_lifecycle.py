@@ -1474,7 +1474,10 @@ def _settle_after_definitive_no_merge(
     detail stays explicitly unknown and directs the Owner to the actual PR;
     a proven pre-delivery failure carries no refusal evidence at all; the
     failed-read fallback carries the classification without any merge-state
-    evidence or branch-update recommendation.
+    evidence or branch-update recommendation. A refusal that raced an
+    already-merged PR still completes the Task through the shared completion
+    seam and keeps the classification on the completed outcome (without
+    support); a direct successful merge returns no refusal evidence at all.
     """
     if github_rejected:
         event_coordination.record_merge_rejected_by_github_event(
@@ -1555,6 +1558,17 @@ def _settle_after_definitive_no_merge(
             kind=TaskMergeOutcomeKind.COMPLETED,
             task=completion.task,
             pull_request=completion.pull_request,
+            # Issue #617: the refusal raced an already-merged PR. The Task
+            # still completes through the shared completion seam, and the
+            # known refusal classification rides the completed outcome too —
+            # without any merge-state support, which the merged PR no longer
+            # grounds. A direct successful merge (no refusal) returns no
+            # evidence at all.
+            merge_rejection=(
+                None
+                if rejection_reason is None
+                else TaskMergeRejectionEvidence(reason=rejection_reason, merge_state_support=None)
+            ),
         )
     if reconciled.state is TaskPullRequestState.CLOSED:
         raise ConflictError(

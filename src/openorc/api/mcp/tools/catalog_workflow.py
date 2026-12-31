@@ -2014,9 +2014,13 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
             "fresh exact-head PR observation reports the branch behind its "
             "base, so the Owner/Operator updates the branch (merge or rebase "
             "as appropriate) and finishes the merge directly in GitHub. A "
-            "proven pre-delivery failure or uncertain outcome carries no "
-            "refusal evidence. An uncertain outcome blocks. Re-query "
-            "get_task for current state."
+            "proven pre-delivery failure or an uncertain merge send carries "
+            "no refusal evidence; uncertainty about the follow-up "
+            "reconciliation read does not erase a known refusal — a refused "
+            "merge whose reconciliation read failed returns "
+            "'blocked_uncertain' with the classification and no merge-state "
+            "support. An uncertain outcome blocks. Re-query get_task for "
+            "current state."
         ),
         input_schema=object_schema(
             {
