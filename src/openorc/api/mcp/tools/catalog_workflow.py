@@ -568,6 +568,18 @@ _REVIEW_LOOP_SCHEMA: dict[str, object] = object_schema(
         "iterations_bounded",
     ],
 )
+# The compact current-work entry (issue #605): the closed operation and
+# role vocabulary values plus the nullable exact review context — no
+# subjects, prompts, findings, or history.
+_CURRENT_WORK_SCHEMA: dict[str, object] = object_schema(
+    {
+        "operation": TEXT_FIELD,
+        "role": TEXT_FIELD,
+        "review_purpose": _NULLABLE_TEXT,
+        "review_iteration_number": _NULLABLE_INT,
+    },
+    ["operation", "role", "review_purpose", "review_iteration_number"],
+)
 _PENDING_INTERACTION_SCHEMA: dict[str, object] = object_schema(
     {
         "operation": TEXT_FIELD,
@@ -644,6 +656,7 @@ _TASK_SUMMARY_PROPERTIES: dict[str, object] = {
     "cost": _COST_SCHEMA,
     "current_owner_gate": _nullable_object(_GATE_SUMMARY_SCHEMA),
     "current_block": _nullable_object(_BLOCK_SUMMARY_SCHEMA),
+    "current_work": {"type": "array", "items": _CURRENT_WORK_SCHEMA},
     "actions": _ID_ARRAY,
     "queued_at": _NULLABLE_DATE_TIME,
     "queue_position": _NULLABLE_INT,
@@ -663,6 +676,7 @@ _TASK_SUMMARY_REQUIRED: list[str] = [
     "cost",
     "current_owner_gate",
     "current_block",
+    "current_work",
     "actions",
     "queued_at",
     "queue_position",

@@ -42,6 +42,7 @@ from openorc.services.errors import NotFoundError
 from openorc.services.task_history import HistoryCollection, TaskHistory
 from openorc.services.task_reads import (
     TaskCostFacts,
+    TaskCurrentWorkFacts,
     TaskDetail,
     TaskGateSummary,
     TaskSummaryItem,
@@ -117,6 +118,22 @@ def _summary_item(task: Any, issue: Any = None, pull_request: Any = None) -> Tas
         ),
         current_gate=None,
         current_block=None,
+        current_work=(
+            TaskCurrentWorkFacts(
+                operation="reviewer_review",
+                role="reviewer",
+                review_purpose="pr_review",
+                review_iteration_number=2,
+            ),
+            # The unknown review association reads null honestly and the
+            # operation itself stays listed.
+            TaskCurrentWorkFacts(
+                operation="pr_remediation_execution",
+                role="producer",
+                review_purpose=None,
+                review_iteration_number=None,
+            ),
+        ),
         actions=("cancel_task",),
         queue_position=None,
     )
@@ -222,6 +239,20 @@ def test_the_workspace_list_is_bounded_cursor_paged_and_defaults_to_current(
         "effective_cost_threshold_usd": None,
         "is_partial": False,
     }
+    assert item["openorc"]["current_work"] == [
+        {
+            "operation": "reviewer_review",
+            "role": "reviewer",
+            "review_purpose": "pr_review",
+            "review_iteration_number": 2,
+        },
+        {
+            "operation": "pr_remediation_execution",
+            "role": "producer",
+            "review_purpose": None,
+            "review_iteration_number": None,
+        },
+    ]
     assert item["openorc"]["actions"] == ["cancel_task"]
     assert seam["lists"] == [
         {
@@ -319,6 +350,14 @@ def _detail(task: Any, issue: Any, gate: Any) -> TaskDetail:
         cost=TaskCostFacts(None, None, None, False),
         current_gate=TaskGateSummary(gate=gate, actions=("approve", "discuss", "cancel_task")),
         current_block=None,
+        current_work=(
+            TaskCurrentWorkFacts(
+                operation="reviewer_review",
+                role="reviewer",
+                review_purpose="pr_review",
+                review_iteration_number=2,
+            ),
+        ),
         actions=("abort",),
         queue_position=None,
     )
@@ -385,6 +424,16 @@ def test_the_detail_carries_the_current_gate_subject_menu_and_actions(
     ]
     assert openorc["current_owner_gate"]["plan_revision_id"] == str(gate.plan_revision_id)
     assert openorc["current_plan"]["content"] == "Full current implementation plan"
+    # The summary-embedded current-work collection is populated on the
+    # detail block exactly as on the list items (list/detail parity).
+    assert openorc["current_work"] == [
+        {
+            "operation": "reviewer_review",
+            "role": "reviewer",
+            "review_purpose": "pr_review",
+            "review_iteration_number": 2,
+        }
+    ]
     assert openorc["actions"] == ["abort"]
     # A history is separate: the detail carries no historical collections.
     assert "collections" not in openorc

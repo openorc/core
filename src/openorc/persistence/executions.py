@@ -70,6 +70,7 @@ __all__ = [
     "create_execution",
     "get_execution",
     "get_execution_for_update",
+    "list_running_task_executions",
     "list_task_executions",
     "update_execution_status",
 ]
@@ -189,6 +190,25 @@ def get_execution_for_update(pool: DatabasePool, *, execution_id: UUID) -> Execu
             (execution_id,),
         ).fetchone()
     return None if row is None else _execution_from_row(row)
+
+
+def list_running_task_executions(pool: DatabasePool, *, task_id: UUID) -> list[Execution]:
+    """List the Task's RUNNING attempts only (issue #605).
+
+    The focused current-work read: SQL-scoped to the running status so a
+    Task's finalized attempt history is never loaded for the compact Task
+    summary projection. A RUNNING row carries no implementation result (the
+    validated payload attaches only at completion), so the column set never
+    carries a settled payload here. The full attempt history stays
+    available through :func:`list_task_executions`.
+    """
+    with transaction(pool) as conn:
+        rows = conn.execute(
+            f"select {_EXECUTION_COLUMNS} from openorc.executions "
+            "where task_id = %s and status = 'running' order by execution_number",
+            (task_id,),
+        ).fetchall()
+    return [_execution_from_row(row) for row in rows]
 
 
 def list_task_executions(pool: DatabasePool, *, task_id: UUID) -> list[Execution]:

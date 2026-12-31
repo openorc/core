@@ -48,6 +48,7 @@ from psycopg.types.json import Jsonb
 
 from openorc.domain.reviews import (
     ReviewIteration,
+    ReviewIterationMetadata,
     ReviewLoop,
     ReviewLoopDomainError,
     ReviewLoopPurpose,
@@ -63,11 +64,14 @@ __all__ = [
     "close_review_loop",
     "create_review_iteration",
     "create_review_loop",
+    "get_current_review_iteration",
     "get_review_iteration",
+    "get_review_iteration_metadata",
     "get_review_loop",
     "list_review_loop_iterations",
     "list_task_review_loops",
     "record_review_iteration_result",
+    "review_loop_has_later_revision_attempt",
 ]
 
 _REVIEW_LOOP_COLUMNS = (
@@ -77,6 +81,14 @@ _REVIEW_ITERATION_COLUMNS = (
     "id, workspace_id, task_id, review_loop_id, iteration_number, plan_revision_id, "
     "task_pull_request_id, reviewed_head_sha, outcome, summary, findings, "
     "decided_at, created_at"
+)
+# The focused current-work metadata projection (issue #605): a bound
+# iteration's identity, numbering, and exact subject binding only — the
+# finalized review payload columns (outcome, summary, findings, decided_at)
+# are never selected for the compact Task summary.
+_REVIEW_ITERATION_METADATA_COLUMNS = (
+    "id, review_loop_id, iteration_number, plan_revision_id, "
+    "task_pull_request_id, reviewed_head_sha"
 )
 
 
@@ -113,6 +125,17 @@ def _review_iteration_from_row(row: Sequence[Any]) -> ReviewIteration:
         findings=row[10],
         decided_at=None if decided_at is None else normalize_utc(decided_at),
         created_at=normalize_utc(row[12]),
+    )
+
+
+def _review_iteration_metadata_from_row(row: Sequence[Any]) -> ReviewIterationMetadata:
+    return ReviewIterationMetadata(
+        id=row[0],
+        review_loop_id=row[1],
+        iteration_number=row[2],
+        plan_revision_id=row[3],
+        task_pull_request_id=row[4],
+        reviewed_head_sha=row[5],
     )
 
 
@@ -381,6 +404,79 @@ def list_review_loop_iterations(
             (review_loop_id,),
         ).fetchall()
     return [_review_iteration_from_row(row) for row in rows]
+
+
+def get_current_review_iteration(
+    pool: DatabasePool, *, review_loop_id: UUID
+) -> tuple[ReviewIterationMetadata, int] | None:
+    """Return the loop's current unfinalized attempt with its supersession fact.
+
+    The focused current-work read (issue #605): the latest-numbered
+    unfinalized iteration — its metadata only, never any review payload —
+    plus the loop's maximum iteration number overall, the exact fact the
+    supersession check needs (a newer attempt, finalized or not, supersedes
+    the older unfinalized one). ``None`` when the loop has no unfinalized
+    iteration.
+    """
+    with transaction(pool) as conn:
+        row = conn.execute(
+            f"select {_REVIEW_ITERATION_METADATA_COLUMNS}, "
+            "(select max(iteration_number) from openorc.review_iterations "
+            "where review_loop_id = %s) as max_iteration_number "
+            "from openorc.review_iterations "
+            "where review_loop_id = %s and outcome is null "
+            "order by iteration_number desc limit 1",
+            (review_loop_id, review_loop_id),
+        ).fetchone()
+    if row is None:
+        return None
+    return _review_iteration_metadata_from_row(row), row[6]
+
+
+def get_review_iteration_metadata(
+    pool: DatabasePool, *, review_iteration_id: UUID
+) -> ReviewIterationMetadata | None:
+    """Return one review iteration's metadata by id, or ``None`` when absent.
+
+    The focused current-work read (issue #605) for the exact iteration a
+    bound send claim or Execution addresses: identity, numbering, and the
+    exact subject binding only. The finalized review payload — outcome,
+    summary, findings, decided_at — is never selected here; the full-row
+    helper (:func:`get_review_iteration`) remains the payload-bearing read.
+    """
+    with transaction(pool) as conn:
+        row = conn.execute(
+            f"select {_REVIEW_ITERATION_METADATA_COLUMNS} "
+            "from openorc.review_iterations where id = %s",
+            (review_iteration_id,),
+        ).fetchone()
+    return None if row is None else _review_iteration_metadata_from_row(row)
+
+
+def review_loop_has_later_revision_attempt(
+    pool: DatabasePool,
+    *,
+    review_loop_id: UUID,
+    iteration_number: int,
+    plan_revision_id: UUID,
+) -> bool:
+    """Whether a later iteration addresses the same plan revision.
+
+    The focused supersession fact behind the planning-REVISE claim's
+    currentness (issue #605): a later-numbered iteration bound to the same
+    exact plan revision supersedes the earlier attempt. An ``exists``
+    scalar — the check never loads iteration rows or review payloads.
+    """
+    with transaction(pool) as conn:
+        row = conn.execute(
+            "select exists ("
+            "select 1 from openorc.review_iterations "
+            "where review_loop_id = %s and iteration_number > %s "
+            "and plan_revision_id = %s)",
+            (review_loop_id, iteration_number, plan_revision_id),
+        ).fetchone()
+    assert row is not None
+    return bool(row[0])
 
 
 def record_review_iteration_result(

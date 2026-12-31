@@ -44,6 +44,7 @@ __all__ = [
     "OpenOrcTaskBlockDetailRead",
     "OpenOrcTaskBlockSummaryRead",
     "OpenOrcTaskCostRead",
+    "OpenOrcTaskCurrentWorkRead",
     "OpenOrcTaskDetailBlockRead",
     "OpenOrcTaskDetailRead",
     "OpenOrcTaskExecutionRead",
@@ -415,6 +416,7 @@ class OpenOrcTaskSummaryRead(BaseModel):
     cost: OpenOrcTaskCostRead
     current_owner_gate: OpenOrcTaskGateSummaryRead | None
     current_block: OpenOrcTaskBlockSummaryRead | None
+    current_work: list[OpenOrcTaskCurrentWorkRead]
     actions: list[StrictStr]
     queued_at: datetime | None
     queue_position: int | None
@@ -597,6 +599,25 @@ class OpenOrcTaskReviewLoopRead(BaseModel):
     iterations: list[OpenOrcTaskReviewIterationRead]
     iteration_total: StrictInt
     iterations_bounded: bool
+
+
+class OpenOrcTaskCurrentWorkRead(BaseModel):
+    """One current outstanding workflow operation from the shared summary.
+
+    The compact current-work projection (issue #605): the closed operation
+    and role vocabulary values plus the nullable review-loop purpose and
+    the exact review iteration number when the operation is positively
+    bound to one current ReviewIteration — the Reviewer's reserved
+    evaluation attempt, or the Producer planning revision / PR remediation
+    addressing a finalized iteration's findings. Unknown review association
+    reads null honestly and never removes an otherwise-current operation.
+    Pending durable work is never proof of live activity or result.
+    """
+
+    operation: StrictStr
+    role: StrictStr
+    review_purpose: StrictStr | None
+    review_iteration_number: StrictInt | None
 
 
 class OpenOrcTaskPendingInteractionRead(BaseModel):

@@ -69,6 +69,7 @@ from uuid import UUID
 __all__ = [
     "DEFAULT_REVIEW_LOOP_ITERATION_LIMIT",
     "ReviewIteration",
+    "ReviewIterationMetadata",
     "ReviewLoop",
     "ReviewLoopDomainError",
     "ReviewLoopPurpose",
@@ -364,6 +365,50 @@ def review_iteration_field_names() -> frozenset[str]:
     last-change timestamp beyond the semantic ``decided_at``.
     """
     return frozenset(field.name for field in fields(ReviewIteration))
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewIterationMetadata:
+    """The metadata subset of one ReviewIteration — never the review payload.
+
+    The focused current-work summary projection (issue #605) reads only a
+    bound iteration's identity, numbering, and exact subject binding. The
+    finalized review payload — outcome, summary, findings, decided_at — is
+    deliberately absent: a compact summary projection never selects,
+    decodes, or exposes review content, and an unfinalized attempt carries
+    no payload to omit.
+    """
+
+    id: UUID
+    review_loop_id: UUID
+    iteration_number: int
+    plan_revision_id: UUID | None
+    task_pull_request_id: UUID | None
+    reviewed_head_sha: str | None
+
+    def __post_init__(self) -> None:
+        for name in ("id", "review_loop_id"):
+            _require_uuid(getattr(self, name), f"ReviewIteration.{name}")
+        if self.plan_revision_id is not None and not isinstance(self.plan_revision_id, UUID):
+            raise ReviewLoopDomainError("ReviewIteration.plan_revision_id must be a UUID")
+        if self.task_pull_request_id is not None and not isinstance(
+            self.task_pull_request_id, UUID
+        ):
+            raise ReviewLoopDomainError("ReviewIteration.task_pull_request_id must be a UUID")
+        if self.reviewed_head_sha is not None and (
+            not isinstance(self.reviewed_head_sha, str) or not self.reviewed_head_sha.strip()
+        ):
+            raise ReviewLoopDomainError(
+                "ReviewIteration.reviewed_head_sha must be None or a non-empty string"
+            )
+        if (
+            isinstance(self.iteration_number, bool)
+            or not isinstance(self.iteration_number, int)
+            or self.iteration_number <= 0
+        ):
+            raise ReviewLoopDomainError(
+                "ReviewIteration.iteration_number must be a positive integer"
+            )
 
 
 def count_changes_requested(iterations: Sequence[ReviewIteration]) -> int:

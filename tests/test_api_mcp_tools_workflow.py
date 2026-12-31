@@ -280,6 +280,22 @@ def _summary_item(task: Task, *, actions: tuple[str, ...] = ("start",)) -> Simpl
         ),
         current_gate=None,
         current_block=None,
+        current_work=[
+            SimpleNamespace(
+                operation="reviewer_review",
+                role="reviewer",
+                review_purpose="pr_review",
+                review_iteration_number=2,
+            ),
+            # The unknown review association reads null honestly and the
+            # operation itself stays listed.
+            SimpleNamespace(
+                operation="pr_remediation_execution",
+                role="producer",
+                review_purpose=None,
+                review_iteration_number=None,
+            ),
+        ],
         actions=actions,
         queue_position=None,
     )
@@ -480,7 +496,24 @@ def test_list_tasks_scope_conditionals_and_per_scope_archival_defaults(
     assert calls[0]["archival"] == "all"  # the issue-attempt-history default
     assert calls[0]["github_issue_id"] == 987654
     assert calls[0]["profile_id"] == PROFILE_ID
-    assert result["structuredContent"]["items"][0]["openorc"]["id"] == str(task.id)
+    list_item = result["structuredContent"]["items"][0]["openorc"]
+    assert list_item["id"] == str(task.id)
+    # The compact current-work collection rides the shared summary (the
+    # REST-parity wire shape), unknown review context included.
+    assert list_item["current_work"] == [
+        {
+            "operation": "reviewer_review",
+            "role": "reviewer",
+            "review_purpose": "pr_review",
+            "review_iteration_number": 2,
+        },
+        {
+            "operation": "pr_remediation_execution",
+            "role": "producer",
+            "review_purpose": None,
+            "review_iteration_number": None,
+        },
+    ]
     _assert_tool_conforms(result, "list_tasks")
 
 
@@ -725,6 +758,22 @@ def test_get_task_projects_the_canonical_detail_with_gate_and_state_token(
     assert structured["current_owner_gate"]["status"] == "pending"
     assert structured["cost"]["retained_cost_usd"] == "1.25"
     assert structured["actions"] == ["start", "cancel_task"]
+    # The summary-embedded current-work collection is populated on the
+    # detail block exactly as on the list items (list/detail parity).
+    assert structured["current_work"] == [
+        {
+            "operation": "reviewer_review",
+            "role": "reviewer",
+            "review_purpose": "pr_review",
+            "review_iteration_number": 2,
+        },
+        {
+            "operation": "pr_remediation_execution",
+            "role": "producer",
+            "review_purpose": None,
+            "review_iteration_number": None,
+        },
+    ]
     # The populated composition: the session's captured configuration, the
     # execution's canonical result, and the review iteration's typed finding
     # objects.

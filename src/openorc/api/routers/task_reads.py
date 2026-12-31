@@ -38,6 +38,7 @@ from openorc.api.schemas.tasks import (
     OpenOrcTaskBlockDetailRead,
     OpenOrcTaskBlockSummaryRead,
     OpenOrcTaskCostRead,
+    OpenOrcTaskCurrentWorkRead,
     OpenOrcTaskDetailBlockRead,
     OpenOrcTaskDetailRead,
     OpenOrcTaskExecutionRead,
@@ -179,6 +180,17 @@ def _cost_to_wire(cost: TaskCostFacts) -> OpenOrcTaskCostRead:
     )
 
 
+def _current_work_to_wire(
+    entry: task_reads.TaskCurrentWorkFacts,
+) -> OpenOrcTaskCurrentWorkRead:
+    return OpenOrcTaskCurrentWorkRead(
+        operation=entry.operation,
+        role=entry.role,
+        review_purpose=entry.review_purpose,
+        review_iteration_number=entry.review_iteration_number,
+    )
+
+
 def _gate_summary_to_wire(
     summary: task_reads.TaskGateSummary | None,
 ) -> OpenOrcTaskGateSummaryRead | None:
@@ -231,6 +243,7 @@ def _summary_to_wire(item: TaskSummaryItem) -> TaskListItemRead:
             cost=_cost_to_wire(item.cost),
             current_owner_gate=_gate_summary_to_wire(item.current_gate),
             current_block=_block_summary_to_wire(item.current_block),
+            current_work=[_current_work_to_wire(entry) for entry in item.current_work],
             actions=list(item.actions),
             queued_at=task.queued_at,
             queue_position=item.queue_position,
@@ -577,6 +590,7 @@ def _detail_to_wire(detail: TaskDetail) -> OpenOrcTaskDetailRead:
                 None if summary.current_gate is None else _gate_detail_to_wire(summary.current_gate)
             ),
             current_block=_block_detail_to_wire(summary.current_block),
+            current_work=[_current_work_to_wire(entry) for entry in summary.current_work],
             current_plan=_plan_to_wire(detail.current_plan),
             sessions=[_session_to_wire(facts) for facts in detail.sessions],
             executions=[_execution_to_wire(facts) for facts in detail.executions],

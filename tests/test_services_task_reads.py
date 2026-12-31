@@ -48,6 +48,7 @@ from openorc.domain.reviews import (
 from openorc.domain.sessions import TaskAgentSession, TaskSessionLifecycleStatus
 from openorc.persistence.task_reads import TaskObservationRecord
 from openorc.services import task_reads
+from openorc.services.task_pending_runtime_interactions import TaskCurrentWork
 from openorc.services.task_reads import (
     decode_task_page_cursor,
     encode_task_page_cursor,
@@ -808,6 +809,7 @@ def test_summary_vetoes_gate_cancel_while_the_accounted_runtime_barrier_stands(
         issue=None,
         pull_request=None,
         account_operational=True,
+        current_work=(),
     )
 
     assert summary.current_gate is not None
@@ -840,6 +842,7 @@ def test_summary_suppresses_resume_while_the_episode_settlement_is_outstanding(
         issue=None,
         pull_request=None,
         account_operational=True,
+        current_work=(),
     )
 
     assert summary.current_gate is not None
@@ -869,6 +872,7 @@ def test_summary_offers_resume_when_the_guarded_continuation_holds(
         issue=None,
         pull_request=None,
         account_operational=True,
+        current_work=(),
     )
 
     assert summary.current_gate is not None
@@ -901,6 +905,7 @@ def test_summary_offers_block_resolution_resume_only_when_the_shared_derivation_
         issue=None,
         pull_request=None,
         account_operational=True,
+        current_work=(),
     )
 
     assert summary.current_gate is not None
@@ -933,6 +938,7 @@ def test_summary_suppresses_block_resolution_resume_while_the_derivation_refuses
         issue=None,
         pull_request=None,
         account_operational=True,
+        current_work=(),
     )
 
     assert summary.current_gate is not None
@@ -966,6 +972,7 @@ def test_block_resolution_exit_falls_back_to_the_task_level_abandon(
         issue=None,
         pull_request=None,
         account_operational=True,
+        current_work=(),
     )
 
     assert summary.current_gate is not None
@@ -1082,6 +1089,11 @@ def test_detail_carries_the_completed_implementation_result_and_outstanding_evid
         lambda pool, *, workspace_id, task_id: [],
     )
     monkeypatch.setattr(
+        task_reads,
+        "list_task_current_work",
+        lambda pool, *, workspace_id, task_id: [],
+    )
+    monkeypatch.setattr(
         task_reads, "account_operationally_offered", lambda pool, *, profile_id: True
     )
     monkeypatch.setattr(task_reads, "abort_durably_offered", lambda pool, *, task: False)
@@ -1172,6 +1184,11 @@ def test_list_items_supply_the_discussion_evidence(
     monkeypatch.setattr(
         task_reads, "account_operationally_offered", lambda pool, *, profile_id: True
     )
+    monkeypatch.setattr(
+        task_reads,
+        "list_task_current_work",
+        lambda pool, *, workspace_id, task_id: [],
+    )
 
     summary = task_reads._compose_list_item(_RecordingPool(), task=task, profile_id=uuid.uuid4())
 
@@ -1224,3 +1241,115 @@ def test_a_legacy_pending_close_intent_on_an_archived_task_is_not_current_work()
     )
     assert archived_facts == ()
     assert archived_total == 0
+
+
+def test_list_and_detail_summaries_carry_the_same_current_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The compact current-work collection (issue #605) is the shared
+    summary's field: the list item and the detail's embedded summary carry
+    the identical typed entries from the same focused composition — the
+    exact review iteration binding with an honestly unknown association
+    never fabricated — and an idle Task carries an empty collection."""
+    entry = TaskCurrentWork(
+        operation=PendingTaskRuntimeInteractionOperation.REVIEWER_REVIEW,
+        role=WorkflowRole.REVIEWER,
+        review_purpose=ReviewLoopPurpose.PR_REVIEW,
+        review_iteration_number=2,
+    )
+    unknown_entry = TaskCurrentWork(
+        operation=PendingTaskRuntimeInteractionOperation.PR_REMEDIATION_EXECUTION,
+        role=WorkflowRole.PRODUCER,
+        review_purpose=None,
+        review_iteration_number=None,
+    )
+    gate = _gate(OwnerGateType.IMPLEMENTATION_AUTHORIZATION)
+    task = _task(
+        status="waiting_for_owner",
+        source_requirements_fingerprint="a" * 64,
+        current_owner_gate_id=gate.id,
+    )
+
+    monkeypatch.setattr(
+        task_reads,
+        "find_task_issue_evidence_by_ids",
+        lambda pool, *, repository_id, task_ids: {},
+    )
+    monkeypatch.setattr(task_reads, "get_task_pull_request_for_task", lambda pool, *, task_id: None)
+    monkeypatch.setattr(
+        task_reads,
+        "list_owner_gates_by_ids",
+        lambda pool, *, owner_gate_ids: {gate.id: gate},
+    )
+    monkeypatch.setattr(
+        task_reads,
+        "list_current_task_blocks_for_tasks",
+        lambda pool, *, task_ids: {},
+    )
+    monkeypatch.setattr(
+        task_reads,
+        "sum_task_retained_session_costs_for_tasks",
+        lambda pool, *, task_ids: {},
+    )
+    monkeypatch.setattr(
+        task_reads,
+        "list_task_agent_sessions_for_tasks",
+        lambda pool, *, task_ids: {},
+    )
+    monkeypatch.setattr(
+        task_reads,
+        "list_task_detached_turn_receipts_for_original_attempt",
+        lambda *args: [],
+    )
+    monkeypatch.setattr(task_reads, "cancellation_durably_offered", lambda pool, *, task: False)
+    monkeypatch.setattr(task_reads, "abort_durably_offered", lambda pool, *, task: False)
+    monkeypatch.setattr(
+        task_reads, "account_operationally_offered", lambda pool, *, profile_id: True
+    )
+
+    def _current_work(entries: Any):
+        return lambda pool, *, workspace_id, task_id: entries
+
+    monkeypatch.setattr(task_reads, "list_task_current_work", _current_work([entry, unknown_entry]))
+
+    summary = task_reads._compose_list_item(_RecordingPool(), task=task, profile_id=uuid.uuid4())
+    assert summary.current_work == (
+        task_reads.TaskCurrentWorkFacts(
+            operation="reviewer_review",
+            role="reviewer",
+            review_purpose="pr_review",
+            review_iteration_number=2,
+        ),
+        task_reads.TaskCurrentWorkFacts(
+            operation="pr_remediation_execution",
+            role="producer",
+            review_purpose=None,
+            review_iteration_number=None,
+        ),
+    )
+
+    # The detail's embedded summary carries the identical collection.
+    observation = _observation(task)
+    monkeypatch.setattr(task_reads, "require_workspace_task", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        task_reads,
+        "load_task_observation",
+        lambda pool, *, workspace_id, task_id: observation,
+    )
+    monkeypatch.setattr(
+        task_reads,
+        "list_pending_task_runtime_interactions",
+        lambda pool, *, workspace_id, task_id: [],
+    )
+    detail = task_reads.get_task_for_owner(
+        _ReadPool(),
+        profile_id=uuid.uuid4(),
+        workspace_id=_WORKSPACE_ID,
+        task_id=_TASK_ID,
+    )
+    assert detail.summary.current_work == summary.current_work
+
+    # An idle Task carries the empty collection — never a fabricated row.
+    monkeypatch.setattr(task_reads, "list_task_current_work", _current_work([]))
+    idle = task_reads._compose_list_item(_RecordingPool(), task=task, profile_id=uuid.uuid4())
+    assert idle.current_work == ()
