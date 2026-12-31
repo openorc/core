@@ -28,6 +28,7 @@ from openorc.adapters.agent_runtime.errors import (
     AgentRuntimeUnavailableError,
     AgentSessionNotFoundError,
 )
+from openorc.adapters.cline.hub_observation import DetachedTurnObservationSourceError
 from openorc.adapters.github import (
     GitHubOutcomeUncertainError,
     GitHubTransportUncertainError,
@@ -2334,3 +2335,42 @@ def test_malformed_scope_inputs_fail_closed() -> None:
         ),
     ):
         pass
+
+
+def test_a_suppressed_observation_context_never_changes_the_classification() -> None:
+    """The observation-refusal path deliberately severs its chain (``raise
+    ... from None`` inside its handler): the honored suppression keeps the
+    classified runtime error out of the workflow walk, so the prior
+    ``external_operation_failed`` code and ``effect_unclassified`` evidence
+    are preserved — while the safe observation detail rides the observation
+    seam's own warning (issue #612)."""
+    normalized = AgentRuntimeUnavailableError(
+        "unavailable before any effect",
+        failure_detail=AgentRuntimeFailureDetail(
+            operation="connect",
+            reason="connect_failed",
+            elapsed_ms=12,
+            diagnostic_owner="task_workflow_handoff",
+        ),
+    )
+    source_error = DetachedTurnObservationSourceError(
+        DetachedTurnObservationSourceError.ATTACHMENT_FAILED
+    )
+    # The pre-fix reachable shape: the normalized error sits in the implicit
+    # context of a ``from None`` raise.
+    source_error.__cause__ = None
+    source_error.__suppress_context__ = True
+    source_error.__context__ = normalized
+    refusal = ExternalOperationFailedError("the observation registration was refused")
+    refusal.__cause__ = source_error
+    bootstrap_error = ExternalOperationFailedError("the workspace-preparation dispatch failed")
+    bootstrap_error.__cause__ = refusal
+
+    assert (
+        coordinator._classify_failure_code(bootstrap_error)
+        is OperationalFailureCode.EXTERNAL_OPERATION_FAILED
+    )
+    assert (
+        coordinator._bootstrap_effect_evidence(bootstrap_error)
+        is FailureEffectEvidence.EFFECT_UNCLASSIFIED
+    )

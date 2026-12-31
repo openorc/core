@@ -193,3 +193,11 @@ def test_a_malformed_backend_evidence_value_degrades_without_raising() -> None:
     assert backend.admission_reason == "unknown"
     assert backend.diagnostic_owner == "task_workflow_handoff"
     assert "HUB-EVIL-STAGE" not in repr(backend)
+
+
+def test_a_malformed_owner_value_degrades_without_raising() -> None:
+    backend = ClineBackendUncertainOutcomeError(diagnostic_owner={"deep": "junk"})  # type: ignore[arg-type]
+    assert backend.diagnostic_owner == "task_workflow_handoff"
+    failure = classify_backend_failure(backend, operation="send")
+    detail = failure.failure_detail
+    assert detail is not None and detail.diagnostic_owner == "task_workflow_handoff"

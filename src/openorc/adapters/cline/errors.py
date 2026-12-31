@@ -134,7 +134,7 @@ class ClineBackendUncertainOutcomeError(ClineSdkBackendError):
         super().__init__(*args)
         self.admission_stage = _canonical_admission_value(admission_stage)
         self.admission_reason = _canonical_admission_value(admission_reason)
-        if diagnostic_owner in RUNTIME_DIAGNOSTIC_OWNERS:
+        if isinstance(diagnostic_owner, str) and diagnostic_owner in RUNTIME_DIAGNOSTIC_OWNERS:
             self.diagnostic_owner = diagnostic_owner
         else:
             self.diagnostic_owner = "task_workflow_handoff"

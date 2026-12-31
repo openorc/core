@@ -132,3 +132,30 @@ def test_the_elapsed_attach_helper_fails_closed_on_non_runtime_errors() -> None:
             operation="connect",
             elapsed_ms=1.0,
         )
+
+
+def test_a_shape_valid_unrecognized_operation_degrades_to_unknown() -> None:
+    """Closed-vocabulary membership is enforced, not just the identifier
+    shape: a shape-valid but unrecognized stage label never reaches a
+    warning or a persisted context (issue #612)."""
+    detail = AgentRuntimeFailureDetail(
+        operation="unrecognized_stage",
+        reason="unknown",
+        elapsed_ms=None,
+        diagnostic_owner="task_workflow_handoff",
+    )
+    assert detail.operation == "unknown"
+
+
+def test_unhashable_malformed_values_degrade_without_raising() -> None:
+    """List-valued reasons and dict-valued owners degrade to their safe
+    members instead of raising on the set-membership validation."""
+    detail = AgentRuntimeFailureDetail(
+        operation="connect",
+        reason=["junk"],  # type: ignore[arg-type]
+        elapsed_ms=None,
+        diagnostic_owner={"deep": "junk"},  # type: ignore[arg-type]
+    )
+    assert detail.reason == "unknown"
+    assert detail.diagnostic_owner == "task_workflow_handoff"
+    assert detail.operation == "connect"

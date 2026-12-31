@@ -275,7 +275,12 @@ def _runtime_error_in_chain(error: BaseException) -> AgentRuntimeError | None:
     """Return the nearest normalized runtime error in the typed cause chain.
 
     The walk follows explicit ``__cause__`` links before implicit
-    ``__context__`` links, is bounded, and never inspects message text.
+    ``__context__`` links, is bounded, and never inspects message text. A
+    suppressed implicit context (``raise ... from None``) is honored: an
+    observation or refusal seam that deliberately severs its chain keeps the
+    normalized runtime error out of the workflow classification (issue
+    #612), so observation-source failures never change the reported code or
+    effect evidence.
     """
     visited: set[int] = set()
     queue: list[tuple[BaseException, int]] = [(error, 0)]
@@ -289,9 +294,10 @@ def _runtime_error_in_chain(error: BaseException) -> AgentRuntimeError | None:
         cause = current.__cause__
         if cause is not None:
             queue.append((cause, depth + 1))
-        context = current.__context__
-        if context is not None:
-            queue.append((context, depth + 1))
+        if not current.__suppress_context__:
+            context = current.__context__
+            if context is not None:
+                queue.append((context, depth + 1))
     return None
 
 

@@ -189,17 +189,6 @@ RUNTIME_DIAGNOSTIC_OWNERS: frozenset[str] = frozenset(
 )
 
 
-def _canonical_machine_identifier(value: object) -> str:
-    """One bounded machine identifier, degrading unfamiliar input to ``unknown``."""
-    if (
-        isinstance(value, str)
-        and len(value) <= _MAX_MACHINE_IDENTIFIER_LENGTH
-        and _MACHINE_IDENTIFIER_PATTERN.fullmatch(value) is not None
-    ):
-        return value
-    return "unknown"
-
-
 def _canonical_elapsed_ms(value: object) -> int | None:
     """One non-negative measured elapsed in whole milliseconds, or ``None``.
 
@@ -222,11 +211,14 @@ class AgentRuntimeFailureDetail:
     the failing runtime operation/stage label, the bounded allowlisted reason,
     the measured monotonic elapsed milliseconds when a boundary measured it,
     and the closed diagnostic-owner member naming which emitter owns the
-    detail. Construction canonicalizes and degrades by contract: an
-    unfamiliar operation or reason becomes ``unknown``, a malformed elapsed
-    becomes ``None``, and an unfamiliar owner becomes the shared-handoff
-    member. The detail never carries or becomes exception text, raw native
-    codes, payloads, prompts, transcripts, credentials, endpoints, or any
+    detail. Construction canonicalizes and degrades by contract: a
+    shape-valid but unrecognized operation or reason becomes ``unknown``, a
+    malformed elapsed becomes ``None``, and an unfamiliar owner becomes the
+    shared-handoff member — every field is validated for both shape and
+    closed-vocabulary membership before it is accepted, and unhashable
+    malformed values degrade without raising. The detail never carries or
+    becomes exception text, raw native codes, payloads, prompts,
+    transcripts, credentials, endpoints, or any
     customer content, is excluded from the exception's string and
     representation, and is never workflow authority: it never changes the
     error's class, effect semantics, retry eligibility, or settlement.
@@ -238,13 +230,25 @@ class AgentRuntimeFailureDetail:
     diagnostic_owner: str
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "operation", _canonical_machine_identifier(self.operation))
-        if self.reason not in RUNTIME_REASON_ALLOWLIST:
-            object.__setattr__(self, "reason", "unknown")
+        operation = self.operation
+        if (
+            not isinstance(operation, str)
+            or len(operation) > _MAX_MACHINE_IDENTIFIER_LENGTH
+            or _MACHINE_IDENTIFIER_PATTERN.fullmatch(operation) is None
+            or operation not in RUNTIME_STAGE_ALLOWLIST
+        ):
+            operation = "unknown"
+        object.__setattr__(self, "operation", operation)
+        reason = self.reason
+        if not isinstance(reason, str) or reason not in RUNTIME_REASON_ALLOWLIST:
+            reason = "unknown"
+        object.__setattr__(self, "reason", reason)
         if self.elapsed_ms is not None:
             object.__setattr__(self, "elapsed_ms", _canonical_elapsed_ms(self.elapsed_ms))
-        if self.diagnostic_owner not in RUNTIME_DIAGNOSTIC_OWNERS:
-            object.__setattr__(self, "diagnostic_owner", "task_workflow_handoff")
+        owner = self.diagnostic_owner
+        if not isinstance(owner, str) or owner not in RUNTIME_DIAGNOSTIC_OWNERS:
+            owner = "task_workflow_handoff"
+        object.__setattr__(self, "diagnostic_owner", owner)
 
 
 def attach_runtime_failure_elapsed(

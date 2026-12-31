@@ -41,7 +41,10 @@ from contextlib import contextmanager, suppress
 from typing import Final, Protocol
 from uuid import UUID
 
-from openorc.adapters.agent_runtime.errors import AgentRuntimeError
+from openorc.adapters.agent_runtime.errors import (
+    AgentRuntimeError,
+    AgentRuntimeFailureDetail,
+)
 from openorc.adapters.agent_runtime.telemetry import BufferedPresentationObservation
 from openorc.adapters.cline.activity import (
     ClineActivityKind,
@@ -81,6 +84,11 @@ from openorc.domain.detached_turns import (
     TurnStatusEvidenceVerdict,
     TurnTerminalClassification,
 )
+from openorc.observability.attributes import (
+    RUNTIME_FAILURE_ELAPSED_MS,
+    RUNTIME_FAILURE_REASON,
+    RUNTIME_FAILURE_STAGE,
+)
 
 __all__ = [
     "ClineHubTurnObservationSource",
@@ -91,6 +99,30 @@ __all__ = [
 OPENORC_CLIENT_IDENTITY: Final[str] = "openorc-core"
 
 logger = logging.getLogger(__name__)
+
+
+def _observation_detail_attributes(
+    detail: AgentRuntimeFailureDetail | None,
+) -> dict[str, str | int]:
+    """The bounded structured attributes of one observation-source failure's
+    detail (issue #612).
+
+    The observation-refusal path never links the normalized error into any
+    surfaced chain, so its safe detail is carried separately here: only the
+    positively present stage/reason/elapsed members may appear, everything
+    else is omitted. Never delivery or refusal evidence, never authority.
+    """
+    attributes: dict[str, str | int] = {}
+    if detail is not None:
+        if detail.operation != "unknown":
+            attributes[RUNTIME_FAILURE_STAGE] = detail.operation
+        if detail.reason != "unknown":
+            attributes[RUNTIME_FAILURE_REASON] = detail.reason
+        if detail.elapsed_ms is not None:
+            attributes[RUNTIME_FAILURE_ELAPSED_MS] = int(detail.elapsed_ms)
+    return attributes
+
+
 _MAX_OBSERVED_SESSIONS: Final = 256
 _MAX_PENDING_PRESENTATION_REGISTRATIONS: Final = 32
 
@@ -368,19 +400,26 @@ class ClineHubTurnObservationSource:
             if not isinstance(error, ClineSdkBackendError):
                 raise
             source_cause = classify_backend_failure(error, operation=_CONNECT_OPERATION)
+            detail = source_cause.failure_detail
             logger.warning(
-                "detached-turn observation attachment failed (%s) for connection %s",
+                "detached-turn observation attachment failed (%s) for connection %s; "
+                "runtime_stage=%s runtime_reason=%s",
                 type(source_cause).__name__,
                 connection_id,
+                detail.operation if detail is not None else "unknown",
+                detail.reason if detail is not None else "unknown",
+                extra=_observation_detail_attributes(detail),
             )
             source_error = DetachedTurnObservationSourceError(
                 DetachedTurnObservationSourceError.ATTACHMENT_FAILED
             )
         if source_error is not None:
-            # Raised after the failing handler exits: the discarded backend
-            # error object is never reachable through ``__context__``; the
-            # safe normalized cause is the only retained chain link.
-            raise source_error from source_cause
+            # Raised outside the failing handler with no retained chain:
+            # ``__cause__`` and ``__context__`` both stay empty, so the prior
+            # observation-refusal classification is preserved — the workflow
+            # failure walk can never see the normalized error. The safe
+            # observation detail rides the seam's own warning above instead.
+            raise source_error from None
         with self._lock:
             if self._disposed:
                 doomed = backend
@@ -596,19 +635,26 @@ class ClineHubTurnObservationSource:
             if not isinstance(error, ClineSdkBackendError):
                 raise
             source_cause = classify_backend_failure(error, operation=_SUBSCRIBE_OPERATION)
+            detail = source_cause.failure_detail
             logger.warning(
-                "detached-turn observation subscription failed (%s) for session %s",
+                "detached-turn observation subscription failed (%s) for session %s; "
+                "runtime_stage=%s runtime_reason=%s",
                 type(source_cause).__name__,
                 external_session_id,
+                detail.operation if detail is not None else "unknown",
+                detail.reason if detail is not None else "unknown",
+                extra=_observation_detail_attributes(detail),
             )
             source_error = DetachedTurnObservationSourceError(
                 DetachedTurnObservationSourceError.SUBSCRIPTION_FAILED
             )
         if source_error is not None:
-            # Raised after the failing handler exits: the discarded backend
-            # error object is never reachable through ``__context__``; the
-            # safe normalized cause is the only retained chain link.
-            raise source_error from source_cause
+            # Raised outside the failing handler with no retained chain:
+            # ``__cause__`` and ``__context__`` both stay empty, so the prior
+            # observation-refusal classification is preserved — the workflow
+            # failure walk can never see the normalized error. The safe
+            # observation detail rides the seam's own warning above instead.
+            raise source_error from None
         subscription_error: DetachedTurnObservationSourceError | None = None
         try:
             activity_subscription = backend.subscribe(
@@ -632,16 +678,24 @@ class ClineHubTurnObservationSource:
             if not isinstance(error, ClineSdkBackendError):
                 raise
             source_cause = classify_backend_failure(error, operation=_SUBSCRIBE_ACTIVITY_OPERATION)
+            detail = source_cause.failure_detail
             logger.warning(
-                "detached-turn observation activity subscription failed (%s) for session %s",
+                "detached-turn observation activity subscription failed (%s) for "
+                "session %s; runtime_stage=%s runtime_reason=%s",
                 type(source_cause).__name__,
                 external_session_id,
+                detail.operation if detail is not None else "unknown",
+                detail.reason if detail is not None else "unknown",
+                extra=_observation_detail_attributes(detail),
             )
             subscription_error = DetachedTurnObservationSourceError(
                 DetachedTurnObservationSourceError.SUBSCRIPTION_FAILED
             )
         if subscription_error is not None:
-            raise subscription_error from source_cause
+            # Same no-chain discipline as the first subscription: the prior
+            # observation-refusal classification is preserved and the safe
+            # detail rides the seam's own warning above.
+            raise subscription_error from None
         lease = _ClineObservationLease(
             connection_id=connection_id,
             external_session_id=external_session_id,

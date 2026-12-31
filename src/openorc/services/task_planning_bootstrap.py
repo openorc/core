@@ -1200,13 +1200,25 @@ def prepare_task_for_planning(
             task_uuid=task.id,
             target_directory=checkout_directory,
         )
-        with runtime_composition.interaction_lease(
-            pool,
-            workspace_id=workspace_id,
-            task_id=task_id,
-            role=WorkflowRole.PRODUCER,
-            external_session_id=producer.external_session_id,
-        ) as adapter:
+        # Issue #612: the exact failing call's Producer annotation binds the
+        # blocking PREPARE attachment/send too — including the lease
+        # acquisition — without the initialization label (workspace
+        # preparation is not establishment).
+        prepare_scope = (
+            attempt_evidence.runtime_establishment_scope(role=WorkflowRole.PRODUCER)
+            if attempt_evidence is not None
+            else nullcontext()
+        )
+        with (
+            prepare_scope,
+            runtime_composition.interaction_lease(
+                pool,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                role=WorkflowRole.PRODUCER,
+                external_session_id=producer.external_session_id,
+            ) as adapter,
+        ):
             try:
                 result = adapter.realize_control(
                     producer.external_session_id,
@@ -1540,13 +1552,26 @@ def _dispatch_detached_bootstrap_prepare(
                 "same one-shot claim"
             )
 
-    with runtime_composition.interaction_lease(
-        pool,
-        workspace_id=workspace_id,
-        task_id=task_id,
-        role=WorkflowRole.PRODUCER,
-        external_session_id=producer_external_session_id,
-    ) as adapter:
+    # Issue #612: the exact failing call's Producer annotation binds the
+    # detached PREPARE runtime attachment and registration too — including
+    # the lease acquisition — without the initialization label (workspace
+    # preparation is not establishment); the admission below binds the same
+    # role for its own escaping snapshot.
+    prepare_scope = (
+        attempt_evidence.runtime_establishment_scope(role=WorkflowRole.PRODUCER)
+        if attempt_evidence is not None
+        else nullcontext()
+    )
+    with (
+        prepare_scope,
+        runtime_composition.interaction_lease(
+            pool,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            role=WorkflowRole.PRODUCER,
+            external_session_id=producer_external_session_id,
+        ) as adapter,
+    ):
         # The detached capability is duck-typed fail-closed BEFORE any
         # durable dispatch effect: a runtime without it cannot serve the
         # detached dispatch, and no receipt was ever recorded.
