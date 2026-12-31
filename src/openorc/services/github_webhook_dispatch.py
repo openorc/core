@@ -33,6 +33,15 @@ Three operations:
   and out-of-order notifications converge because every reconciliation
   re-reads current authoritative GitHub state.
 
+Ordinary repository-scoped PR reconciliation (issue #606) addresses only the
+canonical records of current (non-archived) Tasks: the push/check/status
+work sets are the current-only selections and the exact-PR-number subject is
+the current-only lookup, with currentness re-proven immediately before every
+capability invocation so a Task that archives after selection is a
+successful skip. Capability failures keep their existing route
+classification; the separately authorized post-archival PR-close intent is
+not an ordinary dispatch subject and is unaffected.
+
 No database transaction ever spans queue or GitHub I/O: the durable reads and
 the processed-marking are short transactions, the enqueue is a queue call
 with none open, and the invoked reconciliation services own their own short
@@ -68,9 +77,10 @@ from openorc.persistence.github_webhook_deliveries import (
 )
 from openorc.persistence.pool import DatabasePool
 from openorc.persistence.pull_requests import (
-    find_task_pull_request_by_number,
-    list_task_pull_requests_for_repository,
+    find_current_task_pull_request_by_number,
+    list_current_task_pull_requests_for_repository,
 )
+from openorc.persistence.tasks import is_current_task
 from openorc.services import (
     commit_checks_projection,
     github_issue_relations,
@@ -153,7 +163,8 @@ class GitHubWebhookDispatchRouteStatus(StrEnum):
 
     ``reconciled`` — the authoritative capability completed. ``declined`` — a
     typed, expected product outcome with nothing to reconcile (a closed or
-    blocked issue, an absent canonical subject): the route is terminal.
+    blocked issue, an absent current canonical subject — an external PR or
+    the record of an archived attempt, issue #606): the route is terminal.
     ``failed_known`` — a known provider/authorization conflict; the route
     stays recoverable. ``failed_uncertain`` — an unknown outcome, never
     replayed blindly. ``failed_unexpected`` — an unexpected invariant
@@ -680,10 +691,24 @@ def _dispatch_pull_request(
 
     The canonical record is addressed by the delivery's repository-local PR
     number; reconciliation binds to the record's stable ``github_pr_id`` and
-    fails closed when the number reports a different stable identity. A
-    number with no canonical record (an external/unrelated PR) is a typed
-    expected decline; push notifications carry no PR identity and reconcile
-    every canonical record in the routed repository.
+    fails closed when the number reports a different stable identity. The
+    subject selection is current-only (issue #606): the by-number lookup and
+    the push fan-out enumeration cover only canonical records whose owning
+    Task is still current (``archived_at is null``), so an external/unrelated
+    PR and an archived attempt's PR are the typed expected decline — no
+    GitHub read is made and no workflow authority is re-established for an
+    archived attempt. Push notifications carry no PR identity and reconcile
+    the repository's current work set, independent of the archived-attempt
+    count.
+
+    Issue #606: currentness is re-proven with the focused scoped read
+    immediately before every capability invocation, so a Task that archives
+    after selection is a successful skip — its remaining capability calls are
+    not started, the fan-out continues with the remaining current subjects,
+    and the route completes. Capability exceptions keep the existing
+    classification: a ``NotFoundError`` (for example an unconfigured
+    installation route with a still-current subject) is never proof of
+    archival and keeps the existing route outcome.
 
     After a successful reconciliation of a merged canonical PR, the narrow
     E10a completion consequence (issue #227) applies the durable
@@ -695,26 +720,38 @@ def _dispatch_pull_request(
     read is made.
     """
     try:
-        if delivery.github_pull_request_number is not None:
-            pull_request = find_task_pull_request_by_number(
+        exact_number = delivery.github_pull_request_number
+        if exact_number is not None:
+            pull_request = find_current_task_pull_request_by_number(
                 pool,
                 workspace_id=route.workspace_id,
                 repository_id=route.repository_id,
-                github_pr_number=delivery.github_pull_request_number,
+                github_pr_number=exact_number,
             )
             if pull_request is None:
-                # An external/unrelated PR has no OpenOrc reconciliation
-                # subject: a typed expected decline.
+                # No current canonical subject: an external/unrelated PR, or
+                # the canonical record of an already-archived attempt (issue
+                # #606). A typed expected decline — no GitHub read and no
+                # workflow authority re-established for an archived attempt.
                 return GitHubWebhookDispatchRouteStatus.DECLINED
             subjects: tuple[UUID, ...] = (pull_request.task_id,)
         else:
             subjects = tuple(
                 record.task_id
-                for record in list_task_pull_requests_for_repository(
+                for record in list_current_task_pull_requests_for_repository(
                     pool, workspace_id=route.workspace_id, repository_id=route.repository_id
                 )
             )
         for task_id in subjects:
+            # Issue #606: re-prove currentness immediately before the
+            # capability. A confirmed archived subject is a successful skip;
+            # the exact-number shape reconciled nothing and has no further
+            # subject, so it is the existing typed decline, while the fan-out
+            # continues with the remaining current subjects.
+            if not is_current_task(pool, workspace_id=route.workspace_id, task_id=task_id):
+                if exact_number is not None:
+                    return GitHubWebhookDispatchRouteStatus.DECLINED
+                continue
             reconciliation = task_pull_request_reconciliation.reconcile_task_pull_request(
                 pool,
                 github,
@@ -732,6 +769,12 @@ def _dispatch_pull_request(
                 # idempotent under duplicate delivery/sweep/Owner completion
                 # races. No second reconciliation and no Phase 2E decision is
                 # made here.
+                if not is_current_task(pool, workspace_id=route.workspace_id, task_id=task_id):
+                    # Confirmed archival after the authoritative
+                    # reconciliation (issue #606): a successful skip — the
+                    # observed snapshot is retained history and a later merge
+                    # of the old PR never rewrites the archived outcome.
+                    continue
                 task_merge_lifecycle.complete_confirmed_task_merge(
                     pool,
                     workspace_id=route.workspace_id,
@@ -750,6 +793,13 @@ def _dispatch_pull_request(
                 # and is idempotent under duplicate delivery/sweep races. No
                 # second reconciliation and no Phase 2E decision is made
                 # here.
+                if not is_current_task(pool, workspace_id=route.workspace_id, task_id=task_id):
+                    # Confirmed archival after the authoritative
+                    # reconciliation (issue #606): a successful skip — the
+                    # separately authorized post-archival close intent owns
+                    # any further exact-PR consequence, never this ordinary
+                    # dispatch path.
+                    continue
                 task_cancellation.cancel_task_for_confirmed_pr_closure(
                     pool,
                     workspace_id=route.workspace_id,
@@ -785,11 +835,28 @@ def _dispatch_checks(
     a check notification about an older head still re-observes current
     state. The reconciliation stays strictly update-only and writes nothing
     on an uncertain/failed read.
+
+    Issue #606: the fan-out work set is the repository's canonical records
+    of current Tasks only (``archived_at is null``), deterministically
+    ordered, so the performed work is independent of the archived-attempt
+    count and an archived-only repository is a ``reconciled`` no-op.
+    Currentness is re-proven with the focused scoped read immediately before
+    each capability invocation, so a subject that archives between the
+    projection and its reconciliation — or after selection — is a successful
+    skip while the remaining current subjects still process. Capability
+    exceptions keep the existing route classification: a ``NotFoundError``
+    (for example an unconfigured installation route with a still-current
+    subject) is never proof of archival and leaves the route unresolved and
+    recoverable.
     """
     try:
-        for record in list_task_pull_requests_for_repository(
+        for record in list_current_task_pull_requests_for_repository(
             pool, workspace_id=route.workspace_id, repository_id=route.repository_id
         ):
+            # Issue #606: re-prove currentness immediately before the
+            # projection; a confirmed archived subject is a successful skip.
+            if not is_current_task(pool, workspace_id=route.workspace_id, task_id=record.task_id):
+                continue
             commit_checks_projection.project_commit_checks(
                 pool,
                 github,
@@ -797,7 +864,12 @@ def _dispatch_checks(
                 task_id=record.task_id,
             )
             # The #376 mergeability update path: the same check/status
-            # notification re-observes the canonical PR (issue #376).
+            # notification re-observes the canonical PR (issue #376). Issue
+            # #606: re-prove currentness again first — a subject that
+            # archived between the projection and its reconciliation is a
+            # successful skip.
+            if not is_current_task(pool, workspace_id=route.workspace_id, task_id=record.task_id):
+                continue
             task_pull_request_reconciliation.reconcile_task_pull_request(
                 pool,
                 github,

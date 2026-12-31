@@ -63,6 +63,7 @@ __all__ = [
     "get_task_for_update",
     "get_task_planning_bootstrap_claim",
     "get_task_planning_bootstrap_evidence",
+    "is_current_task",
     "list_issue_attempts",
     "list_issue_tasks_page",
     "list_current_repository_tasks",
@@ -749,6 +750,28 @@ def find_current_task_by_branch(
             (repository_id, canonical_feature_branch),
         ).fetchone()
     return None if row is None else _task_from_row(row)
+
+
+def is_current_task(pool: DatabasePool, *, workspace_id: UUID, task_id: UUID) -> bool:
+    """Return whether the addressed Task is a current, Workspace-scoped, non-archived Task.
+
+    The ordinary-work currentness revalidation (issue #606): a caller that
+    selected work from a durable enumeration re-proves, immediately before
+    each capability invocation, that the subject is still a current
+    (non-archived) Task of the addressed Workspace. The archival test is
+    ``archived_at IS NULL`` only — never primary status — so a terminalized
+    Task that has not yet been archived remains current. An absent Task, a
+    foreign-Workspace id, or an archived attempt is ``False``; translating a
+    ``False`` into a typed skip/decline outcome is the service layer's
+    concern.
+    """
+    with transaction(pool) as conn:
+        row = conn.execute(
+            "select 1 from openorc.tasks "
+            "where id = %s and workspace_id = %s and archived_at is null limit 1",
+            (task_id, workspace_id),
+        ).fetchone()
+    return row is not None
 
 
 def update_task_status(

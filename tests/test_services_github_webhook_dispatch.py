@@ -6,7 +6,8 @@ handling; issue-family dispatch through the scoped issue reconciliation with
 NO Task intake (issue #233);
 relation fan-out over durable issue projections; repository-metadata
 re-observation (including installation-scoped fan-out); canonical-PR
-reconciliation by stable identity; checks/push fan-out; multi-route
+reconciliation by stable identity; checks/push fan-out over the #606
+current-only work set with per-capability currentness revalidation; multi-route
 determinism; duplicate/replay idempotence; enqueue outcome classification
 (known failure vs uncertain outcome are distinct); bounded processed-marking
 semantics; the thin-route facade composing intake with submission; safe
@@ -446,6 +447,16 @@ def _script_pull_requests(conn: ScriptedConnection, rows: list[tuple[Any, ...]])
     conn.on("from openorc.task_pull_requests", rows)
 
 
+def _script_current_task(conn: ScriptedConnection, task_id: uuid.UUID | None) -> None:
+    """Script one #606 currentness revalidation read.
+
+    A row answers "still a current (non-archived) Task"; ``None`` answers
+    "archived or absent" — the dispatch skip observation. The reads are
+    consumed in invocation order, one per re-proved capability boundary.
+    """
+    conn.on("from openorc.tasks", None if task_id is None else (1,))
+
+
 def _accepted_delivery() -> Any:
     """Build the durable delivery record the submission boundary reloads."""
     from openorc.domain.github_webhooks import GitHubWebhookDelivery
@@ -822,6 +833,7 @@ def test_pull_request_state_dispatch_reconciles_the_canonical_record_by_number(
     )
     _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)])
     _script_pull_request(harness.conn, _pull_request_row(_TASK_ID, _REPOSITORY_A))
+    _script_current_task(harness.conn, _TASK_ID)
     _script_processed(harness.conn, _DELIVERY_ID)
 
     result = github_webhook_dispatch.dispatch_github_webhook_delivery(
@@ -864,6 +876,10 @@ def test_a_merged_canonical_pr_dispatch_applies_the_e10a_completion_consequence(
     )
     _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)])
     _script_pull_request(harness.conn, _pull_request_row(_TASK_ID, _REPOSITORY_A))
+    # Issue #606: currentness is re-proven before the reconciliation and
+    # again before the E10a consequence.
+    _script_current_task(harness.conn, _TASK_ID)
+    _script_current_task(harness.conn, _TASK_ID)
     _script_processed(harness.conn, _DELIVERY_ID)
 
     result = github_webhook_dispatch.dispatch_github_webhook_delivery(
@@ -904,6 +920,10 @@ def test_a_closed_unmerged_canonical_pr_dispatch_applies_the_e10c_cancellation_c
     )
     _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)])
     _script_pull_request(harness.conn, _pull_request_row(_TASK_ID, _REPOSITORY_A))
+    # Issue #606: currentness is re-proven before the reconciliation and
+    # again before the E10c consequence.
+    _script_current_task(harness.conn, _TASK_ID)
+    _script_current_task(harness.conn, _TASK_ID)
     _script_processed(harness.conn, _DELIVERY_ID)
 
     result = github_webhook_dispatch.dispatch_github_webhook_delivery(
@@ -961,6 +981,7 @@ def test_pull_request_identity_dispatch_routes_to_the_same_b7_reconciliation(
     )
     _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)])
     _script_pull_request(harness.conn, _pull_request_row(_TASK_ID, _REPOSITORY_A))
+    _script_current_task(harness.conn, _TASK_ID)
     _script_processed(harness.conn, _DELIVERY_ID)
 
     result = github_webhook_dispatch.dispatch_github_webhook_delivery(
@@ -987,13 +1008,18 @@ def test_push_dispatch_reconciles_every_canonical_record_in_the_repository(
         ),
     )
     _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)])
+    second_subject_task = uuid.uuid4()
     _script_pull_requests(
         harness.conn,
         [
             _pull_request_row(_TASK_ID, _REPOSITORY_A),
-            _pull_request_row(uuid.uuid4(), _REPOSITORY_A),
+            _pull_request_row(second_subject_task, _REPOSITORY_A),
         ],
     )
+    # Issue #606: each selected subject's currentness is re-proven before
+    # its capability invocation.
+    _script_current_task(harness.conn, _TASK_ID)
+    _script_current_task(harness.conn, second_subject_task)
     _script_processed(harness.conn, _DELIVERY_ID)
 
     result = github_webhook_dispatch.dispatch_github_webhook_delivery(
@@ -1020,6 +1046,10 @@ def test_checks_dispatch_projects_the_authoritative_check_surface(harness_factor
     )
     _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)])
     _script_pull_requests(harness.conn, [_pull_request_row(_TASK_ID, _REPOSITORY_A)])
+    # Issue #606: currentness is re-proven before the projection and again
+    # before the follow-up reconciliation.
+    _script_current_task(harness.conn, _TASK_ID)
+    _script_current_task(harness.conn, _TASK_ID)
     _script_processed(harness.conn, _DELIVERY_ID)
 
     result = github_webhook_dispatch.dispatch_github_webhook_delivery(
@@ -1028,6 +1058,246 @@ def test_checks_dispatch_projects_the_authoritative_check_surface(harness_factor
 
     assert result.processed is True
     assert harness.checks_projection.calls == [{"workspace_id": _WORKSPACE_A, "task_id": _TASK_ID}]
+
+
+def test_a_selected_subject_archived_between_checks_capabilities_is_a_successful_skip(
+    harness_factory,
+) -> None:
+    # Issue #606 regression: a selected Task that archives between the
+    # checks projection and its follow-up reconciliation is a successful
+    # skip — the reconciliation is never started for the archived attempt,
+    # the route still completes, and the delivery is processed.
+    harness = harness_factory()
+    _script_delivery(
+        harness.conn,
+        _delivery_row(
+            event_name="check_run",
+            action="completed",
+            routing_target="checks",
+            github_issue_number=None,
+        ),
+    )
+    _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)])
+    _script_pull_requests(harness.conn, [_pull_request_row(_TASK_ID, _REPOSITORY_A)])
+    _script_current_task(harness.conn, _TASK_ID)
+    _script_current_task(harness.conn, None)
+    _script_processed(harness.conn, _DELIVERY_ID)
+
+    result = github_webhook_dispatch.dispatch_github_webhook_delivery(
+        harness.pool, _github_client(), delivery_guid="guid-1"
+    )
+
+    assert result.processed is True
+    assert result.route_outcomes[0].status is GitHubWebhookDispatchRouteStatus.RECONCILED
+    assert harness.checks_projection.calls == [{"workspace_id": _WORKSPACE_A, "task_id": _TASK_ID}]
+    assert harness.pull_request_reconcile.calls == []
+
+
+def test_push_dispatch_skips_a_subject_archived_after_selection(harness_factory) -> None:
+    # Issue #606 regression: a fan-out subject that archives after selection
+    # is a successful skip — its reconciliation is never started, the other
+    # current subject still completes, and the route completes independent of
+    # the archived-attempt count.
+    harness = harness_factory()
+    archived_subject_task = uuid.uuid4()
+    _script_delivery(
+        harness.conn,
+        _delivery_row(
+            event_name="push",
+            action=None,
+            routing_target="task_branch_or_pull_request",
+            github_issue_number=None,
+        ),
+    )
+    _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)])
+    _script_pull_requests(
+        harness.conn,
+        [
+            _pull_request_row(_TASK_ID, _REPOSITORY_A),
+            _pull_request_row(archived_subject_task, _REPOSITORY_A),
+        ],
+    )
+    _script_current_task(harness.conn, _TASK_ID)
+    _script_current_task(harness.conn, None)
+    _script_processed(harness.conn, _DELIVERY_ID)
+
+    result = github_webhook_dispatch.dispatch_github_webhook_delivery(
+        harness.pool, _github_client(), delivery_guid="guid-1"
+    )
+
+    assert result.processed is True
+    assert harness.pull_request_reconcile.calls == [
+        {"workspace_id": _WORKSPACE_A, "task_id": _TASK_ID}
+    ]
+
+
+def test_an_archived_only_repository_reconciles_nothing_and_completes(harness_factory) -> None:
+    # Issue #606: the current-only work set is empty when every canonical
+    # record belongs to an archived attempt — the route completes as a
+    # reconciled no-op with zero provider capability calls, and the work is
+    # independent of the archived-record count.
+    harness = harness_factory()
+    _script_delivery(
+        harness.conn,
+        _delivery_row(
+            event_name="push",
+            action=None,
+            routing_target="task_branch_or_pull_request",
+            github_issue_number=None,
+        ),
+    )
+    _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)])
+    _script_pull_requests(harness.conn, [])
+    _script_processed(harness.conn, _DELIVERY_ID)
+
+    result = github_webhook_dispatch.dispatch_github_webhook_delivery(
+        harness.pool, _github_client(), delivery_guid="guid-1"
+    )
+
+    assert result.processed is True
+    assert result.route_outcomes[0].status is GitHubWebhookDispatchRouteStatus.RECONCILED
+    assert harness.pull_request_reconcile.calls == []
+    assert harness.checks_projection.calls == []
+
+
+def test_a_numbered_subject_archived_before_its_reconciliation_declines(harness_factory) -> None:
+    # Issue #606: the exact-number subject's currentness is re-proven before
+    # its capability; an archived attempt declines with no GitHub read and no
+    # workflow authority re-established.
+    harness = harness_factory()
+    _script_delivery(
+        harness.conn,
+        _delivery_row(
+            event_name="pull_request",
+            action="synchronize",
+            routing_target="task_branch_or_pull_request",
+            github_issue_number=None,
+            github_pull_request_number=7,
+        ),
+    )
+    _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)])
+    _script_pull_request(harness.conn, _pull_request_row(_TASK_ID, _REPOSITORY_A))
+    _script_current_task(harness.conn, None)
+    _script_processed(harness.conn, _DELIVERY_ID)
+
+    result = github_webhook_dispatch.dispatch_github_webhook_delivery(
+        harness.pool, _github_client(), delivery_guid="guid-1"
+    )
+
+    assert result.processed is True
+    assert result.route_outcomes[0].status is GitHubWebhookDispatchRouteStatus.DECLINED
+    assert harness.pull_request_reconcile.calls == []
+
+
+def test_an_archived_subject_skips_the_merge_completion_consequence(harness_factory) -> None:
+    # Issue #606 regression: a merged observation whose Task archived before
+    # the E10a consequence is a successful skip — the completion is never
+    # started for the archived attempt, the route completes, and the observed
+    # snapshot stays retained history. A later merge of the old PR never
+    # rewrites the archived outcome.
+    harness = harness_factory()
+    harness.pull_request_reconcile.result = TaskPullRequestReconciliation(
+        pull_request=_reconciled_task_pull_request(
+            state=TaskPullRequestState.CLOSED, merged_at=_NOW
+        ),
+        updated=True,
+        head_changed=False,
+        base_changed=False,
+        state_changed=True,
+        previous_head_sha=None,
+        previous_base_ref=None,
+        previous_state=TaskPullRequestState.OPEN,
+    )
+    _script_delivery(
+        harness.conn,
+        _delivery_row(
+            event_name="pull_request",
+            action="closed",
+            routing_target="pull_request_state",
+            github_issue_number=None,
+            github_pull_request_number=7,
+        ),
+    )
+    _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)])
+    _script_pull_request(harness.conn, _pull_request_row(_TASK_ID, _REPOSITORY_A))
+    _script_current_task(harness.conn, _TASK_ID)
+    _script_current_task(harness.conn, None)
+    _script_processed(harness.conn, _DELIVERY_ID)
+
+    result = github_webhook_dispatch.dispatch_github_webhook_delivery(
+        harness.pool, _github_client(), delivery_guid="guid-1"
+    )
+
+    assert result.processed is True
+    assert result.route_outcomes[0].status is GitHubWebhookDispatchRouteStatus.RECONCILED
+    assert harness.merge_completion.calls == []
+
+
+def test_a_checks_capability_not_found_error_with_a_current_subject_stays_recoverable(
+    harness_factory,
+) -> None:
+    # Issue #606 review regression: a capability's NotFoundError (for example
+    # an unconfigured installation route) is never proof of archival — with a
+    # still-current subject the route fails known and stays unresolved and
+    # recoverable, never marked processed on that basis.
+    from openorc.services.errors import NotFoundError
+
+    harness = harness_factory()
+    harness.checks_projection._error = NotFoundError("no configured installation route")
+    _script_delivery(
+        harness.conn,
+        _delivery_row(
+            event_name="check_run",
+            action="completed",
+            routing_target="checks",
+            github_issue_number=None,
+        ),
+    )
+    _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)], unresolved_after=1)
+    _script_pull_requests(harness.conn, [_pull_request_row(_TASK_ID, _REPOSITORY_A)])
+    _script_current_task(harness.conn, _TASK_ID)
+
+    result = github_webhook_dispatch.dispatch_github_webhook_delivery(
+        harness.pool, _github_client(), delivery_guid="guid-1"
+    )
+
+    assert result.processed is False
+    assert result.route_outcomes[0].status is GitHubWebhookDispatchRouteStatus.FAILED_KNOWN
+    assert len(harness.checks_projection.calls) == 1
+    assert harness.pull_request_reconcile.calls == []
+
+
+def test_an_archived_attempt_s_pr_number_declines_without_any_provider_call(
+    harness_factory,
+) -> None:
+    # Issue #606: the current-only by-number selection finds no current
+    # canonical subject for an archived attempt's PR — the typed decline
+    # happens before any GitHub read, the delivery is fully accounted for,
+    # and the separately authorized post-archival close path is untouched.
+    harness = harness_factory()
+    _script_delivery(
+        harness.conn,
+        _delivery_row(
+            event_name="pull_request",
+            action="closed",
+            routing_target="pull_request_state",
+            github_issue_number=None,
+            github_pull_request_number=7,
+        ),
+    )
+    _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)])
+    _script_pull_request(harness.conn, None)
+    _script_processed(harness.conn, _DELIVERY_ID)
+
+    result = github_webhook_dispatch.dispatch_github_webhook_delivery(
+        harness.pool, _github_client(), delivery_guid="guid-1"
+    )
+
+    assert result.processed is True
+    assert result.route_outcomes[0].status is GitHubWebhookDispatchRouteStatus.DECLINED
+    assert harness.pull_request_reconcile.calls == []
+    assert harness.merge_completion.calls == []
+    assert harness.pr_closure_cancellation.calls == []
 
 
 def test_multi_route_dispatch_marks_processed_only_when_every_route_completes(
@@ -1369,6 +1639,7 @@ def test_dispatch_telemetry_for_a_pull_request_delivery(harness_factory) -> None
     )
     _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)])
     _script_pull_request(harness.conn, _pull_request_row(_TASK_ID, _REPOSITORY_A))
+    _script_current_task(harness.conn, _TASK_ID)
     _script_processed(harness.conn, _DELIVERY_ID)
 
     exporter = InMemorySpanExporter()
