@@ -66,7 +66,8 @@ class GitHubIssueDependenciesSummaryObservation:
     ``total_blocked_by`` is the documented scalar ``totalBlockedBy``: the
     full count of blocked-by relationships including closed ones. The two
     are never conflated; only the outstanding count is advisory-warning
-    input.
+    input. The outstanding count can never exceed the open+closed total —
+    the parser rejects a contradictory pair outright.
     """
 
     github_repository_id: int
@@ -86,9 +87,10 @@ def parse_graphql_issue_dependencies_summary(
     array — the GraphQL error location, a sibling of ``data`` — is rejected
     BEFORE any data is accepted: an errored answer (even one carrying
     otherwise parseable partial data) can never produce a dependency fact.
-    Any other uninterpretable shape — a missing or malformed member, or a
-    non-integer/negative count — raises the classified uncertain outcome
-    instead of manufacturing a count or an authoritative zero.
+    Any other uninterpretable shape — a missing or malformed member, a
+    non-integer/negative count, or a contradictory pair whose outstanding
+    count exceeds the open+closed total — raises the classified uncertain
+    outcome instead of manufacturing a count or an authoritative zero.
     """
     if not isinstance(payload, dict):
         raise GitHubOutcomeUncertainError(
@@ -124,13 +126,23 @@ def parse_graphql_issue_dependencies_summary(
         raise GitHubOutcomeUncertainError(
             "the GitHub response is not interpretable: the dependencies summary is missing"
         )
+    outstanding_blocked_by = _require_non_negative_int(
+        summary.get("blockedBy"), "the outstanding blocked-by count"
+    )
+    total_blocked_by = _require_non_negative_int(
+        summary.get("totalBlockedBy"), "the total blocked-by count"
+    )
+    if outstanding_blocked_by > total_blocked_by:
+        # The outstanding count (open blockers) can never exceed the
+        # open+closed relationship total: a contradictory pair is not
+        # interpretable truth and must never produce an acknowledgeable
+        # warning built from it.
+        raise GitHubOutcomeUncertainError(
+            "the GitHub response is not interpretable: the dependency counts are contradictory"
+        )
     return GitHubIssueDependenciesSummaryObservation(
         github_repository_id=github_repository_id,
         github_issue_id=github_issue_id,
-        outstanding_blocked_by=_require_non_negative_int(
-            summary.get("blockedBy"), "the outstanding blocked-by count"
-        ),
-        total_blocked_by=_require_non_negative_int(
-            summary.get("totalBlockedBy"), "the total blocked-by count"
-        ),
+        outstanding_blocked_by=outstanding_blocked_by,
+        total_blocked_by=total_blocked_by,
     )

@@ -66,6 +66,20 @@ def test_the_all_closed_relationships_case_is_a_known_zero_outstanding() -> None
     assert observation.total_blocked_by == 7
 
 
+def test_a_contradictory_count_pair_classifies_uncertain() -> None:
+    """The outstanding count can never exceed the open+closed relationship
+    total: `blockedBy: 3` with `totalBlockedBy: 1` is not interpretable
+    truth and must never produce an acknowledgeable three-blocker warning.
+    The valid all-closed case (`0` outstanding within any total) is
+    preserved."""
+    with pytest.raises(GitHubOutcomeUncertainError):
+        parse_graphql_issue_dependencies_summary(_payload(outstanding=3, total=1))
+    # The boundary stays valid: an outstanding count equal to the total.
+    observation = parse_graphql_issue_dependencies_summary(_payload(outstanding=2, total=2))
+    assert observation.outstanding_blocked_by == 2
+    assert observation.total_blocked_by == 2
+
+
 def test_an_errored_answer_is_never_authoritative_truth() -> None:
     payload = _payload() | {"errors": [{"message": "rate limited"}]}
 
@@ -101,6 +115,7 @@ def test_an_errored_answer_is_never_authoritative_truth() -> None:
         _payload(outstanding=-1),
         _payload(total=-3),
         _payload(outstanding=1.0),
+        _payload(outstanding=3, total=1),
     ],
 )
 def test_any_uninterpretable_shape_classifies_uncertain(payload: object) -> None:

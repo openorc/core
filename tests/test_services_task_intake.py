@@ -131,15 +131,21 @@ class ScriptedConnection:
 
 
 class FakePool:
-    """Pool fake tracking checked-out connections for the transaction proof."""
+    """Pool fake tracking checked-out connections for the transaction proof.
+
+    ``checkout_index`` increments per checkout, so two SQL executions
+    recorded under the same index provably ran inside the SAME transaction.
+    """
 
     def __init__(self, conn: ScriptedConnection) -> None:
         self._conn = conn
         self.active_connections = 0
+        self.checkout_index = 0
 
     def connection(self) -> Any:
         @contextmanager
         def managed() -> Iterator[ScriptedConnection]:
+            self.checkout_index += 1
             self.active_connections += 1
             try:
                 yield self._conn
@@ -426,10 +432,12 @@ def _script_owner_boundary(conn: ScriptedConnection) -> None:
 
 
 def _script_zero_outcome_creation(conn: ScriptedConnection) -> None:
-    """The full zero-outstanding path: B3, pre-check, summary, route, create."""
+    """The full zero-outstanding path: B3, pre-check, summary, then the
+    shared guard/decision transaction and the creation transaction."""
     _script_reconciliation_write(conn)
     _script_current_task_check(conn, task=None)
-    _script_write_phase(conn)  # the standalone route revalidation
+    _script_write_phase(conn)  # the shared guard/decision transaction
+    _script_current_task_check(conn, task=None)
     _script_write_phase(conn)  # the creation transaction
     _script_current_task_check(conn, task=None)
     _script_creation_insert(conn)
@@ -765,6 +773,52 @@ def test_a_current_task_appearing_during_the_consultation_converges_without_a_wa
     assert isinstance(result, RepositoryTaskIntake)
     assert result.created is False
     assert not any("insert into openorc.tasks" in sql for sql, _ in conn.executed)
+
+
+def test_the_route_guard_and_the_warning_decision_share_one_transaction() -> None:
+    """The account barrier, the repository route lock, and the warning
+    decision run inside ONE checked-out transaction: a route rebind or
+    account revocation cannot commit between the guard and the returned
+    decision (issue #609 review)."""
+    conn = ScriptedConnection()
+    _script_reconciliation_write(conn)
+    _script_current_task_check(conn, task=None)
+    _script_write_phase(conn)  # the shared guard/decision transaction
+    _script_current_task_check(conn, task=None)
+    pool_fake = FakePool(conn)
+    records: list[tuple[int, str]] = []
+    original_execute = conn.execute
+
+    def recording_execute(sql: str, params: Any = None) -> Any:
+        result = original_execute(sql, params)
+        records.append((pool_fake.checkout_index, " ".join(sql.split()).lower()))
+        return result
+
+    conn.execute = recording_execute  # type: ignore[method-assign]
+    github = FakeGitHubAppClient(summary=_summary(outstanding=2, total=2))
+    outcome = task_intake.intake_repository_task(
+        cast(DatabasePool, pool_fake),
+        github,
+        workspace_id=_WORKSPACE_ID,
+        repository_id=_REPOSITORY_ID,
+        issue_number=_ISSUE_NUMBER,
+    )
+    assert isinstance(outcome, TaskIntakeConfirmationRequired)
+    assert outcome.warning.outstanding_count == 2
+    # The decision transaction's route guard (`for update`) and its
+    # current-Task recheck ran under the SAME checkout index — one
+    # transaction held through the warning decision.
+    guard_records = [record for record in records if "for update" in record[1]]
+    decision_guard = guard_records[-1]
+    decision_recheck = records[-1]
+    assert "for update" in decision_guard[1]
+    assert "from openorc.tasks" in decision_recheck[1]
+    assert decision_guard[0] == decision_recheck[0]
+    # The shared decision transaction is a distinct, dedicated checkout —
+    # never the B3 reconciliation's own write phase.
+    assert decision_guard[0] != guard_records[0][0]
+    # The pool is fully released afterwards.
+    assert pool_fake.active_connections == 0
 
 
 def test_a_closed_issue_is_not_startable() -> None:

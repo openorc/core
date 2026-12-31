@@ -28,19 +28,23 @@ fresh-observation contract exists for:
    unknown), and classifying every observation failure as explicitly
    UNKNOWN rather than an authoritative zero. No dependency edges, no
    related-issue listings, no graph traversal, no mirror, no cache;
-4. the route revalidation BEFORE the consultation outcome is accepted for
-   ANY branch: a short transaction that enforces the account-deletion
-   barrier FIRST, then re-locks the Repository row and verifies the exact
-   installation route — a rebound or unbound route is a typed stale
-   refusal no acknowledgement can bypass, so neither a creation nor a
-   warning ever rests on a superseded route;
-5. the advisory decision: known zero creates without warning (ordinary
-   clients unchanged); a positive outstanding count or explicitly unknown
-   status, without a matching acknowledgement, returns the structured
-   ``confirmation_required`` decision — a normal advisory outcome with NO
-   Task, no event, no queue entry, no gate — but only after a current-Task
-   re-check, because the warning applies exactly when a NEW Task would be
-   created; a matching acknowledgement proceeds to creation;
+4. the guard and the advisory decision share ONE short transaction: the
+   account-deletion barrier is the FIRST lock acquisition, the Repository
+   row lock re-proves the exact installation route (a rebound or unbound
+   route is a typed stale refusal no acknowledgement can bypass), and the
+   current-Task recheck plus the warning/acknowledgement decision are
+   evaluated under those same held locks — a route rebind or account
+   revocation cannot commit in the gap between the guard and the returned
+   decision, so neither a creation nor a warning ever rests on a
+   superseded route or a revoked account;
+5. the advisory decision itself: known zero creates without warning
+   (ordinary clients unchanged); a positive outstanding count or
+   explicitly unknown status, without a matching acknowledgement, returns
+   the structured ``confirmation_required`` decision — a normal advisory
+   outcome with NO Task, no event, no queue entry, no gate — but only
+   after the in-transaction current-Task re-check, because the warning
+   applies exactly when a NEW Task would be created; a matching
+   acknowledgement proceeds to the creation transaction;
 6. the final short creation transaction: the account barrier first, the
    route revalidated under the repository row lock again, the
    current-Task re-check, then ``create_task`` with NO source
@@ -430,39 +434,33 @@ def intake_repository_task(
         outstanding = _consult_issue_dependencies(
             github, reconciliation=reconciliation, issue_number=issue_number
         )
-        # (4) The route revalidation before the outcome is accepted for any
-        # branch: neither a creation nor a warning may rest on a superseded
-        # route.
-        _revalidate_intake_route(
-            pool,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
-            read_installation_id=reconciliation.installation_id,
-        )
-        # (5) The advisory decision.
-        warning = _dependency_warning(outstanding, projection)
-        if warning is None:
-            # Known zero outstanding: existing successful intake semantics.
-            task, created = _apply_intake_creation(
-                pool,
+        # (4) The guard and the advisory decision share ONE short
+        # transaction: the account-deletion barrier is the first lock
+        # acquisition, the Repository row lock re-proves the exact
+        # installation route, and the current-Task recheck plus the
+        # warning/acknowledgement decision are evaluated under those same
+        # held locks. GitHub I/O stays outside the transaction — the
+        # consultation already completed above with none open.
+        with composed_transaction(pool) as tx_pool:
+            _revalidate_intake_route(
+                tx_pool,
                 workspace_id=workspace_id,
                 repository_id=repository_id,
-                github_issue_id=github_issue_id,
-                github_issue_number=projection.issue_number,
                 read_installation_id=reconciliation.installation_id,
             )
-            return RepositoryTaskIntake(task=task, created=created)
-        # The warning applies exactly when a NEW Task would be created: a
-        # Task that appeared while the consultation was in flight converges.
-        current = find_current_task_for_issue(
-            pool, repository_id=repository_id, github_issue_id=github_issue_id
-        )
-        if current is not None:
-            return RepositoryTaskIntake(task=current, created=False)
-        if not _acknowledgement_matches(acknowledgement, warning):
-            return TaskIntakeConfirmationRequired(warning=warning)
-        # (6) The explicitly confirmed continuation: the same creation
-        # transaction, with the route re-proven inside it again.
+            warning = _dependency_warning(outstanding, projection)
+            current = find_current_task_for_issue(
+                tx_pool, repository_id=repository_id, github_issue_id=github_issue_id
+            )
+            if current is not None:
+                # The whole advisory decision applies only when a NEW Task
+                # would be created: a Task that appeared while the
+                # consultation was in flight converges on the winner.
+                return RepositoryTaskIntake(task=current, created=False)
+            if warning is not None and not _acknowledgement_matches(acknowledgement, warning):
+                return TaskIntakeConfirmationRequired(warning=warning)
+        # (5) Known zero, or a matching explicit acknowledgement: the same
+        # creation transaction, re-proving the route under lock again.
         task, created = _apply_intake_creation(
             pool,
             workspace_id=workspace_id,
