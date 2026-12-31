@@ -265,7 +265,8 @@ def test_mirror_writes_publish_nothing_and_evidence_writes_publish_task_hints(
 
     # The Task-owned evidence write publishes the Task hint.
     writer.execute(
-        "insert into openorc.task_issue_evidence (task_id, title, state) values (%s, %s, %s)",
+        "insert into openorc.task_issue_evidence (task_id, title, state, provenance) "
+        "values (%s, %s, %s, 'observed')",
         (task_id, "observed title", "open"),
     )
     hints = _hints(collector, count=1)
@@ -287,21 +288,22 @@ def test_mirror_writes_publish_nothing_and_evidence_writes_publish_task_hints(
     assert collector.quiesce(timeout=1.0) == []
 
     # The evidence row's scope and identity derive from the parent Task: a
-    # conflicting scope value cannot survive the write.
-    other_workspace_id, other_repository_id, _ = _seed_workspace_graph(
-        writer, owner_profile_id=_insert_profile(writer)
-    )
-    writer.execute(
-        "insert into openorc.task_issue_evidence (task_id, title, state) values (%s, %s, %s)",
-        (uuid4(), "orphan evidence", "open"),
-    )
+    # row for a nonexistent parent Task is REJECTED by the parent foreign
+    # key — the binder has no parent to derive from — never silently
+    # accepted.
+    from psycopg.errors import ForeignKeyViolation  # noqa: PLC0415
+
+    with pytest.raises(ForeignKeyViolation):
+        writer.execute(
+            "insert into openorc.task_issue_evidence (task_id, title, state) values (%s, %s, %s)",
+            (uuid4(), "orphan evidence", "open"),
+        )
     assert collector.quiesce(timeout=1.0) == []
     bound = writer.execute(
         "select workspace_id, repository_id from openorc.task_issue_evidence where task_id = %s",
         (task_id,),
     ).fetchone()
     assert bound is not None and bound[0] == workspace_id and bound[1] == repository_id
-    assert other_repository_id != repository_id
 
 
 def test_task_child_writes_map_to_task_hints(

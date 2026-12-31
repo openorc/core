@@ -571,7 +571,7 @@ def _seed_delivery_and_route(
             (repository_id,),
         ).fetchone()
         assert bound is not None
-        external_installation_id = int(bound[1])
+        external_installation_id = int(bound[0])
     delivery_id = uuid.uuid4()
     writer.execute(
         "insert into openorc.github_webhook_deliveries "

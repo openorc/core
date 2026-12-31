@@ -358,9 +358,12 @@ def _insert_task(
         ),
     )
     # Issue #610: the Task's owned issue evidence — the durable eligibility
-    # guard reads this evidence, not the retired mirror. The observed state
-    # is open and the last observed fingerprint matches the compared
-    # baseline (a never-started Task's baseline is NULL, comparing nothing).
+    # guard reads this evidence, not the retired mirror. The observed
+    # fingerprint is the fixture's constant digest (the real intake's last
+    # observation), seeded INDEPENDENTLY of the accepted baseline: a
+    # never-started Task's baseline is NULL (comparing nothing), and the
+    # Start that freezes an accepted baseline freezes exactly this observed
+    # digest, so the guard compares equal. The observed state is open.
     conn.execute(
         "insert into openorc.task_issue_evidence "
         "(task_id, workspace_id, repository_id, github_issue_id, issue_number, "
@@ -373,7 +376,7 @@ def _insert_task(
             github_issue_id,
             github_issue_number,
             f"https://github.com/octocat/hello-world/issues/{github_issue_number}",
-            fingerprint,
+            _FINGERPRINT,
         ),
     )
     return task_id, state_token
