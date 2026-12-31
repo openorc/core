@@ -63,8 +63,6 @@ from openorc.adapters.github.capabilities import (
     GITHUB_GRAPHQL_PATH,
     GITHUB_INSTALLATION_PATH,
     GITHUB_INSTALLATION_REPOSITORIES_PATH,
-    GITHUB_ISSUE_DEPENDENCIES_BLOCKED_BY_PATH,
-    GITHUB_ISSUE_SUB_ISSUES_PATH,
     GITHUB_PULL_REQUEST_MERGE_PATH,
     GITHUB_REPOSITORY_BRANCH_PATH,
     GITHUB_REPOSITORY_ISSUE_PATH,
@@ -124,17 +122,14 @@ from openorc.adapters.github.observations_pull_request import (
     parse_pull_request_payload,
 )
 from openorc.adapters.github.observations_relations import (
-    GitHubIssueParentObservation,
-    GitHubRelatedIssueObservation,
-    parse_graphql_issue_parent,
-    parse_related_issue_payloads,
+    GitHubIssueDependenciesSummaryObservation,
+    parse_graphql_issue_dependencies_summary,
 )
 from openorc.adapters.github.transport import (
     DEFAULT_GITHUB_REQUEST_TIMEOUT_SECONDS,
     GitHubFetcher,
     GitHubHttpResponse,
     HttpGitHubRestClient,
-    github_repository_api_address,
     is_github_api_origin,
 )
 from openorc.adapters.github.user_tokens import GitHubProfileUserAccessToken
@@ -144,7 +139,6 @@ from openorc.config import (
     ConfigurationError,
     Settings,
 )
-from openorc.domain.github_issue_relations import RelatedIssueEndpoint
 from openorc.observability import annotate_span, application_span
 
 __all__ = [
@@ -165,10 +159,7 @@ _INSTALLATION_LOOKUP_SPAN_NAME = "github.get_installation_capabilities"
 _LISTING_SPAN_NAME = "github.list_installation_repositories"
 _ISSUE_SPAN_NAME = "github.get_repository_issue"
 _ISSUE_LISTING_SPAN_NAME = "github.list_repository_open_issues"
-_BLOCKED_BY_SPAN_NAME = "github.get_issue_blocked_by"
-_SUB_ISSUES_SPAN_NAME = "github.get_issue_sub_issues"
-_PARENT_SPAN_NAME = "github.get_issue_parent"
-_RELATED_ENDPOINTS_SPAN_NAME = "github.resolve_related_issue_endpoints"
+_DEPENDENCIES_SUMMARY_SPAN_NAME = "github.get_issue_dependencies_summary"
 _BRANCH_SPAN_NAME = "github.get_repository_branch"
 _PULL_REQUEST_SPAN_NAME = "github.get_repository_pull_request"
 _CHECK_RUNS_SPAN_NAME = "github.get_commit_check_runs"
@@ -191,26 +182,36 @@ _MAX_LISTING_PAGES = 100
 _ISSUE_LISTING_PAGE_SIZE = 100
 _MAX_ISSUE_LISTING_PAGES = 10
 
-# The minimal documented GraphQL query for the one parent fact REST cannot
-# authoritatively express: the nullable ``Issue.parent`` field plus the
-# documented ``databaseId`` stable numeric identifiers of the parent issue
-# and its repository (GitHub GraphQL schema). Nothing else is selected. The
+# The minimal documented GraphQL query for the one remaining relationship
+# read (issue #609): the documented ``Issue.issueDependenciesSummary``
+# scalars — the outstanding ``blockedBy`` count (issues with an open state
+# that block the subject) and the full ``totalBlockedBy`` count — plus the
+# stable numeric identifiers (``databaseId``) of the addressed repository
+# and issue, so the answer can be bound to the exact subject a fresh
+# reconciliation established. Nothing else is selected: no dependency-edge
+# enumeration, no related-issue listings, no repository metadata. The
 # owner/name strings are embedded as escaped GraphQL string literals by the
 # caller (the escape helper below); the issue number is a validated integer.
-_ISSUE_PARENT_QUERY_TEMPLATE = (
+_ISSUE_DEPENDENCIES_SUMMARY_QUERY_TEMPLATE = (
     "query { repository(owner: __OWNER__, name: __NAME__) {"
+    " databaseId"
     " issue(number: __NUMBER__) {"
-    " parent { databaseId repository { databaseId } }"
+    " databaseId"
+    " issueDependenciesSummary { blockedBy totalBlockedBy }"
     " }"
     " }"
     " }"
 )
 
 
-def _issue_parent_query(*, owner_login: str, repository_name: str, issue_number: int) -> str:
-    """Build the minimal documented parent query for one addressed issue."""
+def _issue_dependencies_summary_query(
+    *, owner_login: str, repository_name: str, issue_number: int
+) -> str:
+    """Build the minimal documented dependencies-summary query for one issue."""
     return (
-        _ISSUE_PARENT_QUERY_TEMPLATE.replace("__OWNER__", _graphql_string_literal(owner_login))
+        _ISSUE_DEPENDENCIES_SUMMARY_QUERY_TEMPLATE.replace(
+            "__OWNER__", _graphql_string_literal(owner_login)
+        )
         .replace("__NAME__", _graphql_string_literal(repository_name))
         .replace("__NUMBER__", str(issue_number))
     )
@@ -372,49 +373,26 @@ class GitHubAppClient(Protocol):
         """Return the normalized capability facts for the exact installation."""
         ...
 
-    def get_issue_blocked_by(
+    def get_issue_dependencies_summary(
         self,
         *,
         github_installation_id: int,
         owner_login: str,
         repository_name: str,
         issue_number: int,
-    ) -> list[GitHubRelatedIssueObservation]:
-        """Return the authoritative blocked-by dependency listing of one issue."""
-        ...
+    ) -> GitHubIssueDependenciesSummaryObservation:
+        """Return the authoritative dependencies summary of one issue.
 
-    def get_issue_sub_issues(
-        self,
-        *,
-        github_installation_id: int,
-        owner_login: str,
-        repository_name: str,
-        issue_number: int,
-    ) -> list[GitHubRelatedIssueObservation]:
-        """Return the authoritative sub-issue listing of one issue."""
-        ...
-
-    def get_issue_parent(
-        self,
-        *,
-        github_installation_id: int,
-        owner_login: str,
-        repository_name: str,
-        issue_number: int,
-    ) -> GitHubIssueParentObservation:
-        """Return the authoritative parent-or-no-parent fact of one issue."""
-        ...
-
-    def resolve_related_issue_endpoints(
-        self,
-        *,
-        github_installation_id: int,
-        local_github_repository_id: int,
-        fresh_owner_login: str,
-        fresh_repository_name: str,
-        related: list[GitHubRelatedIssueObservation],
-    ) -> list[RelatedIssueEndpoint]:
-        """Resolve related-issue repository references into stable endpoint identities."""
+        The documented GitHub GraphQL ``Issue.issueDependenciesSummary``
+        read under the installation access token, binding the answer to the
+        addressed subject through the stable ``databaseId`` identities the
+        same document reports. Only the documented outstanding ``blockedBy``
+        and full ``totalBlockedBy`` scalar counts are selected — never a
+        dependency-edge enumeration, a related-issue listing, or repository
+        metadata. An uninterpretable answer raises the classified uncertain
+        outcome; a failed answer raises its classified error — neither is
+        ever returned as an authoritative (possibly zero) dependency fact.
+        """
         ...
 
 
@@ -1194,114 +1172,42 @@ class HttpGitHubAppClient:
                 pull_request=parse_pull_request_facts(_json_body(response)),
             )
 
-    def get_issue_blocked_by(
+    def get_issue_dependencies_summary(
         self,
         *,
         github_installation_id: int,
         owner_login: str,
         repository_name: str,
         issue_number: int,
-    ) -> list[GitHubRelatedIssueObservation]:
-        """Return the authoritative blocked-by dependency listing of one issue.
+    ) -> GitHubIssueDependenciesSummaryObservation:
+        """Return the authoritative dependencies summary of one issue.
 
-        The documented
-        ``GET /repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by``
-        operation under the installation access token (Issues read). The
-        listing is observed through the freshly observed repository address,
-        never stored mutable metadata. An uninterpretable listing raises the
-        classified uncertain outcome; a failed answer raises its classified
-        error — neither is ever returned as an authoritative (possibly
-        empty) dependency fact.
+        The documented GitHub GraphQL ``Issue.issueDependenciesSummary``
+        query under the installation access token, addressed through the
+        freshly observed repository address — never stored mutable
+        metadata. The answer binds to the addressed subject through the
+        stable ``databaseId`` identities the same document reports; the
+        application service validates that binding against the subject a
+        fresh reconciliation established. Only the documented outstanding
+        ``blockedBy`` and full ``totalBlockedBy`` scalar counts are
+        selected — never a dependency-edge enumeration, a related-issue
+        listing, or repository metadata. An uninterpretable answer raises
+        the classified uncertain outcome; a failed answer raises its
+        classified error — neither is ever returned as an authoritative
+        (possibly zero) dependency fact.
         """
         require_positive_int(github_installation_id, "github_installation_id")
         require_positive_int(issue_number, "issue_number")
         _require_non_empty_command_str(owner_login, "owner_login")
         _require_non_empty_command_str(repository_name, "repository_name")
-        with application_span(_TRACER_SCOPE, _BLOCKED_BY_SPAN_NAME) as span:
+        with application_span(_TRACER_SCOPE, _DEPENDENCIES_SUMMARY_SPAN_NAME) as span:
             annotate_span(
                 span,
-                operation=_BLOCKED_BY_SPAN_NAME,
+                operation=_DEPENDENCIES_SUMMARY_SPAN_NAME,
                 github_installation_id=str(github_installation_id),
                 github_issue_number=issue_number,
             )
-            path = (
-                GITHUB_ISSUE_DEPENDENCIES_BLOCKED_BY_PATH.format(
-                    owner=owner_login, repo=repository_name, issue_number=issue_number
-                )
-                + f"?per_page={_LISTING_PAGE_SIZE}"
-            )
-            entries: list[object] = []
-            self._collect_paginated_entries(github_installation_id, path, entries)
-            return parse_related_issue_payloads(entries)
-
-    def get_issue_sub_issues(
-        self,
-        *,
-        github_installation_id: int,
-        owner_login: str,
-        repository_name: str,
-        issue_number: int,
-    ) -> list[GitHubRelatedIssueObservation]:
-        """Return the authoritative sub-issue listing of one issue.
-
-        The documented
-        ``GET /repos/{owner}/{repo}/issues/{issue_number}/sub_issues``
-        operation under the installation access token (Issues read), with
-        the same fail-closed discipline as the blocked-by listing.
-        """
-        require_positive_int(github_installation_id, "github_installation_id")
-        require_positive_int(issue_number, "issue_number")
-        _require_non_empty_command_str(owner_login, "owner_login")
-        _require_non_empty_command_str(repository_name, "repository_name")
-        with application_span(_TRACER_SCOPE, _SUB_ISSUES_SPAN_NAME) as span:
-            annotate_span(
-                span,
-                operation=_SUB_ISSUES_SPAN_NAME,
-                github_installation_id=str(github_installation_id),
-                github_issue_number=issue_number,
-            )
-            path = (
-                GITHUB_ISSUE_SUB_ISSUES_PATH.format(
-                    owner=owner_login, repo=repository_name, issue_number=issue_number
-                )
-                + f"?per_page={_LISTING_PAGE_SIZE}"
-            )
-            entries: list[object] = []
-            self._collect_paginated_entries(github_installation_id, path, entries)
-            return parse_related_issue_payloads(entries)
-
-    def get_issue_parent(
-        self,
-        *,
-        github_installation_id: int,
-        owner_login: str,
-        repository_name: str,
-        issue_number: int,
-    ) -> GitHubIssueParentObservation:
-        """Return the authoritative parent-or-no-parent fact of one issue.
-
-        The documented GitHub GraphQL query reading the nullable
-        ``Issue.parent`` field (with the documented ``databaseId`` fields of
-        the parent issue and its repository) under the installation access
-        token. A null parent inside a well-formed answer is the
-        authoritative no-parent fact — the REST parent endpoint documents
-        only 200/301/404/410 and can never authoritatively express absence,
-        so a REST 404 is never reinterpreted as ``NO_PARENT``. A GraphQL
-        error answer, or any uninterpretable shape, raises the classified
-        uncertain outcome and leaves any durable mirror untouched.
-        """
-        require_positive_int(github_installation_id, "github_installation_id")
-        require_positive_int(issue_number, "issue_number")
-        _require_non_empty_command_str(owner_login, "owner_login")
-        _require_non_empty_command_str(repository_name, "repository_name")
-        with application_span(_TRACER_SCOPE, _PARENT_SPAN_NAME) as span:
-            annotate_span(
-                span,
-                operation=_PARENT_SPAN_NAME,
-                github_installation_id=str(github_installation_id),
-                github_issue_number=issue_number,
-            )
-            query = _issue_parent_query(
+            query = _issue_dependencies_summary_query(
                 owner_login=owner_login,
                 repository_name=repository_name,
                 issue_number=issue_number,
@@ -1310,85 +1216,7 @@ class HttpGitHubAppClient:
             response = self._post_graphql_query_with_installation_token(
                 github_installation_id, body
             )
-            return parse_graphql_issue_parent(_json_body(response))
-
-    def resolve_related_issue_endpoints(
-        self,
-        *,
-        github_installation_id: int,
-        local_github_repository_id: int,
-        fresh_owner_login: str,
-        fresh_repository_name: str,
-        related: list[GitHubRelatedIssueObservation],
-    ) -> list[RelatedIssueEndpoint]:
-        """Resolve related-issue references into stable endpoint identities.
-
-        Each related-issue observation carries GitHub's documented opaque
-        repository API reference. This operation owns every URL semantic
-        (issue #122): the reference is validated against the exact trusted
-        HTTPS GitHub API origin and followed verbatim through the transport —
-        never decomposed into owner/name parts — and the stable identity
-        comes from the returned repository object's documented numeric
-        ``id``. The addressed repository's own documented API address is
-        established here from its freshly observed owner/name fields, so
-        same-repository references reuse the local stable identity with zero
-        extra reads, and each distinct reference resolves at most once per
-        call. A reference that cannot establish a stable identity classifies
-        as an uncertain outcome. Stable numeric IDs remain the only
-        authority; mutable owner/name data never crosses this boundary as
-        identity, and the resolved references never enter telemetry.
-        """
-        require_positive_int(github_installation_id, "github_installation_id")
-        require_positive_int(local_github_repository_id, "local_github_repository_id")
-        _require_non_empty_command_str(fresh_owner_login, "fresh_owner_login")
-        _require_non_empty_command_str(fresh_repository_name, "fresh_repository_name")
-        with application_span(_TRACER_SCOPE, _RELATED_ENDPOINTS_SPAN_NAME) as span:
-            annotate_span(
-                span,
-                operation=_RELATED_ENDPOINTS_SPAN_NAME,
-                github_installation_id=str(github_installation_id),
-            )
-            local_address = github_repository_api_address(
-                owner_login=fresh_owner_login, repository_name=fresh_repository_name
-            ).lower()
-            resolved: list[RelatedIssueEndpoint] = []
-            resolved_references: dict[str, int] = {}
-            for observation in related:
-                reference = observation.repository_url
-                if not is_github_api_origin(reference):
-                    raise GitHubOutcomeUncertainError(
-                        "the related issue's repository reference is not resolvable "
-                        "to a stable GitHub repository identity"
-                    )
-                if reference.lower() == local_address:
-                    github_repository_id = local_github_repository_id
-                else:
-                    cached = resolved_references.get(reference.lower())
-                    if cached is None:
-                        payload = _json_body(
-                            self._request_with_installation_token(github_installation_id, reference)
-                        )
-                        reported_id = payload.get("id")
-                        if (
-                            isinstance(reported_id, bool)
-                            or not isinstance(reported_id, int)
-                            or reported_id <= 0
-                        ):
-                            raise GitHubOutcomeUncertainError(
-                                "the GitHub response is not interpretable: "
-                                "the repository identity is missing"
-                            )
-                        github_repository_id = reported_id
-                        resolved_references[reference.lower()] = github_repository_id
-                    else:
-                        github_repository_id = cached
-                resolved.append(
-                    RelatedIssueEndpoint(
-                        github_repository_id=github_repository_id,
-                        github_issue_id=observation.github_issue_id,
-                    )
-                )
-            return resolved
+            return parse_graphql_issue_dependencies_summary(_json_body(response))
 
     def _require_validated_capabilities(
         self, github_installation_id: int
@@ -1577,29 +1405,6 @@ class HttpGitHubAppClient:
             authorization=f"Bearer {credential.access_token.token_value()}",
             body=body,
         )
-
-    def _collect_paginated_entries(
-        self, github_installation_id: int, initial_path: str, entries: list[object]
-    ) -> None:
-        """Walk one bounded paginated JSON-array listing into ``entries``.
-
-        Follows the documented ``Link`` headers with the established
-        origin-validated pagination discipline; exceeding the bounded page
-        count classifies as an uncertain outcome because the authoritative
-        listing cannot be completed.
-        """
-        path: str | None = initial_path
-        page_count = 0
-        while path is not None:
-            if page_count >= _MAX_LISTING_PAGES:
-                raise GitHubOutcomeUncertainError(
-                    "the GitHub relationship listing could not be completed "
-                    "within the bounded page count: the outcome is unknown"
-                )
-            response = self._request_with_installation_token(github_installation_id, path)
-            entries.extend(_json_array_body(response))
-            path = self._next_page_url(response)
-            page_count += 1
 
     def _next_page_url(self, response: GitHubHttpResponse) -> str | None:
         """Extract the documented ``Link``-header ``rel="next"`` target.

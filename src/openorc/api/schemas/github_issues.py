@@ -1,20 +1,19 @@
 """Wire DTOs for the authorized GitHub issue read surface (issue #375).
 
 Thin transport models only: the Owner-authorized read services own every
-semantic rule (Workspace ownership, same-Workspace relation resolution,
-DB-only action eligibility) and these models never duplicate it.
+semantic rule (Workspace ownership, DB-only action eligibility) and these
+models never duplicate it.
 
 The ownership separation is structural: the ``github`` block carries the
-GitHub-owned facts with native names/types/nullability (including the
-bounded nested presentation subsets and the composed parent/sub-issue/
-blocked-by relations), while the ``openorc`` block carries OpenOrc identity
-and workflow facts (the internal projection UUID, current-Task identity,
-and the backend-generated actions). Relation collections present at most
-the documented bound with companion totals, so a client can distinguish a
-complete collection from a transparently bounded one; ``null`` collections
-are unobserved observations, ``[]`` are observed-empty ones. List items
-deliberately carry no issue body; the detail resource carries the full
-nullable GitHub body.
+GitHub-owned facts with native names/types/nullability, while the
+``openorc`` block carries OpenOrc identity and workflow facts (the internal
+projection UUID, current-Task identity, and the backend-generated actions).
+Issue #609: GitHub owns issue hierarchy and dependencies, so the retained
+legacy ``parent``/``sub_issues``/``blocked_by`` fields (and their totals)
+are transitional compatibility only and present as ``null``/unavailable —
+never stale edges, never invented empty observed sets — until issue #610
+removes them. List items deliberately carry no issue body; the detail
+resource carries the full nullable GitHub body.
 """
 
 from __future__ import annotations
@@ -98,15 +97,12 @@ class GitHubIssueDetailBlockRead(BaseModel):
     """The ``github`` block of the detail resource (full nullable body).
 
     Native names/types/meaning preserved, including nested objects and
-    GitHub nulls. ``parent``/``sub_issues``/``blocked_by`` are composed from
-    separate GitHub relationship operations, each family gated on its own
-    durable observation evidence: ``null`` means the family was never
-    observed (hierarchy through ``hierarchy_observed_at``, dependencies
-    through ``dependencies_observed_at``), ``[]`` an observed empty one.
-    ``sub_issues_total`` and ``blocked_by_total`` are the durable observed
-    counts and are null with an unobserved family; when a collection presents
-    fewer entries than its total, the presentation is transparently
-    bounded — never silently truncated, and never an eligibility input.
+    GitHub nulls. Issue #609: the retained legacy
+    ``parent``/``sub_issues``/``blocked_by`` fields (and
+    ``sub_issues_total``/``blocked_by_total``) are transitional
+    compatibility only and present as ``null``/unavailable — never stale
+    edges, never invented empty observed sets — until issue #610 removes
+    them from the public read schemas.
     ``html_url`` is the provider-supplied link carried verbatim for
     "View on GitHub"; it is navigation, never authority.
     """
@@ -137,9 +133,8 @@ class GitHubIssueListItemBlockRead(BaseModel):
 
     Identical native fact set to the detail block except that the full body
     is deliberately absent: the bounded list never carries issue bodies. The
-    relationship families follow the same observation-evidence contract:
-    an unobserved family presents ``null`` collections and totals, an
-    observed one its bounded collection with the durable total.
+    retained legacy relationship fields follow the same transitional
+    null/unavailable presentation as the detail block (issue #609).
     """
 
     id: StrictInt

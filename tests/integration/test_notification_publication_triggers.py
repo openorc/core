@@ -10,8 +10,6 @@ are parameterized rather than exhaustive per-mutation tests:
 - non-audit GitHub issue metadata changes publish the issue hint plus the
   conservative workspace hint, and a genuine unchanged UPDATE publishes
   nothing;
-- relationship-edge changes publish the anchored endpoint's issue hint plus
-  the workspace hint, and an identical replacement is a no-op;
 - Task child writes map to task hints, and retained cost checkpoint writes
   publish while the high-water no-op does not;
 - refresh admission/claim/completion publish refresh + repository hints, and
@@ -60,7 +58,6 @@ from psycopg import Connection, connect
 
 from openorc.domain.connections import AdapterType, WorkflowRole
 from openorc.domain.events import WorkflowEventActor, WorkflowEventType
-from openorc.domain.github_issue_relations import RelatedIssueEndpoint
 from openorc.domain.github_refreshes import GitHubRefreshStatus, GitHubRefreshSummary
 from openorc.domain.tasks import TaskStatus
 from openorc.notifications.contract import (
@@ -80,9 +77,6 @@ from openorc.persistence import (
     events as event_repositories,
 )
 from openorc.persistence import (
-    github_issue_relations as relation_repositories,
-)
-from openorc.persistence import (
     github_refreshes as refresh_repositories,
 )
 from openorc.persistence import (
@@ -100,7 +94,6 @@ from openorc.persistence import (
 from openorc.persistence import (
     tasks as task_repositories,
 )
-from openorc.persistence.github_issue_relations import GitHubRelationReplaceOutcome
 from tests.integration.persistence_fixtures import (
     _insert_connection,
     _insert_installation,
@@ -285,87 +278,6 @@ def test_issue_metadata_changes_publish_issue_and_workspace_hints(
         (workspace_id, NotificationResourceType.ISSUE, issue_id),
         (workspace_id, NotificationResourceType.WORKSPACE, workspace_id),
     }
-
-
-def test_relationship_edge_changes_publish_anchored_and_workspace_hints(
-    writer: Connection[Any], pool: _SingleConnectionPool, collector: NotificationCollector
-) -> None:
-    profile_id = _insert_profile(writer)
-    workspace_id, repository_id, _ = _seed_workspace_graph(writer, owner_profile_id=profile_id)
-    anchor_issue_id = _insert_issue(
-        writer, workspace_id=workspace_id, repository_id=repository_id, github_issue_id=7701
-    )
-    # A second Repository in the same Workspace with its own observed issue:
-    # the cross-repository parent endpoint.
-    second_repository_id = uuid4()
-    second_project_id = uuid4()
-    writer.execute(
-        "insert into openorc.projects (id, workspace_id, name) values (%s, %s, %s)",
-        (second_project_id, workspace_id, "second project"),
-    )
-    writer.execute(
-        "insert into openorc.repositories "
-        "(id, project_id, workspace_id, github_repository_id, owner_login, name, html_url, "
-        "is_private, default_branch) "
-        "values (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
-        (
-            second_repository_id,
-            second_project_id,
-            workspace_id,
-            77_000_006,
-            "octocat",
-            "second-repo",
-            "https://github.com/octocat/second-repo",
-            False,
-            "main",
-        ),
-    )
-    related_issue_id = _insert_issue(
-        writer,
-        workspace_id=workspace_id,
-        repository_id=second_repository_id,
-        github_issue_id=8801,
-    )
-    collector.quiesce()
-
-    parent = relation_repositories.replace_github_issue_parent_edge(
-        pool,
-        workspace_id=workspace_id,
-        repository_id=repository_id,
-        github_issue_id=7701,
-        parent=None,
-    )
-
-    assert parent == GitHubRelationReplaceOutcome.UNCHANGED  # no edge existed
-    assert collector.quiesce(timeout=1.0) == []
-
-    outcome = relation_repositories.replace_github_issue_parent_edge(
-        pool,
-        workspace_id=workspace_id,
-        repository_id=repository_id,
-        github_issue_id=7701,
-        parent=RelatedIssueEndpoint(github_repository_id=77_000_006, github_issue_id=8801),
-    )
-    assert outcome == GitHubRelationReplaceOutcome.CHANGED
-    hints = _hints(collector, count=2)
-    # The anchored endpoint's issue hint plus the conservative workspace hint;
-    # the cross-repository related endpoint is covered by the workspace hint.
-    assert _hint_identities(hints) == {
-        (workspace_id, NotificationResourceType.ISSUE, anchor_issue_id),
-        (workspace_id, NotificationResourceType.WORKSPACE, workspace_id),
-    }
-
-    outcome = relation_repositories.replace_github_issue_parent_edge(
-        pool,
-        workspace_id=workspace_id,
-        repository_id=repository_id,
-        github_issue_id=7701,
-        parent=RelatedIssueEndpoint(github_repository_id=77_000_006, github_issue_id=8801),
-    )
-    assert outcome == GitHubRelationReplaceOutcome.UNCHANGED
-    assert collector.quiesce(timeout=1.0) == []
-
-    assert related_issue_id  # used only to prove the related endpoint exists
 
 
 def test_task_child_writes_map_to_task_hints(

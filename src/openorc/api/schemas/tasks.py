@@ -27,9 +27,10 @@ one-shot continuation delivery evidence.
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, StrictFloat, StrictInt, StrictStr
+from pydantic import BaseModel, Field, StrictFloat, StrictInt, StrictStr, model_validator
 
 from openorc.domain.detached_turns import TaskDetachedTurnReceiptStatus
 
@@ -60,7 +61,11 @@ __all__ = [
     "OpenOrcTaskSummaryRead",
     "OpenOrcTaskTerminalizationDetailRead",
     "OpenOrcTaskTerminalizationRead",
+    "RepositoryIssueTaskConfirmationRequiredRead",
+    "RepositoryIssueTaskCreateCommand",
     "RepositoryIssueTaskCreatedRead",
+    "RepositoryIssueTaskOutcomeRead",
+    "TaskDependencyAcknowledgementCommand",
     "TaskCommandSnapshotRead",
     "TaskListItemRead",
     "TaskListRead",
@@ -918,8 +923,51 @@ class TaskStartSnapshotRead(TaskCommandSnapshotRead):
     authorized_task_budget_usd: StrictStr | None
 
 
+class TaskDependencyAcknowledgementCommand(BaseModel):
+    """The typed explicit acknowledgement of one intake dependency warning.
+
+    ``kind`` ``'outstanding'`` acknowledges the reported count of open
+    blockers and requires the exact positive ``outstanding_count`` the
+    previous ``confirmation_required`` outcome reported; ``kind``
+    ``'unknown'`` acknowledges the explicitly unknown dependency status and
+    must not carry a count. The acknowledgement is informed acceptance of
+    the reported count/uncertainty for this exact intake invocation only —
+    never an approval of a maintained dependency set, and never a waiver of
+    any hard prerequisite.
+    """
+
+    kind: Literal["outstanding", "unknown"]
+    outstanding_count: StrictInt | None = None
+
+    @model_validator(mode="after")
+    def _check_kind_count_consistency(self) -> TaskDependencyAcknowledgementCommand:
+        if self.kind == "outstanding":
+            if self.outstanding_count is None or self.outstanding_count <= 0:
+                raise ValueError(
+                    "an outstanding dependency acknowledgement must carry the "
+                    "positive outstanding count"
+                )
+        elif self.outstanding_count is not None:
+            raise ValueError("an unknown dependency acknowledgement must not carry a count")
+        return self
+
+
+class RepositoryIssueTaskCreateCommand(BaseModel):
+    """The optional intake command body (issue #609).
+
+    The only input is the typed optional dependency acknowledgement: an
+    initial invocation without one proceeds when GitHub reports zero
+    outstanding dependencies and receives the ``confirmation_required``
+    advisory decision otherwise. No other command input exists — the
+    addressed issue and the caller's authenticated Profile carry everything
+    else.
+    """
+
+    dependencies_acknowledgement: TaskDependencyAcknowledgementCommand | None = None
+
+
 class RepositoryIssueTaskCreatedRead(BaseModel):
-    """The intake command outcome for one addressed issue projection.
+    """The intake command's successful outcome for one addressed issue.
 
     ``task`` is the returned Task snapshot exactly as the intake service
     produced it — its ``status`` is the Task's actual returned status, never
@@ -931,8 +979,39 @@ class RepositoryIssueTaskCreatedRead(BaseModel):
     successful intake never enqueues, never begins planning.
     """
 
+    outcome: Literal["task_created"]
     task: TaskCommandSnapshotRead
     created: bool
+
+
+class RepositoryIssueTaskConfirmationRequiredRead(BaseModel):
+    """The intake command's advisory ``confirmation_required`` decision (issue #609).
+
+    A normal advisory outcome — not an error, not durable state: NO Task
+    was created, no task-created fact exists, nothing was enqueued, gated,
+    or blocked. ``warning`` ``'outstanding'`` carries the positively
+    observed count of issues with an open state that block the addressed
+    issue in ``outstanding_count``; ``'unknown'`` means the dependency
+    status could not be observed and is explicitly unknown (the count is
+    null, never an invented zero). ``issue_html_url`` is the authorized
+    issue's native link. The caller may cancel (do nothing) or re-invoke
+    the same exactly scoped command with the matching
+    ``TaskDependencyAcknowledgementCommand``: the re-invocation re-proves
+    every hard prerequisite freshly, re-consults the dependency status, and
+    requires an acknowledgement of the same warning — a changed warning
+    returns the new warning, and a now-clear issue creates without one.
+    """
+
+    outcome: Literal["confirmation_required"]
+    warning: Literal["outstanding", "unknown"]
+    outstanding_count: StrictInt | None
+    issue_html_url: StrictStr | None
+
+
+RepositoryIssueTaskOutcomeRead = Annotated[
+    RepositoryIssueTaskCreatedRead | RepositoryIssueTaskConfirmationRequiredRead,
+    Field(discriminator="outcome"),
+]
 
 
 class TaskStartedRead(BaseModel):

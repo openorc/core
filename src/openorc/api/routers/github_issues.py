@@ -27,7 +27,6 @@ from openorc.api.dependencies.application_errors import (
 )
 from openorc.api.dependencies.authentication import authenticated_profile
 from openorc.api.schemas.github_issues import (
-    GitHubIssueBlockedByRefRead,
     GitHubIssueDetailBlockRead,
     GitHubIssueDetailRead,
     GitHubIssueLabelRead,
@@ -35,21 +34,17 @@ from openorc.api.schemas.github_issues import (
     GitHubIssueListItemRead,
     GitHubIssueListRead,
     GitHubIssueMilestoneRead,
-    GitHubIssueParentRefRead,
-    GitHubIssueSubIssueRefRead,
     GitHubIssueUserRefRead,
     OpenOrcCurrentTaskRead,
     OpenOrcIssueBlockRead,
 )
 from openorc.config import Settings
-from openorc.domain.github_issue_relations import RelatedIssueEndpoint
 from openorc.domain.github_issues import GitHubIssueLabel, GitHubIssueMilestone, GitHubIssueUserRef
 from openorc.domain.ownership import Profile
 from openorc.persistence.pool import get_database_pool
 from openorc.services import github_issue_reads
 from openorc.services.github_issue_reads import (
     MAX_GITHUB_ISSUE_NUMBER,
-    RELATION_PRESENTATION_BOUND,
     RepositoryIssueDetail,
     RepositoryIssueListItem,
 )
@@ -68,11 +63,6 @@ _READ_RESPONSES: dict[int | str, dict[str, Any]] = {
     422: DOCUMENTED_INVALID_COMMAND_422,
     503: DOCUMENTED_UNAVAILABLE_503,
 }
-
-# The wire type per composed relation family: the schema keeps the families
-# distinct on the wire while the shared reference shape stays one model.
-_SUB_ISSUE_WIRE = GitHubIssueSubIssueRefRead
-_BLOCKED_BY_WIRE = GitHubIssueBlockedByRefRead
 
 
 def _user_to_wire(user: GitHubIssueUserRef | None) -> GitHubIssueUserRefRead | None:
@@ -104,30 +94,6 @@ def _milestone_to_wire(milestone: GitHubIssueMilestone | None) -> GitHubIssueMil
     )
 
 
-def _relation_to_wire[RelationWire: GitHubIssueParentRefRead](
-    endpoint: RelatedIssueEndpoint,
-    resolved: dict[tuple[int, int], github_issue_reads.ResolvedRelatedIssue],
-    wire_type: type[RelationWire],
-) -> RelationWire:
-    """Map one relation endpoint with its same-Workspace resolution facts."""
-    facts = resolved.get((endpoint.github_repository_id, endpoint.github_issue_id))
-    return wire_type(
-        github_repository_id=endpoint.github_repository_id,
-        github_issue_id=endpoint.github_issue_id,
-        number=None if facts is None else facts.number,
-        title=None if facts is None else facts.title,
-        state=None if facts is None else facts.state.value,
-        html_url=None if facts is None else facts.html_url,
-    )
-
-
-def _presented(
-    entries: tuple[RelatedIssueEndpoint, ...],
-) -> tuple[tuple[RelatedIssueEndpoint, ...], int]:
-    """Return the transparently bounded presentation and the durable total."""
-    return entries[:RELATION_PRESENTATION_BOUND], len(entries)
-
-
 def _openorc_to_wire(
     item: RepositoryIssueListItem, *, workspace_id: UUID, repository_id: UUID
 ) -> OpenOrcIssueBlockRead:
@@ -149,56 +115,15 @@ def _openorc_to_wire(
 
 def _relations_to_wire(
     item: RepositoryIssueListItem,
-) -> tuple[
-    GitHubIssueParentRefRead | None,
-    list[GitHubIssueSubIssueRefRead] | None,
-    int | None,
-    list[GitHubIssueBlockedByRefRead] | None,
-    int | None,
-]:
-    """Map one item's composed parent/sub-issue/blocked-by presentation.
+) -> tuple[None, None, None, None, None]:
+    """Present the retained legacy relation fields as null/unavailable (issue #609).
 
-    Each relationship family projects independently through its durable
-    observation evidence (issue #375): the hierarchy family (parent and
-    sub-issues) through ``hierarchy_observed_at`` and the dependencies
-    family (blocked-by) through ``dependencies_observed_at``. An unobserved
-    family presents null collections and null totals — never a fabricated
-    empty observation — while an observed family presents its bounded
-    collection with the durable total.
+    GitHub owns issue hierarchy and dependencies, so no relationship mirror
+    is read or presented: the retained parent/sub_issues/blocked_by fields
+    stay null with null totals — never stale edges, never invented empty
+    observed sets — until issue #610 removes them from the public schemas.
     """
-    projection = item.projection
-    hierarchy_observed = projection.hierarchy_observed_at is not None
-    dependencies_observed = projection.dependencies_observed_at is not None
-    sub_presented, sub_total = _presented(item.sub_issues)
-    blocked_presented, blocked_total = _presented(item.blocked_by)
-    parent = (
-        None
-        if not hierarchy_observed or item.parent is None
-        else _relation_to_wire(item.parent, item.resolved_related, GitHubIssueParentRefRead)
-    )
-    sub_issues = (
-        None
-        if not hierarchy_observed
-        else [
-            _relation_to_wire(endpoint, item.resolved_related, _SUB_ISSUE_WIRE)
-            for endpoint in sub_presented
-        ]
-    )
-    blocked_by = (
-        None
-        if not dependencies_observed
-        else [
-            _relation_to_wire(endpoint, item.resolved_related, _BLOCKED_BY_WIRE)
-            for endpoint in blocked_presented
-        ]
-    )
-    return (
-        parent,
-        sub_issues,
-        None if not hierarchy_observed else sub_total,
-        blocked_by,
-        None if not dependencies_observed else blocked_total,
-    )
+    return None, None, None, None, None
 
 
 def _github_list_block_to_wire(item: RepositoryIssueListItem) -> GitHubIssueListItemBlockRead:

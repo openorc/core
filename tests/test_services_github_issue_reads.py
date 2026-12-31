@@ -102,10 +102,6 @@ def read_seam(monkeypatch: pytest.MonkeyPatch):
         "guard": [],
         "by_id": [],
         "by_number": [],
-        "parent": [],
-        "sub_issues": [],
-        "blocked_by": [],
-        "related_repository": [],
         "current_task": [],
         "eligibility": [],
     }
@@ -138,22 +134,6 @@ def read_seam(monkeypatch: pytest.MonkeyPatch):
             return None
         return projection
 
-    def _parent(pool: Any, **command: Any) -> None:
-        calls["parent"].append(command)
-        return None
-
-    def _sub_issues(pool: Any, **command: Any) -> tuple[()]:
-        calls["sub_issues"].append(command)
-        return ()
-
-    def _blocked_by(pool: Any, **command: Any) -> tuple[()]:
-        calls["blocked_by"].append(command)
-        return ()
-
-    def _related_repository(pool: Any, **command: Any) -> None:
-        calls["related_repository"].append(command)
-        return None
-
     def _current_task(pool: Any, **command: Any) -> None:
         calls["current_task"].append(command)
         return None
@@ -165,12 +145,6 @@ def read_seam(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(github_issue_reads, "require_workspace_repository", _guard)
     monkeypatch.setattr(github_issue_reads, "find_github_issue_by_id", _by_id)
     monkeypatch.setattr(github_issue_reads, "find_github_issue_by_number", _by_number)
-    monkeypatch.setattr(github_issue_reads, "find_github_issue_parent_edge", _parent)
-    monkeypatch.setattr(github_issue_reads, "find_github_issue_sub_issue_edges", _sub_issues)
-    monkeypatch.setattr(github_issue_reads, "list_github_issue_blocked_by_edges", _blocked_by)
-    monkeypatch.setattr(
-        github_issue_reads, "find_repository_by_github_identity", _related_repository
-    )
     monkeypatch.setattr(github_issue_reads, "find_current_task_for_issue", _current_task)
     monkeypatch.setattr(github_issue_reads, "durably_eligible_for_create_task_action", _eligibility)
     return {"calls": calls, "state": state}
@@ -210,9 +184,14 @@ def test_by_number_and_uuid_reads_resolve_the_same_authorized_detail(read_seam) 
             "issue_id": projection.id,
         }
     ]
-    for name in ("parent", "sub_issues", "blocked_by", "current_task", "eligibility"):
+    for name in ("current_task", "eligibility"):
         assert len(read_seam["calls"][name]) == 2
-    assert read_seam["calls"]["related_repository"] == []
+    # Issue #609: no relationship mirror read, no same-Workspace related
+    # projection resolution — those composition steps no longer exist.
+    assert "parent" not in read_seam["calls"]
+    assert "sub_issues" not in read_seam["calls"]
+    assert "blocked_by" not in read_seam["calls"]
+    assert "related_repository" not in read_seam["calls"]
 
 
 def test_the_by_number_lookup_is_scoped_to_the_proven_repository(read_seam) -> None:

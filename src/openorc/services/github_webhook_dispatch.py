@@ -70,7 +70,6 @@ from openorc.domain.github_webhooks import (
 )
 from openorc.domain.pull_requests import TaskPullRequestState
 from openorc.observability import annotate_span, application_span
-from openorc.persistence.github_issues import list_repository_github_issues
 from openorc.persistence.github_webhook_deliveries import (
     count_unresolved_github_webhook_delivery_routes,
     get_github_webhook_delivery,
@@ -86,7 +85,6 @@ from openorc.persistence.pull_requests import (
 from openorc.persistence.tasks import is_current_task
 from openorc.services import (
     commit_checks_projection,
-    github_issue_relations,
     github_reconciliation,
     task_cancellation,
     task_merge_lifecycle,
@@ -545,17 +543,18 @@ def _dispatch_issue_state(
     """Route an issue notification into scoped issue reconciliation only.
 
     Issue discovery is a UI/read-model concern (issue #233): the notification
-    refreshes the authoritative B3 issue projection and the relevant B4
-    relationship mirrors — the same scoped composition the intake and sweep
-    layers reuse — and NEVER creates a Task, records a ``task_created``
-    event, or issues any Owner/task command. Every issue state (open or
-    closed) reconciles; duplicate, replayed, delayed, and out-of-order
-    notifications converge because the reconciliation re-reads current
-    authoritative GitHub state. An absent Workspace subject is a typed
-    expected decline; generic reconciliation conflicts (stable identity or
-    issue-number mismatch, a PR-shaped number, an unserializable write) are
-    known failures that stay recoverable; Task workflow consequences belong
-    to Phase 2E.
+    refreshes the authoritative B3 issue projection and NEVER creates a
+    Task, records a ``task_created`` event, or issues any Owner/task
+    command. Issue #609: no relationship reconciliation happens here —
+    dependencies are advisory Create-Task input and hierarchy is GitHub's
+    own concern, so neither mirror is read, written, or woken from a
+    webhook. Every issue state (open or closed) reconciles; duplicate,
+    replayed, delayed, and out-of-order notifications converge because the
+    reconciliation re-reads current authoritative GitHub state. An absent
+    Workspace subject is a typed expected decline; generic reconciliation
+    conflicts (stable identity or issue-number mismatch, a PR-shaped
+    number, an unserializable write) are known failures that stay
+    recoverable; Task workflow consequences belong to Phase 2E.
     """
     if delivery.github_issue_number is None:
         logger.warning(
@@ -567,21 +566,12 @@ def _dispatch_issue_state(
         )
         return GitHubWebhookDispatchRouteStatus.FAILED_UNEXPECTED
     try:
-        reconciliation = github_reconciliation.reconcile_repository_issue(
+        github_reconciliation.reconcile_repository_issue(
             pool,
             github,
             workspace_id=route.workspace_id,
             repository_id=route.repository_id,
             issue_number=delivery.github_issue_number,
-        )
-        github_issue_id = reconciliation.issue.identity.github_issue_id
-        github_issue_relations.synchronize_repository_issue_dependencies(
-            pool,
-            github,
-            workspace_id=route.workspace_id,
-            repository_id=route.repository_id,
-            issue_number=delivery.github_issue_number,
-            github_issue_id=github_issue_id,
         )
     except NotFoundError:
         # Typed expected product outcome: an absent Workspace subject (an
@@ -594,28 +584,6 @@ def _dispatch_issue_state(
         return _classify_route_failure(route, error)
     except Exception as error:
         return _log_unexpected_route(route, error)
-    # The hierarchy mirror is presentation-only (issue #60): its failure is
-    # logged as degraded relationship projection and deliberately swallowed —
-    # it must never fail a delivery whose authoritative reconciliation and
-    # dependency sync completed (the same non-gating treatment the intake
-    # composition gives its post-creation hierarchy sync).
-    try:
-        github_issue_relations.synchronize_repository_issue_hierarchy(
-            pool,
-            github,
-            workspace_id=route.workspace_id,
-            repository_id=route.repository_id,
-            issue_number=delivery.github_issue_number,
-            github_issue_id=github_issue_id,
-        )
-    except ApplicationError as error:
-        logger.warning(
-            "github webhook dispatch issue-state hierarchy sync failed "
-            "(non-gating; mirror preserved): %s",
-            type(error).__name__,
-        )
-    except Exception as error:
-        return _log_unexpected_route(route, error)
     return GitHubWebhookDispatchRouteStatus.RECONCILED
 
 
@@ -625,41 +593,16 @@ def _dispatch_issue_relations(
     *,
     route: GitHubWebhookResolvedRoute,
 ) -> GitHubWebhookDispatchRouteStatus:
-    """Route a relation notification into authoritative B4 re-synchronization.
+    """Account a relationship-only notification as a typed no-op (issue #609).
 
-    ``sub_issues``/``issue_dependencies`` notifications carry no issue
-    identity (their related issues may live in other repositories): the route
-    re-synchronizes every tracked issue's authoritative relation state from
-    its durable stable identity — fresh GitHub reads only, untracked issues
-    have no subject, and a failure in any unit fails the route closed while
-    leaving the prior mirror byte-identical.
+    GitHub owns issue hierarchy and dependencies: relationship
+    reconciliation, writes, events, and wakes no longer exist. The route is
+    still accepted, deduplicated, and accounted on its authorized route — a
+    relationship-only delivery with no other applicable work is the typed
+    expected decline (nothing outstanding), so the delivery completes
+    without invoking any capability or touching any mirror.
     """
-    try:
-        projections = list_repository_github_issues(
-            pool, workspace_id=route.workspace_id, repository_id=route.repository_id
-        )
-        for projection in projections:
-            github_issue_relations.synchronize_repository_issue_dependencies(
-                pool,
-                github,
-                workspace_id=route.workspace_id,
-                repository_id=route.repository_id,
-                issue_number=projection.issue_number,
-                github_issue_id=projection.identity.github_issue_id,
-            )
-            github_issue_relations.synchronize_repository_issue_hierarchy(
-                pool,
-                github,
-                workspace_id=route.workspace_id,
-                repository_id=route.repository_id,
-                issue_number=projection.issue_number,
-                github_issue_id=projection.identity.github_issue_id,
-            )
-    except ApplicationError as error:
-        return _classify_route_failure(route, error)
-    except Exception as error:
-        return _log_unexpected_route(route, error)
-    return GitHubWebhookDispatchRouteStatus.RECONCILED
+    return GitHubWebhookDispatchRouteStatus.DECLINED
 
 
 def _dispatch_repository_metadata(

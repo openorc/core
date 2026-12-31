@@ -45,7 +45,6 @@ from psycopg.errors import CheckViolation, ForeignKeyViolation, LockNotAvailable
 
 from openorc.adapters.github import (
     GitHubIssueObservation,
-    GitHubRelatedIssueObservation,
     GitHubRepositoryObservation,
 )
 from openorc.domain.connections import WorkflowRole
@@ -101,7 +100,7 @@ class _ScriptedGitHub:
     ) -> Any:
         raise AssertionError("this fake must not observe the open-issue listing")
 
-    """Minimal canned adapter for the start path's fresh B3/B4 revalidation."""
+    """Minimal canned adapter for the start path's fresh B3 revalidation."""
 
     def get_installation_repository(
         self, *, github_installation_id: int, github_repository_id: int
@@ -141,45 +140,9 @@ class _ScriptedGitHub:
             milestone=None,
         )
 
-    def get_issue_blocked_by(
-        self,
-        *,
-        github_installation_id: int,
-        owner_login: str,
-        repository_name: str,
-        issue_number: int,
-    ) -> list[GitHubRelatedIssueObservation]:
-        return []
-
-    def get_issue_parent(self, **_kwargs: Any) -> Any:
-        raise AssertionError("the start path performs no hierarchy sync")
-
-    def get_issue_sub_issues(self, **_kwargs: Any) -> Any:
-        raise AssertionError("the start path performs no hierarchy sync")
-
-    def resolve_related_issue_endpoints(
-        self,
-        *,
-        github_installation_id: int,
-        local_github_repository_id: int,
-        fresh_owner_login: str,
-        fresh_repository_name: str,
-        related: list[GitHubRelatedIssueObservation],
-    ) -> list[Any]:
-        from openorc.adapters.github import GitHubRelatedIssueEndpoint
-
-        local_address = (
-            f"https://api.github.com/repos/{fresh_owner_login}/{fresh_repository_name}"
-        ).lower()
-        return [
-            GitHubRelatedIssueEndpoint(
-                github_repository_id=local_github_repository_id
-                if observation.repository_url.lower() == local_address
-                else 555,
-                github_issue_id=observation.github_issue_id,
-            )
-            for observation in related
-        ]
+    def get_issue_dependencies_summary(self, **_kwargs: Any) -> Any:
+        # Issue #609: the start path performs no dependency consultation.
+        raise AssertionError("the start path must never consult dependencies")
 
     def validate_installation_repository_access(self, **_kwargs: Any) -> Any:
         raise AssertionError("the service must not compose raw #58 validation operations")

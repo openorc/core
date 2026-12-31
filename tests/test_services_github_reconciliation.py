@@ -225,44 +225,14 @@ class FakeGitHubAppClient:
         assert self._issue_observation is not None
         return self._issue_observation
 
+    def get_issue_dependencies_summary(self, **_kwargs: Any) -> Any:
+        raise AssertionError("this fake must not consult dependencies")
+
     def validate_installation_repository_access(self, **_kwargs: Any) -> Any:
         raise AssertionError("the service must not compose raw #58 validation operations")
 
     def get_installation_capabilities(self, github_installation_id: int) -> Any:
         raise AssertionError("the service must not compose raw adapter operations")
-
-    def get_issue_blocked_by(
-        self,
-        *,
-        github_installation_id: int,
-        owner_login: str,
-        repository_name: str,
-        issue_number: int,
-    ) -> Any:
-        raise AssertionError("this fake must not observe relationships")
-
-    def get_issue_sub_issues(
-        self,
-        *,
-        github_installation_id: int,
-        owner_login: str,
-        repository_name: str,
-        issue_number: int,
-    ) -> Any:
-        raise AssertionError("this fake must not observe relationships")
-
-    def get_issue_parent(
-        self,
-        *,
-        github_installation_id: int,
-        owner_login: str,
-        repository_name: str,
-        issue_number: int,
-    ) -> Any:
-        raise AssertionError("this fake must not observe relationships")
-
-    def resolve_related_issue_endpoints(self, **_kwargs: Any) -> Any:
-        raise AssertionError("this fake must not resolve related endpoints")
 
     def get_repository_branch(self, **_kwargs: Any) -> Any:
         raise AssertionError("this fake must not observe branches")

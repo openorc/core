@@ -3,13 +3,15 @@
 Route-level coverage of the HTTP mapping: the intake command's created and
 converged-duplicate outcomes projected from the service's authoritative
 post-write snapshot (a converged duplicate preserves the existing Task's
-actual returned status — never an assumed ``ready_to_plan``), the Start
-command's committed ``queued`` snapshot with the separately-typed wake
-delivery evidence mapped verbatim, the no-reload regression (immediate FIFO
-admission before the HTTP response never re-derives the body through the
-Task-read surface), and the uniform typed-error outcomes. The command
-services' own eligibility, authorization, queue, and audit matrices are
-owned by the #60/#257/#377 service suites — never repeated here.
+actual returned status — never an assumed ``ready_to_plan``), the typed
+``confirmation_required`` advisory outcome with no Task on the warning
+branch (issue #609), the Start command's committed ``queued`` snapshot with
+the separately-typed wake delivery evidence mapped verbatim, the no-reload
+regression (immediate FIFO admission before the HTTP response never
+re-derives the body through the Task-read surface), and the uniform
+typed-error outcomes. The command services' own eligibility, authorization,
+queue, and audit matrices are owned by the #60/#257/#377 service suites —
+never repeated here.
 """
 
 from __future__ import annotations
@@ -39,7 +41,12 @@ from openorc.services.errors import (
     NotFoundError,
     StaleOperationError,
 )
-from openorc.services.task_intake import IssueBlockedEligibilityError, RepositoryTaskIntake
+from openorc.services.task_intake import (
+    DependencyWarningKind,
+    RepositoryTaskIntake,
+    TaskDependencyAcknowledgement,
+    TaskIntakeConfirmationRequired,
+)
 from openorc.services.task_queue_wake import TaskQueueWakeSubmissionOutcome
 from openorc.services.task_start import TaskStartOutcome
 from openorc.workers.task_queue_operations import F1TaskQueueWakeSubmission
@@ -107,7 +114,7 @@ def command_seam(monkeypatch: pytest.MonkeyPatch):
 
     def _make(
         *,
-        intake_result: RepositoryTaskIntake | None = None,
+        intake_result: RepositoryTaskIntake | TaskIntakeConfirmationRequired | None = None,
         intake_error: Exception | None = None,
         start_result: TaskStartOutcome | None = None,
         start_error: Exception | None = None,
@@ -127,7 +134,7 @@ def command_seam(monkeypatch: pytest.MonkeyPatch):
 
         seam["github_sentinel"] = github_sentinel
 
-        def _intake(pool: Any, github: Any, **command: Any) -> RepositoryTaskIntake:
+        def _intake(pool: Any, github: Any, **command: Any) -> Any:
             seam["intakes"].append({"github": github, **command})
             if intake_error is not None:
                 raise intake_error
@@ -174,8 +181,10 @@ def test_the_create_task_command_returns_the_created_snapshot(
 
     assert response.status_code == 200
     body = response.json()
-    # The authoritative post-write snapshot, verbatim — a created intake is
-    # a ready_to_plan Task with no baseline and no budget, never enqueued.
+    # The discriminated success outcome carries the authoritative post-write
+    # snapshot verbatim — a created intake is a ready_to_plan Task with no
+    # baseline and no budget, never enqueued.
+    assert body["outcome"] == "task_created"
     assert body["created"] is True
     assert body["task"]["task_id"] == str(_TASK_ID)
     assert body["task"]["workspace_id"] == str(_WORKSPACE_ID)
@@ -192,6 +201,7 @@ def test_the_create_task_command_returns_the_created_snapshot(
             "workspace_id": _WORKSPACE_ID,
             "repository_id": _REPOSITORY_ID,
             "issue_id": _ISSUE_PROJECTION_ID,
+            "dependencies_acknowledgement": None,
         }
     ]
     assert seam["intakes"][0]["github"] is seam["github_sentinel"]
@@ -224,9 +234,154 @@ def test_a_converged_duplicate_intake_preserves_the_existing_task_status(
 
     assert response.status_code == 200
     body = response.json()
+    assert body["outcome"] == "task_created"
     assert body["created"] is False
     assert body["task"]["status"] == "queued"
     assert body["task"]["state_token"] == str(_ROTATED_STATE_TOKEN)
+
+
+def test_a_positive_outstanding_dependency_warning_returns_the_advisory_decision(
+    command_seam, settings_factory, owner_profile
+) -> None:
+    from openorc.services.task_intake import TaskDependencyWarning
+
+    warning = TaskIntakeConfirmationRequired(
+        warning=TaskDependencyWarning(
+            kind=DependencyWarningKind.OUTSTANDING,
+            outstanding_count=2,
+            issue_html_url="https://github.com/example/repo/issues/42",
+        )
+    )
+    command_seam(intake_result=warning)
+    client = _client(settings_factory(), owner_profile)
+
+    response = client.post(
+        f"/api/v1/workspaces/{_WORKSPACE_ID}/repositories/{_REPOSITORY_ID}"
+        f"/issues/{_ISSUE_PROJECTION_ID}/tasks"
+    )
+
+    # The advisory decision is a 200-level discriminated outcome — not an
+    # error, not durable state — with the count, the native link, and NO
+    # Task on the warning branch.
+    assert response.status_code == 200
+    body = response.json()
+    assert body == {
+        "outcome": "confirmation_required",
+        "warning": "outstanding",
+        "outstanding_count": 2,
+        "issue_html_url": "https://github.com/example/repo/issues/42",
+    }
+
+
+def test_an_unknown_dependency_warning_carries_no_invented_count(
+    command_seam, settings_factory, owner_profile
+) -> None:
+    from openorc.services.task_intake import TaskDependencyWarning
+
+    command_seam(
+        intake_result=TaskIntakeConfirmationRequired(
+            warning=TaskDependencyWarning(
+                kind=DependencyWarningKind.UNKNOWN,
+                outstanding_count=None,
+                issue_html_url="https://github.com/example/repo/issues/42",
+            )
+        )
+    )
+    client = _client(settings_factory(), owner_profile)
+
+    response = client.post(
+        f"/api/v1/workspaces/{_WORKSPACE_ID}/repositories/{_REPOSITORY_ID}"
+        f"/issues/{_ISSUE_PROJECTION_ID}/tasks"
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["warning"] == "unknown"
+    assert body["outstanding_count"] is None
+    assert "task" not in body
+
+
+def test_the_matching_explicit_acknowledgement_is_passed_through_to_the_service(
+    command_seam, settings_factory, owner_profile
+) -> None:
+    seam = command_seam(
+        intake_result=RepositoryTaskIntake(
+            task=_task(status=TaskStatus.READY_TO_PLAN), created=True
+        )
+    )
+    client = _client(settings_factory(), owner_profile)
+
+    response = client.post(
+        f"/api/v1/workspaces/{_WORKSPACE_ID}/repositories/{_REPOSITORY_ID}"
+        f"/issues/{_ISSUE_PROJECTION_ID}/tasks",
+        json={
+            "dependencies_acknowledgement": {
+                "kind": "outstanding",
+                "outstanding_count": 2,
+            }
+        },
+    )
+
+    assert response.status_code == 200
+    assert body_outcome_is_task_created(response)
+    recorded_acknowledgement = seam["intakes"][0]["dependencies_acknowledgement"]
+    assert isinstance(recorded_acknowledgement, TaskDependencyAcknowledgement)
+    assert recorded_acknowledgement.kind is DependencyWarningKind.OUTSTANDING
+    assert recorded_acknowledgement.outstanding_count == 2
+
+
+def body_outcome_is_task_created(response: Any) -> bool:
+    return response.json()["outcome"] == "task_created"
+
+
+def test_an_unknown_acknowledgement_body_is_passed_through_to_the_service(
+    command_seam, settings_factory, owner_profile
+) -> None:
+    seam = command_seam(
+        intake_result=RepositoryTaskIntake(
+            task=_task(status=TaskStatus.READY_TO_PLAN), created=True
+        )
+    )
+    client = _client(settings_factory(), owner_profile)
+
+    response = client.post(
+        f"/api/v1/workspaces/{_WORKSPACE_ID}/repositories/{_REPOSITORY_ID}"
+        f"/issues/{_ISSUE_PROJECTION_ID}/tasks",
+        json={"dependencies_acknowledgement": {"kind": "unknown"}},
+    )
+
+    assert response.status_code == 200
+    recorded_acknowledgement = seam["intakes"][0]["dependencies_acknowledgement"]
+    assert isinstance(recorded_acknowledgement, TaskDependencyAcknowledgement)
+    assert recorded_acknowledgement.kind is DependencyWarningKind.UNKNOWN
+    assert recorded_acknowledgement.outstanding_count is None
+
+
+def test_an_inconsistent_acknowledgement_body_is_rejected_before_the_service(
+    command_seam, settings_factory, owner_profile
+) -> None:
+    seam = command_seam()
+    client = _client(settings_factory(), owner_profile)
+    intake_path = (
+        f"/api/v1/workspaces/{_WORKSPACE_ID}/repositories/{_REPOSITORY_ID}"
+        f"/issues/{_ISSUE_PROJECTION_ID}/tasks"
+    )
+
+    missing_count = client.post(
+        intake_path, json={"dependencies_acknowledgement": {"kind": "outstanding"}}
+    )
+    unknown_with_count = client.post(
+        intake_path,
+        json={"dependencies_acknowledgement": {"kind": "unknown", "outstanding_count": 1}},
+    )
+    bad_kind = client.post(
+        intake_path,
+        json={"dependencies_acknowledgement": {"kind": "whatever", "outstanding_count": 1}},
+    )
+
+    for response in (missing_count, unknown_with_count, bad_kind):
+        assert response.status_code == 422
+    assert seam["intakes"] == []
 
 
 # --- The Task-level start command -------------------------------------------
@@ -346,7 +501,7 @@ def test_immediate_fifo_admission_before_the_response_never_rederives_the_body(
     [
         (NotFoundError("uniform not-found"), 404),
         (AuthorizationError("not authorized"), 403),
-        (IssueBlockedEligibilityError("the issue is blocked"), 409),
+        (ConflictError("the dependencies summary addresses a different identity"), 409),
         (ConflictError("unserializable intake write"), 409),
         (StaleOperationError("the task state has moved on"), 409),
         (InvalidCommandError("malformed command"), 422),

@@ -155,6 +155,15 @@ class RepositoryIssueReconciliation:
     issue_state_changed: bool
     requirements_changed: bool
     previous_fingerprint: str | None
+    # Issue #609: the verified installation-route identity and the fresh
+    # repository address this reconciliation's reads were authorized
+    # through — the exact facts a follow-on dependency consultation reuses
+    # instead of any second lookup, so route/access authority stays on the
+    # hard-prerequisite path.
+    installation_id: UUID
+    external_github_installation_id: int
+    fresh_owner_login: str
+    fresh_repository_name: str
     # The serialized pre-image observed state (None for a creation): the
     # direction of an open/closed transition (issue #375 summary counting).
     previous_state: GitHubIssueState | None = None
@@ -247,6 +256,7 @@ def _apply_reconciled_state(
     workspace_id: UUID,
     repository_id: UUID,
     read_installation_id: UUID,
+    external_github_installation_id: int,
     repository_observation: GitHubRepositoryObservation,
     identity: GitHubIssueIdentity,
     facts: GitHubIssueObservedFacts,
@@ -308,6 +318,10 @@ def _apply_reconciled_state(
             metadata_changed,
             reconcile_result,
             requirements_fingerprint=facts.requirements_fingerprint,
+            installation_id=read_installation_id,
+            external_github_installation_id=external_github_installation_id,
+            fresh_owner_login=repository_observation.owner_login,
+            fresh_repository_name=repository_observation.name,
         )
 
 
@@ -317,6 +331,10 @@ def _map_reconcile_result(
     result: GitHubIssueReconcileResult,
     *,
     requirements_fingerprint: str,
+    installation_id: UUID,
+    external_github_installation_id: int,
+    fresh_owner_login: str,
+    fresh_repository_name: str,
 ) -> RepositoryIssueReconciliation:
     """Map the serialized persistence outcome into the typed facts.
 
@@ -346,6 +364,10 @@ def _map_reconcile_result(
             issue_state_changed=False,
             requirements_changed=False,
             previous_fingerprint=None,
+            installation_id=installation_id,
+            external_github_installation_id=external_github_installation_id,
+            fresh_owner_login=fresh_owner_login,
+            fresh_repository_name=fresh_repository_name,
             previous_state=None,
         )
     if result.outcome is GitHubIssueReconcileOutcome.UPDATED:
@@ -364,6 +386,10 @@ def _map_reconcile_result(
             issue_state_changed=state_changed,
             requirements_changed=requirements_changed,
             previous_fingerprint=result.previous_fingerprint,
+            installation_id=installation_id,
+            external_github_installation_id=external_github_installation_id,
+            fresh_owner_login=fresh_owner_login,
+            fresh_repository_name=fresh_repository_name,
             previous_state=result.previous_state,
             # A durable write with no state and no fingerprint change
             # persisted presentation-fact changes only (issue #375).
@@ -377,6 +403,10 @@ def _map_reconcile_result(
         issue_state_changed=False,
         requirements_changed=False,
         previous_fingerprint=result.previous_fingerprint,
+        installation_id=installation_id,
+        external_github_installation_id=external_github_installation_id,
+        fresh_owner_login=fresh_owner_login,
+        fresh_repository_name=fresh_repository_name,
         previous_state=result.previous_state,
     )
 
@@ -481,6 +511,7 @@ def reconcile_repository_issue(
             workspace_id=workspace_id,
             repository_id=repository_id,
             read_installation_id=installation_id,
+            external_github_installation_id=external_installation_id,
             repository_observation=repository_observation,
             identity=identity,
             facts=facts,
@@ -788,6 +819,7 @@ def synchronize_repository_open_issue_listing(
                     workspace_id=workspace_id,
                     repository_id=repository_id,
                     read_installation_id=installation_id,
+                    external_github_installation_id=external_installation_id,
                     repository_observation=repository_observation,
                     identity=identity,
                     facts=_observed_facts(entry_number, issue_observation),

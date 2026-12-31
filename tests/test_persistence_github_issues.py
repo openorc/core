@@ -58,7 +58,6 @@ from openorc.persistence.github_issues import (
     list_open_repository_github_issues,
     list_repository_github_issues_page,
     reconcile_github_issue,
-    stamp_github_issue_relations_observation,
 )
 from openorc.persistence.pool import DatabasePool
 from openorc.persistence.time import NaiveDatetimeError
@@ -667,35 +666,3 @@ def test_the_detail_lookup_is_scoped_to_the_addressed_repository() -> None:
     sql, params = conn.executed[0]
     assert "where id = %s and workspace_id = %s and repository_id = %s" in sql
     assert params == (issue_id, _WORKSPACE_ID, _REPOSITORY_ID)
-
-
-def test_relations_observation_evidence_stamps_the_requested_families() -> None:
-    conn = ScriptedConnection()
-    conn.on("update openorc.github_issues", None)
-
-    stamp_github_issue_relations_observation(
-        _pool(conn),
-        workspace_id=_WORKSPACE_ID,
-        repository_id=_REPOSITORY_ID,
-        github_issue_id=_GITHUB_ISSUE_ID,
-        dependencies=True,
-    )
-
-    sql, params = conn.executed[0]
-    assert "dependencies_observed_at = now()" in sql
-    assert "hierarchy_observed_at" not in sql
-    assert params == (_WORKSPACE_ID, _REPOSITORY_ID, _GITHUB_ISSUE_ID)
-
-
-def test_relations_observation_evidence_requires_a_family() -> None:
-    conn = ScriptedConnection()
-
-    with pytest.raises(ValueError):
-        stamp_github_issue_relations_observation(
-            _pool(conn),
-            workspace_id=_WORKSPACE_ID,
-            repository_id=_REPOSITORY_ID,
-            github_issue_id=_GITHUB_ISSUE_ID,
-        )
-
-    assert conn.executed == []

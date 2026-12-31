@@ -125,7 +125,6 @@ from openorc.domain.github_issues import GitHubIssueState
 from openorc.domain.tasks import Task, TaskStatus
 from openorc.observability import annotate_span, application_span
 from openorc.persistence import tasks as task_records
-from openorc.persistence.github_issue_relations import list_github_issue_blocked_by_edges
 from openorc.persistence.github_issues import find_github_issue
 from openorc.persistence.ownership import get_workspace
 from openorc.persistence.pool import DatabasePool
@@ -141,7 +140,6 @@ from openorc.services.event_coordination import WorkflowActorContext
 from openorc.services.github_installation_route import (
     resolve_system_repository_installation_route,
 )
-from openorc.services.github_issue_relations import synchronize_repository_issue_dependencies
 from openorc.services.github_reconciliation import reconcile_repository_issue
 from openorc.services.profile_lifecycle_guard import require_account_operational
 from openorc.services.session_admission import (
@@ -150,7 +148,6 @@ from openorc.services.session_admission import (
     admit_task_agent_sessions,
     assess_structural_route_feasibility,
 )
-from openorc.services.task_intake import IssueBlockedEligibilityError
 from openorc.services.task_queue_wake import (
     TaskQueueWakeSubmission,
     TaskQueueWakeSubmissionOutcome,
@@ -248,7 +245,6 @@ class TaskEligibilityFailure(StrEnum):
     IDENTITY_LOST = "identity_lost"
     CLOSED_IN_PROJECTION = "closed_in_projection"
     FINGERPRINT_DRIFT = "fingerprint_drift"
-    BLOCKED_IN_PROJECTION = "blocked_in_projection"
 
 
 _ELIGIBILITY_MESSAGES: Mapping[TaskEligibilityFailure, str] = MappingProxyType(
@@ -266,9 +262,6 @@ _ELIGIBILITY_MESSAGES: Mapping[TaskEligibilityFailure, str] = MappingProxyType(
             "the durable github issue projection's requirements no longer match "
             "the task's immutable source baseline"
         ),
-        TaskEligibilityFailure.BLOCKED_IN_PROJECTION: (
-            "the durable github issue projection reports the issue blocked by an issue dependency"
-        ),
     }
 )
 
@@ -276,13 +269,16 @@ _ELIGIBILITY_MESSAGES: Mapping[TaskEligibilityFailure, str] = MappingProxyType(
 class TaskEligibilityContradictedError(ConflictError):
     """The durable GitHub projection contradicts a Task's queued eligibility.
 
-    A Task can enter the queue while its issue is open, unblocked, and
-    consistent with its immutable baseline, and become ineligible while
-    waiting (a later reconciliation observes the issue closing, acquiring a
-    dependency blocker, or changing requirements). The capacity path fails
-    closed against the durable mirror — it never advances a known-changed
-    Task and never makes a fresh GitHub network call per probe. Carries only
-    the safe typed :class:`TaskEligibilityFailure` reason.
+    A Task can enter the queue while its issue is open and consistent with
+    its immutable baseline, and become ineligible while waiting (a later
+    reconciliation observes the issue closing or changing requirements).
+    Dependencies are deliberately absent from this guard (issue #609): a
+    dependency change after Create Task is GitHub/Owner responsibility and
+    never grounds to block, wake, or invalidate a Task. The capacity path
+    fails closed against the durable projection — it never advances a
+    known-changed Task and never makes a fresh GitHub network call per
+    probe. Carries only the safe typed :class:`TaskEligibilityFailure`
+    reason.
     """
 
     def __init__(self, reason: TaskEligibilityFailure) -> None:
@@ -385,12 +381,14 @@ def _require_durable_queue_eligibility(
     The database-only eligibility guard applied before claiming ANY Task's
     runtime capacity (issue #76): the durable projection for the Task's
     stable issue identity must exist, carry exactly that identity, report
-    the issue open, carry a requirements fingerprint equal to the compared
-    baseline, and the mirrored blocked-by dependency state must be empty. A
-    Task that queued while eligible can become ineligible while waiting; a
-    capacity wakeup must not advance a known-changed Task. No GitHub network
-    call and no projection rewrite happens here — the mirror is refreshed by
-    the reconciliation capabilities, and this guard revalidates against
+    the issue open, and carry a requirements fingerprint equal to the
+    compared baseline. A Task that queued while eligible can become
+    ineligible while waiting; a capacity wakeup must not advance a
+    known-changed Task. Dependencies are deliberately absent from this
+    guard (issue #609): dependency state is advisory Create-Task input
+    only, never queue eligibility. No GitHub network call and no projection
+    rewrite happens here — the projection is refreshed by the
+    reconciliation capabilities, and this guard revalidates against
     exactly what those capabilities durably observed.
 
     The compared requirements baseline is explicit (issue #233): a queued
@@ -417,11 +415,6 @@ def _require_durable_queue_eligibility(
     )
     if compared_baseline is not None and projection.requirements_fingerprint != compared_baseline:
         _contradicted(TaskEligibilityFailure.FINGERPRINT_DRIFT)
-    blockers = list_github_issue_blocked_by_edges(
-        transaction_pool, repository_id=task.repository_id, github_issue_id=task.github_issue_id
-    )
-    if blockers:
-        _contradicted(TaskEligibilityFailure.BLOCKED_IN_PROJECTION)
 
 
 def _claim_task_for_planning(
@@ -630,13 +623,14 @@ def _revalidate_fresh_github_eligibility(
 ) -> str:
     """Freshly revalidate the Task's authoritative eligibility (no transaction open).
 
-    The same B3/B4 critical path intake performs, without creating a
-    baseline: resolve the explicit currently usable installation route;
-    fresh issue reconciliation (the exact same stable Repository + issue
-    identity, the issue still OPEN, the current requirements fingerprint);
-    the fresh blocked-by dependency observation. A blocked/closed issue, an
-    unobservable blocking state, or a lost route is not capacity waiting:
-    the typed non-start condition fails closed.
+    The same B3 critical path intake performs, without creating a baseline:
+    resolve the explicit currently usable installation route; fresh issue
+    reconciliation (the exact same stable Repository + issue identity, the
+    issue still OPEN, the current requirements fingerprint). Dependencies
+    are deliberately absent from this revalidation (issue #609): dependency
+    state is advisory Create-Task input only, never Start eligibility. A
+    closed issue or a lost route is not capacity waiting: the typed
+    non-start condition fails closed.
 
     Returns the freshly reconciled requirements fingerprint that a
     successful start freezes (issue #233): the Task carries NO baseline
@@ -662,18 +656,6 @@ def _revalidate_fresh_github_eligibility(
     if projection.identity.github_issue_id != task.github_issue_id:
         raise TaskSourceIdentityLossError(
             "the fresh authoritative issue no longer carries the task's stable issue identity"
-        )
-    dependency_sync = synchronize_repository_issue_dependencies(
-        pool,
-        github,
-        workspace_id=task.workspace_id,
-        repository_id=task.repository_id,
-        issue_number=task.github_issue_number,
-        github_issue_id=projection.identity.github_issue_id,
-    )
-    if dependency_sync.blocked:
-        raise IssueBlockedEligibilityError(
-            "GitHub currently reports the addressed issue as blocked by an issue dependency"
         )
     return projection.requirements_fingerprint
 
@@ -707,8 +689,9 @@ def start_durably_offered(transaction_pool: DatabasePool, *, task: Task) -> bool
     the command boundary applies them, evaluated inside the caller's own
     transaction and never persisted, never an external call, and never a
     second policy engine. A ready_to_plan Task whose durable projection has
-    closed, lost its stable identity, acquired a mirrored blocker, or
-    drifted from its frozen baseline is never offered. The command still
+    closed, lost its stable identity, or drifted from its frozen baseline is
+    never offered. Dependencies are deliberately absent (issue #609):
+    dependency state is advisory Create-Task input only. The command still
     revalidates everything freshly at execution; offering is neither
     permission nor a promise.
     """

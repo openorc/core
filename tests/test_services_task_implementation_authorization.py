@@ -536,17 +536,14 @@ class FakeGitHubAppClient:
             raise self._issue_error
         return self._issue_observation
 
+    def get_issue_dependencies_summary(self, **_kwargs: Any) -> Any:
+        raise AssertionError("this fake must not consult dependencies")
+
     def get_repository_branch(self, **_kwargs: Any) -> Any:
         raise AssertionError("the E5 seam must not observe branches")
 
     def validate_user_installation_repository_access(self, **_kwargs: Any) -> Any:
         raise AssertionError("the E5 seam must not compose user-write validation")
-
-    def get_issue_blocked_by(self, **_kwargs: Any) -> Any:
-        raise AssertionError("the E5 seam must not observe relationships")
-
-    def get_issue_parent(self, **_kwargs: Any) -> Any:
-        raise AssertionError("the E5 seam must not observe relationships")
 
 
 def _fake_github(pool: Any, *, issue_observation: GitHubIssueObservation | None = None) -> Any:

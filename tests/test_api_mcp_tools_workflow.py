@@ -251,13 +251,9 @@ def _issue_projection(workspace_id: UUID) -> GitHubIssueProjection:
 
 
 def _issue_item(workspace_id: UUID) -> SimpleNamespace:
-    """One composed RepositoryIssueListItem with its presentation facts."""
+    """One composed RepositoryIssueListItem (issue #609: no relation facts)."""
     return SimpleNamespace(
         projection=_issue_projection(workspace_id),
-        parent=None,
-        sub_issues=(),
-        blocked_by=(),
-        resolved_related={},
         current_task=None,
         create_task_action=True,
     )
@@ -315,7 +311,10 @@ def test_tools_list_advertises_the_c4_catalog_inside_the_composed_catalog(
         assert tool["title"]
         assert tool["description"]
         assert tool["inputSchema"]["type"] == "object"
-        assert tool["outputSchema"]["type"] == "object"
+        # The create_task intake outcome is the one typed discriminated
+        # union (issue #609): its schema is a oneOf over the success and
+        # confirmation branches, both typed objects.
+        assert tool["outputSchema"].get("type") == "object" or "oneOf" in tool["outputSchema"]
     # History selection exposes the service's canonical accepted vocabulary.
     history_items = by_name["get_task_history"]["inputSchema"]["properties"]["collections"]["items"]
     assert history_items["enum"] == list(HISTORY_COLLECTIONS)
@@ -363,10 +362,6 @@ def test_get_issue_dispatches_both_selectors_to_the_identical_canonical_detail(
     projection = replace(_issue_projection(workspace_id), id=issue_id)
     item = SimpleNamespace(
         projection=projection,
-        parent=None,
-        sub_issues=(),
-        blocked_by=(),
-        resolved_related={},
         current_task=None,
         create_task_action=True,
     )
@@ -1190,12 +1185,164 @@ def test_create_task_re_proves_eligibility_through_the_service(
     assert calls[0]["profile_id"] == PROFILE_ID
     assert calls[0]["workspace_id"] == workspace_id
     assert calls[0]["issue_id"] == issue_id
+    assert calls[0]["dependencies_acknowledgement"] is None
     structured = result["structuredContent"]
+    assert structured["outcome"] == "task_created"
     assert structured["created"] is True
     assert structured["task"]["task_id"] == str(task.id)
     assert structured["task"]["status"] == "ready_to_plan"
     assert structured["task"]["state_token"]
     _assert_tool_conforms(result, "create_task")
+
+
+def test_create_task_returns_the_typed_confirmation_required_decision(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #609: a positive outstanding dependency count or an explicitly
+    unknown dependency status — without a matching acknowledgement — is the
+    structured advisory decision with NO Task on the warning branch."""
+    from openorc.services.task_intake import (
+        DependencyWarningKind,
+        TaskDependencyWarning,
+        TaskIntakeConfirmationRequired,
+    )
+
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    _install_github_client_seam(monkeypatch)
+    workspace_id = uuid4()
+
+    def fake_intake(*args: Any, **kwargs: Any) -> TaskIntakeConfirmationRequired:
+        return TaskIntakeConfirmationRequired(
+            warning=TaskDependencyWarning(
+                kind=DependencyWarningKind.OUTSTANDING,
+                outstanding_count=3,
+                issue_html_url="https://github.com/example/repo/issues/543",
+            )
+        )
+
+    monkeypatch.setattr(
+        "openorc.services.task_intake.intake_repository_task_for_issue_projection_for_owner",
+        fake_intake,
+    )
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "create_task",
+                {
+                    "workspace_id": str(workspace_id),
+                    "repository_id": str(uuid4()),
+                    "issue_id": str(uuid4()),
+                },
+            )
+        )
+    structured = result["structuredContent"]
+    assert structured == {
+        "outcome": "confirmation_required",
+        "warning": "outstanding",
+        "outstanding_count": 3,
+        "issue_html_url": "https://github.com/example/repo/issues/543",
+    }
+    _assert_tool_conforms(result, "create_task")
+
+
+def test_create_task_passes_the_matching_acknowledgement_through(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openorc.services.task_intake import (
+        DependencyWarningKind,
+        TaskDependencyAcknowledgement,
+    )
+
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    _install_github_client_seam(monkeypatch)
+    workspace_id = uuid4()
+    task = _task(workspace_id)
+    calls: list[dict[str, Any]] = []
+
+    def fake_intake(*args: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return SimpleNamespace(task=task, created=True)
+
+    monkeypatch.setattr(
+        "openorc.services.task_intake.intake_repository_task_for_issue_projection_for_owner",
+        fake_intake,
+    )
+    with client:
+        result = _result(
+            _call_tool(
+                client,
+                token,
+                "create_task",
+                {
+                    "workspace_id": str(workspace_id),
+                    "repository_id": str(uuid4()),
+                    "issue_id": str(uuid4()),
+                    "dependencies_acknowledgement": {
+                        "kind": "unknown",
+                    },
+                },
+            )
+        )
+    acknowledgement = calls[0]["dependencies_acknowledgement"]
+    assert isinstance(acknowledgement, TaskDependencyAcknowledgement)
+    assert acknowledgement.kind is DependencyWarningKind.UNKNOWN
+    assert acknowledgement.outstanding_count is None
+    assert result["structuredContent"]["outcome"] == "task_created"
+    _assert_tool_conforms(result, "create_task")
+
+
+def test_create_task_rejects_an_inconsistent_acknowledgement(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    _install_github_client_seam(monkeypatch)
+    with client:
+        missing_count = _call_tool(
+            client,
+            token,
+            "create_task",
+            {
+                "workspace_id": str(uuid4()),
+                "repository_id": str(uuid4()),
+                "issue_id": str(uuid4()),
+                "dependencies_acknowledgement": {"kind": "outstanding"},
+            },
+        )
+        unknown_with_count = _call_tool(
+            client,
+            token,
+            "create_task",
+            {
+                "workspace_id": str(uuid4()),
+                "repository_id": str(uuid4()),
+                "issue_id": str(uuid4()),
+                "dependencies_acknowledgement": {"kind": "unknown", "outstanding_count": 1},
+            },
+        )
+        bad_kind = _call_tool(
+            client,
+            token,
+            "create_task",
+            {
+                "workspace_id": str(uuid4()),
+                "repository_id": str(uuid4()),
+                "issue_id": str(uuid4()),
+                "dependencies_acknowledgement": {"kind": "whatever"},
+            },
+        )
+    for response in (missing_count, unknown_with_count, bad_kind):
+        assert response.json()["error"]["code"] == INVALID_PARAMS
 
 
 def test_start_task_composes_the_f11_queue_wake_submission_seam(

@@ -12,10 +12,11 @@ Proven here: exact documented paths, the observed repository metadata
 preserving stable identity, absence of the stable ID as a classified
 authorization denial, malformed observations as uncertain outcomes, the
 documented pull-request discriminator carried as a typed fact, the response
-binding checks (issue number, repository reference), and — issue #122 — the
-adapter-owned related-reference resolution (references validated against the
-trusted origin and followed verbatim; stable identity from the returned
-object's documented fields) and the normalized rate-limit timing facts.
+binding checks (issue number, repository reference), the installation-bound
+read-only GraphQL ``Issue.issueDependenciesSummary`` observation (issue #609:
+the documented scalar outstanding ``blockedBy`` count, the full
+``totalBlockedBy`` count, and the stable ``databaseId`` subject identities in
+one minimal document), and the normalized rate-limit timing facts.
 """
 
 from __future__ import annotations
@@ -39,9 +40,10 @@ from openorc.adapters.github.errors import (
     GitHubOutcomeUncertainError,
     GitHubRateLimitedError,
 )
-from openorc.adapters.github.observations_relations import GitHubRelatedIssueObservation
+from openorc.adapters.github.observations_relations import (
+    GitHubIssueDependenciesSummaryObservation,
+)
 from openorc.adapters.github.transport import GITHUB_API_BASE_URL, HttpGitHubRestClient
-from openorc.domain.github_issue_relations import RelatedIssueEndpoint
 from openorc.domain.github_issues import GitHubIssueUserRef
 
 _NOW = 1_790_000_000.0
@@ -472,143 +474,6 @@ def test_rate_limit_timing_facts_normalize_through_the_client_boundary() -> None
     assert caught.value.rate_limit_reset_at == datetime.fromtimestamp(1893456000, tz=UTC)
 
 
-# --- Related-issue endpoint resolution (issue #122) --------------------------
-
-
-def test_cross_repository_resolution_follows_the_exact_returned_reference() -> None:
-    reference = f"{GITHUB_API_BASE_URL}/repos/other/repo"
-    fetch = FakeFetcher(
-        [
-            _mint_response(),
-            _json(200, {}, {"id": 555, "name": "repo", "owner": {"login": "other"}}),
-        ]
-    )
-
-    resolved = _client(fetch).resolve_related_issue_endpoints(
-        github_installation_id=4242,
-        local_github_repository_id=_REPOSITORY_ID,
-        fresh_owner_login="octocat",
-        fresh_repository_name="hello-world",
-        related=[GitHubRelatedIssueObservation(github_issue_id=7, repository_url=reference)],
-    )
-
-    # The exact GitHub-returned reference is followed verbatim — never
-    # reconstructed from dissected path parts — and the stable identity comes
-    # from the returned object's documented numeric id.
-    assert fetch.calls[0][0].endswith("/app/installations/4242/access_tokens")
-    assert fetch.calls[1][0] == reference
-    assert resolved == [RelatedIssueEndpoint(github_repository_id=555, github_issue_id=7)]
-
-
-def test_same_repository_references_reuse_the_local_stable_id_without_reads() -> None:
-    fetch = FakeFetcher([_mint_response()])
-
-    resolved = _client(fetch).resolve_related_issue_endpoints(
-        github_installation_id=4242,
-        local_github_repository_id=_REPOSITORY_ID,
-        fresh_owner_login="octocat",
-        fresh_repository_name="hello-world",
-        related=[
-            GitHubRelatedIssueObservation(
-                github_issue_id=7,
-                repository_url=f"{GITHUB_API_BASE_URL}/repos/OCTOCAT/Hello-World",
-            )
-        ],
-    )
-
-    # Case-insensitive documented-address match; zero extra reads — not even
-    # an installation-token mint, because no provider request is made.
-    assert fetch.calls == []
-    assert resolved == [
-        RelatedIssueEndpoint(github_repository_id=_REPOSITORY_ID, github_issue_id=7)
-    ]
-
-
-def test_each_distinct_reference_resolves_at_most_once_per_call() -> None:
-    reference = f"{GITHUB_API_BASE_URL}/repos/other/repo"
-    fetch = FakeFetcher([_mint_response(), _json(200, {}, {"id": 555})])
-
-    resolved = _client(fetch).resolve_related_issue_endpoints(
-        github_installation_id=4242,
-        local_github_repository_id=_REPOSITORY_ID,
-        fresh_owner_login="octocat",
-        fresh_repository_name="hello-world",
-        related=[
-            GitHubRelatedIssueObservation(github_issue_id=7, repository_url=reference),
-            GitHubRelatedIssueObservation(github_issue_id=8, repository_url=reference),
-            GitHubRelatedIssueObservation(
-                github_issue_id=9,
-                repository_url=f"{GITHUB_API_BASE_URL}/repos/octocat/hello-world",
-            ),
-        ],
-    )
-
-    assert len(fetch.calls) == 2  # token mint + exactly one follow of the reference
-    assert resolved == [
-        RelatedIssueEndpoint(github_repository_id=555, github_issue_id=7),
-        RelatedIssueEndpoint(github_repository_id=555, github_issue_id=8),
-        RelatedIssueEndpoint(github_repository_id=_REPOSITORY_ID, github_issue_id=9),
-    ]
-
-
-def test_a_non_api_origin_reference_cannot_establish_identity() -> None:
-    fetch = FakeFetcher([])
-
-    with pytest.raises(GitHubOutcomeUncertainError):
-        _client(fetch).resolve_related_issue_endpoints(
-            github_installation_id=4242,
-            local_github_repository_id=_REPOSITORY_ID,
-            fresh_owner_login="octocat",
-            fresh_repository_name="hello-world",
-            related=[
-                GitHubRelatedIssueObservation(
-                    github_issue_id=7,
-                    repository_url="https://github.com/octocat/other",
-                )
-            ],
-        )
-
-    assert fetch.calls == []
-
-
-def test_an_empty_related_listing_resolves_without_reads() -> None:
-    fetch = FakeFetcher([])
-
-    resolved = _client(fetch).resolve_related_issue_endpoints(
-        github_installation_id=4242,
-        local_github_repository_id=_REPOSITORY_ID,
-        fresh_owner_login="octocat",
-        fresh_repository_name="hello-world",
-        related=[],
-    )
-
-    assert resolved == []
-    assert fetch.calls == []
-
-
-def test_a_malformed_returned_repository_object_classifies_uncertain() -> None:
-    fetch = FakeFetcher(
-        [
-            _mint_response(),
-            _json(200, {}, {"name": "repo", "owner": {"login": "other"}}),
-        ]
-    )
-
-    with pytest.raises(GitHubOutcomeUncertainError):
-        _client(fetch).resolve_related_issue_endpoints(
-            github_installation_id=4242,
-            local_github_repository_id=_REPOSITORY_ID,
-            fresh_owner_login="octocat",
-            fresh_repository_name="hello-world",
-            related=[
-                GitHubRelatedIssueObservation(
-                    github_issue_id=7,
-                    repository_url=f"{GITHUB_API_BASE_URL}/repos/other/repo",
-                )
-            ],
-        )
-
-
 def _full_issue_payload(**overrides: Any) -> dict[str, Any]:
     payload = _issue_payload()
     payload.update(
@@ -812,14 +677,13 @@ def test_a_listing_entry_for_another_repository_does_not_bind() -> None:
         )
 
 
-# --- Issue-parent GraphQL query emission (issue #488) ------------------------
+# --- Dependencies-summary GraphQL query emission (issue #609) -----------------
 
 
-def test_the_emitted_issue_parent_query_is_syntactically_valid_graphql() -> None:
-    # Regression (issue #488): the parent-query template used to close only
-    # four of its five GraphQL braces — invalid GraphQL that stayed valid
-    # Python and passed every fabricated-response test. This test validates
-    # the actual outbound query with a real GraphQL grammar parser
+def test_the_emitted_dependencies_summary_query_is_syntactically_valid_graphql() -> None:
+    # The dependencies-summary template selects the documented scalar counts
+    # plus the stable subject identities in one minimal document. This test
+    # validates the actual outbound query with a real GraphQL grammar parser
     # (development-only dependency), so a malformed emission cannot ship.
     fetch = FakeFetcher(
         [
@@ -827,12 +691,25 @@ def test_the_emitted_issue_parent_query_is_syntactically_valid_graphql() -> None
             _json(
                 200,
                 {},
-                {"data": {"repository": {"issue": {"parent": None}}}},
+                {
+                    "data": {
+                        "repository": {
+                            "databaseId": _REPOSITORY_ID,
+                            "issue": {
+                                "databaseId": 503,
+                                "issueDependenciesSummary": {
+                                    "blockedBy": 2,
+                                    "totalBlockedBy": 5,
+                                },
+                            },
+                        }
+                    }
+                },
             ),
         ]
     )
 
-    observation = _client(fetch).get_issue_parent(
+    observation = _client(fetch).get_issue_dependencies_summary(
         github_installation_id=4242,
         owner_login="octocat",
         repository_name="hello-world",
@@ -849,9 +726,9 @@ def test_the_emitted_issue_parent_query_is_syntactically_valid_graphql() -> None
     document = parse(outbound["query"])
 
     # The emitted document is exactly one anonymous read (query) operation
-    # selecting the intended repository, issue, and parent identity fields
-    # under the addressed owner/name/number (comparing the parser-normalized
-    # document, not incidental string shape).
+    # selecting the intended repository, issue, subject identities, and the
+    # two summary scalars under the addressed owner/name/number (comparing
+    # the parser-normalized document, not incidental string shape).
     assert len(document.definitions) == 1
     definition = document.definitions[0]
     assert isinstance(definition, OperationDefinitionNode)
@@ -862,12 +739,12 @@ def test_the_emitted_issue_parent_query_is_syntactically_valid_graphql() -> None
             """
             {
               repository(owner: "octocat", name: "hello-world") {
+                databaseId
                 issue(number: 42) {
-                  parent {
-                    databaseId
-                    repository {
-                      databaseId
-                    }
+                  databaseId
+                  issueDependenciesSummary {
+                    blockedBy
+                    totalBlockedBy
                   }
                 }
               }
@@ -875,6 +752,61 @@ def test_the_emitted_issue_parent_query_is_syntactically_valid_graphql() -> None
             """
         ).strip()
     )
-    # A null parent inside the well-formed answer remains the authoritative
-    # no-parent fact through the existing fail-closed response parsing.
-    assert observation.parent is None
+    # The well-formed answer normalizes to the typed observation: the
+    # outstanding count stays distinct from the full open+closed total, and
+    # the subject identities are carried for the service's binding check.
+    assert observation == GitHubIssueDependenciesSummaryObservation(
+        github_repository_id=_REPOSITORY_ID,
+        github_issue_id=503,
+        outstanding_blocked_by=2,
+        total_blocked_by=5,
+    )
+
+
+def test_an_errored_or_malformed_summary_answer_classifies_uncertain() -> None:
+    for payload in (
+        {"errors": [{"message": "permission denied"}]},
+        {"data": {}},
+        {"data": {"repository": {"databaseId": _REPOSITORY_ID}}},
+        {
+            "data": {
+                "repository": {
+                    "databaseId": _REPOSITORY_ID,
+                    "issue": {
+                        "databaseId": 503,
+                        "issueDependenciesSummary": {"blockedBy": None, "totalBlockedBy": 0},
+                    },
+                }
+            }
+        },
+        {
+            "data": {
+                "repository": {
+                    "databaseId": _REPOSITORY_ID,
+                    "issue": {
+                        "databaseId": 503,
+                        "issueDependenciesSummary": {"blockedBy": -1, "totalBlockedBy": 0},
+                    },
+                }
+            }
+        },
+        {
+            "data": {
+                "repository": {
+                    "databaseId": _REPOSITORY_ID,
+                    "issue": {
+                        "databaseId": 503,
+                        "issueDependenciesSummary": {"blockedBy": True, "totalBlockedBy": 0},
+                    },
+                }
+            }
+        },
+    ):
+        fetch = FakeFetcher([_mint_response(), _json(200, {}, payload)])
+        with pytest.raises(GitHubOutcomeUncertainError):
+            _client(fetch).get_issue_dependencies_summary(
+                github_installation_id=4242,
+                owner_login="octocat",
+                repository_name="hello-world",
+                issue_number=_ISSUE_NUMBER,
+            )
