@@ -222,11 +222,15 @@ def _installation_row() -> tuple[Any, ...]:
 
 
 def _projection_scripts(conn: ScriptedConnection) -> None:
-    """The four read-only statements: task, canonical PR, route, installation."""
+    """The reads: task, canonical PR, route, installation, archival re-proofs."""
     conn.on("from openorc.tasks", _task_row())
     conn.on("from openorc.task_pull_requests where task_id", _pull_request_row())
     conn.on("from openorc.repositories where id", _repository_row())
     conn.on("from openorc.github_installations", _installation_row())
+    # The between-reads archival re-proofs (issue #608): the canned Task is
+    # current for both post-repository-read checks.
+    conn.on("archived_at is null limit 1", (1,))
+    conn.on("archived_at is null limit 1", (1,))
 
 
 def _repository_observation() -> GitHubRepositoryObservation:
@@ -388,8 +392,9 @@ def test_the_projection_addresses_the_exact_reconciled_head() -> None:
         }
     ]
     assert github.status_calls == github.check_calls
-    # Nothing durable was written: exactly the four read statements ran.
-    assert len(conn.executed) == 4
+    # Nothing durable was written: the four reads plus the two archival
+    # re-proofs (issue #608).
+    assert len(conn.executed) == 6
     assert not any(sql.startswith(("update", "insert")) for sql, _ in conn.executed)
 
 

@@ -41,6 +41,7 @@ from openorc.observability import injected_tracer_source
 from openorc.persistence.pool import DatabasePool
 from openorc.services import github_webhook_dispatch, task_cancellation, task_merge_lifecycle
 from openorc.services.errors import (
+    ArchivedSubjectError,
     AuthenticationError,
     AuthorizationError,
     ExternalOperationFailedError,
@@ -1273,7 +1274,8 @@ def test_an_archived_attempt_s_pr_number_declines_without_any_provider_call(
     # Issue #606: the current-only by-number selection finds no current
     # canonical subject for an archived attempt's PR — the typed decline
     # happens before any GitHub read, the delivery is fully accounted for,
-    # and the separately authorized post-archival close path is untouched.
+    # and the archived attempt's retained canonical PR is never touched by
+    # this ordinary dispatch path.
     harness = harness_factory()
     _script_delivery(
         harness.conn,
@@ -1656,3 +1658,143 @@ def test_dispatch_telemetry_for_a_pull_request_delivery(harness_factory) -> None
     attributes = dict(spans[0].attributes or {})
     assert set(attributes) <= _SANCTIONED_ATTRIBUTE_NAMES
     assert attributes["openorc.github_pull_request_number"] == 7
+
+
+def test_a_subject_archiving_inside_the_pr_capability_is_a_per_subject_skip(
+    harness_factory,
+) -> None:
+    # Issue #608: a subject whose Task archives while the PR reconciliation's
+    # own provider reads are in flight raises the typed archival refusal.
+    # Handled at the per-subject boundary as the same successful skip — never
+    # through the route-wide handler — the fan-out continues with the
+    # remaining current subject and the delivery is processed, not failed.
+    harness = harness_factory()
+    harness.pull_request_reconcile._error = ArchivedSubjectError(
+        "the addressed task has already been archived; the reconciliation is stale"
+    )
+    # The first subject reconciles normally; the second archives inside its
+    # capability call.
+    harness.pull_request_reconcile._fail_after = 1
+    _script_delivery(
+        harness.conn,
+        _delivery_row(
+            event_name="push",
+            action=None,
+            routing_target="task_branch_or_pull_request",
+            github_issue_number=None,
+        ),
+    )
+    _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)])
+    second_subject_task = uuid.uuid4()
+    _script_pull_requests(
+        harness.conn,
+        [
+            _pull_request_row(_TASK_ID, _REPOSITORY_A),
+            _pull_request_row(second_subject_task, _REPOSITORY_A),
+        ],
+    )
+    # Both subjects pass their pre-capability re-proofs; the second one's
+    # archival lands inside its capability.
+    _script_current_task(harness.conn, _TASK_ID)
+    _script_current_task(harness.conn, second_subject_task)
+    _script_processed(harness.conn, _DELIVERY_ID)
+
+    result = github_webhook_dispatch.dispatch_github_webhook_delivery(
+        harness.pool, _github_client(), delivery_guid="guid-1"
+    )
+
+    assert result.processed is True
+    assert result.route_outcomes[0].status is GitHubWebhookDispatchRouteStatus.RECONCILED
+    assert [call["task_id"] for call in harness.pull_request_reconcile.calls] == [
+        _TASK_ID,
+        second_subject_task,
+    ]
+    assert harness.merge_completion.calls == []
+    assert harness.pr_closure_cancellation.calls == []
+
+
+def test_an_exact_number_subject_archiving_inside_the_capability_keeps_the_decline(
+    harness_factory,
+) -> None:
+    # Issue #608: the exact-number shape's in-flight archival keeps the
+    # existing typed decline — the route completes and the delivery is
+    # processed, never a route failure.
+    harness = harness_factory()
+    harness.pull_request_reconcile._error = ArchivedSubjectError(
+        "the addressed task has already been archived; the reconciliation is stale"
+    )
+    _script_delivery(
+        harness.conn,
+        _delivery_row(
+            event_name="pull_request",
+            action="closed",
+            routing_target="pull_request_state",
+            github_issue_number=None,
+            github_pull_request_number=7,
+        ),
+    )
+    _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)])
+    _script_pull_request(harness.conn, _pull_request_row(_TASK_ID, _REPOSITORY_A))
+    _script_current_task(harness.conn, _TASK_ID)
+    _script_processed(harness.conn, _DELIVERY_ID)
+
+    result = github_webhook_dispatch.dispatch_github_webhook_delivery(
+        harness.pool, _github_client(), delivery_guid="guid-1"
+    )
+
+    assert result.processed is True
+    assert result.route_outcomes[0].status is GitHubWebhookDispatchRouteStatus.DECLINED
+    assert len(harness.pull_request_reconcile.calls) == 1
+    assert harness.merge_completion.calls == []
+
+
+def test_a_subject_archiving_inside_the_checks_capability_is_a_per_subject_skip(
+    harness_factory,
+) -> None:
+    # Issue #608: the checks fan-out handles the typed archival refusal at
+    # the per-subject boundary — the subject is skipped, the delivery is
+    # processed, and an unrelated stale error keeps its existing
+    # classification.
+    harness = harness_factory()
+    harness.checks_projection._error = ArchivedSubjectError(
+        "the addressed task has already been archived; the projection is stale"
+    )
+    # The first subject projects and reconciles normally; the second archives
+    # inside its projection call.
+    harness.checks_projection._fail_after = 1
+    _script_delivery(
+        harness.conn,
+        _delivery_row(
+            event_name="check_run",
+            action="completed",
+            routing_target="checks",
+            github_issue_number=None,
+        ),
+    )
+    _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)])
+    second_subject_task = uuid.uuid4()
+    _script_pull_requests(
+        harness.conn,
+        [
+            _pull_request_row(_TASK_ID, _REPOSITORY_A),
+            _pull_request_row(second_subject_task, _REPOSITORY_A),
+        ],
+    )
+    # Both subjects pass their pre-capability re-proofs; the second one's
+    # archival lands inside its projection.
+    _script_current_task(harness.conn, _TASK_ID)
+    _script_current_task(harness.conn, _TASK_ID)
+    _script_current_task(harness.conn, second_subject_task)
+    _script_processed(harness.conn, _DELIVERY_ID)
+
+    result = github_webhook_dispatch.dispatch_github_webhook_delivery(
+        harness.pool, _github_client(), delivery_guid="guid-1"
+    )
+
+    assert result.processed is True
+    assert result.route_outcomes[0].status is GitHubWebhookDispatchRouteStatus.RECONCILED
+    assert [call["task_id"] for call in harness.checks_projection.calls] == [
+        _TASK_ID,
+        second_subject_task,
+    ]
+    assert [call["task_id"] for call in harness.pull_request_reconcile.calls] == [_TASK_ID]

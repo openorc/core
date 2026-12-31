@@ -71,24 +71,33 @@ The command's ordering is load-bearing (issue #228 §4):
   and the exact current exceptional blocked-Task gate while ``BLOCKED``
   (issue #278); no artificial gate is ever created and a gate-less blocked
   or queued Task archives without one;
-  close the OPEN ReviewLoops as actually present; archive ``CANCELLED``
-  through the guarded archival primitive (which clears ``queued_at`` and
-  the current-gate pointer and releases the issue mapping); commit the one
-  OWNER ``task_cancelled`` event; and — only when the close obligation
-  exists — durably record the narrowly scoped one-shot PR-close intent
-  atomically with the archival, so a crash immediately after archival
-  leaves the obligation observable.
-- **After the commit**, the one-shot closure attempt: a fresh
-  authoritative observation; an already closed-unmerged PR records
-  no-action with no write; a PR observed merged after terminal
-  cancellation preserves the archived outcome and never rewrites history;
-  an open PR at the same stable identity is closed exactly once under the
+  close the OPEN ReviewLoops as actually present; commit the guarded
+  set-once terminalization commitment (which clears ``queued_at`` and the
+  current-gate pointer; the Task keeps its nonterminal status until the
+  finalizer's archival); and — only when the close obligation exists —
+  durably record the narrowly scoped one-shot PR-close intent in the same
+  transaction: this commit is the durable one-shot authorization for the
+  single closure attempt, so a concurrent Cancel with the same token loses
+  the Task lock and exits through the typed stale no-op before any close
+  request exists.
+- **After the commit, still before the final archival**, the one-shot
+  closure attempt: a fresh authoritative observation; an already
+  closed-unmerged PR records no-action with no write; a PR observed merged
+  preserves the terminalization outcome and never rewrites history; an
+  open PR at the same stable identity is closed exactly once under the
   recorded Profile's user credential (the #143 accountability machinery,
   including the single bounded definitive-401 recovery), and the observed
-  outcome is recorded. Pre-delivery conditions keep the obligation pending
-  for the later reconciliation machinery; a definitive rejection records
-  ``failed``; an unconfirmable outcome records ``unknown`` — never blindly
-  replayed.
+  outcome is recorded. Every branch records a truthful terminal outcome
+  before the archival (issue #608): a positively proven non-delivery (an
+  authoritative read or a pre-delivery condition prevented the request
+  from being sent) records ``failed`` with its ``delivery: not_sent``
+  evidence — never a retained pending obligation; a definitive rejection
+  records ``failed``; an unconfirmable outcome records ``unknown`` — never
+  blindly replayed. The terminal finalizer then owns the mandatory
+  archival and the terminal ``task_cancelled`` event; its atomic archival
+  commit settles a hypothetically still-pending intent as ``unknown``
+  (delivery cannot be established) rather than fabricating a non-delivery,
+  and a late result can never overwrite a settled outcome.
 
 E10c (issue #229) adds the second trusted admission path to the same shared
 composition: ``cancel_task_for_confirmed_pr_closure`` is the trusted
@@ -2195,15 +2204,29 @@ def _record_close_outcome(
 ) -> TaskPullRequestCloseIntent:
     """Record one safe terminal outcome on the pending close obligation.
 
-    A raced terminal outcome is left untouched: the durable record the flow
-    already holds is the truth, and no outcome is ever manufactured.
+    The recording is serialized against the archival commit (issue #608):
+    the owning Task row is locked first, and an already-archived Task's
+    close-intent record is never rewritten — the terminal finalizer's
+    archival-boundary settlement owns a still-pending outcome at that
+    point, so a late branch's write is dropped instead of mutating archived
+    history. On a still-current Task a raced terminal outcome is likewise
+    left untouched: the durable record the flow already holds is the truth,
+    and no outcome is ever manufactured.
     """
-    recorded = intent_records.record_task_pull_request_close_intent_outcome(
-        pool,
-        task_pull_request_close_intent_id=intent.id,
-        status=status,
-        outcome=outcome,
-    )
+    with composed_transaction(pool) as transaction_pool:
+        locked = task_records.get_task_for_update(transaction_pool, intent.task_id)
+        if locked is None or locked.workspace_id != intent.workspace_id:
+            return intent
+        if locked.archived_at is not None:
+            # Archived history is immutable: never settle, relabel, or
+            # rewrite an archived attempt's close-intent record here.
+            return intent
+        recorded = intent_records.record_task_pull_request_close_intent_outcome(
+            transaction_pool,
+            task_pull_request_close_intent_id=intent.id,
+            status=status,
+            outcome=outcome,
+        )
     return recorded if recorded is not None else intent
 
 
@@ -2258,26 +2281,48 @@ def _attempt_close_intent(
     task_id: UUID,
     intent: TaskPullRequestCloseIntent,
 ) -> tuple[TaskPullRequestCloseIntent, TaskPullRequest | None]:
-    """The one-shot post-archival closure attempt (issue #228 §4).
+    """The one bounded pre-archival closure attempt (issue #228 §4, #608).
 
-    A fresh authoritative observation first: an already closed-unmerged PR
-    records no-action with no write; a PR observed merged after terminal
-    cancellation preserves the archived outcome and never rewrites history;
-    an open PR at the same stable identity is closed exactly once under the
-    recorded Profile's user credential. Pre-delivery conditions (route,
-    credential, intersection, access observation) keep the obligation
-    pending for the later reconciliation machinery; a definitive rejection
-    records ``failed``; an unconfirmable outcome records ``unknown`` — the
-    close request is never blindly replayed.
+    Runs strictly after the terminalization decision committed and strictly
+    before the terminal finalization's archival, so the attempt addresses a
+    still-current (terminalized-but-unarchived) Task and an archived subject
+    never receives a close request. A fresh authoritative observation first:
+    an already closed-unmerged PR records no-action with no write; a PR
+    observed merged preserves the terminalization outcome and never
+    rewrites history; an open PR at the same stable identity is closed
+    exactly once under the recorded Profile's user credential (the #143
+    accountability machinery, including the single bounded definitive-401
+    recovery), and the observed outcome is recorded.
+
+    Every branch records a truthful terminal outcome BEFORE the archival
+    (issue #608) — no actionable pending obligation ever survives the
+    archival: a positively proven non-delivery (an authoritative read or a
+    pre-delivery condition prevented the close request from being sent)
+    records ``failed`` with its truthful ``delivery: not_sent`` evidence; an
+    unconfirmable outcome records ``unknown`` — the close request is never
+    blindly replayed, and the archival-boundary settlement never
+    fabricates a non-delivery for a record whose delivery cannot be
+    established.
     """
     try:
         reconciliation = reconcile_task_pull_request(
             pool, github, workspace_id=workspace_id, task_id=task_id
         )
     except ApplicationError:
-        # The authoritative read failed: the pending obligation stays
-        # observable; no outcome is fabricated and no write is attempted.
-        return intent, None
+        # The authoritative read failed before any close request was sent:
+        # the non-delivery is positively proven, so the truthful terminal
+        # outcome is recorded now (issue #608) instead of retaining a
+        # pending obligation for machinery that no longer exists. No
+        # outcome fact about the PR itself is fabricated.
+        return (
+            _record_close_outcome(
+                pool,
+                intent,
+                status=TaskPullRequestCloseIntentStatus.FAILED,
+                outcome={"delivery": "not_sent", "stage": "observation"},
+            ),
+            None,
+        )
     observed = reconciliation.pull_request
     if observed.github_pr_id != intent.github_pr_id:
         # The durable stable identity moved: this admitted close request can
@@ -2324,10 +2369,21 @@ def _attempt_close_intent(
             github_repository_id=route.repository.identity.github_repository_id,
         )
     except ApplicationError:
-        # A pre-delivery condition: the admitted close request never went
-        # out, so the pending obligation stays unresolved — never blindly
-        # replayed here.
-        return intent, None
+        # A pre-delivery condition (route, access, credential, or the
+        # repository observation) prevented the close request from being
+        # sent: the non-delivery is positively proven, so the truthful
+        # terminal outcome is recorded now (issue #608) — the archival
+        # never inherits an actionable pending obligation, and no outcome
+        # fact about the PR itself is fabricated.
+        return (
+            _record_close_outcome(
+                pool,
+                intent,
+                status=TaskPullRequestCloseIntentStatus.FAILED,
+                outcome={"delivery": "not_sent", "stage": "pre_delivery"},
+            ),
+            None,
+        )
     return _deliver_close_request(
         pool,
         github,
@@ -2590,7 +2646,10 @@ def cancel_task(
                 close_intent=None,
             )
         # --- Phase C: the one-shot closure attempt under the recorded
-        # Profile's authorization, strictly after the commit ---
+        # Profile's authorization, strictly after the decision commit and
+        # strictly before the terminal finalization's archival (issue
+        # #608): every branch settles a truthful terminal outcome, so no
+        # actionable pending obligation ever reaches the archival. ---
         final_intent = composition.close_intent
         final_pull_request = reconciled
         if final_intent is not None:

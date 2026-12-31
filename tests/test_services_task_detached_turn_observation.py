@@ -414,6 +414,10 @@ def _make_observer(
         completion_handoff=completion_handoff,
         cost_limit_interrupt_dispatch=cost_limit_interrupt_dispatch,
     )
+    # The registration gates' and the delivery boundary's default archival
+    # re-proof (issue #608): the canned Task is current unless a test
+    # scripts an earlier, more specific handler for the same read.
+    conn.on_repeat(_sql_has("archived_at is null limit 1"), (1,))
     host.start()
     return host
 
@@ -1094,6 +1098,65 @@ def test_malformed_registration_commands_fail_closed(monkeypatch: pytest.MonkeyP
         )
 
 
+def test_registration_refuses_an_archived_subject_before_any_attachment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Issue #608: an archived Task is immutable historical evidence and its
+    # ended sessions are never registered for operational observation. A
+    # stale delivery, an old registration, or a restart-recovery candidate
+    # cannot authorize the registration either way — the typed refusal
+    # precedes any credential access, attachment, or subscription.
+    conn = ScriptedConnection()
+    bindings = _BindingRow(rows={_EXTERNAL_SESSION: _binding_row()})
+    _script_bindings(conn, bindings)
+    conn.on(_sql_has("archived_at is null limit 1"), None)
+    backend = FakeClineSdkBackend()
+    observer = _make_observer(conn, backends=[backend])
+
+    with pytest.raises(ObservationRegistrationRefusedError) as refused:
+        _register(observer)
+
+    assert refused.value.reason == ObservationRegistrationRefusalReason.TASK_NOT_CURRENT
+    assert backend.calls() == ()
+
+
+def test_a_delivery_for_an_archived_subject_ceases_the_task_scoped_observation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Issue #608: already registered observations of a Task that archives
+    # cease Task-scoped operational observation and suppress stale follow-up
+    # work — the delivered evidence is not routed into any workflow seam
+    # (no settlement, no cost evaluation), the session's observation entry
+    # is released, and no runtime intervention is invented. A successor
+    # registration that renewed the observation in the meantime is left in
+    # place and re-proves its own subject.
+    conn = ScriptedConnection()
+    bindings = _BindingRow(rows={_EXTERNAL_SESSION: _binding_row()})
+    _script_bindings(conn, bindings)
+    settle = _SettleRecorder(outcome_kind=TurnSettlementKind.SETTLED_VALIDATED_RESULT)
+    # The registration gate proves the still-current Task; the archival
+    # commits before the first delivered evidence reaches the boundary.
+    archivals = {"calls": 0}
+
+    def archival_after_registration(_conn: ScriptedConnection) -> Any:
+        archivals["calls"] += 1
+        return (1,) if archivals["calls"] == 1 else None
+
+    conn.on_repeat(_sql_has("archived_at is null limit 1"), archival_after_registration)
+    backend = FakeClineSdkBackend()
+    observer = _test_observer(monkeypatch, conn, backends=[backend], settle=settle)
+    _register(observer)
+    assert _SESSION_ID in observer._sessions
+
+    backend.emit_hub(_terminal_event())
+
+    assert settle.calls == []
+    assert _SESSION_ID not in observer._sessions
+    # A further delivery reaches no listener: the observation ceased.
+    backend.emit_hub(_terminal_event(sequence=42))
+    assert settle.calls == []
+
+
 def test_a_successor_registration_between_settlement_and_cleanup_keeps_the_observation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1192,6 +1255,9 @@ def test_known_attachment_configuration_failures_are_typed_registration_refusals
     conn = ScriptedConnection()
     bindings = _BindingRow(rows={_EXTERNAL_SESSION: _binding_row()})
     _script_bindings(conn, bindings)
+    # The registration gates' default archival re-proof (issue #608): the
+    # canned Task is current.
+    conn.on_repeat(_sql_has("archived_at is null limit 1"), (1,))
     backend = FakeClineSdkBackend()
     pool = _pool(conn)
     resolver_outcomes: list[Exception] = [
@@ -1355,6 +1421,9 @@ def _make_handoff_observer(
         control_endpoint_resolver=resolve_connection_control_endpoint,
         completion_handoff=handoff,
     )
+    # The registration gates' default archival re-proof (issue #608): the
+    # canned Task is current unless a test scripts otherwise.
+    conn.on_repeat(_sql_has("archived_at is null limit 1"), (1,))
     observer.start()
     return observer
 

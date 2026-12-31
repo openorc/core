@@ -39,8 +39,11 @@ work sets are the current-only selections and the exact-PR-number subject is
 the current-only lookup, with currentness re-proven immediately before every
 capability invocation so a Task that archives after selection is a
 successful skip. Capability failures keep their existing route
-classification; the separately authorized post-archival PR-close intent is
-not an ordinary dispatch subject and is unaffected.
+classification. Issue #608: the typed archival refusal a capability raises
+when its subject archives mid-call is handled at the same per-subject
+boundary as the successful skip — never as a route failure — and no
+post-archival PR-close obligation exists: an archived attempt's canonical PR
+is retained history this dispatch path never touches.
 
 No database transaction ever spans queue or GitHub I/O: the durable reads and
 the processed-marking are short transactions, the enqueue is a queue call
@@ -91,6 +94,7 @@ from openorc.services import (
 )
 from openorc.services.errors import (
     ApplicationError,
+    ArchivedSubjectError,
     ExternalOperationUncertainError,
     InvalidCommandError,
     NotFoundError,
@@ -705,10 +709,17 @@ def _dispatch_pull_request(
     immediately before every capability invocation, so a Task that archives
     after selection is a successful skip — its remaining capability calls are
     not started, the fan-out continues with the remaining current subjects,
-    and the route completes. Capability exceptions keep the existing
-    classification: a ``NotFoundError`` (for example an unconfigured
+    and the route completes. Issue #608 extends the same boundary inside a
+    capability call: a subject whose Task archives while the capability's own
+    provider reads are in flight raises the typed archival refusal, which is
+    handled at this per-subject boundary as the same successful skip (the
+    exact-number shape keeps its existing typed decline) — never through the
+    route-wide handler, so the delivery is never marked failed and the
+    remaining current subjects still process. Capability exceptions keep the
+    existing classification: a ``NotFoundError`` (for example an unconfigured
     installation route with a still-current subject) is never proof of
-    archival and keeps the existing route outcome.
+    archival and keeps the existing route outcome; only the positively typed
+    archival refusal is a confirmed archival.
 
     After a successful reconciliation of a merged canonical PR, the narrow
     E10a completion consequence (issue #227) applies the durable
@@ -752,60 +763,71 @@ def _dispatch_pull_request(
                 if exact_number is not None:
                     return GitHubWebhookDispatchRouteStatus.DECLINED
                 continue
-            reconciliation = task_pull_request_reconciliation.reconcile_task_pull_request(
-                pool,
-                github,
-                workspace_id=route.workspace_id,
-                task_id=task_id,
-            )
-            if (
-                reconciliation.pull_request.state is TaskPullRequestState.CLOSED
-                and reconciliation.pull_request.merged_at is not None
-            ):
-                # The narrow E10a workflow consequence for an observed merge
-                # (issue #227): the reconciliation above already persisted the
-                # authoritative merged facts update-only; the shared completion
-                # seam owns the durable completion/audit effects and is
-                # idempotent under duplicate delivery/sweep/Owner completion
-                # races. No second reconciliation and no Phase 2E decision is
-                # made here.
-                if not is_current_task(pool, workspace_id=route.workspace_id, task_id=task_id):
-                    # Confirmed archival after the authoritative
-                    # reconciliation (issue #606): a successful skip — the
-                    # observed snapshot is retained history and a later merge
-                    # of the old PR never rewrites the archived outcome.
-                    continue
-                task_merge_lifecycle.complete_confirmed_task_merge(
+            try:
+                reconciliation = task_pull_request_reconciliation.reconcile_task_pull_request(
                     pool,
+                    github,
                     workspace_id=route.workspace_id,
                     task_id=task_id,
-                    terminal_finalization_submission=terminal_finalization_submission,
                 )
-            elif (
-                reconciliation.pull_request.state is TaskPullRequestState.CLOSED
-                and reconciliation.pull_request.merged_at is None
-            ):
-                # The narrow E10c workflow consequence for an observed
-                # closed-unmerged canonical PR (issue #229): the reconciliation
-                # above already persisted the authoritative closed-unmerged
-                # facts update-only; the trusted GitHub-observation
-                # cancellation entrypoint owns the durable terminal effects
-                # and is idempotent under duplicate delivery/sweep races. No
-                # second reconciliation and no Phase 2E decision is made
-                # here.
-                if not is_current_task(pool, workspace_id=route.workspace_id, task_id=task_id):
-                    # Confirmed archival after the authoritative
-                    # reconciliation (issue #606): a successful skip — the
-                    # separately authorized post-archival close intent owns
-                    # any further exact-PR consequence, never this ordinary
-                    # dispatch path.
-                    continue
-                task_cancellation.cancel_task_for_confirmed_pr_closure(
-                    pool,
-                    workspace_id=route.workspace_id,
-                    task_id=task_id,
-                    terminal_finalization_submission=terminal_finalization_submission,
-                )
+                if (
+                    reconciliation.pull_request.state is TaskPullRequestState.CLOSED
+                    and reconciliation.pull_request.merged_at is not None
+                ):
+                    # The narrow E10a workflow consequence for an observed merge
+                    # (issue #227): the reconciliation above already persisted the
+                    # authoritative merged facts update-only; the shared completion
+                    # seam owns the durable completion/audit effects and is
+                    # idempotent under duplicate delivery/sweep/Owner completion
+                    # races. No second reconciliation and no Phase 2E decision is
+                    # made here.
+                    if not is_current_task(pool, workspace_id=route.workspace_id, task_id=task_id):
+                        # Confirmed archival after the authoritative
+                        # reconciliation (issue #606): a successful skip — the
+                        # observed snapshot is retained history and a later merge
+                        # of the old PR never rewrites the archived outcome.
+                        continue
+                    task_merge_lifecycle.complete_confirmed_task_merge(
+                        pool,
+                        workspace_id=route.workspace_id,
+                        task_id=task_id,
+                        terminal_finalization_submission=terminal_finalization_submission,
+                    )
+                elif (
+                    reconciliation.pull_request.state is TaskPullRequestState.CLOSED
+                    and reconciliation.pull_request.merged_at is None
+                ):
+                    # The narrow E10c workflow consequence for an observed
+                    # closed-unmerged canonical PR (issue #229): the reconciliation
+                    # above already persisted the authoritative closed-unmerged
+                    # facts update-only; the trusted GitHub-observation
+                    # cancellation entrypoint owns the durable terminal effects
+                    # and is idempotent under duplicate delivery/sweep races. No
+                    # second reconciliation and no Phase 2E decision is made
+                    # here.
+                    if not is_current_task(pool, workspace_id=route.workspace_id, task_id=task_id):
+                        # Confirmed archival after the authoritative
+                        # reconciliation (issue #606): a successful skip — the
+                        # retained provider facts are immutable history, never
+                        # this dispatch path's work.
+                        continue
+                    task_cancellation.cancel_task_for_confirmed_pr_closure(
+                        pool,
+                        workspace_id=route.workspace_id,
+                        task_id=task_id,
+                        terminal_finalization_submission=terminal_finalization_submission,
+                    )
+            except ArchivedSubjectError:
+                # Issue #608: the subject's Task was positively observed
+                # archived inside the capability (its archival committed while
+                # the provider reads were in flight). The same per-subject
+                # successful skip as the pre-capability re-proof — the
+                # exact-number shape keeps its existing typed decline, the
+                # fan-out continues with the remaining current subjects, and
+                # the route-wide failure classification is never reached.
+                if exact_number is not None:
+                    return GitHubWebhookDispatchRouteStatus.DECLINED
+                continue
     except NotFoundError:
         # The canonical subject disappeared between the lookup and the
         # reconciliation: nothing to reconcile.
@@ -843,11 +865,16 @@ def _dispatch_checks(
     Currentness is re-proven with the focused scoped read immediately before
     each capability invocation, so a subject that archives between the
     projection and its reconciliation — or after selection — is a successful
-    skip while the remaining current subjects still process. Capability
-    exceptions keep the existing route classification: a ``NotFoundError``
-    (for example an unconfigured installation route with a still-current
-    subject) is never proof of archival and leaves the route unresolved and
-    recoverable.
+    skip while the remaining current subjects still process. Issue #608: the
+    typed archival refusal a capability raises when its subject archives
+    mid-call is handled at this per-subject boundary as the same successful
+    skip — never through the route-wide handler, so the delivery is never
+    marked failed and the remaining current subjects still process.
+    Capability exceptions keep the existing route classification: a
+    ``NotFoundError`` (for example an unconfigured installation route with a
+    still-current subject) is never proof of archival and leaves the route
+    unresolved and recoverable; only the positively typed archival refusal
+    is a confirmed archival.
     """
     try:
         for record in list_current_task_pull_requests_for_repository(
@@ -857,25 +884,34 @@ def _dispatch_checks(
             # projection; a confirmed archived subject is a successful skip.
             if not is_current_task(pool, workspace_id=route.workspace_id, task_id=record.task_id):
                 continue
-            commit_checks_projection.project_commit_checks(
-                pool,
-                github,
-                workspace_id=route.workspace_id,
-                task_id=record.task_id,
-            )
-            # The #376 mergeability update path: the same check/status
-            # notification re-observes the canonical PR (issue #376). Issue
-            # #606: re-prove currentness again first — a subject that
-            # archived between the projection and its reconciliation is a
-            # successful skip.
-            if not is_current_task(pool, workspace_id=route.workspace_id, task_id=record.task_id):
+            try:
+                commit_checks_projection.project_commit_checks(
+                    pool,
+                    github,
+                    workspace_id=route.workspace_id,
+                    task_id=record.task_id,
+                )
+                # The #376 mergeability update path: the same check/status
+                # notification re-observes the canonical PR (issue #376). Issue
+                # #606: re-prove currentness again first — a subject that
+                # archived between the projection and its reconciliation is a
+                # successful skip.
+                if not is_current_task(
+                    pool, workspace_id=route.workspace_id, task_id=record.task_id
+                ):
+                    continue
+                task_pull_request_reconciliation.reconcile_task_pull_request(
+                    pool,
+                    github,
+                    workspace_id=route.workspace_id,
+                    task_id=record.task_id,
+                )
+            except ArchivedSubjectError:
+                # Issue #608: the subject's Task was positively observed
+                # archived inside the capability. The same per-subject
+                # successful skip as the pre-capability re-proof; the fan-out
+                # continues with the remaining current subjects.
                 continue
-            task_pull_request_reconciliation.reconcile_task_pull_request(
-                pool,
-                github,
-                workspace_id=route.workspace_id,
-                task_id=record.task_id,
-            )
     except ApplicationError as error:
         return _classify_route_failure(route, error)
     except Exception as error:

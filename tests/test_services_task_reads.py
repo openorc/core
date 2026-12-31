@@ -1187,3 +1187,40 @@ def test_list_items_supply_the_discussion_evidence(
     suppressed = task_reads._compose_list_item(_RecordingPool(), task=task, profile_id=uuid.uuid4())
     assert suppressed.current_gate is not None
     assert suppressed.current_gate.actions == ("approve", "cancel_task")
+
+
+def test_a_legacy_pending_close_intent_on_an_archived_task_is_not_current_work() -> None:
+    # Issue #608: an archived attempt's historical evidence is retained
+    # exactly as committed, but a legacy pending PR-close record is never
+    # presented as current actionable pending work — an archived Task owes
+    # no closure obligation, no retry, and no live activity. The same
+    # record on a current Task keeps its established presentation.
+    from types import SimpleNamespace
+
+    from openorc.domain.intents import TaskPullRequestCloseIntentStatus
+
+    def _observation() -> Any:
+        return SimpleNamespace(
+            interrupt_intents=(),
+            outstanding_interrupt_intents_total=0,
+            resume_intents=(),
+            outstanding_resume_intents_total=0,
+            pull_request_close_intent=SimpleNamespace(
+                id=uuid.uuid4(),
+                status=TaskPullRequestCloseIntentStatus.PENDING,
+                created_at=_OBSERVED,
+                updated_at=_OBSERVED,
+            ),
+        )
+
+    current_facts, current_total = task_reads._outstanding_intents(
+        _observation(), task_archived=False
+    )
+    assert [fact.kind for fact in current_facts] == ["pr_close"]
+    assert current_total == 1
+
+    archived_facts, archived_total = task_reads._outstanding_intents(
+        _observation(), task_archived=True
+    )
+    assert archived_facts == ()
+    assert archived_total == 0

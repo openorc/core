@@ -761,6 +761,8 @@ def _execution_facts(execution: Execution) -> TaskExecutionFacts:
 
 def _outstanding_intents(
     observation: TaskObservationRecord,
+    *,
+    task_archived: bool,
 ) -> tuple[tuple[TaskOutstandingIntentFacts, ...], int]:
     """Compose the outstanding intent evidence and its durable total (#376).
 
@@ -770,6 +772,14 @@ def _outstanding_intents(
     outstanding population durably (the bounded loaded windows plus the
     single-record close obligation, unique per Task), so a client always
     distinguishes a complete collection from a transparently bounded one.
+
+    The archival boundary (issue #608): an archived Task's historical
+    evidence is retained — the stored close-intent record stays in the
+    history surfaces exactly as committed — but a legacy pending PR-close
+    record is never presented as current actionable pending work: an
+    archived attempt owes no closure obligation, no retry, and no live
+    activity, and the archival-boundary settlement owns such a record's
+    truthful outcome.
     """
     facts: list[TaskOutstandingIntentFacts] = []
     for intent in observation.interrupt_intents:
@@ -795,7 +805,11 @@ def _outstanding_intents(
                 )
             )
     close_intent = observation.pull_request_close_intent
-    if close_intent is not None and close_intent.status is TaskPullRequestCloseIntentStatus.PENDING:
+    if (
+        close_intent is not None
+        and close_intent.status is TaskPullRequestCloseIntentStatus.PENDING
+        and not task_archived
+    ):
         facts.append(
             TaskOutstandingIntentFacts(
                 id=close_intent.id,
@@ -808,7 +822,8 @@ def _outstanding_intents(
     # The interrupt/resume facts come from the bounded loaded windows; their
     # durable totals come from the loader's own counts of the same status
     # populations. The close obligation is a single record per Task (the
-    # unique(task_id) intent), presented exactly when it is pending.
+    # unique(task_id) intent), presented exactly when it is pending on a
+    # current Task.
     return tuple(facts), (
         observation.outstanding_interrupt_intents_total
         + observation.outstanding_resume_intents_total
@@ -817,6 +832,7 @@ def _outstanding_intents(
             if observation.pull_request_close_intent is not None
             and observation.pull_request_close_intent.status
             is TaskPullRequestCloseIntentStatus.PENDING
+            and not task_archived
             else 0
         )
     )
@@ -1185,7 +1201,9 @@ def get_task_for_owner(
                 for loop in observation.review_loops
                 if loop.status is ReviewLoopStatus.OPEN
             )
-            intent_facts, intents_total = _outstanding_intents(observation)
+            intent_facts, intents_total = _outstanding_intents(
+                observation, task_archived=task.archived_at is not None
+            )
             detail = TaskDetail(
                 summary=summary,
                 current_plan=current_plan,
