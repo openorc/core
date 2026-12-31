@@ -18,6 +18,7 @@ existing suites and are not duplicated here.
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -31,20 +32,30 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import StatusCode
 
 from openorc.adapters.agent_runtime.contract import AgentRuntimeAdapter
+from openorc.adapters.agent_runtime.detached import AgentTurnAdmission
 from openorc.adapters.agent_runtime.errors import (
     AgentRuntimeDeliveryUncertainError,
+    AgentRuntimeFailureDetail,
     AgentRuntimeTimeoutError,
     AgentRuntimeUnavailableError,
 )
 from openorc.adapters.agent_runtime.results import AgentSessionCreationRequest
+from openorc.adapters.cline.errors import ClineRemoteAttachmentUnavailableError
 from openorc.domain.connections import WorkflowRole
 from openorc.domain.pending_interactions import PendingTaskRuntimeInteractionOperation
 from openorc.domain.sessions import TaskSessionLifecycleStatus
 from openorc.domain.tasks import TaskStatus
-from openorc.observability import TASK_ID, WORKSPACE_ID, injected_tracer_source
+from openorc.observability import (
+    TASK_ID,
+    WORKSPACE_ID,
+    admission_diagnostic_context_snapshot,
+    emit_runtime_admission_uncertain,
+    injected_tracer_source,
+)
 from openorc.persistence.pool import DatabasePool
 from openorc.protocol.interaction import PrepareWorkspaceInteraction
 from openorc.protocol.models import WORKSPACE_RESULT_FAMILY
+from openorc.services.cline_planning_bootstrap import ClineBootstrapRuntimeComposition
 from openorc.services.errors import (
     ConflictError,
     ExternalOperationFailedError,
@@ -57,6 +68,7 @@ from openorc.services.errors import (
 from openorc.services.operation_attempt_evidence import InvocationAttemptEvidence
 from openorc.services.task_operational_failure_triage import (
     DispositionKind,
+    OperationalFailureDisposition,
     triage_operational_failure,
 )
 from openorc.services.task_planning_bootstrap import (
@@ -75,7 +87,14 @@ from openorc.services.task_workflow_operation_coordinator import (
     coordinate_task_workflow_operation,
 )
 from tests.fakes.agent_runtime import FakeAgentRuntimeAdapter, session_ready_candidate
+from tests.fakes.cline_sdk_backend import FakeClineSdkBackend
 from tests.fakes.task_rows import task_row
+from tests.test_services_cline_attachment import _SECRET as _ATTACH_SECRET
+from tests.test_services_cline_attachment import _auth_reference as _attach_auth_reference
+from tests.test_services_cline_attachment import _binding_row as _attach_binding_row
+from tests.test_services_cline_attachment import _connection_row as _attach_connection_row
+from tests.test_services_cline_attachment import _route_row as _attach_route_row
+from tests.test_services_cline_attachment import _selected_config as _attach_selected_config
 from tests.test_services_task_pr_review_decision import _event_returned_row
 
 _OBSERVED = datetime(2026, 10, 19, 12, 0, 0, tzinfo=UTC)
@@ -2501,3 +2520,633 @@ class _RecordingRegistrar:
 
     def register_session(self, **kwargs: Any) -> None:
         self.session_registrations.append(dict(kwargs))
+
+
+class _AdmissionSnapshotAdapter(FakeAgentRuntimeAdapter):
+    """Fake adapter recording the #564 scoped diagnostic context at its
+    admission boundary — the regression witness that the detached
+    bootstrap admission binds the positively known identifiers."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.admission_snapshots: list[Any] = []
+
+    def admit_detached_turn(self, session_id: str, content: str) -> AgentTurnAdmission:
+        self.admission_snapshots.append(admission_diagnostic_context_snapshot())
+        return super().admit_detached_turn(session_id, content)
+
+
+def test_detached_prepare_admission_binds_the_real_identifiers() -> None:
+    """The detached bootstrap PREPARE admission binds the exact Workspace,
+    Task, operation, just-recorded receipt id, and the claim's OWN attempt
+    kind/id around the enqueue call (issue #612) — a bootstrap claim is
+    never reshaped into a send claim, and no receipt is invented."""
+    env = _Bootstrap()
+    claim_token = uuid.uuid4()
+    producer_ready = env.producer_ready_row
+    reviewer_ready = env.reviewer_ready_row
+    receipt_row = _detached_prepare_receipt_row(env, producer_ready[0], claim_token)
+    receipt_id = receipt_row[0]
+    results = [
+        *_entry_results(
+            env.workspace_id,
+            env.owner_profile_id,
+            env.post_claim_task_row,
+            claim=(claim_token,),
+            producer_row=producer_ready,
+            reviewer_row=reviewer_ready,
+            claim_write_result=None,
+            post_claim_task_row=None,
+            claim_evidence_row=(claim_token, _OBSERVED, None, None),
+            classifier_results=(
+                None,
+                None,
+                _settled_initialization_receipt_row(
+                    env.workspace_id, env.task_id, producer_ready[0], "ext-p"
+                ),
+                _settled_initialization_receipt_row(
+                    env.workspace_id, env.task_id, reviewer_ready[0], "ext-r"
+                ),
+            ),
+        ),
+        *_recheck_results(
+            env.post_claim_task_row,
+            (claim_token,),
+            producer_ready,
+            reviewer_ready,
+        ),
+        *_base_repository_results(producer_ready, env.connection_row, env.repository_row),
+        (claim_token, _OBSERVED, None, None),  # the pre-check's evidence read
+        (claim_token, _OBSERVED, None, None),  # the dispatch transaction's evidence read
+        True,  # the durable PREPARE-dispatch marker
+        receipt_row,  # the detached-turn receipt insert
+    ]
+    conn = ScriptedConnection(results)
+    producer = _AdmissionSnapshotAdapter()
+    producer.queue_creation(session_ready_candidate())
+    reviewer = FakeAgentRuntimeAdapter()
+    reviewer.queue_creation(session_ready_candidate())
+    runtime = _ScriptedBootstrapRuntime(
+        {WorkflowRole.PRODUCER: producer, WorkflowRole.REVIEWER: reviewer},
+        selected_configuration=dict(_SELECTED_CONFIGURATION),
+        producer_send_outcomes=(),
+    )
+    producer.allocate_detached_session(
+        AgentSessionCreationRequest(
+            workspace_id=env.workspace_id,
+            task_id=env.task_id,
+            role=WorkflowRole.PRODUCER,
+            initialization="seed",
+        )
+    )
+    producer.queue_detached_admission(AgentRuntimeTimeoutError("timed out"))
+
+    with pytest.raises(ExternalOperationUncertainError):
+        prepare_task_for_planning(
+            _pool(conn),
+            runtime,
+            workspace_id=env.workspace_id,
+            task_id=env.task_id,
+            profile_id=env.owner_profile_id,
+            expected_state_token=env.post_claim_token,
+            observation_registrar=_RecordingRegistrar(),
+            completion_handoff=_RecordingCompletionHandoff(),
+        )
+
+    assert len(producer.admission_snapshots) == 1
+    snapshot = producer.admission_snapshots[0]
+    assert snapshot is not None
+    assert snapshot.workspace_id == str(env.workspace_id)
+    assert snapshot.task_id == str(env.task_id)
+    assert snapshot.operation == "planning_bootstrap_prepare"
+    assert snapshot.receipt_id == str(receipt_id)
+    assert snapshot.attempt_kind == "planning_bootstrap_claim"
+    assert snapshot.attempt_id == str(claim_token)
+    assert snapshot.send_claim_id is None
+    # The binding never leaks past the admission call.
+    assert admission_diagnostic_context_snapshot() is None
+
+
+class _FailingLeaseRuntime(_ScriptedBootstrapRuntime):
+    """Bootstrap composition whose detached PREPARE lease acquisition fails
+    before any runtime effect — the attachment-acquisition boundary."""
+
+    def interaction_lease(
+        self, pool: Any, *, workspace_id: Any, task_id: Any, role: Any, external_session_id: str
+    ) -> Any:
+        self.interaction_leases.append((role, external_session_id))
+
+        @contextmanager
+        def lease() -> Iterator[AgentRuntimeAdapter]:
+            raise AgentRuntimeUnavailableError("the runtime was unreachable for the dispatch")
+            yield  # pragma: no cover - never reached
+
+        return lease()
+
+
+def test_blocking_prepare_failure_binds_the_producer_role() -> None:
+    """The blocking PREPARE attachment/send binds the exact failing call's
+    Producer annotation (without the initialization label — workspace
+    preparation is not establishment), so the shared warning and the
+    TaskBlock can correlate the failure (issue #612)."""
+    env = _Bootstrap()
+    claim_token = uuid.uuid4()
+    producer_ready = env.producer_ready_row
+    reviewer_ready = env.reviewer_ready_row
+    results = [
+        *_entry_results(
+            env.workspace_id,
+            env.owner_profile_id,
+            env.post_claim_task_row,
+            claim=(claim_token,),
+            producer_row=producer_ready,
+            reviewer_row=reviewer_ready,
+            claim_write_result=None,
+            post_claim_task_row=None,
+            claim_evidence_row=(claim_token, _OBSERVED, None, None),
+            classifier_results=(
+                None,
+                None,
+                _settled_initialization_receipt_row(
+                    env.workspace_id, env.task_id, producer_ready[0], "ext-p"
+                ),
+                _settled_initialization_receipt_row(
+                    env.workspace_id, env.task_id, reviewer_ready[0], "ext-r"
+                ),
+            ),
+        ),
+        *_recheck_results(env.post_claim_task_row, (claim_token,), producer_ready, reviewer_ready),
+        *_base_repository_results(producer_ready, env.connection_row, env.repository_row),
+        True,  # the durable PREPARE-dispatch marker (issue #324)
+    ]
+    conn = ScriptedConnection(results)
+    runtime = env.runtime(
+        producer_send_outcomes=[AgentRuntimeUnavailableError("the control never arrived")]
+    )
+    producer_adapter = runtime.fake_adapter(WorkflowRole.PRODUCER)
+    producer_adapter.allocate_detached_session(
+        AgentSessionCreationRequest(
+            workspace_id=env.workspace_id,
+            task_id=env.task_id,
+            role=WorkflowRole.PRODUCER,
+            initialization="seed",
+        )
+    )
+    evidence = InvocationAttemptEvidence()
+
+    with pytest.raises(ExternalOperationFailedError):
+        prepare_task_for_planning(
+            _pool(conn),
+            runtime,
+            workspace_id=env.workspace_id,
+            task_id=env.task_id,
+            profile_id=env.owner_profile_id,
+            expected_state_token=env.post_claim_token,
+            attempt_evidence=evidence,
+        )
+
+    annotations = evidence.consume_failure_annotations()
+    assert annotations.workflow_role is WorkflowRole.PRODUCER
+    # Workspace preparation is not establishment: no initialization label.
+    assert annotations.runtime_context is None
+
+
+def test_detached_prepare_attachment_failure_binds_the_producer_role() -> None:
+    """The detached PREPARE's runtime attachment (lease acquisition) binds
+    the exact failing call's Producer annotation too, including the lease
+    acquisition boundary (issue #612)."""
+    env = _Bootstrap()
+    claim_token = uuid.uuid4()
+    producer_ready = env.producer_ready_row
+    reviewer_ready = env.reviewer_ready_row
+    receipt_row = _detached_prepare_receipt_row(env, producer_ready[0], claim_token)
+    results = [
+        *_entry_results(
+            env.workspace_id,
+            env.owner_profile_id,
+            env.post_claim_task_row,
+            claim=(claim_token,),
+            producer_row=producer_ready,
+            reviewer_row=reviewer_ready,
+            claim_write_result=None,
+            post_claim_task_row=None,
+            claim_evidence_row=(claim_token, _OBSERVED, None, None),
+            classifier_results=(
+                None,
+                None,
+                _settled_initialization_receipt_row(
+                    env.workspace_id, env.task_id, producer_ready[0], "ext-p"
+                ),
+                _settled_initialization_receipt_row(
+                    env.workspace_id, env.task_id, reviewer_ready[0], "ext-r"
+                ),
+            ),
+        ),
+        *_recheck_results(env.post_claim_task_row, (claim_token,), producer_ready, reviewer_ready),
+        *_base_repository_results(producer_ready, env.connection_row, env.repository_row),
+        (claim_token, _OBSERVED, None, None),  # the pre-check's evidence read
+        (claim_token, _OBSERVED, None, None),  # the dispatch transaction's evidence read
+        True,  # the durable PREPARE-dispatch marker
+        receipt_row,  # the detached-turn receipt insert
+    ]
+    conn = ScriptedConnection(results)
+    runtime = _FailingLeaseRuntime(
+        {
+            WorkflowRole.PRODUCER: FakeAgentRuntimeAdapter(),
+            WorkflowRole.REVIEWER: FakeAgentRuntimeAdapter(),
+        },
+        selected_configuration=dict(_SELECTED_CONFIGURATION),
+    )
+    evidence = InvocationAttemptEvidence()
+
+    # The lease-acquisition failure propagates as the raw normalized error;
+    # the annotation scope binds around the whole lease, including its
+    # acquisition.
+    with pytest.raises(AgentRuntimeUnavailableError):
+        prepare_task_for_planning(
+            _pool(conn),
+            runtime,
+            workspace_id=env.workspace_id,
+            task_id=env.task_id,
+            profile_id=env.owner_profile_id,
+            expected_state_token=env.post_claim_token,
+            observation_registrar=_RecordingRegistrar(),
+            completion_handoff=_RecordingCompletionHandoff(),
+            attempt_evidence=evidence,
+        )
+
+    annotations = evidence.consume_failure_annotations()
+    assert annotations.workflow_role is WorkflowRole.PRODUCER
+    assert annotations.runtime_context is None
+    assert runtime.interaction_leases == [(WorkflowRole.PRODUCER, "fake-session-1")]
+
+
+def _handoff_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if "task_workflow_runtime_failure" in record.getMessage()
+    ]
+
+
+def test_production_attachment_failure_reaches_the_shared_handoff(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A pre-session ATTACHMENT failure — the real Cline composition's
+    connect call inside the production ``establishment_lease`` — drives the
+    production bootstrap (one-shot claim, fresh establishment) through the
+    shared Level 2 handoff and the REAL F4 disposition: the ordinary warning
+    and the resulting TaskBlock diagnostics receive the normalized details
+    before any receipt is recorded (issue #612)."""
+    caplog.set_level(logging.WARNING)
+    env = _Bootstrap()
+    episode_id = uuid.uuid4()
+    block_id = uuid.uuid4()
+    gate_id = uuid.uuid4()
+    planning_task_row = task_row(
+        id=env.task_id,
+        workspace_id=env.workspace_id,
+        status="planning",
+        state_token=env.post_claim_token,
+        source_requirements_fingerprint="a" * 64,
+    )
+    blocked_task_row = task_row(
+        id=env.task_id,
+        workspace_id=env.workspace_id,
+        status="blocked",
+        state_token=uuid.uuid4(),
+        current_owner_gate_id=gate_id,
+        source_requirements_fingerprint="a" * 64,
+    )
+    episode_row = (
+        episode_id,
+        env.workspace_id,
+        env.task_id,
+        "planning_bootstrap_prepare",
+        "planning_bootstrap_claim",
+        uuid.uuid4(),  # the minted claim token is resolved at runtime
+        {"task_id": str(env.task_id), "workspace_id": str(env.workspace_id)},
+        None,
+        _OBSERVED,
+    )
+    # The real Cline attachment composition's scripted reads, then the
+    # scripted backend's connect failure.
+    connection_id = uuid.uuid4()
+    reference = _attach_auth_reference(uuid.uuid4())
+    selected = _attach_selected_config()
+    runtime = ClineBootstrapRuntimeComposition(backend_factory=cast(Any, lambda: backend))
+    backend = FakeClineSdkBackend()
+    backend.queue_connect(ClineRemoteAttachmentUnavailableError())
+
+    # The minted fresh claim's evidence read (the coordinator's post-failure
+    # re-read and the real F4's stage verification) resolves the token the
+    # claim statement actually wrote.
+    def _minted_evidence(_pool: Any, *, task_id: Any) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            claim_token=_claim_token_from_written_claims(conn)[0],
+            stage=None,
+        )
+
+    import openorc.services.task_workflow_operation_coordinator as coordinator_module
+
+    monkeypatch.setattr(
+        coordinator_module.task_records,
+        "get_task_planning_bootstrap_evidence",
+        _minted_evidence,
+    )
+    results = [
+        # The fresh one-shot claim (claim=None mints it).
+        *env.entry_results(),
+        # The PRODUCTION establishment lease's attachment reads, then the
+        # scripted backend's connect failure — before any receipt.
+        _attach_binding_row(env.workspace_id, env.task_id, connection_id),
+        _attach_connection_row(
+            env.workspace_id,
+            connection_id,
+            safe_config=selected,
+            auth_reference=reference,
+        ),
+        _attach_route_row(
+            env.workspace_id,
+            connection_id,
+            runtime_config={
+                "cline": {"provider": "configured-provider", "model": "configured-model"}
+            },
+        ),
+        _attach_connection_row(
+            env.workspace_id,
+            connection_id,
+            safe_config=selected,
+            auth_reference=reference,
+        ),
+        (_ATTACH_SECRET,),
+        # The REAL F4 disposition's locked decision flow and BLOCKED
+        # installation (its evidence reads resolve through the patched read).
+        planning_task_row,  # get_task_for_update
+        None,  # no episode rooted at the claim yet
+        None,  # no attempt by the reporting source
+        env.producer_connecting_row,  # the applicable producer binding
+        episode_row,  # the episode insert
+        planning_task_row,  # the F3 composition's task re-lock
+        planning_task_row,  # the F3 composition's task re-read
+        (block_id, env.workspace_id, env.task_id, "unknown", {}, None, _OBSERVED),
+        (
+            gate_id,
+            env.workspace_id,
+            env.task_id,
+            "block_resolution",
+            "pending",
+            None,
+            None,
+            None,
+            block_id,
+            None,
+            _OBSERVED,
+        ),
+        blocked_task_row,  # the guarded blocked-Task mutation
+        _event_returned_row("task_blocked"),
+        _event_returned_row("owner_gate_created"),
+        (*episode_row[:7], block_id, _OBSERVED),  # the episode's escalation stamp
+    ]
+    conn = ScriptedConnection(results)
+    dispositions: list[Any] = []
+
+    def invoke_level_one(evidence: InvocationAttemptEvidence) -> None:
+        prepare_task_for_planning(
+            _pool(conn),
+            runtime,
+            workspace_id=env.workspace_id,
+            task_id=env.task_id,
+            profile_id=env.owner_profile_id,
+            expected_state_token=env.pre_claim_token,
+            attempt_evidence=evidence,
+        )
+
+    def recording_triage(pool: Any, **kwargs: Any) -> Any:
+        disposition = triage_operational_failure(pool, **kwargs)
+        dispositions.append(disposition)
+        return disposition
+
+    with pytest.raises(ExternalOperationFailedError):
+        coordinate_task_workflow_operation(
+            _pool(conn),
+            expected_status=TaskStatus.PLANNING,
+            workspace_id=env.workspace_id,
+            task_id=env.task_id,
+            profile_id=env.owner_profile_id,
+            expected_state_token=env.pre_claim_token,
+            invoke_level_one=invoke_level_one,
+            triage=recording_triage,
+        )
+
+    # The real F4 disposition escalated to the BLOCKED installation.
+    assert len(dispositions) == 1
+    assert dispositions[0].kind is DispositionKind.BLOCKED
+    # The failure happened at the attachment boundary, before any receipt.
+    assert not any(
+        "insert into openorc.task_hub_run_receipts" in " ".join(sql.split())
+        for sql, _ in conn.executed
+    )
+    # No admission-seam emission: a connect failure is not an enqueue.
+    assert not any(
+        "runtime_admission_uncertain" in record.getMessage() for record in caplog.records
+    )
+    # The shared ordinary warning carries the exact identifiers, the failing
+    # call's Producer/initialization annotations, and the normalized details
+    # the attachment boundary forwarded.
+    warnings = _handoff_warnings(caplog)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "task_workflow_runtime_failure" in message
+    assert f"workspace_id={env.workspace_id}" in message
+    assert f"task_id={env.task_id}" in message
+    assert "operation=planning_bootstrap_prepare" in message
+    assert "attempt_kind=planning_bootstrap_claim" in message
+    minted_claim_token = _claim_token_from_written_claims(conn)[0]
+    assert f"attempt_id={minted_claim_token}" in message
+    assert "workflow_role=producer" in message
+    assert "runtime_context=session_initialization" in message
+    assert "runtime_stage=connect" in message
+    assert "runtime_reason=connect_failed" in message
+    elapsed = warnings[0].__dict__["openorc.runtime_failure_elapsed_ms"]
+    assert type(elapsed) is int and elapsed >= 0
+    # The resulting TaskBlock's persisted context carries the same bounded
+    # fields inside its sanitized diagnostics.
+    block_inserts = [
+        params
+        for sql, params in conn.executed
+        if "insert into openorc.task_blocks" in " ".join(sql.split())
+    ]
+    assert len(block_inserts) == 1
+    block_params = block_inserts[0]
+    assert block_params is not None and block_params[3] is not None
+    context = block_params[3].obj
+    diagnostics = context["diagnostics"]
+    assert diagnostics["runtime_stage"] == "connect"
+    assert diagnostics["runtime_reason"] == "connect_failed"
+    persisted_elapsed = diagnostics["runtime_elapsed_ms"]
+    assert type(persisted_elapsed) is int and persisted_elapsed >= 0
+    assert diagnostics["workflow_role"] == "producer"
+    assert diagnostics["runtime_context"] == "session_initialization"
+    assert diagnostics["phase"] == "planning_bootstrap_prepare"
+    assert context["error_code"] == "runtime_unavailable"
+    assert context["effect_evidence"] == "pre_effect_not_applied"
+
+
+class _AdmissionEmittingAdapter(_AdmissionSnapshotAdapter):
+    """Fake adapter reproducing the real admission seam's one-shot emission:
+    the #564 warning fires on the calling thread inside the bound admission
+    call, before the uncertain normalized failure propagates."""
+
+    def admit_detached_turn(self, session_id: str, content: str) -> AgentTurnAdmission:
+        snapshot = admission_diagnostic_context_snapshot()
+        assert snapshot is not None  # the bound identifiers are the warning's
+        emit_runtime_admission_uncertain(
+            stage="command_pending", reason="connect_timeout", elapsed_ms=63.0
+        )
+        return super().admit_detached_turn(session_id, content)
+
+
+def test_detached_admission_failure_exercises_both_warning_markers(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One uncertain detached PREPARE admission through the production
+    bootstrap and the shared handoff emits BOTH markers on the same failure:
+    the #564 admission warning is the ONLY detail-bearing one and carries
+    the real receipt and attempt ids; the shared warning stays
+    identifiers-only (issue #612)."""
+    caplog.set_level(logging.WARNING)
+    env = _Bootstrap()
+    claim_token = uuid.uuid4()
+    producer_ready = env.producer_ready_row
+    reviewer_ready = env.reviewer_ready_row
+    receipt_row = _detached_prepare_receipt_row(env, producer_ready[0], claim_token)
+    receipt_id = receipt_row[0]
+    evidence_read = (claim_token, _OBSERVED, None, None)
+    results = [
+        *_entry_results(
+            env.workspace_id,
+            env.owner_profile_id,
+            env.post_claim_task_row,
+            claim=(claim_token,),
+            producer_row=producer_ready,
+            reviewer_row=reviewer_ready,
+            claim_write_result=None,
+            post_claim_task_row=None,
+            claim_evidence_row=evidence_read,
+            classifier_results=(
+                None,
+                None,
+                _settled_initialization_receipt_row(
+                    env.workspace_id, env.task_id, producer_ready[0], "ext-p"
+                ),
+                _settled_initialization_receipt_row(
+                    env.workspace_id, env.task_id, reviewer_ready[0], "ext-r"
+                ),
+            ),
+        ),
+        *_recheck_results(env.post_claim_task_row, (claim_token,), producer_ready, reviewer_ready),
+        *_base_repository_results(producer_ready, env.connection_row, env.repository_row),
+        evidence_read,  # the pre-check's evidence read
+        evidence_read,  # the dispatch transaction's evidence read
+        True,  # the durable PREPARE-dispatch marker
+        receipt_row,  # the detached-turn receipt insert
+        evidence_read,  # the coordinator's post-failure evidence re-read
+    ]
+    conn = ScriptedConnection(results)
+    producer = _AdmissionEmittingAdapter()
+    producer.queue_creation(session_ready_candidate())
+    reviewer = FakeAgentRuntimeAdapter()
+    reviewer.queue_creation(session_ready_candidate())
+    runtime = _ScriptedBootstrapRuntime(
+        {WorkflowRole.PRODUCER: producer, WorkflowRole.REVIEWER: reviewer},
+        selected_configuration=dict(_SELECTED_CONFIGURATION),
+        producer_send_outcomes=(),
+    )
+    producer.allocate_detached_session(
+        AgentSessionCreationRequest(
+            workspace_id=env.workspace_id,
+            task_id=env.task_id,
+            role=WorkflowRole.PRODUCER,
+            initialization="seed",
+        )
+    )
+    producer.queue_detached_admission(
+        AgentRuntimeTimeoutError(
+            "the admission timed out",
+            failure_detail=AgentRuntimeFailureDetail(
+                operation="command_pending",
+                reason="connect_timeout",
+                elapsed_ms=63,
+                diagnostic_owner="runtime_admission_warning",
+            ),
+        )
+    )
+    triage_calls: list[dict[str, Any]] = []
+
+    def recording_triage(pool: Any, **kwargs: Any) -> Any:
+        triage_calls.append(kwargs)
+        return OperationalFailureDisposition(kind=DispositionKind.BLOCKED)
+
+    with pytest.raises(ExternalOperationUncertainError):
+        coordinate_task_workflow_operation(
+            _pool(conn),
+            expected_status=TaskStatus.PLANNING,
+            workspace_id=env.workspace_id,
+            task_id=env.task_id,
+            profile_id=env.owner_profile_id,
+            expected_state_token=env.post_claim_token,
+            invoke_level_one=lambda evidence: (
+                prepare_task_for_planning(
+                    _pool(conn),
+                    runtime,
+                    workspace_id=env.workspace_id,
+                    task_id=env.task_id,
+                    profile_id=env.owner_profile_id,
+                    expected_state_token=env.post_claim_token,
+                    attempt_evidence=evidence,
+                    observation_registrar=_RecordingRegistrar(),
+                    completion_handoff=_RecordingCompletionHandoff(),
+                ),
+                None,
+            )[1],
+            triage=recording_triage,
+        )
+
+    admission_warnings = [
+        r for r in caplog.records if "runtime_admission_uncertain" in r.getMessage()
+    ]
+    handoff_warnings = _handoff_warnings(caplog)
+    # Exactly one of each marker on the same failure.
+    assert len(admission_warnings) == 1
+    assert len(handoff_warnings) == 1
+    # The #564 admission warning is the only detail-bearing one, with the
+    # REAL receipt id and the claim's OWN attempt kind/id.
+    admission_message = admission_warnings[0].getMessage()
+    assert f"workspace_id={env.workspace_id}" in admission_message
+    assert f"task_id={env.task_id}" in admission_message
+    assert "operation=planning_bootstrap_prepare" in admission_message
+    assert f"receipt_id={receipt_id}" in admission_message
+    assert "attempt_kind=planning_bootstrap_claim" in admission_message
+    assert f"attempt_id={claim_token}" in admission_message
+    assert "stage=command_pending" in admission_message
+    assert "reason=connect_timeout" in admission_message
+    # The shared warning stays identifiers-only: no duplicated detail.
+    handoff_message = handoff_warnings[0].getMessage()
+    assert f"workspace_id={env.workspace_id}" in handoff_message
+    assert f"task_id={env.task_id}" in handoff_message
+    assert "operation=planning_bootstrap_prepare" in handoff_message
+    assert f"attempt_id={claim_token}" in handoff_message
+    assert "workflow_role=producer" in handoff_message
+    assert "runtime_stage" not in handoff_message
+    assert "runtime_reason" not in handoff_message
+    # The TaskBlock-bound context still carries the detail (ownership is
+    # only about which warning logs it, never about the persisted report).
+    context = dict(triage_calls[0]["report"].diagnostic_context)
+    assert context["runtime_stage"] == "command_pending"
+    assert context["runtime_reason"] == "connect_timeout"
+    assert context["runtime_elapsed_ms"] == 63
+    assert context["workflow_role"] == "producer"
+    assert "runtime_context" not in context

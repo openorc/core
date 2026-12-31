@@ -36,6 +36,7 @@ from openorc.adapters.agent_runtime.discovery import RuntimeProvider
 from openorc.adapters.agent_runtime.errors import (
     AgentRuntimeConfigurationRejectedError,
     AgentRuntimeDeliveryUncertainError,
+    AgentRuntimeTransportError,
     AgentRuntimeUnavailableError,
 )
 from openorc.adapters.cline import (
@@ -46,6 +47,8 @@ from openorc.adapters.cline.errors import (
     ClineBackendUncertainOutcomeError,
     ClineRemoteAttachmentRejectedError,
     ClineRemoteAttachmentUnavailableError,
+    ClineSdkBackendError,
+    ClineSdkOperationRejectedError,
 )
 from openorc.adapters.cline.values import ClineProvider, ClineRemoteConfig, ClineStartResult
 from openorc.domain.connections import AdapterType, Connection, WorkflowRole
@@ -1575,3 +1578,63 @@ def test_the_discovery_factory_maps_attachment_failures_to_the_typed_vocabulary(
     # Both failed attachments still disposed their backend exactly once.
     assert [call.operation for call in unavailable_backend.calls()].count("dispose") == 1
     assert [call.operation for call in uncertain_backend.calls()].count("dispose") == 1
+
+
+def test_connect_failure_detail_is_carried_and_the_backend_stays_out_of_the_chain() -> None:
+    """A connect failure's normalized cause carries the bounded detail with
+    the measured elapsed, and the discarded backend error object is never
+    reachable through the surfaced exception chain (issue #612)."""
+    workspace_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    connection_id = uuid.uuid4()
+    reference = _auth_reference(uuid.uuid4())
+    conn = ScriptedConnection(
+        [
+            _binding_row(workspace_id, task_id, connection_id),
+            _connection_row(
+                workspace_id,
+                connection_id,
+                safe_config=_selected_config(),
+                auth_reference=reference,
+            ),
+            _route_row(
+                workspace_id,
+                connection_id,
+                runtime_config={
+                    "cline": {"provider": "configured-provider", "model": "configured-model"}
+                },
+            ),
+            _connection_row(
+                workspace_id,
+                connection_id,
+                safe_config=_selected_config(),
+                auth_reference=reference,
+            ),
+            (_SECRET,),
+        ]
+    )
+    backend = FakeClineSdkBackend()
+    backend.queue_connect(ClineSdkOperationRejectedError("hub_connect_timeout"))
+    factory = _ScriptedBackendFactory(backend)
+
+    with (
+        pytest.raises(ExternalOperationFailedError) as excinfo,
+        attach_cline_runtime(
+            _pool(conn),
+            **_attach_kwargs(workspace_id, task_id, backend_factory=factory),
+        ),
+    ):
+        pass
+
+    cause = excinfo.value.__cause__
+    assert isinstance(cause, AgentRuntimeTransportError)
+    detail = cause.failure_detail
+    assert detail is not None
+    assert detail.operation == "connect"
+    # The observed timeout is carried even though the effect is unproven.
+    assert detail.reason == "connect_timeout"
+    elapsed = detail.elapsed_ms
+    assert type(elapsed) is int and elapsed >= 0
+    # The discarded backend error object is never reachable in the chain.
+    chain = _exception_chain(excinfo.value)
+    assert not any(isinstance(item, ClineSdkBackendError) for item in chain)

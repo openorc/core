@@ -479,13 +479,24 @@ def test_uncertain_outcomes_stay_catchable_as_one_class() -> None:
         AgentRuntimeProtocolFailureError,
     ):
         assert not issubclass(known_failure, AgentRuntimeUncertainOutcomeError)
-    for error in agent_runtime_errors.__all__:
+    # The one non-exception export is the bounded runtime-failure detail
+    # carrier (issue #612): structured diagnostic evidence only, never an
+    # error class. Every error export stays a closed catchable class.
+    carrier_name = "AgentRuntimeFailureDetail"
+    assert carrier_name in agent_runtime_errors.__all__
+    error_exports = [
+        name
+        for name in agent_runtime_errors.__all__
+        if name.startswith("Agent") and name != carrier_name
+    ]
+    assert len(error_exports) == 10
+    for error in error_exports:
         assert issubclass(getattr(agent_runtime_errors, error), AgentRuntimeError)
     # The interrupted-turn outcome is a transport-class leaf: the runtime
     # answered, and the definitive answer is that the turn was interrupted.
     assert issubclass(AgentRuntimeInterruptedTurnError, AgentRuntimeTransportError)
     # The taxonomy is compact: no provider-status mirror enums.
-    assert len(agent_runtime_errors.__all__) == 10
+    assert len(agent_runtime_errors.__all__) == 15
 
 
 @pytest.mark.parametrize(

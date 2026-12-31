@@ -132,7 +132,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from uuid import UUID
 
 from openorc.adapters.agent_runtime.errors import (
@@ -167,6 +167,19 @@ from openorc.domain.reviews import ReviewOutcome
 from openorc.domain.send_claims import TaskRuntimeSendClaimKind, TaskRuntimeSendClaimStatus
 from openorc.domain.tasks import TaskPlanningBootstrapStage, TaskStatus
 from openorc.observability import annotate_span, application_span
+from openorc.observability.attributes import (
+    EFFECT_ATTEMPT_ID,
+    OPERATION,
+    ORIGINAL_ATTEMPT_ID,
+    ORIGINAL_ATTEMPT_KIND,
+    RUNTIME_CONTEXT,
+    RUNTIME_FAILURE_ELAPSED_MS,
+    RUNTIME_FAILURE_REASON,
+    RUNTIME_FAILURE_STAGE,
+    TASK_ID,
+    WORKFLOW_ROLE,
+    WORKSPACE_ID,
+)
 from openorc.persistence import executions as execution_records
 from openorc.persistence import intents as intent_records
 from openorc.persistence import operational_failures as failure_records
@@ -185,6 +198,7 @@ from openorc.services.event_coordination import owner_actor
 from openorc.services.operation_attempt_evidence import (
     InvocationAttemptEvidence,
     ProducedAttemptIdentity,
+    RuntimeFailureAnnotations,
 )
 from openorc.services.pull_request_merge import MergeRequestSendUncertainError
 from openorc.services.task_authorized_retry_submission import (
@@ -261,7 +275,12 @@ def _runtime_error_in_chain(error: BaseException) -> AgentRuntimeError | None:
     """Return the nearest normalized runtime error in the typed cause chain.
 
     The walk follows explicit ``__cause__`` links before implicit
-    ``__context__`` links, is bounded, and never inspects message text.
+    ``__context__`` links, is bounded, and never inspects message text. A
+    suppressed implicit context (``raise ... from None``) is honored: an
+    observation or refusal seam that deliberately severs its chain keeps the
+    normalized runtime error out of the workflow classification (issue
+    #612), so observation-source failures never change the reported code or
+    effect evidence.
     """
     visited: set[int] = set()
     queue: list[tuple[BaseException, int]] = [(error, 0)]
@@ -275,9 +294,10 @@ def _runtime_error_in_chain(error: BaseException) -> AgentRuntimeError | None:
         cause = current.__cause__
         if cause is not None:
             queue.append((cause, depth + 1))
-        context = current.__context__
-        if context is not None:
-            queue.append((context, depth + 1))
+        if not current.__suppress_context__:
+            context = current.__context__
+            if context is not None:
+                queue.append((context, depth + 1))
     return None
 
 
@@ -342,13 +362,107 @@ def _diagnostic_context(
     """The bounded sanitized machine context passed with the report.
 
     Safe classification facts only — the error type name and the Level 1
-    phase label. Never exception text, provider messages, or any customer
-    content.
+    phase label — plus, when the normalized runtime error in the typed cause
+    chain positively carries them, the bounded runtime-failure detail fields
+    (issue #612): the failing operation/stage label, the allowlisted reason,
+    and the measured monotonic elapsed. Absent or unfamiliar values are
+    omitted or degrade; never exception text, provider messages, raw codes,
+    or any customer content.
     """
-    return {
+    context: dict[str, object] = {
         "error_type": type(error).__name__,
         "phase": identity.phase,
     }
+    runtime_error = _runtime_error_in_chain(error)
+    detail = runtime_error.failure_detail if runtime_error is not None else None
+    if detail is not None:
+        if detail.operation != "unknown":
+            context["runtime_stage"] = detail.operation
+        if detail.reason != "unknown":
+            context["runtime_reason"] = detail.reason
+        if detail.elapsed_ms is not None:
+            context["runtime_elapsed_ms"] = detail.elapsed_ms
+    return context
+
+
+def _annotation_context_fields(
+    annotations: RuntimeFailureAnnotations,
+) -> dict[str, object]:
+    """The bounded annotation fields of the exact failing call (issue #612).
+
+    Only the positively recorded role and initialization context are
+    included; both are validated machine values, and absence is explicit.
+    """
+    fields: dict[str, object] = {}
+    if annotations.workflow_role is not None:
+        fields["workflow_role"] = annotations.workflow_role.value
+    if annotations.runtime_context is not None:
+        fields["runtime_context"] = annotations.runtime_context
+    return fields
+
+
+def _emit_runtime_failure_report_warning(
+    *,
+    workspace_id: UUID,
+    task_id: UUID,
+    identity: ProducedAttemptIdentity,
+    annotations: RuntimeFailureAnnotations,
+    error: BaseException,
+) -> None:
+    """Emit the shared searchable runtime-failure warning (issue #612).
+
+    Exactly one sanitized ordinary warning per verified report, on the
+    shared Level 2 handoff path regardless of OTLP export or execution
+    mode. It always carries the exact positively available identifiers —
+    Workspace, Task, operation family, and the attempt kind/id (plus the
+    effect row when it differs, and the caller-recorded role/initialization
+    annotations) — both in the searchable message fields and as structured
+    log-record attributes. The bounded runtime-failure detail (stage,
+    reason, measured elapsed) is included exactly when the normalized
+    detail's closed owner is this handoff: an enqueue failure the #564
+    admission warning already reported keeps its single detail-bearing
+    warning there, so the same observed evidence is never logged twice.
+    Unknown or missing detail degrades to the identifiers alone; nothing is
+    fabricated, and the warning is diagnostic only — never authority for
+    retry, settlement, or workflow progression.
+    """
+    runtime_error = _runtime_error_in_chain(error)
+    detail = runtime_error.failure_detail if runtime_error is not None else None
+    effect_attempt_id = identity.effect_attempt_id
+    fields = [
+        f"workspace_id={workspace_id}",
+        f"task_id={task_id}",
+        f"operation={identity.family.value}",
+        f"attempt_kind={identity.original_attempt_kind.value}",
+        f"attempt_id={identity.original_attempt_id}",
+    ]
+    extra: dict[str, str | int] = {
+        WORKSPACE_ID: str(workspace_id),
+        TASK_ID: str(task_id),
+        OPERATION: identity.family.value,
+        ORIGINAL_ATTEMPT_KIND: identity.original_attempt_kind.value,
+        ORIGINAL_ATTEMPT_ID: str(identity.original_attempt_id),
+    }
+    if effect_attempt_id is not None and effect_attempt_id != identity.original_attempt_id:
+        fields.append(f"effect_attempt_id={effect_attempt_id}")
+        extra[EFFECT_ATTEMPT_ID] = str(effect_attempt_id)
+    if annotations.workflow_role is not None:
+        fields.append(f"workflow_role={annotations.workflow_role.value}")
+        extra[WORKFLOW_ROLE] = annotations.workflow_role.value
+    if annotations.runtime_context is not None:
+        fields.append(f"runtime_context={annotations.runtime_context}")
+        extra[RUNTIME_CONTEXT] = annotations.runtime_context
+    if detail is not None and detail.diagnostic_owner == "task_workflow_handoff":
+        if detail.operation != "unknown":
+            fields.append(f"runtime_stage={detail.operation}")
+            extra[RUNTIME_FAILURE_STAGE] = detail.operation
+        if detail.reason != "unknown":
+            fields.append(f"runtime_reason={detail.reason}")
+            extra[RUNTIME_FAILURE_REASON] = detail.reason
+        if detail.elapsed_ms is not None:
+            fields.append(f"runtime_elapsed_ms={detail.elapsed_ms}")
+            extra[RUNTIME_FAILURE_ELAPSED_MS] = int(detail.elapsed_ms)
+    logger.warning("task_workflow_runtime_failure %s", " ".join(fields), extra=extra)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1203,6 +1317,10 @@ def coordinate_task_workflow_operation(
                 type(error).__name__,
             )
             raise
+        # The exact failing call's positively recorded role/initialization
+        # annotations (issue #612), snapshotted before the establishment
+        # scope reset and consumed at most once here.
+        runtime_annotations = evidence.consume_failure_annotations()
         current_token = evidence.current_task_token
         if current_token is None:
             # Unreachable: the coordinator seeds the token before Level 1
@@ -1251,6 +1369,31 @@ def coordinate_task_workflow_operation(
                     )
             if resolved is None:
                 raise
+            # The verified report's diagnostic context gains the exact
+            # failing call's bounded annotations (issue #612) — diagnostic
+            # fields only, never authority — and the shared searchable
+            # warning carries the identifiers plus the detail this handoff
+            # owns (the #564-owned admission detail stays in its single
+            # boundary warning).
+            annotation_fields = _annotation_context_fields(runtime_annotations)
+            if annotation_fields:
+                resolved = _ResolvedFailureReport(
+                    operation=resolved.operation,
+                    report=replace(
+                        resolved.report,
+                        diagnostic_context={
+                            **resolved.report.diagnostic_context,
+                            **annotation_fields,
+                        },
+                    ),
+                )
+            _emit_runtime_failure_report_warning(
+                workspace_id=workspace_id,
+                task_id=task_id,
+                identity=identity,
+                annotations=runtime_annotations,
+                error=error,
+            )
             disposition: OperationalFailureDisposition | None = None
             try:
                 disposition = triage_callable(

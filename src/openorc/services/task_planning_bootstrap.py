@@ -89,7 +89,7 @@ import logging
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final, cast
@@ -114,7 +114,7 @@ from openorc.domain.tasks import (
     TaskPlanningBootstrapStage,
     TaskStatus,
 )
-from openorc.observability import annotate_span, application_span
+from openorc.observability import admission_diagnostic_context, annotate_span, application_span
 from openorc.persistence.connections import get_connection
 from openorc.persistence.detached_turns import (
     get_latest_session_initialization_receipt,
@@ -1032,13 +1032,28 @@ def prepare_task_for_planning(
             # omits both construction path fields so Cline selects its own
             # neutral runtime-side chat working context.
             working_directory = None
-            with runtime_composition.establishment_lease(
-                pool,
-                workspace_id=workspace_id,
-                task_id=task_id,
-                role=role,
-                working_directory=working_directory,
-            ) as lease:
+            # Issue #612: the failing call's role/initialization annotations
+            # are bound at the exact establishment call, not on the shared
+            # claim — each role's establishment binds its own scope, and a
+            # later workspace-preparation call on the same claim binds its
+            # own (without the initialization label).
+            establishment_scope = (
+                attempt_evidence.runtime_establishment_scope(
+                    role=role, runtime_context=_RUNTIME_CONTEXT_INITIALIZATION
+                )
+                if attempt_evidence is not None
+                else nullcontext()
+            )
+            with (
+                establishment_scope,
+                runtime_composition.establishment_lease(
+                    pool,
+                    workspace_id=workspace_id,
+                    task_id=task_id,
+                    role=role,
+                    working_directory=working_directory,
+                ) as lease,
+            ):
                 if observation_registrar is not None:
                     dispatched = dispatch_task_agent_session_establishment(
                         pool,
@@ -1185,13 +1200,25 @@ def prepare_task_for_planning(
             task_uuid=task.id,
             target_directory=checkout_directory,
         )
-        with runtime_composition.interaction_lease(
-            pool,
-            workspace_id=workspace_id,
-            task_id=task_id,
-            role=WorkflowRole.PRODUCER,
-            external_session_id=producer.external_session_id,
-        ) as adapter:
+        # Issue #612: the exact failing call's Producer annotation binds the
+        # blocking PREPARE attachment/send too — including the lease
+        # acquisition — without the initialization label (workspace
+        # preparation is not establishment).
+        prepare_scope = (
+            attempt_evidence.runtime_establishment_scope(role=WorkflowRole.PRODUCER)
+            if attempt_evidence is not None
+            else nullcontext()
+        )
+        with (
+            prepare_scope,
+            runtime_composition.interaction_lease(
+                pool,
+                workspace_id=workspace_id,
+                task_id=task_id,
+                role=WorkflowRole.PRODUCER,
+                external_session_id=producer.external_session_id,
+            ) as adapter,
+        ):
             try:
                 result = adapter.realize_control(
                     producer.external_session_id,
@@ -1418,6 +1445,7 @@ def _complete_prepared_bootstrap_transition(
 
 _PREPARE_REGISTRATION_REFUSAL_KIND: Final[str] = "observation_registration_refused"
 _PREPARE_ADMISSION_REFUSAL_KIND: Final[str] = "admission_refused"
+_RUNTIME_CONTEXT_INITIALIZATION: Final[str] = "session_initialization"
 
 
 def _refuse_dispatched_bootstrap_receipt_quietly(
@@ -1524,13 +1552,26 @@ def _dispatch_detached_bootstrap_prepare(
                 "same one-shot claim"
             )
 
-    with runtime_composition.interaction_lease(
-        pool,
-        workspace_id=workspace_id,
-        task_id=task_id,
-        role=WorkflowRole.PRODUCER,
-        external_session_id=producer_external_session_id,
-    ) as adapter:
+    # Issue #612: the exact failing call's Producer annotation binds the
+    # detached PREPARE runtime attachment and registration too — including
+    # the lease acquisition — without the initialization label (workspace
+    # preparation is not establishment); the admission below binds the same
+    # role for its own escaping snapshot.
+    prepare_scope = (
+        attempt_evidence.runtime_establishment_scope(role=WorkflowRole.PRODUCER)
+        if attempt_evidence is not None
+        else nullcontext()
+    )
+    with (
+        prepare_scope,
+        runtime_composition.interaction_lease(
+            pool,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            role=WorkflowRole.PRODUCER,
+            external_session_id=producer_external_session_id,
+        ) as adapter,
+    ):
         # The detached capability is duck-typed fail-closed BEFORE any
         # durable dispatch effect: a runtime without it cannot serve the
         # detached dispatch, and no receipt was ever recorded.
@@ -1638,32 +1679,56 @@ def _dispatch_detached_bootstrap_prepare(
 
         # --- The admission (external, no transaction held). One
         # detached-turn admission of the rendered canonical control
-        # verbatim. ---
-        try:
-            admission = admit_detached_turn(producer_external_session_id, interaction.render())
-        except AgentRuntimeUncertainOutcomeError as error:
-            logger.warning(
-                "the detached workspace-preparation admission ended with an "
-                "uncertain outcome; the receipt stays conservatively claimed "
-                "and is never re-dispatched"
+        # verbatim. The #564 scoped diagnostic context binds the positively
+        # known identifiers of this exact dispatch — including the
+        # just-recorded detached-turn receipt and the claim's OWN
+        # attempt kind/id (a bootstrap claim is never reshaped into a send
+        # claim) — around the admission call (issue #612); the caller's
+        # role annotation binds the exact Producer workspace-preparation
+        # call so the coordinator can correlate the failure without
+        # inheriting any establishment's annotations. Both bindings are
+        # always reset below. ---
+        with admission_diagnostic_context(
+            workspace_id=str(workspace_id),
+            task_id=str(task_id),
+            operation=PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE.value,
+            receipt_id=str(receipt.id),
+            attempt_kind=OriginalAttemptKind.PLANNING_BOOTSTRAP_CLAIM.value,
+            attempt_id=str(claim_token),
+        ):
+            prepare_scope = (
+                attempt_evidence.runtime_establishment_scope(role=WorkflowRole.PRODUCER)
+                if attempt_evidence is not None
+                else nullcontext()
             )
-            raise ExternalOperationUncertainError(
-                "the outcome of the workspace-preparation admission is "
-                "unknown; the receipt stays conservatively claimed and the "
-                "control is never re-dispatched"
-            ) from error
-        except AgentRuntimeError as error:
-            # A positively identified refusal (unreachable before effect,
-            # runtime rejection, exact-session absence): proven pre-effect,
-            # so the receipt is marked refused and the dispatch fails known.
-            _refuse_dispatched_bootstrap_receipt_quietly(
-                pool, receipt, refusal_kind=_PREPARE_ADMISSION_REFUSAL_KIND
-            )
-            raise ExternalOperationRejectedError(
-                "the workspace-preparation admission was refused before any "
-                "effect; the receipt is refused and the control never "
-                "dispatched"
-            ) from error
+            with prepare_scope:
+                try:
+                    admission = admit_detached_turn(
+                        producer_external_session_id, interaction.render()
+                    )
+                except AgentRuntimeUncertainOutcomeError as error:
+                    logger.warning(
+                        "the detached workspace-preparation admission ended with an "
+                        "uncertain outcome; the receipt stays conservatively claimed "
+                        "and is never re-dispatched"
+                    )
+                    raise ExternalOperationUncertainError(
+                        "the outcome of the workspace-preparation admission is "
+                        "unknown; the receipt stays conservatively claimed and the "
+                        "control is never re-dispatched"
+                    ) from error
+                except AgentRuntimeError as error:
+                    # A positively identified refusal (unreachable before effect,
+                    # runtime rejection, exact-session absence): proven pre-effect,
+                    # so the receipt is marked refused and the dispatch fails known.
+                    _refuse_dispatched_bootstrap_receipt_quietly(
+                        pool, receipt, refusal_kind=_PREPARE_ADMISSION_REFUSAL_KIND
+                    )
+                    raise ExternalOperationRejectedError(
+                        "the workspace-preparation admission was refused before any "
+                        "effect; the receipt is refused and the control never "
+                        "dispatched"
+                    ) from error
 
         # --- The acknowledgement attach (one short transaction). A staged
         # early completion is consumed exactly once here and routed through

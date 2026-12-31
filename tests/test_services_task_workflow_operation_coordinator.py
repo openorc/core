@@ -10,6 +10,7 @@ rather than re-run.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -20,16 +21,19 @@ import pytest
 from openorc.adapters.agent_runtime.errors import (
     AgentRuntimeConfigurationRejectedError,
     AgentRuntimeDeliveryUncertainError,
+    AgentRuntimeFailureDetail,
     AgentRuntimeProtocolFailureError,
     AgentRuntimeTimeoutError,
     AgentRuntimeTransportError,
     AgentRuntimeUnavailableError,
     AgentSessionNotFoundError,
 )
+from openorc.adapters.cline.hub_observation import DetachedTurnObservationSourceError
 from openorc.adapters.github import (
     GitHubOutcomeUncertainError,
     GitHubTransportUncertainError,
 )
+from openorc.domain.connections import WorkflowRole
 from openorc.domain.events import WorkflowEventType
 from openorc.domain.executions import ExecutionStatus
 from openorc.domain.operational_failures import (
@@ -55,7 +59,10 @@ from openorc.services.errors import (
     ExternalOperationUncertainError,
     StaleOperationError,
 )
-from openorc.services.operation_attempt_evidence import InvocationAttemptEvidence
+from openorc.services.operation_attempt_evidence import (
+    InvocationAttemptEvidence,
+    RuntimeFailureAnnotations,
+)
 from openorc.services.pull_request_merge import MergeRequestSendUncertainError
 from openorc.services.task_authorized_retry_submission import (
     AuthorizedRetrySubmissionOutcome,
@@ -2051,3 +2058,319 @@ def test_a_foreign_scope_resume_record_fails_closed_without_triage(
         )
 
     assert triage.call_count == 0
+
+
+# --- bounded runtime-failure diagnostics on the shared handoff (issue #612) ----
+
+
+def _runtime_failure_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if "task_workflow_runtime_failure" in record.getMessage()
+    ]
+
+
+def _detailed_handoff_failure() -> Exception:
+    return _runtime_failure(
+        AgentRuntimeUnavailableError(
+            "unavailable before any effect",
+            failure_detail=AgentRuntimeFailureDetail(
+                operation="connect",
+                reason="connect_failed",
+                elapsed_ms=812.4,
+                diagnostic_owner="task_workflow_handoff",
+            ),
+        ),
+        ExternalOperationFailedError,
+    )
+
+
+def _detailed_admission_owned_failure() -> Exception:
+    return _runtime_failure(
+        AgentRuntimeDeliveryUncertainError(
+            "the enqueue outcome is unknown whether it took effect",
+            failure_detail=AgentRuntimeFailureDetail(
+                operation="command_pending",
+                reason="connect_timeout",
+                elapsed_ms=95,
+                diagnostic_owner="runtime_admission_warning",
+            ),
+        ),
+        ExternalOperationUncertainError,
+    )
+
+
+def _bootstrap_level_one(error: Exception) -> Any:
+    def level_one(evidence: InvocationAttemptEvidence) -> None:
+        evidence.record_task_token(_POST_CLAIM_TOKEN)
+        evidence.record_attempt(
+            family=PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE,
+            original_attempt_kind=OriginalAttemptKind.PLANNING_BOOTSTRAP_CLAIM,
+            original_attempt_id=_CLAIM_TOKEN,
+            phase="planning_bootstrap_prepare",
+        )
+        raise error
+
+    return level_one
+
+
+def test_the_shared_warning_carries_identifiers_and_handoff_owned_detail(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A verified bootstrap-prepare failure carries the exact identifiers, the
+    failing call's role/initialization annotations, and the handoff-owned
+    detail — in the warning AND the TaskBlock diagnostic context."""
+    caplog.set_level(logging.WARNING)
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        coordinator.task_records,
+        "get_task_planning_bootstrap_evidence",
+        lambda _pool, *, task_id: SimpleNamespace(claim_token=_CLAIM_TOKEN, stage=None),
+    )
+    triage = RecordingTriage(result=_blocked_disposition())
+    error = _detailed_handoff_failure()
+
+    def level_one(evidence: InvocationAttemptEvidence) -> None:
+        evidence.record_task_token(_POST_CLAIM_TOKEN)
+        evidence.record_attempt(
+            family=PendingTaskRuntimeInteractionOperation.PLANNING_BOOTSTRAP_PREPARE,
+            original_attempt_kind=OriginalAttemptKind.PLANNING_BOOTSTRAP_CLAIM,
+            original_attempt_id=_CLAIM_TOKEN,
+            phase="planning_bootstrap_prepare",
+        )
+        # The exact failing call's annotations are bound at the call
+        # boundary and snapshot for the escaping failure.
+        with evidence.runtime_establishment_scope(
+            role=WorkflowRole.REVIEWER, runtime_context="session_initialization"
+        ):
+            raise error
+
+    with pytest.raises(ExternalOperationFailedError):
+        _coordinate(level_one=level_one, triage=triage, expected_status=TaskStatus.PLANNING)
+
+    assert triage.call_count == 1
+    warnings = _runtime_failure_warnings(caplog)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "task_workflow_runtime_failure" in message
+    assert f"workspace_id={_WORKSPACE_ID}" in message
+    assert f"task_id={_TASK_ID}" in message
+    assert "operation=planning_bootstrap_prepare" in message
+    assert "attempt_kind=planning_bootstrap_claim" in message
+    assert f"attempt_id={_CLAIM_TOKEN}" in message
+    assert "workflow_role=reviewer" in message
+    assert "runtime_context=session_initialization" in message
+    assert "runtime_stage=connect" in message
+    assert "runtime_reason=connect_failed" in message
+    assert "runtime_elapsed_ms=812" in message
+    record = warnings[0]
+    assert record.__dict__["openorc.workspace_id"] == str(_WORKSPACE_ID)
+    assert record.__dict__["openorc.original_attempt_kind"] == "planning_bootstrap_claim"
+    assert record.__dict__["openorc.workflow_role"] == "reviewer"
+    assert record.__dict__["openorc.runtime_context"] == "session_initialization"
+    assert record.__dict__["openorc.runtime_failure_stage"] == "connect"
+    assert record.__dict__["openorc.runtime_failure_reason"] == "connect_failed"
+    assert record.__dict__["openorc.runtime_failure_elapsed_ms"] == 812
+    # The report's diagnostic context carries the same bounded fields.
+    context = dict(triage.calls[0]["report"].diagnostic_context)
+    assert context["runtime_stage"] == "connect"
+    assert context["runtime_reason"] == "connect_failed"
+    assert context["runtime_elapsed_ms"] == 812
+    assert context["workflow_role"] == "reviewer"
+    assert context["runtime_context"] == "session_initialization"
+    assert context["phase"] == "planning_bootstrap_prepare"
+
+
+def test_admission_owned_detail_stays_in_the_block_but_not_in_the_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """When the #564 admission warning already owns the evidence, the shared
+    warning stays identifiers-only while the TaskBlock still carries the
+    detail — the same stage/reason is never logged twice."""
+    caplog.set_level(logging.WARNING)
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        coordinator.task_records,
+        "get_task_planning_bootstrap_evidence",
+        lambda _pool, *, task_id: SimpleNamespace(claim_token=_CLAIM_TOKEN, stage=None),
+    )
+    triage = RecordingTriage(result=_blocked_disposition())
+    error = _detailed_admission_owned_failure()
+
+    with pytest.raises(ExternalOperationUncertainError):
+        _coordinate(
+            level_one=_bootstrap_level_one(error),
+            triage=triage,
+            expected_status=TaskStatus.PLANNING,
+        )
+
+    warnings = _runtime_failure_warnings(caplog)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert f"workspace_id={_WORKSPACE_ID}" in message
+    assert f"task_id={_TASK_ID}" in message
+    assert "runtime_stage" not in message
+    assert "runtime_reason" not in message
+    assert "runtime_elapsed_ms" not in message
+    context = dict(triage.calls[0]["report"].diagnostic_context)
+    assert context["runtime_stage"] == "command_pending"
+    assert context["runtime_reason"] == "connect_timeout"
+    assert context["runtime_elapsed_ms"] == 95
+
+
+def test_unknown_detail_and_absent_annotations_degrade_to_identifiers(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A runtime failure with no positive detail and no recorded annotations
+    produces the identifiers-only warning and the historical context shape."""
+    caplog.set_level(logging.WARNING)
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        coordinator.task_records,
+        "get_task_planning_bootstrap_evidence",
+        lambda _pool, *, task_id: SimpleNamespace(claim_token=_CLAIM_TOKEN, stage=None),
+    )
+    triage = RecordingTriage(result=_blocked_disposition())
+    error = _unavailable_failure()
+
+    with pytest.raises(ExternalOperationFailedError):
+        _coordinate(
+            level_one=_bootstrap_level_one(error),
+            triage=triage,
+            expected_status=TaskStatus.PLANNING,
+        )
+
+    warnings = _runtime_failure_warnings(caplog)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert f"workspace_id={_WORKSPACE_ID}" in message
+    assert "runtime_stage" not in message
+    assert "runtime_reason" not in message
+    assert "workflow_role" not in message
+    context = dict(triage.calls[0]["report"].diagnostic_context)
+    assert set(context) == {"error_type", "phase"}
+
+
+def test_an_unverified_identity_never_emits_the_shared_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING)
+    _patch_persistence(monkeypatch, bootstrap_evidence=None, with_bootstrap=True)
+    triage = RecordingTriage(result=_blocked_disposition())
+    error = _detailed_handoff_failure()
+
+    with pytest.raises(ExternalOperationFailedError):
+        _coordinate(level_one=_bootstrap_level_one(error), triage=triage)
+
+    assert triage.call_count == 0
+    assert _runtime_failure_warnings(caplog) == []
+
+
+# --- the establishment-scope annotation snapshot (issue #612) -----------------
+
+
+def test_the_failing_call_annotations_survive_scope_cleanup_once() -> None:
+    evidence = InvocationAttemptEvidence()
+    with (
+        pytest.raises(RuntimeError),
+        evidence.runtime_establishment_scope(
+            role=WorkflowRole.REVIEWER, runtime_context="session_initialization"
+        ),
+    ):
+        raise RuntimeError("the establishment failed")
+    annotations = evidence.consume_failure_annotations()
+    assert annotations.workflow_role is WorkflowRole.REVIEWER
+    assert annotations.runtime_context == "session_initialization"
+    # Consumed at most once: the slot is cleared on read.
+    assert evidence.consume_failure_annotations() == RuntimeFailureAnnotations()
+
+
+def test_a_later_failing_call_replaces_and_never_inherits_annotations() -> None:
+    evidence = InvocationAttemptEvidence()
+    with (
+        pytest.raises(RuntimeError),
+        evidence.runtime_establishment_scope(
+            role=WorkflowRole.REVIEWER, runtime_context="session_initialization"
+        ),
+    ):
+        raise RuntimeError("the reviewer establishment failed")
+    # A later Producer-only workspace-preparation call binds its own scope:
+    # the role is recorded without the initialization label, and its
+    # failure replaces — never inherits — the pending annotations.
+    with (
+        pytest.raises(RuntimeError),
+        evidence.runtime_establishment_scope(role=WorkflowRole.PRODUCER),
+    ):
+        raise RuntimeError("the workspace preparation failed")
+    annotations = evidence.consume_failure_annotations()
+    assert annotations.workflow_role is WorkflowRole.PRODUCER
+    assert annotations.runtime_context is None
+    assert evidence.consume_failure_annotations() == RuntimeFailureAnnotations()
+
+
+def test_a_normal_scope_exit_snapshots_nothing() -> None:
+    evidence = InvocationAttemptEvidence()
+    with evidence.runtime_establishment_scope(role=WorkflowRole.PRODUCER):
+        pass
+    assert evidence.consume_failure_annotations() == RuntimeFailureAnnotations()
+
+
+def test_malformed_scope_inputs_fail_closed() -> None:
+    evidence = InvocationAttemptEvidence()
+    with (
+        pytest.raises(TypeError),
+        evidence.runtime_establishment_scope(
+            role="producer"  # type: ignore[arg-type]
+        ),
+    ):
+        pass
+    with (
+        pytest.raises(TypeError),
+        evidence.runtime_establishment_scope(
+            role=WorkflowRole.PRODUCER, runtime_context="EVIL-CONTEXT-SENTINEL"
+        ),
+    ):
+        pass
+
+
+def test_a_suppressed_observation_context_never_changes_the_classification() -> None:
+    """The observation-refusal path deliberately severs its chain (``raise
+    ... from None`` inside its handler): the honored suppression keeps the
+    classified runtime error out of the workflow walk, so the prior
+    ``external_operation_failed`` code and ``effect_unclassified`` evidence
+    are preserved — while the safe observation detail rides the observation
+    seam's own warning (issue #612)."""
+    normalized = AgentRuntimeUnavailableError(
+        "unavailable before any effect",
+        failure_detail=AgentRuntimeFailureDetail(
+            operation="connect",
+            reason="connect_failed",
+            elapsed_ms=12,
+            diagnostic_owner="task_workflow_handoff",
+        ),
+    )
+    source_error = DetachedTurnObservationSourceError(
+        DetachedTurnObservationSourceError.ATTACHMENT_FAILED
+    )
+    # The pre-fix reachable shape: the normalized error sits in the implicit
+    # context of a ``from None`` raise.
+    source_error.__cause__ = None
+    source_error.__suppress_context__ = True
+    source_error.__context__ = normalized
+    refusal = ExternalOperationFailedError("the observation registration was refused")
+    refusal.__cause__ = source_error
+    bootstrap_error = ExternalOperationFailedError("the workspace-preparation dispatch failed")
+    bootstrap_error.__cause__ = refusal
+
+    assert (
+        coordinator._classify_failure_code(bootstrap_error)
+        is OperationalFailureCode.EXTERNAL_OPERATION_FAILED
+    )
+    assert (
+        coordinator._bootstrap_effect_evidence(bootstrap_error)
+        is FailureEffectEvidence.EFFECT_UNCLASSIFIED
+    )

@@ -33,7 +33,10 @@ from openorc.adapters.cline import (
     hub_evidence_family,
 )
 from openorc.adapters.cline import hub_observation as source_module
-from openorc.adapters.cline.errors import ClineBackendUncertainOutcomeError
+from openorc.adapters.cline.errors import (
+    ClineBackendUncertainOutcomeError,
+    ClineSdkOperationRejectedError,
+)
 from openorc.adapters.cline.hub_observation import (
     OPENORC_CLIENT_IDENTITY,
     ClineHubTurnObservationSource,
@@ -1299,3 +1302,37 @@ def test_recoverable_runtime_error_projects_only_safe_diagnostic_fields() -> Non
     assert events[0].recoverable is True
     assert "secret" not in repr(events)
     assert delivered == []
+
+
+def test_an_observation_source_failure_never_links_the_normalized_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The observation-refusal path keeps its prior classification: the typed
+    source error carries no cause and no context (issue #612), while the
+    safe observation detail rides the seam's own warning."""
+    caplog.set_level(logging.WARNING)
+    backend = FakeClineSdkBackend()
+    backend.queue_connect(ClineSdkOperationRejectedError("hub_connect_timeout"))
+    source = ClineHubTurnObservationSource(backend_factory=lambda: backend)
+
+    with pytest.raises(DetachedTurnObservationSourceError) as failed:
+        source.attach_connection(connection_id=_CONNECTION_ID, inputs=cast(Any, _Inputs()))
+
+    assert failed.value.reason == DetachedTurnObservationSourceError.ATTACHMENT_FAILED
+    # No normalized runtime error is reachable through the surfaced chain:
+    # the workflow failure walk can never see it, so the prior registration-
+    # refusal classification (external_operation_failed, effect unclassified)
+    # is preserved.
+    assert failed.value.__cause__ is None
+    assert failed.value.__context__ is None
+    # ``from None`` suppresses the implicit context; the workflow walk
+    # honors the suppression marker.
+    assert failed.value.__suppress_context__ is True
+    # The safe detail rides the seam's own warning, separately.
+    warnings = [r for r in caplog.records if "observation attachment failed" in r.getMessage()]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "runtime_stage=connect" in message
+    assert "runtime_reason=connect_timeout" in message
+    assert warnings[0].__dict__["openorc.runtime_failure_stage"] == "connect"
+    assert warnings[0].__dict__["openorc.runtime_failure_reason"] == "connect_timeout"

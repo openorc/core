@@ -128,3 +128,58 @@ def test_an_unbound_context_reports_unknown_identifiers_without_leaking(
     assert record["openorc.runtime_admission_stage"] == "bridge_lost"
     assert record["openorc.runtime_admission_reason"] == "unknown"
     assert record["openorc.runtime_admission_elapsed_ms"] == 251
+
+
+def test_the_optional_attempt_identity_is_carried_under_its_own_fields(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The committed attempt's OWN kind label and id ride their own bounded
+    fields (issue #612) — a bootstrap claim is never reshaped into a send
+    claim — and the receipt stays the positively recorded one."""
+    caplog.set_level(logging.WARNING)
+    with admission_diagnostic_context(
+        workspace_id=str(_WORKSPACE_ID),
+        task_id=str(_TASK_ID),
+        operation="planning_bootstrap_prepare",
+        receipt_id=str(_RECEIPT_ID),
+        attempt_kind="planning_bootstrap_claim",
+        attempt_id=str(_CLAIM_ID),
+    ):
+        emit_runtime_admission_uncertain(
+            stage="command_pending", reason="connect_timeout", elapsed_ms=7.6
+        )
+
+    warnings = _uncertain_warnings(caplog)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "attempt_kind=planning_bootstrap_claim" in message
+    assert f"attempt_id={_CLAIM_ID}" in message
+    assert f"receipt_id={_RECEIPT_ID}" in message
+    # The optional send-claim identity is absent and honestly renders unknown.
+    assert "send_claim_id=unknown" in message
+    record = warnings[0]
+    assert record.__dict__["openorc.original_attempt_kind"] == "planning_bootstrap_claim"
+    assert record.__dict__["openorc.original_attempt_id"] == str(_CLAIM_ID)
+    assert record.__dict__["openorc.detached_turn_receipt_id"] == str(_RECEIPT_ID)
+    assert "openorc.send_claim_id" not in record.__dict__
+
+
+def test_malformed_attempt_identity_fields_are_dropped(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING)
+    with admission_diagnostic_context(
+        workspace_id=str(_WORKSPACE_ID),
+        task_id=str(_TASK_ID),
+        operation="session_initialization",
+        attempt_kind="EVIL-KIND-SENTINEL",
+        attempt_id="not-a-uuid-at-all",
+    ):
+        emit_runtime_admission_uncertain(stage="bridge_lost", reason=None, elapsed_ms=1.0)
+
+    warnings = _uncertain_warnings(caplog)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "attempt_kind" not in message
+    assert "attempt_id" not in message
+    record = warnings[0]
+    assert "openorc.original_attempt_kind" not in record.__dict__
+    assert "openorc.original_attempt_id" not in record.__dict__

@@ -429,11 +429,49 @@ describe("hub event envelopes (subscribe_hub)", () => {
     expect(errorOf(bridge.frames, 2).data).toEqual({ kind: "sdk_operation_rejected", code: "invalid_payload" });
 
     // A pinned hub transport code on the subscription path classifies as
-    // the established uncertain outcome, with no invented code attached.
+    // the established uncertain outcome, carrying the bounded mapped
+    // transport reason of the observed evidence (issue #612) — the reason
+    // is transport diagnostic only, never delivery or refusal evidence.
     bridge.feed(`${requestLine(3, "subscribe_hub", { session_id: "s1" })}\n`);
     await until(() => (bridge.frames.some((frame) => frame["id"] === 3) ? true : undefined));
-    expect(errorOf(bridge.frames, 3).data).toEqual({ kind: "uncertain_outcome" });
+    expect(errorOf(bridge.frames, 3).data).toEqual({
+      kind: "uncertain_outcome",
+      diagnostic: { reason: "connection_closed" },
+    });
     expect(fake.callsOf("subscribe_hub").length).toBe(2);
+  });
+
+  it("carries bounded transport reasons on non-enqueue uncertain replies (issue #612)", async () => {
+    const fake = new FakeClineCoreClient();
+    fake.script("subscribe_hub", [
+      // A client-side dispatch timeout on a non-enqueue hub-command
+      // operation maps onto the closed reason vocabulary.
+      { error: hubTransportError("hub_command_timeout", 1006) },
+      // An evidence code inside the qualified vocabulary maps onto its
+      // bounded reason; a code outside it (or a non-safe shape) carries
+      // no diagnostic at all — absence is never fabricated as `unknown`.
+      { error: hubTransportError("hub_connect_failed", 1006) },
+      { error: { code: "HUB-EVIL-UPPER" } },
+    ]);
+    const bridge = await connectedBridge(fake);
+
+    bridge.feed(`${requestLine(2, "subscribe_hub", { session_id: "s1" })}\n`);
+    await until(() => (bridge.frames.some((frame) => frame["id"] === 2) ? true : undefined));
+    expect(errorOf(bridge.frames, 2).data).toEqual({
+      kind: "uncertain_outcome",
+      diagnostic: { reason: "command_timeout" },
+    });
+
+    bridge.feed(`${requestLine(3, "subscribe_hub", { session_id: "s1" })}\n`);
+    await until(() => (bridge.frames.some((frame) => frame["id"] === 3) ? true : undefined));
+    expect(errorOf(bridge.frames, 3).data).toEqual({
+      kind: "uncertain_outcome",
+      diagnostic: { reason: "connect_failed" },
+    });
+
+    bridge.feed(`${requestLine(4, "subscribe_hub", { session_id: "s1" })}\n`);
+    await until(() => (bridge.frames.some((frame) => frame["id"] === 4) ? true : undefined));
+    expect(errorOf(bridge.frames, 4).data).toEqual({ kind: "uncertain_outcome" });
   });
 });
 

@@ -58,10 +58,12 @@ export type WireBackendErrorData = {
   kind: WireBackendErrorKind;
   code?: string;
   close_code?: number;
-  /** Bounded admission diagnostic of an uncertain enqueue failure (issue
-   * #564): the last observed SDK step and the bounded failure reason. It is
-   * transport evidence only — never delivery, non-delivery, or Hub-acceptance
-   * evidence — and never carries raw native detail. */
+  /** Bounded diagnostic of an uncertain backend failure: for enqueue, the
+   * #564 admission pair (last observed SDK step + bounded failure reason);
+   * for other hub-command operations, the reason-only bounded transport
+   * diagnostic (issue #612). It is transport evidence only — never delivery,
+   * non-delivery, or Hub-acceptance evidence — and never carries raw native
+   * detail. */
   diagnostic?: WireAdmissionDiagnostic;
 };
 
@@ -93,9 +95,10 @@ export const ADMISSION_REASONS = [
 export type WireAdmissionReason = (typeof ADMISSION_REASONS)[number];
 
 /** The bounded `{stage, reason}` pair carried on uncertain enqueue
- * failures (issue #564). */
+ * failures (issue #564); a reason-only diagnostic (no stage) is carried on
+ * the uncertain replies of the other hub-command operations (issue #612). */
 export type WireAdmissionDiagnostic = {
-  stage: ObservedAdmissionStage;
+  stage?: ObservedAdmissionStage;
   reason: WireAdmissionReason;
 };
 
@@ -144,6 +147,25 @@ function enqueueAdmissionDiagnostic(error: unknown): WireAdmissionDiagnostic {
     stage: observedAdmissionStage(error),
     reason: ENQUEUE_ADMISSION_REASONS.get(safeCodeOf(error) ?? "") ?? "unknown",
   };
+}
+
+/** The bounded reason-only transport diagnostic of a non-enqueue uncertain
+ * reply (issue #612), when the native evidence code maps onto the closed
+ * qualified reason vocabulary. Absent when no qualified reason maps — no
+ * evidence is never fabricated as `unknown`. */
+function uncertainTransportDiagnostic(error: unknown): WireAdmissionDiagnostic | undefined {
+  const reason = ENQUEUE_ADMISSION_REASONS.get(safeCodeOf(error) ?? "");
+  return reason === undefined ? undefined : { reason };
+}
+
+/** The bounded uncertain-reply diagnostic of one hub-command operation:
+ * the full #564 admission pair for enqueue, the reason-only transport
+ * diagnostic otherwise (issue #612). */
+function hubCommandUncertainDiagnostic(operation: string, error: unknown): WireAdmissionDiagnostic | undefined {
+  if (operation === "enqueue") {
+    return enqueueAdmissionDiagnostic(error);
+  }
+  return uncertainTransportDiagnostic(error);
 }
 
 /** A classified backend failure, thrown by bridge operation handlers. */
@@ -259,8 +281,9 @@ export function classifyNativeError(operation: string, error: unknown): WireBack
       // A client-side dispatch timeout is never a Hub answer: the command
       // may already have been admitted, so the outcome stays uncertain.
       const data: WireBackendErrorData = { kind: "uncertain_outcome" };
-      if (operation === "enqueue") {
-        data.diagnostic = enqueueAdmissionDiagnostic(error);
+      const diagnostic = hubCommandUncertainDiagnostic(operation, error);
+      if (diagnostic !== undefined) {
+        data.diagnostic = diagnostic;
       }
       return new WireBackendError(data);
     }
@@ -269,8 +292,9 @@ export function classifyNativeError(operation: string, error: unknown): WireBack
       // admission and refusal are both unproven; downstream reconciles
       // against public reads instead of resending.
       const data: WireBackendErrorData = { kind: "uncertain_outcome" };
-      if (operation === "enqueue") {
-        data.diagnostic = enqueueAdmissionDiagnostic(error);
+      const diagnostic = hubCommandUncertainDiagnostic(operation, error);
+      if (diagnostic !== undefined) {
+        data.diagnostic = diagnostic;
       }
       return new WireBackendError(data);
     }
