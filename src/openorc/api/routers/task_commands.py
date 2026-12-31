@@ -40,7 +40,10 @@ from openorc.api.dependencies.application_errors import (
 from openorc.api.dependencies.authentication import authenticated_profile
 from openorc.api.dependencies.github_app_client import resolve_github_app_client
 from openorc.api.schemas.tasks import (
+    RepositoryIssueTaskConfirmationRequiredRead,
+    RepositoryIssueTaskCreateCommand,
     RepositoryIssueTaskCreatedRead,
+    RepositoryIssueTaskOutcomeRead,
     TaskCommandSnapshotRead,
     TaskStartCommand,
     TaskStartedRead,
@@ -97,7 +100,7 @@ def _command_snapshot_to_wire(task: Task) -> TaskCommandSnapshotRead:
 
 @router.post(
     _ISSUE_TASKS_PATH,
-    response_model=RepositoryIssueTaskCreatedRead,
+    response_model=RepositoryIssueTaskOutcomeRead,
     operation_id="create_repository_issue_task",
     responses=_COMMAND_RESPONSES,
 )
@@ -107,23 +110,40 @@ def create_repository_issue_task(
     workspace_id: UUID,
     repository_id: UUID,
     issue_id: UUID,
-) -> RepositoryIssueTaskCreatedRead:
+    command: RepositoryIssueTaskCreateCommand | None = None,
+) -> RepositoryIssueTaskOutcomeRead:
     """Intake one addressed GitHub issue as a Task (issue-level ``create_task``).
 
     Addressed by the exact issue projection UUID within the Workspace
     Repository. The command freshly revalidates the authenticated Owner's
-    exact Workspace/Repository authority and the full GitHub eligibility
-    (open issue, no blocking dependency, usable installation route, no
-    current Task for the stable identity, operational account) — an offered
-    action is not authorization, and intake requires no pre-existing Task
-    or state token. A successful intake creates a ``ready_to_plan`` Task
-    with the atomic ``task_created`` fact and never freezes a requirements
-    baseline or budget, never enqueues, and never begins planning. A
-    concurrent duplicate converges onto the existing current Task
-    (``created: false``), preserving exactly one current/non-archived Task
-    per GitHub issue.
+    exact Workspace/Repository authority and the hard GitHub eligibility
+    (open issue, usable installation route, no current Task for the stable
+    identity, operational account) — an offered action is not
+    authorization, and intake requires no pre-existing Task or state
+    token. Dependencies are advisory (issue #609): when GitHub reports a
+    positive count of open blockers (``warning: "outstanding"`` with
+    ``outstanding_count``) or the dependency status is explicitly unknown
+    (``warning: "unknown"``), the command returns the discriminated
+    ``confirmation_required`` outcome with the issue's native link and NO
+    Task — no task-created fact, no queue entry, no gate, no durable
+    override. The caller may cancel or re-invoke with the matching typed
+    ``dependencies_acknowledgement``; the re-invocation re-proves every
+    hard prerequisite freshly and requires an acknowledgement of the same
+    warning. A successful intake creates a ``ready_to_plan`` Task with the
+    atomic ``task_created`` fact and never freezes a requirements baseline
+    or budget, never enqueues, and never begins planning. A concurrent
+    duplicate converges onto the existing current Task (``created:``
+    ``false``), preserving exactly one current/non-archived Task per
+    GitHub issue.
     """
     settings: Settings = request.app.state.settings
+    acknowledgement = None
+    if command is not None and command.dependencies_acknowledgement is not None:
+        wire_acknowledgement = command.dependencies_acknowledgement
+        acknowledgement = task_intake.TaskDependencyAcknowledgement(
+            kind=task_intake.DependencyWarningKind(wire_acknowledgement.kind),
+            outstanding_count=wire_acknowledgement.outstanding_count,
+        )
     intake = task_intake.intake_repository_task_for_issue_projection_for_owner(
         get_database_pool(settings),
         resolve_github_app_client(settings),
@@ -131,8 +151,18 @@ def create_repository_issue_task(
         workspace_id=workspace_id,
         repository_id=repository_id,
         issue_id=issue_id,
+        dependencies_acknowledgement=acknowledgement,
     )
+    if isinstance(intake, task_intake.TaskIntakeConfirmationRequired):
+        warning = intake.warning
+        return RepositoryIssueTaskConfirmationRequiredRead(
+            outcome="confirmation_required",
+            warning=warning.kind.value,
+            outstanding_count=warning.outstanding_count,
+            issue_html_url=warning.issue_html_url,
+        )
     return RepositoryIssueTaskCreatedRead(
+        outcome="task_created",
         task=_command_snapshot_to_wire(intake.task),
         created=intake.created,
     )

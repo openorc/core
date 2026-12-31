@@ -16,9 +16,10 @@ start contract on its critical path:
   post-commit Task-queue wake, and never reserving sessions or claiming
   ``planning`` itself;
 - the typed non-start conditions: already-planning, queued, a durable projection
-  fingerprint, identity loss, blocked/closed issue — each fails closed
+  fingerprint drift, identity loss, closed issue — each fails closed
   WITHOUT a queue write and, for the precheck conditions, without any
-  GitHub call;
+  GitHub call; dependencies are advisory Create-Task input only (issue
+  #609): the start path never consults them;
 - structural feasibility from the complete required multiset: an impossible
   configuration is an actionable error, never a queue state;
 - the ONE bounded FIFO processor admits admissible candidates in durable
@@ -47,14 +48,12 @@ import pytest
 
 from openorc.adapters.github import (
     GitHubIssueObservation,
-    GitHubRelatedIssueObservation,
     GitHubRepositoryObservation,
 )
 from openorc.domain.tasks import TaskStatus
 from openorc.persistence.pool import DatabasePool
 from openorc.services import task_start
 from openorc.services.errors import ConflictError, InvalidCommandError, NotFoundError
-from openorc.services.task_intake import IssueBlockedEligibilityError
 from openorc.services.task_queue_wake import TaskQueueWakeSubmissionOutcome
 from openorc.services.task_start import (
     QueuedCandidateDisposition,
@@ -145,8 +144,8 @@ class ScriptedConnection:
 
     Handlers are consumed in registration order unless registered as
     repeating, so same-shaped statements with different scripted outcomes
-    (for example the dependency-mirror read in the freshness phase versus
-    the eligibility guard's read) script in call order.
+    (for example the freshness-phase reconcile read versus the eligibility
+    guard's read) script in call order.
     """
 
     def __init__(self) -> None:
@@ -390,10 +389,7 @@ class FakeGitHubAppClient:
     zero means a database transaction was open across external I/O.
     """
 
-    def __init__(
-        self, *, blocked_by: list[GitHubRelatedIssueObservation] | None = None, pool: Any = None
-    ) -> None:
-        self._blocked_by = blocked_by if blocked_by is not None else []
+    def __init__(self, *, pool: Any = None) -> None:
         self._pool = pool
         self.calls: list[str] = []
         self.active_connections_during_calls: list[int] = []
@@ -443,50 +439,10 @@ class FakeGitHubAppClient:
             milestone=None,
         )
 
-    def get_issue_blocked_by(
-        self,
-        *,
-        github_installation_id: int,
-        owner_login: str,
-        repository_name: str,
-        issue_number: int,
-    ) -> list[GitHubRelatedIssueObservation]:
-        self._record("blocked_by")
-        return self._blocked_by
-
-    def get_issue_parent(self, **_kwargs: Any) -> Any:
-        self._record("parent")
-        raise AssertionError("the start path performs no hierarchy synchronization")
-
-    def get_issue_sub_issues(self, **_kwargs: Any) -> Any:
-        self._record("sub_issues")
-        raise AssertionError("the start path performs no hierarchy synchronization")
-
-    def resolve_related_issue_endpoints(
-        self,
-        *,
-        github_installation_id: int,
-        local_github_repository_id: int,
-        fresh_owner_login: str,
-        fresh_repository_name: str,
-        related: list[GitHubRelatedIssueObservation],
-    ) -> list[Any]:
-        self._record("resolve_related_endpoints")
-        # Same-repository references reuse the local stable identity.
-        from openorc.adapters.github import GitHubRelatedIssueEndpoint
-
-        local_address = (
-            f"https://api.github.com/repos/{fresh_owner_login}/{fresh_repository_name}"
-        ).lower()
-        return [
-            GitHubRelatedIssueEndpoint(
-                github_repository_id=local_github_repository_id
-                if observation.repository_url.lower() == local_address
-                else 555,
-                github_issue_id=observation.github_issue_id,
-            )
-            for observation in related
-        ]
+    def get_issue_dependencies_summary(self, **_kwargs: Any) -> Any:
+        self._record("summary")
+        # Issue #609: the start path performs no dependency consultation.
+        raise AssertionError("the start path must never consult dependencies")
 
     def validate_installation_repository_access(self, **_kwargs: Any) -> Any:
         raise AssertionError("the service must not compose raw #58 validation operations")
@@ -544,11 +500,6 @@ def _script_baseline(conn: ScriptedConnection) -> None:
         _sql_lacks(_sql_has("from openorc.github_issues"), "for update", "update openorc"),
         _issue_projection_row(),
     )
-    conn.on_repeat(
-        _sql_lacks(_sql_has("from openorc.github_issue_dependencies"), "delete", "insert"), []
-    )
-    conn.on_repeat(_sql_has("delete from openorc.github_issue_dependencies"), [])
-    conn.on_repeat(_sql_has("insert into openorc.github_issue_dependencies"), [])
     conn.on_repeat(
         _role_is("producer")(_sql_has("workflow_role_bindings")), _binding_row("producer")
     )
@@ -733,13 +684,11 @@ def test_owner_start_only_queues_and_arranges_the_post_commit_wake() -> None:
     # Phase A closed before external I/O: every GitHub call saw zero checked
     # out pool connections.
     assert github.active_connections_during_calls == [0] * len(github.calls)
-    assert github.calls == [
-        "repository",
-        "issue",
-        "repository",
-        "blocked_by",
-        "resolve_related_endpoints",
-    ]
+    # Issue #609: the start path consults no dependencies — the fresh B3
+    # reconciliation is the only external read pair.
+    assert github.calls == ["repository", "issue"]
+    # And no dependency mirror SQL runs anywhere on the path.
+    assert not any("github_issue_dependencies" in sql for sql, _ in conn.executed)
 
 
 @pytest.mark.parametrize(
@@ -1002,23 +951,23 @@ def test_source_identity_loss_fails_closed() -> None:
     _assert_no_task_writes(conn)
 
 
-def test_blocked_issue_is_not_capacity_waiting() -> None:
+def test_a_dependency_change_never_blocks_start_or_fifo_admission() -> None:
+    """Issue #609: dependencies are advisory Create-Task input, never Start
+    or queue eligibility — even a durable projection that still carries the
+    legacy observation-evidence instants and even a positive reported
+    blocker (were one still readable) cannot prevent a start, and the start
+    path never consults any dependency provider or mirror."""
     conn = ScriptedConnection()
-    github = FakeGitHubAppClient(
-        blocked_by=[
-            GitHubRelatedIssueObservation(
-                github_issue_id=606,
-                repository_url="https://api.github.com/repos/octocat/repo",
-            )
-        ]
-    )
+    github = FakeGitHubAppClient()
     _script_success_start(conn)
+    _queue_page(conn, [])
 
-    with pytest.raises(IssueBlockedEligibilityError):
-        start_task_for_owner(_pool(conn), github, **_start_kwargs())
+    outcome = start_task_for_owner(_pool(conn), github, **_start_kwargs())
 
-    assert "blocked_by" in github.calls
-    _assert_no_task_writes(conn)
+    assert outcome.task.status is TaskStatus.QUEUED
+    assert "summary" not in github.calls
+    assert "blocked_by" not in github.calls
+    assert not any("github_issue_dependencies" in sql for sql, _ in conn.executed)
     _assert_no_session_reservations(conn)
 
 
@@ -1451,8 +1400,8 @@ def _script_success_start(
     )
     _script_occupancy(conn, occupancy if occupancy is not None else [])
     _script_events(conn)
-    # Fallback for other event vocabulary along the path (for example the
-    # dependency mirror's github-actor task_dependency_synced event).
+    # Fallback for other event vocabulary along the path (for example a
+    # github-actor reconciliation event).
     conn.on_repeat(_sql_has("insert into openorc.workflow_events"), _event_row("github", None))
     return row
 

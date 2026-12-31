@@ -333,6 +333,10 @@ def _reconciliation(*, issue_number: int, created: bool) -> Any:
         issue_state_changed=False,
         requirements_changed=False,
         previous_fingerprint=None if created else "a" * 64,
+        installation_id=uuid.uuid4(),
+        external_github_installation_id=123,
+        fresh_owner_login="octocat",
+        fresh_repository_name="hello-world",
         previous_state=None,
     )
 

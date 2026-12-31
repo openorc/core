@@ -3,8 +3,8 @@
 Covers the required behavioral matrix: target→capability routing per durable
 routing target; irrelevant/unsupported and unresolved-routing terminal
 handling; issue-family dispatch through the scoped issue reconciliation with
-NO Task intake (issue #233);
-relation fan-out over durable issue projections; repository-metadata
+NO Task intake (issue #233) and NO relationship reconciliation (issue #609);
+the relationship-only route accounted as a typed no-op; repository-metadata
 re-observation (including installation-scoped fan-out); canonical-PR
 reconciliation by stable identity; checks/push fan-out over the #606
 current-only work set with per-capability currentness revalidation; multi-route
@@ -330,8 +330,6 @@ class Harness:
         self.pool_fake = FakePool(conn)
         self.pool = cast(DatabasePool, self.pool_fake)
         self.issue_reconcile = RecordingCapability(self.pool_fake)
-        self.dependencies = RecordingCapability(self.pool_fake)
-        self.hierarchy = RecordingCapability(self.pool_fake)
         self.repository_observation = RecordingCapability(self.pool_fake)
         self.pull_request_reconcile = RecordingCapability(self.pool_fake)
         self.checks_projection = RecordingCapability(self.pool_fake)
@@ -343,9 +341,8 @@ class Harness:
 def harness_factory(monkeypatch: pytest.MonkeyPatch):
     def _make() -> Harness:
         harness = Harness(ScriptedConnection())
-        # The issue-state route reconciles only (issue #233): the recording
-        # fake stands in for the B3 issue reconciliation; its result carries
-        # the stable identity the dependency/hierarchy syncs re-address.
+        # The issue-state route reconciles only (issues #233, #609): the
+        # recording fake stands in for the B3 issue reconciliation.
         monkeypatch.setattr(
             github_webhook_dispatch.github_reconciliation,
             "reconcile_repository_issue",
@@ -353,16 +350,6 @@ def harness_factory(monkeypatch: pytest.MonkeyPatch):
         )
         harness.issue_reconcile.result = SimpleNamespace(
             issue=SimpleNamespace(identity=SimpleNamespace(github_issue_id=789))
-        )
-        monkeypatch.setattr(
-            github_webhook_dispatch.github_issue_relations,
-            "synchronize_repository_issue_dependencies",
-            harness.dependencies,
-        )
-        monkeypatch.setattr(
-            github_webhook_dispatch.github_issue_relations,
-            "synchronize_repository_issue_hierarchy",
-            harness.hierarchy,
         )
         monkeypatch.setattr(
             github_webhook_dispatch.github_reconciliation,
@@ -517,9 +504,9 @@ def test_issue_state_dispatch_invokes_the_scoped_reconciliation_only(
         for outcome in result.route_outcomes
     ] == [(_WORKSPACE_A, _REPOSITORY_A, "reconciled")]
     # Issue discovery is a UI/read-model concern (issue #233): the B3 issue
-    # reconciliation runs, then the relevant B4 relationship mirrors — and
-    # NOTHING creates a Task, records a task_created event, or issues any
-    # Owner/task command. No task-intake capability exists on this route.
+    # reconciliation runs and NOTHING else — issue #609 removes the
+    # relationship mirrors entirely, and no task-intake capability exists on
+    # this route.
     assert harness.issue_reconcile.calls == [
         {
             "workspace_id": _WORKSPACE_A,
@@ -527,22 +514,10 @@ def test_issue_state_dispatch_invokes_the_scoped_reconciliation_only(
             "issue_number": 42,
         }
     ]
-    assert harness.dependencies.calls == [
-        {
-            "workspace_id": _WORKSPACE_A,
-            "repository_id": _REPOSITORY_A,
-            "issue_number": 42,
-            "github_issue_id": 789,
-        }
-    ]
-    assert harness.hierarchy.calls == [
-        {
-            "workspace_id": _WORKSPACE_A,
-            "repository_id": _REPOSITORY_A,
-            "issue_number": 42,
-            "github_issue_id": 789,
-        }
-    ]
+    assert not any(
+        "github_issue_dependencies" in sql or "github_issue_hierarchy" in sql
+        for sql, _ in harness.conn.executed
+    )
 
 
 def test_an_issue_notification_reconciles_without_any_task_intake(harness_factory) -> None:
@@ -562,7 +537,6 @@ def test_an_issue_notification_reconciles_without_any_task_intake(harness_factor
     assert result.processed is True
     assert result.route_outcomes[0].status is GitHubWebhookDispatchRouteStatus.RECONCILED
     assert harness.issue_reconcile.calls != []
-    assert harness.dependencies.calls != []
 
 
 def test_an_absent_workspace_subject_typedly_declines_and_marks_the_delivery_processed(
@@ -647,7 +621,12 @@ def test_issue_state_uncertain_outcome_stays_uncertain_and_recoverable(harness_f
     assert result.route_outcomes[0].status is GitHubWebhookDispatchRouteStatus.FAILED_UNCERTAIN
 
 
-def test_issue_relations_dispatch_fans_out_over_tracked_issue_projections(harness_factory) -> None:
+def test_the_relationship_only_route_is_a_typed_accounted_noop(harness_factory) -> None:
+    """Issue #609: GitHub owns issue hierarchy and dependencies. A
+    relationship-only delivery is still accepted, deduplicated, routed, and
+    accounted on its authorized route — as a typed expected decline with
+    nothing outstanding — but it invokes no capability, reads no mirror,
+    and writes nothing."""
     harness = harness_factory()
     _script_delivery(
         harness.conn,
@@ -658,13 +637,6 @@ def test_issue_relations_dispatch_fans_out_over_tracked_issue_projections(harnes
         ),
     )
     _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)])
-    _script_issues(
-        harness.conn,
-        [
-            _issue_projection_row(_WORKSPACE_A, _REPOSITORY_A, 503, 42),
-            _issue_projection_row(_WORKSPACE_A, _REPOSITORY_A, 504, 43),
-        ],
-    )
     _script_processed(harness.conn, _DELIVERY_ID)
 
     result = github_webhook_dispatch.dispatch_github_webhook_delivery(
@@ -672,72 +644,13 @@ def test_issue_relations_dispatch_fans_out_over_tracked_issue_projections(harnes
     )
 
     assert result.processed is True
-    assert harness.dependencies.calls == [
-        {
-            "workspace_id": _WORKSPACE_A,
-            "repository_id": _REPOSITORY_A,
-            "issue_number": 42,
-            "github_issue_id": 503,
-        },
-        {
-            "workspace_id": _WORKSPACE_A,
-            "repository_id": _REPOSITORY_A,
-            "issue_number": 43,
-            "github_issue_id": 504,
-        },
-    ]
-    assert harness.hierarchy.calls == harness.dependencies.calls
-
-
-def test_issue_relations_with_no_tracked_issues_reconciles_nothing_and_marks_processed(
-    harness_factory,
-) -> None:
-    harness = harness_factory()
-    _script_delivery(
-        harness.conn,
-        _delivery_row(
-            event_name="issue_dependencies",
-            routing_target="issue_relations",
-            github_issue_number=None,
-        ),
+    assert result.route_outcomes[0].status is GitHubWebhookDispatchRouteStatus.DECLINED
+    assert harness.issue_reconcile.calls == []
+    assert harness.repository_observation.calls == []
+    assert not any(
+        "github_issue_dependencies" in sql or "github_issue_hierarchy" in sql
+        for sql, _ in harness.conn.executed
     )
-    _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)])
-    _script_issues(harness.conn, [])
-    _script_processed(harness.conn, _DELIVERY_ID)
-
-    result = github_webhook_dispatch.dispatch_github_webhook_delivery(
-        harness.pool, _github_client(), delivery_guid="guid-1"
-    )
-
-    assert result.processed is True
-    assert result.route_outcomes[0].status is GitHubWebhookDispatchRouteStatus.RECONCILED
-    assert harness.dependencies.calls == []
-    assert harness.hierarchy.calls == []
-
-
-def test_issue_relations_failure_fails_the_route_closed(harness_factory) -> None:
-    harness = harness_factory()
-    harness.dependencies._error = AuthorizationError("access lost")
-    _script_delivery(
-        harness.conn,
-        _delivery_row(
-            event_name="sub_issues",
-            routing_target="issue_relations",
-            github_issue_number=None,
-        ),
-    )
-    _script_routes(harness.conn, [_route_row(_WORKSPACE_A, _REPOSITORY_A)], unresolved_after=1)
-    _script_issues(harness.conn, [_issue_projection_row(_WORKSPACE_A, _REPOSITORY_A, 503, 42)])
-
-    result = github_webhook_dispatch.dispatch_github_webhook_delivery(
-        harness.pool, _github_client(), delivery_guid="guid-1"
-    )
-
-    assert result.processed is False
-    assert result.route_outcomes[0].status is GitHubWebhookDispatchRouteStatus.FAILED_KNOWN
-    # The hierarchy unit was never reached: the dependency unit failed the
-    # route closed and left the prior mirror byte-identical.
-    assert harness.hierarchy.calls == []
 
 
 def test_repository_metadata_dispatch_invokes_the_authoritative_observation(

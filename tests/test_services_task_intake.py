@@ -1,19 +1,32 @@
-"""Deterministic tests for the authoritative Task intake services (issue #60).
+"""Deterministic tests for the authoritative Task intake services (issue #609).
 
 A scripted SQL-connection seam plus a scripted GitHub adapter seam prove the
 intake contract on the critical path:
 
-- strict call ordering: fresh issue reconciliation, then the blocked-by
-  observation, then the final short creation transaction — and the
-  non-gating hierarchy sync strictly AFTER creation;
+- strict call ordering: the fresh B3 reconciliation (route resolution,
+  repository + issue reads), the current-Task pre-check, the ONE GraphQL
+  dependencies-summary consultation, the route revalidation, then the final
+  short creation transaction — and NO relationship mirror read, write, or
+  event anywhere;
 - no database transaction open across any external GitHub call;
-- the eligibility predicate: issue open, GitHub not blocked (a sub-issue /
-  parent present yet intake-eligible), route resolved, no current Task;
-- blocked / unobservable-blocking-state fail-closed classification;
+- the hard eligibility predicate: issue open, usable route, operational
+  account, no current Task for the stable identity;
+- the advisory dependency contract: known zero creates without warning
+  (including the all-closed-relationships case); a positive outstanding
+  count or explicitly unknown status returns the structured
+  confirmation_required decision with NO Task and creates nothing until a
+  matching acknowledgement is supplied; a changed warning is returned
+  fresh;
+- the summary answer is bound to the verified stable identities: a
+  well-formed answer for a different subject is a hard conflict no
+  acknowledgement can bypass;
+- the installation route is revalidated under lock before any warning and
+  again inside the creation transaction, with the account-deletion barrier
+  acquired before the repository lock;
 - duplicate/concurrent intake classified onto the existing current Task
-  (from re-read durable state, never the constraint name);
+  (from re-read durable state, never the constraint name), before and
+  during the consultation;
 - the immutable source baseline persisted on the created Task;
-- hierarchy-sync failure after creation never alters the intake result;
 - Workspace-scope fail-closed boundaries.
 
 No live GitHub or Postgres access.
@@ -31,15 +44,11 @@ import pytest
 
 from openorc.adapters.github import (
     GitHubAuthorizationRejectedError,
+    GitHubIssueDependenciesSummaryObservation,
     GitHubIssueObservation,
-    GitHubIssueParentObservation,
     GitHubOutcomeUncertainError,
-    GitHubRelatedIssueEndpoint,
-    GitHubRelatedIssueObservation,
     GitHubRepositoryObservation,
 )
-from openorc.adapters.github.transport import is_github_api_origin
-from openorc.domain.github_issue_relations import RelatedIssueEndpoint
 from openorc.domain.github_issues import (
     GitHubIssueIdentity,
     GitHubIssueProjection,
@@ -50,11 +59,16 @@ from openorc.persistence.pool import DatabasePool
 from openorc.services import task_intake
 from openorc.services.errors import (
     ConflictError,
-    ExternalOperationUncertainError,
     InvalidCommandError,
     NotFoundError,
+    StaleOperationError,
 )
-from openorc.services.task_intake import RepositoryTaskIntake
+from openorc.services.task_intake import (
+    DependencyWarningKind,
+    RepositoryTaskIntake,
+    TaskDependencyAcknowledgement,
+    TaskIntakeConfirmationRequired,
+)
 from tests.fakes.task_rows import task_row
 
 _OBSERVED = datetime(2026, 9, 26, 12, 0, 0, tzinfo=UTC)
@@ -66,9 +80,11 @@ _GITHUB_REPOSITORY_ID = 987654321
 _GITHUB_ISSUE_ID = 503
 _ISSUE_NUMBER = 42
 _FINGERPRINT = "a" * 64
+_ISSUE_HTML_URL = "https://github.com/octocat/hello-world/issues/42"
 _TASK_ID = uuid.uuid4()
 _STATE_TOKEN = uuid.uuid4()
 _INSTALLATION_ROUTE_ID = uuid.uuid4()
+_MOVED_INSTALLATION_ROUTE_ID = uuid.uuid4()
 
 
 class FakeCursor:
@@ -115,15 +131,21 @@ class ScriptedConnection:
 
 
 class FakePool:
-    """Pool fake tracking checked-out connections for the transaction proof."""
+    """Pool fake tracking checked-out connections for the transaction proof.
+
+    ``checkout_index`` increments per checkout, so two SQL executions
+    recorded under the same index provably ran inside the SAME transaction.
+    """
 
     def __init__(self, conn: ScriptedConnection) -> None:
         self._conn = conn
         self.active_connections = 0
+        self.checkout_index = 0
 
     def connection(self) -> Any:
         @contextmanager
         def managed() -> Iterator[ScriptedConnection]:
+            self.checkout_index += 1
             self.active_connections += 1
             try:
                 yield self._conn
@@ -141,33 +163,18 @@ def _pool(conn: ScriptedConnection) -> DatabasePool:
 
 
 class FakeGitHubAppClient:
-    def list_repository_open_issues(
-        self,
-        *,
-        github_installation_id: int,
-        owner_login: str,
-        repository_name: str,
-    ) -> Any:
-        raise AssertionError("this fake must not observe the open-issue listing")
-
-    """Scripted adapter fake recording call order and transaction safety."""
+    """Scripted adapter fake recording call order and forbidding retired reads."""
 
     def __init__(
         self,
         *,
-        blocked_by: list[GitHubRelatedIssueObservation],
-        parent: GitHubRelatedIssueEndpoint | None = None,
-        sub_issues: list[GitHubRelatedIssueObservation] | None = None,
+        summary: GitHubIssueDependenciesSummaryObservation | None = None,
+        summary_error: Exception | None = None,
         issue_error: Exception | None = None,
-        blocked_by_error: Exception | None = None,
-        parent_error: Exception | None = None,
     ) -> None:
-        self._blocked_by = blocked_by
-        self._parent = parent
-        self._sub_issues = sub_issues if sub_issues is not None else []
+        self._summary = summary
+        self._summary_error = summary_error
         self._issue_error = issue_error
-        self._blocked_by_error = blocked_by_error
-        self._parent_error = parent_error
         self.calls: list[str] = []
 
     def get_installation_repository(
@@ -203,7 +210,7 @@ class FakeGitHubAppClient:
             provider_updated_at=_OBSERVED,
             is_pull_request=False,
             state_reason=None,
-            html_url=f"https://github.com/octocat/hello-world/issues/{issue_number}",
+            html_url=_ISSUE_HTML_URL,
             provider_created_at=_OBSERVED,
             provider_closed_at=None,
             user=None,
@@ -212,80 +219,35 @@ class FakeGitHubAppClient:
             milestone=None,
         )
 
-    def get_issue_blocked_by(
+    def get_issue_dependencies_summary(
         self,
         *,
         github_installation_id: int,
         owner_login: str,
         repository_name: str,
         issue_number: int,
-    ) -> list[GitHubRelatedIssueObservation]:
-        self.calls.append("blocked_by")
-        if self._blocked_by_error is not None:
-            raise self._blocked_by_error
-        return self._blocked_by
+    ) -> GitHubIssueDependenciesSummaryObservation:
+        self.calls.append("summary")
+        if self._summary_error is not None:
+            raise self._summary_error
+        assert self._summary is not None
+        return self._summary
 
-    def get_issue_parent(
-        self,
-        *,
-        github_installation_id: int,
-        owner_login: str,
-        repository_name: str,
-        issue_number: int,
-    ) -> GitHubIssueParentObservation:
-        self.calls.append("parent")
-        if self._parent_error is not None:
-            raise self._parent_error
-        return GitHubIssueParentObservation(parent=self._parent)
+    # The retired relationship reads must never be composed.
+    def get_issue_blocked_by(self, **_kwargs: Any) -> Any:
+        raise AssertionError("the retired blocked-by listing must never be read")
 
-    def get_issue_sub_issues(
-        self,
-        *,
-        github_installation_id: int,
-        owner_login: str,
-        repository_name: str,
-        issue_number: int,
-    ) -> list[GitHubRelatedIssueObservation]:
-        self.calls.append("sub_issues")
-        return self._sub_issues
+    def get_issue_sub_issues(self, **_kwargs: Any) -> Any:
+        raise AssertionError("the retired sub-issue listing must never be read")
 
-    def resolve_related_issue_endpoints(
-        self,
-        *,
-        github_installation_id: int,
-        local_github_repository_id: int,
-        fresh_owner_login: str,
-        fresh_repository_name: str,
-        related: list[GitHubRelatedIssueObservation],
-    ) -> list[RelatedIssueEndpoint]:
-        self.calls.append("resolve_related_endpoints")
-        # The fake mirrors the adapter's owned URL semantics in miniature:
-        # same-repository references reuse the local stable ID with zero
-        # extra reads (no "resolve_repository" record); each distinct
-        # cross-repository reference records one resolution read; a
-        # non-API-origin reference cannot establish identity.
-        local_address = (
-            f"https://api.github.com/repos/{fresh_owner_login}/{fresh_repository_name}"
-        ).lower()
-        resolved: list[RelatedIssueEndpoint] = []
-        for observation in related:
-            if not is_github_api_origin(observation.repository_url):
-                raise GitHubOutcomeUncertainError(
-                    "the related issue's repository reference is not resolvable "
-                    "to a stable GitHub repository identity"
-                )
-            if observation.repository_url.lower() == local_address:
-                github_repository_id = local_github_repository_id
-            else:
-                self.calls.append("resolve_repository")
-                github_repository_id = 555
-            resolved.append(
-                RelatedIssueEndpoint(
-                    github_repository_id=github_repository_id,
-                    github_issue_id=observation.github_issue_id,
-                )
-            )
-        return resolved
+    def get_issue_parent(self, **_kwargs: Any) -> Any:
+        raise AssertionError("the retired parent read must never be invoked")
+
+    def resolve_related_issue_endpoints(self, **_kwargs: Any) -> Any:
+        raise AssertionError("the retired endpoint resolution must never be invoked")
+
+    def list_repository_open_issues(self, **_kwargs: Any) -> Any:
+        raise AssertionError("this fake must not observe the open-issue listing")
 
     def validate_installation_repository_access(self, **_kwargs: Any) -> Any:
         raise AssertionError("the service must not compose raw #58 validation operations")
@@ -318,6 +280,21 @@ class FakeGitHubAppClient:
         raise AssertionError("this fake must not compose user-write validation")
 
 
+def _summary(
+    *,
+    outstanding: int,
+    total: int,
+    github_repository_id: int = _GITHUB_REPOSITORY_ID,
+    github_issue_id: int = _GITHUB_ISSUE_ID,
+) -> GitHubIssueDependenciesSummaryObservation:
+    return GitHubIssueDependenciesSummaryObservation(
+        github_repository_id=github_repository_id,
+        github_issue_id=github_issue_id,
+        outstanding_blocked_by=outstanding,
+        total_blocked_by=total,
+    )
+
+
 def _ws_row() -> tuple[Any, ...]:
     return (_WORKSPACE_ID, _OWNER_PROFILE_ID, "platform", _OBSERVED, _OBSERVED, 5, "", None)
 
@@ -336,7 +313,7 @@ def _installation_row() -> tuple[Any, ...]:
     )
 
 
-def _repository_row() -> tuple[Any, ...]:
+def _repository_row(*, installation_id: uuid.UUID = _INSTALLATION_ROUTE_ID) -> tuple[Any, ...]:
     return (
         _REPOSITORY_ID,
         uuid.uuid4(),
@@ -349,7 +326,7 @@ def _repository_row() -> tuple[Any, ...]:
         "main",
         _OBSERVED,
         _OBSERVED,
-        _INSTALLATION_ROUTE_ID,
+        installation_id,
     )
 
 
@@ -368,7 +345,7 @@ def _issue_projection_row(state: str = "open") -> tuple[Any, ...]:
         _OBSERVED,
         _OBSERVED,
         None,
-        "https://github.com/octocat/hello-world/issues/42",
+        _ISSUE_HTML_URL,
         _OBSERVED,
         None,
         None,
@@ -409,7 +386,9 @@ def _event_row() -> tuple[Any, ...]:
     )
 
 
-def _script_write_phase(conn: ScriptedConnection) -> None:
+def _script_write_phase(
+    conn: ScriptedConnection, *, installation_id: uuid.UUID = _INSTALLATION_ROUTE_ID
+) -> None:
     """Script the composed write phase in its load-bearing order.
 
     Workspace read (derived-barrier ownership), the Profile ``FOR KEY
@@ -418,7 +397,7 @@ def _script_write_phase(conn: ScriptedConnection) -> None:
     """
     conn.on("from openorc.workspaces", _ws_row())
     conn.on("from openorc.profiles", (None, None, None))
-    conn.on("for update", _repository_row())
+    conn.on("for update", _repository_row(installation_id=installation_id))
 
 
 def _script_route_resolution(conn: ScriptedConnection) -> None:
@@ -428,75 +407,21 @@ def _script_route_resolution(conn: ScriptedConnection) -> None:
 
 
 def _script_reconciliation_write(conn: ScriptedConnection, *, state: str = "open") -> None:
-    _script_route_resolution(conn)  # intake step 1 resolves the route first
-    _script_route_resolution(conn)  # B3 reconciliation resolves it again
+    _script_route_resolution(conn)  # the B3 reconciliation resolves the route
     _script_write_phase(conn)
     conn.on("select", _issue_projection_row(state=state))  # locked projection read
     conn.on("update openorc.github_issues", _issue_projection_row(state=state))
 
 
-def _script_dependency_mirror(
-    conn: ScriptedConnection, *, durable_blockers: list[tuple[Any, ...]]
-) -> None:
-    _script_route_resolution(conn)  # the dependency unit resolves its own route
-    _script_write_phase(conn)
-    conn.on(
-        "select blocker_github_repository_id, blocker_github_issue_id from "
-        "openorc.github_issue_dependencies",
-        durable_blockers,
-    )
-    # The observation replaces the prior set; the change-only
-    # task_dependency_synced event write follows, and the successful sync
-    # commits the minimal observation evidence in the same transaction.
-    conn.on("delete from openorc.github_issue_dependencies", [])
-    for _ in durable_blockers:
-        conn.on("insert into openorc.github_issue_dependencies", [])
-    conn.on("update openorc.github_issues", None)
-    conn.on("insert into openorc.workflow_events", _event_row())
-
-
-def _script_creation(
-    conn: ScriptedConnection,
-    *,
-    current_task: tuple[Any, ...] | None,
-    insert_result: tuple[Any, ...] | None,
-) -> None:
-    _script_write_phase(conn)
-    conn.on(
-        "select blocker_github_repository_id, blocker_github_issue_id from "
-        "openorc.github_issue_dependencies",
-        [],
-    )
+def _script_current_task_check(conn: ScriptedConnection, *, task: tuple[Any, ...] | None) -> None:
     conn.on(
         "select id, workspace_id, repository_id, github_issue_id, github_issue_number",
-        current_task,
+        task,
     )
-    if insert_result is not None:
-        conn.on("insert into openorc.tasks", insert_result)
-        conn.on("insert into openorc.workflow_events", _event_row())
 
 
-def _script_hierarchy_after_creation(
-    conn: ScriptedConnection,
-    *,
-    child_rows: list[tuple[Any, ...]] | None = None,
-) -> None:
-    _script_route_resolution(conn)
-    _script_write_phase(conn)
-    conn.on("select parent_github_repository_id", None)
-    conn.on("delete from openorc.github_issue_hierarchy", [])
-    conn.on("insert into openorc.github_issue_hierarchy", [])
-    conn.on("update openorc.github_issues", None)
-    conn.on(
-        "select child_github_repository_id, child_github_issue_id from "
-        "openorc.github_issue_sub_issues",
-        child_rows if child_rows is not None else [],
-    )
-    # Any non-empty observed set replaces wholesale; the change-only
-    # task_relationship_synced event write follows either way.
-    conn.on("delete from openorc.github_issue_sub_issues", [])
-    for _ in child_rows or []:
-        conn.on("insert into openorc.github_issue_sub_issues", [])
+def _script_creation_insert(conn: ScriptedConnection) -> None:
+    conn.on("insert into openorc.tasks", _task_row())
     conn.on("insert into openorc.workflow_events", _event_row())
 
 
@@ -506,19 +431,27 @@ def _script_owner_boundary(conn: ScriptedConnection) -> None:
     conn.on("select id, project_id, workspace_id, github_repository_id", _repository_row())
 
 
-def _script_happy_path(conn: ScriptedConnection) -> None:
+def _script_zero_outcome_creation(conn: ScriptedConnection) -> None:
+    """The full zero-outstanding path: B3, pre-check, summary, then the
+    shared guard/decision transaction and the creation transaction."""
     _script_reconciliation_write(conn)
-    _script_dependency_mirror(conn, durable_blockers=[])
-    _script_creation(conn, current_task=None, insert_result=_task_row())
-    _script_hierarchy_after_creation(conn)
-    _script_route_resolution(conn)  # the hierarchy unit's own route resolution
+    _script_current_task_check(conn, task=None)
+    _script_write_phase(conn)  # the shared guard/decision transaction
+    _script_current_task_check(conn, task=None)
+    _script_write_phase(conn)  # the creation transaction
+    _script_current_task_check(conn, task=None)
+    _script_creation_insert(conn)
 
 
-def test_intake_eligible_issue_creates_one_task_without_a_baseline() -> None:
+def _insert_index(conn: ScriptedConnection) -> int:
+    return next(i for i, (sql, _) in enumerate(conn.executed) if "insert into openorc.tasks" in sql)
+
+
+def test_intake_with_zero_outstanding_dependencies_creates_one_task() -> None:
     conn = ScriptedConnection()
-    _script_happy_path(conn)
+    _script_zero_outcome_creation(conn)
     pool = _pool(conn)
-    github = FakeGitHubAppClient(blocked_by=[])
+    github = FakeGitHubAppClient(summary=_summary(outstanding=0, total=0))
     result = task_intake.intake_repository_task(
         pool,
         github,
@@ -526,50 +459,28 @@ def test_intake_eligible_issue_creates_one_task_without_a_baseline() -> None:
         repository_id=_REPOSITORY_ID,
         issue_number=_ISSUE_NUMBER,
     )
+    assert isinstance(result, RepositoryTaskIntake)
     assert result.created is True
     assert result.task.id == _TASK_ID
     # Issue discovery/intake creates NO source requirements baseline
     # (issue #233): Owner Start is the commitment point that freezes it.
-    assert result.task.source_requirements_fingerprint is None
-    # Critical-path ordering: fresh issue reads, then the blocked-by
-    # observation, and the hierarchy walk strictly AFTER creation.
-    assert github.calls[0] == "repository"
-    assert github.calls[1] == "issue"
-    first_blocked_by = github.calls.index("blocked_by")
-    first_parent = github.calls.index("parent")
-    insert_index = next(
-        i for i, (sql, _) in enumerate(conn.executed) if "insert into openorc.tasks" in sql
-    )
+    insert_index = _insert_index(conn)
     insert_params = conn.executed[insert_index][1]
     assert insert_params is not None
-    # The INSERT itself carries a NULL baseline.
     assert insert_params[5] is None
-    assert insert_index > 0
-    assert first_blocked_by < first_parent
+    # Critical-path ordering: the B3 repository + issue reads, then the ONE
+    # dependencies-summary consultation. No relationship listing, parent
+    # read, or related-endpoint resolution is ever composed (the fake's
+    # retired reads raise).
+    assert github.calls == ["repository", "issue", "summary"]
 
 
-def test_an_issue_with_parent_and_sub_issues_remains_intake_eligible() -> None:
+def test_all_closed_relationships_are_a_known_zero_outstanding_count() -> None:
+    """The outstanding scalar count, not the open+closed total, is advisory."""
     conn = ScriptedConnection()
-    _script_reconciliation_write(conn)
-    _script_dependency_mirror(conn, durable_blockers=[])
-    _script_creation(conn, current_task=None, insert_result=_task_row())
-    _script_hierarchy_after_creation(
-        conn,
-        child_rows=[(555, 2)],
-    )
-    _script_route_resolution(conn)  # hierarchy unit resolves its own route
+    _script_zero_outcome_creation(conn)
     pool = _pool(conn)
-    github = FakeGitHubAppClient(
-        blocked_by=[],
-        parent=GitHubRelatedIssueEndpoint(github_repository_id=555, github_issue_id=1),
-        sub_issues=[
-            GitHubRelatedIssueObservation(
-                github_issue_id=2,
-                # The documented REST API-form repository_url.
-                repository_url="https://api.github.com/repos/octocat/other-repo",
-            )
-        ],
-    )
+    github = FakeGitHubAppClient(summary=_summary(outstanding=0, total=5))
     result = task_intake.intake_repository_task(
         pool,
         github,
@@ -577,96 +488,221 @@ def test_an_issue_with_parent_and_sub_issues_remains_intake_eligible() -> None:
         repository_id=_REPOSITORY_ID,
         issue_number=_ISSUE_NUMBER,
     )
-    # Hierarchy is categorically absent from the eligibility predicate.
+    assert isinstance(result, RepositoryTaskIntake)
     assert result.created is True
 
 
-def test_a_github_blocked_issue_cannot_create_a_task() -> None:
+def test_a_positive_outstanding_count_requires_confirmation_and_creates_nothing() -> None:
     conn = ScriptedConnection()
     _script_reconciliation_write(conn)
-    _script_dependency_mirror(
-        conn,
-        durable_blockers=[(999999, 7)],  # the fresh observation mirrors a blocker
-    )
+    _script_current_task_check(conn, task=None)
+    _script_write_phase(conn)  # the route revalidation before the warning
+    _script_current_task_check(conn, task=None)  # still no current Task
     pool = _pool(conn)
-    github = FakeGitHubAppClient(
-        blocked_by=[
-            GitHubRelatedIssueObservation(
-                github_issue_id=7,
-                # The documented REST API-form repository_url (same repo).
-                repository_url="https://api.github.com/repos/octocat/repo",
-            )
-        ],
+    github = FakeGitHubAppClient(summary=_summary(outstanding=2, total=2))
+    outcome = task_intake.intake_repository_task(
+        pool,
+        github,
+        workspace_id=_WORKSPACE_ID,
+        repository_id=_REPOSITORY_ID,
+        issue_number=_ISSUE_NUMBER,
     )
-    with pytest.raises(ConflictError, match="blocked"):
-        task_intake.intake_repository_task(
-            pool,
-            github,
-            workspace_id=_WORKSPACE_ID,
-            repository_id=_REPOSITORY_ID,
-            issue_number=_ISSUE_NUMBER,
-        )
+    assert isinstance(outcome, TaskIntakeConfirmationRequired)
+    assert outcome.warning.kind is DependencyWarningKind.OUTSTANDING
+    assert outcome.warning.outstanding_count == 2
+    assert outcome.warning.issue_html_url == _ISSUE_HTML_URL
+    # The advisory decision is normal, not durable state: no Task insert, no
+    # task_created event.
+    assert not any("insert into openorc.tasks" in sql for sql, _ in conn.executed)
+    assert not any("insert into openorc.workflow_events" in sql for sql, _ in conn.executed)
+
+
+def test_an_unobservable_summary_is_explicitly_unknown_and_requires_confirmation() -> None:
+    conn = ScriptedConnection()
+    _script_reconciliation_write(conn)
+    _script_current_task_check(conn, task=None)
+    _script_write_phase(conn)  # the route revalidation before the warning
+    _script_current_task_check(conn, task=None)  # still no current Task
+    pool = _pool(conn)
+    github = FakeGitHubAppClient(summary_error=GitHubOutcomeUncertainError("unknown outcome"))
+    outcome = task_intake.intake_repository_task(
+        pool,
+        github,
+        workspace_id=_WORKSPACE_ID,
+        repository_id=_REPOSITORY_ID,
+        issue_number=_ISSUE_NUMBER,
+    )
+    assert isinstance(outcome, TaskIntakeConfirmationRequired)
+    assert outcome.warning.kind is DependencyWarningKind.UNKNOWN
+    assert outcome.warning.outstanding_count is None
+    assert outcome.warning.issue_html_url == _ISSUE_HTML_URL
     assert not any("insert into openorc.tasks" in sql for sql, _ in conn.executed)
 
 
-def test_a_documented_api_form_repository_url_is_resolved_not_rejected() -> None:
-    """Regression: GitHub's documented REST ``repository_url`` shape resolves.
-
-    GitHub REST issue objects carry ``repository_url`` as
-    ``https://api.github.com/repos/{owner}/{repo}``; the blocked-by mirror
-    must accept that documented shape (not a browser-style github.com URL)
-    and derive the blocked state from the resolved endpoints.
-    """
+def test_a_rate_limited_summary_is_unknown_and_requires_confirmation() -> None:
     conn = ScriptedConnection()
     _script_reconciliation_write(conn)
-    _script_dependency_mirror(
-        conn,
-        durable_blockers=[(555, 7)],  # resolved endpoint mirrored durably
-    )
+    _script_current_task_check(conn, task=None)
+    _script_write_phase(conn)
+    _script_current_task_check(conn, task=None)
     pool = _pool(conn)
-    github = FakeGitHubAppClient(
-        blocked_by=[
-            GitHubRelatedIssueObservation(
-                github_issue_id=7,
-                repository_url="https://api.github.com/repos/octocat/repo",
-            )
-        ],
+    github = FakeGitHubAppClient(summary_error=GitHubAuthorizationRejectedError("limited"))
+    outcome = task_intake.intake_repository_task(
+        pool,
+        github,
+        workspace_id=_WORKSPACE_ID,
+        repository_id=_REPOSITORY_ID,
+        issue_number=_ISSUE_NUMBER,
     )
-    with pytest.raises(ConflictError, match="blocked"):
-        task_intake.intake_repository_task(
-            pool,
-            github,
-            workspace_id=_WORKSPACE_ID,
-            repository_id=_REPOSITORY_ID,
-            issue_number=_ISSUE_NUMBER,
-        )
-    # The blocked state is derived from the resolved endpoint, never from
-    # the mutable URL text, and no Task is created.
+    # The dependency-only observation failure is acknowledgeable because all
+    # independent hard prerequisites (issue, route, identity) were already
+    # established by the fresh B3 reconciliation.
+    assert isinstance(outcome, TaskIntakeConfirmationRequired)
+    assert outcome.warning.kind is DependencyWarningKind.UNKNOWN
+
+
+def test_an_outstanding_acknowledgement_creates_the_task_after_a_fresh_consultation() -> None:
+    conn = ScriptedConnection()
+    _script_zero_outcome_creation_with_warning_confirmed(conn)
+    pool = _pool(conn)
+    github = FakeGitHubAppClient(summary=_summary(outstanding=2, total=2))
+    result = task_intake.intake_repository_task(
+        pool,
+        github,
+        workspace_id=_WORKSPACE_ID,
+        repository_id=_REPOSITORY_ID,
+        issue_number=_ISSUE_NUMBER,
+        dependencies_acknowledgement=TaskDependencyAcknowledgement(
+            kind=DependencyWarningKind.OUTSTANDING, outstanding_count=2
+        ),
+    )
+    assert isinstance(result, RepositoryTaskIntake)
+    assert result.created is True
+    # The consultation re-ran freshly on this invocation.
+    assert github.calls == ["repository", "issue", "summary"]
+
+
+def _script_zero_outcome_creation_with_warning_confirmed(conn: ScriptedConnection) -> None:
+    """B3, pre-check, summary, route revalidation, re-check, confirmed create."""
+    _script_reconciliation_write(conn)
+    _script_current_task_check(conn, task=None)
+    _script_write_phase(conn)  # the standalone route revalidation
+    _script_current_task_check(conn, task=None)  # the warning-path re-check
+    _script_write_phase(conn)  # the creation transaction
+    _script_current_task_check(conn, task=None)
+    _script_creation_insert(conn)
+
+
+def test_an_unknown_acknowledgement_creates_the_task() -> None:
+    conn = ScriptedConnection()
+    _script_zero_outcome_creation_with_warning_confirmed(conn)
+    pool = _pool(conn)
+    github = FakeGitHubAppClient(summary_error=GitHubOutcomeUncertainError("unknown outcome"))
+    result = task_intake.intake_repository_task(
+        pool,
+        github,
+        workspace_id=_WORKSPACE_ID,
+        repository_id=_REPOSITORY_ID,
+        issue_number=_ISSUE_NUMBER,
+        dependencies_acknowledgement=TaskDependencyAcknowledgement(
+            kind=DependencyWarningKind.UNKNOWN
+        ),
+    )
+    assert isinstance(result, RepositoryTaskIntake)
+    assert result.created is True
+
+
+def test_a_mismatched_outstanding_acknowledgement_returns_the_new_warning() -> None:
+    conn = ScriptedConnection()
+    _script_reconciliation_write(conn)
+    _script_current_task_check(conn, task=None)
+    _script_write_phase(conn)
+    _script_current_task_check(conn, task=None)
+    pool = _pool(conn)
+    github = FakeGitHubAppClient(summary=_summary(outstanding=2, total=2))
+    outcome = task_intake.intake_repository_task(
+        pool,
+        github,
+        workspace_id=_WORKSPACE_ID,
+        repository_id=_REPOSITORY_ID,
+        issue_number=_ISSUE_NUMBER,
+        dependencies_acknowledgement=TaskDependencyAcknowledgement(
+            kind=DependencyWarningKind.OUTSTANDING, outstanding_count=3
+        ),
+    )
+    # The caller acknowledged a different count than the fresh observation:
+    # the current warning is returned, never silently accepted.
+    assert isinstance(outcome, TaskIntakeConfirmationRequired)
+    assert outcome.warning.outstanding_count == 2
     assert not any("insert into openorc.tasks" in sql for sql, _ in conn.executed)
 
 
-def test_a_browser_style_repository_url_fails_the_observation_closed() -> None:
-    """A non-API-origin reference is not the documented shape: fail closed.
-
-    The adapter classifies the unresolvable reference as an uncertain
-    outcome; the service translates it and the unit fails closed.
-    """
+def test_an_outstanding_acknowledgement_cannot_cover_an_unknown_warning() -> None:
     conn = ScriptedConnection()
     _script_reconciliation_write(conn)
-    _script_route_resolution(conn)  # dependency unit's route resolution
+    _script_current_task_check(conn, task=None)
+    _script_write_phase(conn)
+    _script_current_task_check(conn, task=None)
     pool = _pool(conn)
-    github = FakeGitHubAppClient(
-        blocked_by=[
-            GitHubRelatedIssueObservation(
-                github_issue_id=7,
-                repository_url="https://github.com/octocat/repo",
-            )
-        ],
+    github = FakeGitHubAppClient(summary_error=GitHubOutcomeUncertainError("unknown outcome"))
+    outcome = task_intake.intake_repository_task(
+        pool,
+        github,
+        workspace_id=_WORKSPACE_ID,
+        repository_id=_REPOSITORY_ID,
+        issue_number=_ISSUE_NUMBER,
+        dependencies_acknowledgement=TaskDependencyAcknowledgement(
+            kind=DependencyWarningKind.OUTSTANDING, outstanding_count=1
+        ),
     )
-    with pytest.raises(
-        ExternalOperationUncertainError,
-        match="outcome of the GitHub relationship observation is unknown",
+    assert isinstance(outcome, TaskIntakeConfirmationRequired)
+    assert outcome.warning.kind is DependencyWarningKind.UNKNOWN
+    assert not any("insert into openorc.tasks" in sql for sql, _ in conn.executed)
+
+
+def test_a_well_formed_summary_for_a_different_subject_is_a_hard_conflict() -> None:
+    """An answered query addressing another subject contradicts B3's identity."""
+    for github_issue_id, github_repository_id in (
+        (999, _GITHUB_REPOSITORY_ID),
+        (_GITHUB_ISSUE_ID, 111),
     ):
+        conn = ScriptedConnection()
+        _script_reconciliation_write(conn)
+        _script_current_task_check(conn, task=None)
+        pool = _pool(conn)
+        github = FakeGitHubAppClient(
+            summary=_summary(
+                outstanding=0,
+                total=0,
+                github_repository_id=github_repository_id,
+                github_issue_id=github_issue_id,
+            )
+        )
+        # Even a fully explicit unknown acknowledgement cannot authorize
+        # creation past the mismatch.
+        with pytest.raises(ConflictError, match="different stable issue identity"):
+            task_intake.intake_repository_task(
+                pool,
+                github,
+                workspace_id=_WORKSPACE_ID,
+                repository_id=_REPOSITORY_ID,
+                issue_number=_ISSUE_NUMBER,
+                dependencies_acknowledgement=TaskDependencyAcknowledgement(
+                    kind=DependencyWarningKind.UNKNOWN
+                ),
+            )
+        assert not any("insert into openorc.tasks" in sql for sql, _ in conn.executed)
+
+
+def test_a_replaced_route_fails_the_unacknowledged_warning_path_stale() -> None:
+    """A warning never discloses a count obtained through a superseded route."""
+    conn = ScriptedConnection()
+    _script_reconciliation_write(conn)
+    _script_current_task_check(conn, task=None)
+    _script_write_phase(conn, installation_id=_MOVED_INSTALLATION_ROUTE_ID)
+    pool = _pool(conn)
+    github = FakeGitHubAppClient(summary=_summary(outstanding=2, total=2))
+    with pytest.raises(StaleOperationError, match="route"):
         task_intake.intake_repository_task(
             pool,
             github,
@@ -677,27 +713,33 @@ def test_a_browser_style_repository_url_fails_the_observation_closed() -> None:
     assert not any("insert into openorc.tasks" in sql for sql, _ in conn.executed)
 
 
-def test_same_repository_references_reuse_the_known_stable_id() -> None:
-    """Same-repo edges need zero extra adapter reads (the rev-6 contract)."""
+def test_a_replaced_route_fails_the_confirmed_creation_path_stale() -> None:
     conn = ScriptedConnection()
     _script_reconciliation_write(conn)
-    _script_dependency_mirror(conn, durable_blockers=[])
-    _script_creation(conn, current_task=None, insert_result=_task_row())
-    _script_hierarchy_after_creation(
-        conn,
-        child_rows=[(555, 7)],  # same-repo child resolves to the local ID
-    )
-    _script_route_resolution(conn)  # hierarchy unit resolves its own route
+    _script_current_task_check(conn, task=None)
+    _script_write_phase(conn, installation_id=_MOVED_INSTALLATION_ROUTE_ID)
     pool = _pool(conn)
-    github = FakeGitHubAppClient(
-        blocked_by=[],
-        sub_issues=[
-            GitHubRelatedIssueObservation(
-                github_issue_id=7,
-                repository_url="https://api.github.com/repos/octocat/repo",
-            )
-        ],
-    )
+    github = FakeGitHubAppClient(summary=_summary(outstanding=2, total=2))
+    with pytest.raises(StaleOperationError, match="route"):
+        task_intake.intake_repository_task(
+            pool,
+            github,
+            workspace_id=_WORKSPACE_ID,
+            repository_id=_REPOSITORY_ID,
+            issue_number=_ISSUE_NUMBER,
+            dependencies_acknowledgement=TaskDependencyAcknowledgement(
+                kind=DependencyWarningKind.OUTSTANDING, outstanding_count=2
+            ),
+        )
+    assert not any("insert into openorc.tasks" in sql for sql, _ in conn.executed)
+
+
+def test_a_current_task_converges_before_any_consultation() -> None:
+    conn = ScriptedConnection()
+    _script_reconciliation_write(conn)
+    _script_current_task_check(conn, task=_task_row())
+    pool = _pool(conn)
+    github = FakeGitHubAppClient(summary=_summary(outstanding=2, total=2))
     result = task_intake.intake_repository_task(
         pool,
         github,
@@ -705,41 +747,85 @@ def test_same_repository_references_reuse_the_known_stable_id() -> None:
         repository_id=_REPOSITORY_ID,
         issue_number=_ISSUE_NUMBER,
     )
-    assert result.created is True
-    # Resolution is delegated to the adapter exactly once; the same-repository
-    # fast path inside it reused the local stable ID with zero cross-repo
-    # resolution reads.
-    assert "resolve_related_endpoints" in github.calls
-    assert "resolve_repository" not in github.calls
+    # The duplicate converges onto the winner without paying the advisory
+    # cost: no consultation, no warning, no creation.
+    assert isinstance(result, RepositoryTaskIntake)
+    assert result.created is False
+    assert result.task.id == _TASK_ID
+    assert github.calls == ["repository", "issue"]
 
 
-def test_an_unobservable_blocking_state_fails_intake_closed() -> None:
+def test_a_current_task_appearing_during_the_consultation_converges_without_a_warning() -> None:
     conn = ScriptedConnection()
     _script_reconciliation_write(conn)
-    # The dependency unit fails on its observation, before any write; only
-    # its own route resolution is consumed first.
-    _script_route_resolution(conn)
+    _script_current_task_check(conn, task=None)
+    _script_write_phase(conn)  # the route revalidation
+    _script_current_task_check(conn, task=_task_row())  # appeared in flight
     pool = _pool(conn)
-    github = FakeGitHubAppClient(
-        blocked_by=[],
-        blocked_by_error=GitHubOutcomeUncertainError("unknown outcome"),
+    github = FakeGitHubAppClient(summary=_summary(outstanding=2, total=2))
+    result = task_intake.intake_repository_task(
+        pool,
+        github,
+        workspace_id=_WORKSPACE_ID,
+        repository_id=_REPOSITORY_ID,
+        issue_number=_ISSUE_NUMBER,
     )
-    with pytest.raises(ExternalOperationUncertainError):
-        task_intake.intake_repository_task(
-            pool,
-            github,
-            workspace_id=_WORKSPACE_ID,
-            repository_id=_REPOSITORY_ID,
-            issue_number=_ISSUE_NUMBER,
-        )
+    assert isinstance(result, RepositoryTaskIntake)
+    assert result.created is False
     assert not any("insert into openorc.tasks" in sql for sql, _ in conn.executed)
+
+
+def test_the_route_guard_and_the_warning_decision_share_one_transaction() -> None:
+    """The account barrier, the repository route lock, and the warning
+    decision run inside ONE checked-out transaction: a route rebind or
+    account revocation cannot commit between the guard and the returned
+    decision (issue #609 review)."""
+    conn = ScriptedConnection()
+    _script_reconciliation_write(conn)
+    _script_current_task_check(conn, task=None)
+    _script_write_phase(conn)  # the shared guard/decision transaction
+    _script_current_task_check(conn, task=None)
+    pool_fake = FakePool(conn)
+    records: list[tuple[int, str]] = []
+    original_execute = conn.execute
+
+    def recording_execute(sql: str, params: Any = None) -> Any:
+        result = original_execute(sql, params)
+        records.append((pool_fake.checkout_index, " ".join(sql.split()).lower()))
+        return result
+
+    conn.execute = recording_execute  # type: ignore[method-assign]
+    github = FakeGitHubAppClient(summary=_summary(outstanding=2, total=2))
+    outcome = task_intake.intake_repository_task(
+        cast(DatabasePool, pool_fake),
+        github,
+        workspace_id=_WORKSPACE_ID,
+        repository_id=_REPOSITORY_ID,
+        issue_number=_ISSUE_NUMBER,
+    )
+    assert isinstance(outcome, TaskIntakeConfirmationRequired)
+    assert outcome.warning.outstanding_count == 2
+    # The decision transaction's route guard (`for update`) and its
+    # current-Task recheck ran under the SAME checkout index — one
+    # transaction held through the warning decision.
+    guard_records = [record for record in records if "for update" in record[1]]
+    decision_guard = guard_records[-1]
+    decision_recheck = records[-1]
+    assert "for update" in decision_guard[1]
+    assert "from openorc.tasks" in decision_recheck[1]
+    assert decision_guard[0] == decision_recheck[0]
+    # The shared decision transaction is a distinct, dedicated checkout —
+    # never the B3 reconciliation's own write phase.
+    assert decision_guard[0] != guard_records[0][0]
+    # The pool is fully released afterwards.
+    assert pool_fake.active_connections == 0
 
 
 def test_a_closed_issue_is_not_startable() -> None:
     conn = ScriptedConnection()
     _script_reconciliation_write(conn, state="closed")
     pool = _pool(conn)
-    github = FakeGitHubAppClient(blocked_by=[])
+    github = FakeGitHubAppClient(summary=_summary(outstanding=0, total=0))
     with pytest.raises(NotFoundError, match="not open"):
         task_intake.intake_repository_task(
             pool,
@@ -751,53 +837,13 @@ def test_a_closed_issue_is_not_startable() -> None:
     assert not any("insert into openorc.tasks" in sql for sql, _ in conn.executed)
 
 
-def test_a_duplicate_intake_converges_on_the_existing_current_task() -> None:
-    conn = ScriptedConnection()
-    _script_reconciliation_write(conn)
-    _script_dependency_mirror(conn, durable_blockers=[])
-    # The creation phase's current-Task re-check finds the concurrent winner.
-    _script_creation(conn, current_task=_task_row(), insert_result=None)
-    _script_hierarchy_after_creation(conn)
-    pool = _pool(conn)
-    github = FakeGitHubAppClient(blocked_by=[])
-    result = task_intake.intake_repository_task(
-        pool,
-        github,
-        workspace_id=_WORKSPACE_ID,
-        repository_id=_REPOSITORY_ID,
-        issue_number=_ISSUE_NUMBER,
-    )
-    assert result.created is False
-    assert result.task.id == _TASK_ID
-
-
-def test_hierarchy_sync_failure_after_creation_never_alters_the_intake_result() -> None:
-    conn = ScriptedConnection()
-    _script_happy_path(conn)
-    pool = _pool(conn)
-    github = FakeGitHubAppClient(
-        blocked_by=[], parent_error=GitHubAuthorizationRejectedError("denied")
-    )
-    result = task_intake.intake_repository_task(
-        pool,
-        github,
-        workspace_id=_WORKSPACE_ID,
-        repository_id=_REPOSITORY_ID,
-        issue_number=_ISSUE_NUMBER,
-    )
-    # The intake was already determined and committed: the hierarchy failure
-    # is swallowed (non-gating), and the Task is returned.
-    assert result.created is True
-    assert result.task.id == _TASK_ID
-
-
 def test_an_unconfigured_route_fails_intake_closed() -> None:
     conn = ScriptedConnection()
     repository_row = list(_repository_row())
     repository_row[11] = None  # no configured github installation route
     conn.on("select id, project_id, workspace_id, github_repository_id", tuple(repository_row))
     pool = _pool(conn)
-    github = FakeGitHubAppClient(blocked_by=[])
+    github = FakeGitHubAppClient(summary=_summary(outstanding=0, total=0))
     with pytest.raises(NotFoundError, match="route"):
         task_intake.intake_repository_task(
             pool,
@@ -812,7 +858,7 @@ def test_an_unconfigured_route_fails_intake_closed() -> None:
 def test_malformed_commands_are_classified_before_any_state_is_touched() -> None:
     conn = ScriptedConnection()
     pool = _pool(conn)
-    github = FakeGitHubAppClient(blocked_by=[])
+    github = FakeGitHubAppClient(summary=_summary(outstanding=0, total=0))
     with pytest.raises(InvalidCommandError):
         task_intake.intake_repository_task(
             pool,
@@ -833,12 +879,33 @@ def test_malformed_commands_are_classified_before_any_state_is_touched() -> None
     assert github.calls == []
 
 
+def test_malformed_acknowledgements_are_classified_before_any_state_is_touched() -> None:
+    conn = ScriptedConnection()
+    pool = _pool(conn)
+    github = FakeGitHubAppClient(summary=_summary(outstanding=0, total=0))
+    with pytest.raises(InvalidCommandError):
+        task_intake.intake_repository_task(
+            pool,
+            github,
+            workspace_id=_WORKSPACE_ID,
+            repository_id=_REPOSITORY_ID,
+            issue_number=_ISSUE_NUMBER,
+            dependencies_acknowledgement="confirmed",  # type: ignore[arg-type]
+        )
+    with pytest.raises(InvalidCommandError):
+        TaskDependencyAcknowledgement(kind=DependencyWarningKind.OUTSTANDING)
+    with pytest.raises(InvalidCommandError):
+        TaskDependencyAcknowledgement(kind=DependencyWarningKind.UNKNOWN, outstanding_count=1)
+    assert conn.executed == []
+    assert github.calls == []
+
+
 def test_the_owner_boundary_composes_ownership_before_the_primitive() -> None:
     conn = ScriptedConnection()
     _script_owner_boundary(conn)
-    _script_happy_path(conn)
+    _script_zero_outcome_creation(conn)
     pool = _pool(conn)
-    github = FakeGitHubAppClient(blocked_by=[])
+    github = FakeGitHubAppClient(summary=_summary(outstanding=0, total=0))
     result = task_intake.intake_repository_task_for_owner(
         pool,
         github,
@@ -847,21 +914,24 @@ def test_the_owner_boundary_composes_ownership_before_the_primitive() -> None:
         repository_id=_REPOSITORY_ID,
         issue_number=_ISSUE_NUMBER,
     )
+    assert isinstance(result, RepositoryTaskIntake)
     assert result.created is True
 
 
-# --- The read-side create_task action eligibility (issue #375) -------------
+# --- The read-side create_task action eligibility (issue #375) --------------
 #
 # The DB-only eligibility assessment behind the authorized issue read
 # surface's ``openorc.actions``: expected prerequisite refusals (the #97
 # account-deletion barrier, the uniform not-found of an absent/unusable
 # installation route) are ordinary ineligibility that withholds the action
 # without failing the authorized read, while unexpected operational failures
-# still propagate. The authoritative command guards above are unchanged.
+# still propagate. Issue #609: dependency state is deliberately absent from
+# the predicate — outstanding or unknown dependencies are never read-side
+# ineligibility; only the actual Create Task command assesses the warning.
 
 
-def _eligibility_projection(*, dependencies_observed: bool = True) -> GitHubIssueProjection:
-    """An open issue whose dependencies are (by default) observed empty."""
+def _action_projection() -> GitHubIssueProjection:
+    """An open issue with no dependency observation evidence at all."""
     return GitHubIssueProjection(
         id=uuid.uuid4(),
         workspace_id=_WORKSPACE_ID,
@@ -875,13 +945,12 @@ def _eligibility_projection(*, dependencies_observed: bool = True) -> GitHubIssu
         provider_updated_at=_OBSERVED,
         created_at=_OBSERVED,
         updated_at=_OBSERVED,
-        dependencies_observed_at=_OBSERVED if dependencies_observed else None,
+        dependencies_observed_at=None,
     )
 
 
-def _script_eligibility_prerequisites(conn: ScriptedConnection, *, guard_row: Any) -> None:
+def _script_action_prerequisites(conn: ScriptedConnection, *, guard_row: Any) -> None:
     """Script the reads the eligibility assessment runs through the barrier."""
-    conn.on("from openorc.github_issue_dependencies", [])
     conn.on("from openorc.tasks", None)
     conn.on("from openorc.workspaces", _ws_row())
     conn.on("from openorc.profiles", guard_row)
@@ -889,22 +958,28 @@ def _script_eligibility_prerequisites(conn: ScriptedConnection, *, guard_row: An
 
 def test_the_read_side_action_requires_all_durable_prerequisites() -> None:
     conn = ScriptedConnection()
-    _script_eligibility_prerequisites(conn, guard_row=(None, None, None))
+    _script_action_prerequisites(conn, guard_row=(None, None, None))
     _script_route_resolution(conn)
 
     eligible = task_intake.durably_eligible_for_create_task_action(
         _pool(conn),
         workspace_id=_WORKSPACE_ID,
         repository_id=_REPOSITORY_ID,
-        projection=_eligibility_projection(),
+        projection=_action_projection(),
     )
 
     assert eligible is True
+    # Dependency state is absent from the predicate: no relationship mirror
+    # is ever read for the offered action.
+    assert not any(
+        "github_issue_dependencies" in sql or "github_issue_hierarchy" in sql
+        for sql, _ in conn.executed
+    )
 
 
 def test_a_disconnected_installation_route_withholds_the_action() -> None:
     conn = ScriptedConnection()
-    _script_eligibility_prerequisites(conn, guard_row=(None, None, None))
+    _script_action_prerequisites(conn, guard_row=(None, None, None))
     # A Repository with no configured installation route: the resolver's
     # uniform not-found is an eligibility refusal, never a read failure.
     conn.on(
@@ -916,7 +991,7 @@ def test_a_disconnected_installation_route_withholds_the_action() -> None:
         _pool(conn),
         workspace_id=_WORKSPACE_ID,
         repository_id=_REPOSITORY_ID,
-        projection=_eligibility_projection(),
+        projection=_action_projection(),
     )
 
     assert eligible is False
@@ -925,13 +1000,13 @@ def test_a_disconnected_installation_route_withholds_the_action() -> None:
 def test_an_account_deletion_attempt_withholds_the_action() -> None:
     for state in ("active", "uncertain"):
         conn = ScriptedConnection()
-        _script_eligibility_prerequisites(conn, guard_row=(state, uuid.uuid4(), _OBSERVED))
+        _script_action_prerequisites(conn, guard_row=(state, uuid.uuid4(), _OBSERVED))
 
         eligible = task_intake.durably_eligible_for_create_task_action(
             _pool(conn),
             workspace_id=_WORKSPACE_ID,
             repository_id=_REPOSITORY_ID,
-            projection=_eligibility_projection(),
+            projection=_action_projection(),
         )
 
         assert eligible is False
@@ -939,31 +1014,15 @@ def test_an_account_deletion_attempt_withholds_the_action() -> None:
 
 def test_an_unexpected_operational_failure_is_not_action_ineligibility() -> None:
     conn = ScriptedConnection()
-    _script_eligibility_prerequisites(conn, guard_row=RuntimeError("database unavailable"))
+    _script_action_prerequisites(conn, guard_row=RuntimeError("database unavailable"))
 
     with pytest.raises(RuntimeError):
         task_intake.durably_eligible_for_create_task_action(
             _pool(conn),
             workspace_id=_WORKSPACE_ID,
             repository_id=_REPOSITORY_ID,
-            projection=_eligibility_projection(),
+            projection=_action_projection(),
         )
-
-
-def test_unobserved_dependencies_never_establish_eligibility() -> None:
-    conn = ScriptedConnection()
-
-    eligible = task_intake.durably_eligible_for_create_task_action(
-        _pool(conn),
-        workspace_id=_WORKSPACE_ID,
-        repository_id=_REPOSITORY_ID,
-        projection=_eligibility_projection(dependencies_observed=False),
-    )
-
-    # The dependency observation evidence is missing: never eligible, and
-    # nothing is even read — the observation evidence is the first fact.
-    assert eligible is False
-    assert conn.executed == []
 
 
 # --- The issue-projection-UUID command boundary (issue #378) ----------------
@@ -974,10 +1033,10 @@ def test_unobserved_dependencies_never_establish_eligibility() -> None:
 # scope-checked read carrying exactly the authenticated Workspace and the
 # addressed Repository, refuse an unresolvable address uniformly before any
 # GitHub call, and delegate unchanged to the authoritative Owner intake with
-# the resolved issue number. The scope-checking WHERE clause of the read
-# itself, the ownership gate, and the full intake eligibility/concurrency
-# matrix are owned by the persistence, workspace-authorization, and existing
-# intake suites — never repeated here.
+# the resolved issue number and the typed acknowledgement. The scope-checking
+# WHERE clause of the read itself, the ownership gate, and the full intake
+# eligibility/concurrency matrix are owned by the persistence,
+# workspace-authorization, and existing intake suites — never repeated here.
 
 
 class _ResolutionComposition:
@@ -995,7 +1054,7 @@ def _install_resolution_stubs(
     composition: _ResolutionComposition,
     *,
     resolution: GitHubIssueProjection | None,
-    intake_result: RepositoryTaskIntake,
+    intake_result: RepositoryTaskIntake | TaskIntakeConfirmationRequired,
 ) -> None:
     def fake_gate(pool: Any, **kwargs: Any) -> None:
         composition.order.append("gate")
@@ -1006,7 +1065,7 @@ def _install_resolution_stubs(
         composition.resolution_kwargs.append(kwargs)
         return resolution
 
-    def fake_delegation(pool: Any, github: Any, **kwargs: Any) -> RepositoryTaskIntake:
+    def fake_delegation(pool: Any, github: Any, **kwargs: Any) -> Any:
         composition.order.append("delegation")
         composition.delegation_kwargs.append(kwargs)
         return intake_result
@@ -1046,13 +1105,13 @@ def test_the_projection_command_resolves_within_the_addressed_scope_and_delegate
     composition = _ResolutionComposition()
     intake_result = _command_intake_result(status=TaskStatus.READY_TO_PLAN)
     _install_resolution_stubs(
-        monkeypatch, composition, resolution=_eligibility_projection(), intake_result=intake_result
+        monkeypatch, composition, resolution=_action_projection(), intake_result=intake_result
     )
     issue_id = uuid.uuid4()
 
     result = task_intake.intake_repository_task_for_issue_projection_for_owner(
         _pool(ScriptedConnection()),
-        FakeGitHubAppClient(blocked_by=[]),  # never invoked: the delegation is stubbed
+        FakeGitHubAppClient(summary=_summary(outstanding=0, total=0)),  # never invoked
         profile_id=_OWNER_PROFILE_ID,
         workspace_id=_WORKSPACE_ID,
         repository_id=_REPOSITORY_ID,
@@ -1074,16 +1133,44 @@ def test_the_projection_command_resolves_within_the_addressed_scope_and_delegate
         }
     ]
     # The delegation addresses the resolved issue number under the same
-    # authenticated boundary — the full fresh eligibility stays the
-    # authoritative intake's own revalidation.
+    # authenticated boundary, with no acknowledgement by default — the full
+    # fresh eligibility stays the authoritative intake's own revalidation.
     assert composition.delegation_kwargs == [
         {
             "profile_id": _OWNER_PROFILE_ID,
             "workspace_id": _WORKSPACE_ID,
             "repository_id": _REPOSITORY_ID,
             "issue_number": _ISSUE_NUMBER,
+            "dependencies_acknowledgement": None,
         }
     ]
+
+
+def test_the_projection_command_passes_the_acknowledgement_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    composition = _ResolutionComposition()
+    acknowledgement = TaskDependencyAcknowledgement(
+        kind=DependencyWarningKind.OUTSTANDING, outstanding_count=2
+    )
+    _install_resolution_stubs(
+        monkeypatch,
+        composition,
+        resolution=_action_projection(),
+        intake_result=_command_intake_result(status=TaskStatus.READY_TO_PLAN),
+    )
+
+    task_intake.intake_repository_task_for_issue_projection_for_owner(
+        _pool(ScriptedConnection()),
+        FakeGitHubAppClient(summary=_summary(outstanding=0, total=0)),  # never invoked
+        profile_id=_OWNER_PROFILE_ID,
+        workspace_id=_WORKSPACE_ID,
+        repository_id=_REPOSITORY_ID,
+        issue_id=uuid.uuid4(),
+        dependencies_acknowledgement=acknowledgement,
+    )
+
+    assert composition.delegation_kwargs[0]["dependencies_acknowledgement"] is acknowledgement
 
 
 def test_an_unresolvable_projection_address_refuses_before_any_delegation(
@@ -1091,7 +1178,7 @@ def test_an_unresolvable_projection_address_refuses_before_any_delegation(
 ) -> None:
     composition = _ResolutionComposition()
     intake_result = _command_intake_result(status=TaskStatus.READY_TO_PLAN)
-    github = FakeGitHubAppClient(blocked_by=[])
+    github = FakeGitHubAppClient(summary=_summary(outstanding=0, total=0))
     _install_resolution_stubs(
         monkeypatch, composition, resolution=None, intake_result=intake_result
     )

@@ -488,13 +488,12 @@ def test_intake_never_invokes_authoritative_reconciliation(patched, monkeypatch)
 
     # Poison every reconciliation module entrypoint with a loud failure: if
     # intake called any of them, the test would error rather than pass.
-    import openorc.services.github_issue_relations as relations
     import openorc.services.github_reconciliation as reconciliation
 
     def _boom(*args: Any, **kwargs: Any) -> None:
         raise AssertionError("intake must never invoke authoritative reconciliation")
 
-    for module in (relations, reconciliation):
+    for module in (reconciliation,):
         for name in dir(module):
             if name.startswith("reconcile") or name.startswith("synchronize"):
                 monkeypatch.setattr(module, name, _boom)

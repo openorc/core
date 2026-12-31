@@ -6,9 +6,10 @@ issues and terminal-Task PR records never enter the sweep); stable-identity
 tick bucketing (deterministic membership, disjoint buckets, exact rotation
 coverage without starvation, the operator full sweep); the no-webhook
 discovery scenarios (requirements drift against the immutable Task source
-baseline, hierarchy change without any blocking consequence, dependency/
-blocking change, missed branch head, missed PR head/state, merge, closed-
-unmerged, exact-head checks projection); duplicate and out-of-order delivery
+baseline, missed branch head, missed PR head/state, merge, closed-unmerged,
+exact-head checks projection); issue #609: no relationship unit exists — the
+sweep never reads, writes, or wakes from dependency/hierarchy state;
+duplicate and out-of-order delivery
 recovery convergence; unchanged re-sweep idempotence at canonical-state/
 event level; per-unit failure isolation (known, uncertain, unexpected,
 access loss); the bounded delivery-recovery batch; and the
@@ -42,7 +43,6 @@ from openorc.persistence.pool import DatabasePool
 from openorc.services import (
     canonical_branch,
     commit_checks_projection,
-    github_issue_relations,
     github_reconciliation,
     github_reconciliation_recovery,
     github_webhook_dispatch,
@@ -60,7 +60,6 @@ from openorc.services.errors import (
     InvalidCommandError,
     StaleOperationError,
 )
-from openorc.services.github_issue_relations import DependencySyncResult, HierarchySyncResult
 from openorc.services.github_reconciliation import (
     RepositoryIssueListingSynchronization,
     RepositoryIssueReconciliation,
@@ -252,8 +251,6 @@ class Harness:
         self.pool = cast(DatabasePool, self.pool_fake)
         self.repository_observation = ScriptedCapability(self.pool_fake)
         self.issue_reconcile = ScriptedCapability(self.pool_fake)
-        self.dependencies = ScriptedCapability(self.pool_fake)
-        self.hierarchy = ScriptedCapability(self.pool_fake)
         self.branch_observation = ScriptedCapability(self.pool_fake)
         self.pull_request_reconcile = ScriptedCapability(self.pool_fake)
         self.checks_projection = ScriptedCapability(self.pool_fake)
@@ -315,16 +312,6 @@ def harness_factory(monkeypatch: pytest.MonkeyPatch):
         )
         monkeypatch.setattr(
             github_reconciliation, "reconcile_repository_issue", harness.issue_reconcile
-        )
-        monkeypatch.setattr(
-            github_issue_relations,
-            "synchronize_repository_issue_dependencies",
-            harness.dependencies,
-        )
-        monkeypatch.setattr(
-            github_issue_relations,
-            "synchronize_repository_issue_hierarchy",
-            harness.hierarchy,
         )
         monkeypatch.setattr(
             canonical_branch,
@@ -584,6 +571,10 @@ def _issue_reconciliation(
         issue_state_changed=state_changed,
         requirements_changed=requirements_changed,
         previous_fingerprint=previous_fingerprint,
+        installation_id=_INSTALLATION_A,
+        external_github_installation_id=_EXTERNAL_INSTALLATION_ID,
+        fresh_owner_login="octocat",
+        fresh_repository_name="hello-world",
     )
 
 
@@ -727,14 +718,6 @@ def test_the_full_sweep_services_the_bounded_current_work_set(harness_factory) -
         _issue_reconciliation(fingerprint=_FINGERPRINT_BASE, requirements_changed=False),
         _issue_reconciliation(fingerprint=_FINGERPRINT_BASE, requirements_changed=False),
     ]
-    harness.dependencies.results = [
-        DependencySyncResult(blocked=False, changed=False),
-        DependencySyncResult(blocked=False, changed=False),
-    ]
-    harness.hierarchy.results = [
-        HierarchySyncResult(changed=False),
-        HierarchySyncResult(changed=False),
-    ]
     harness.branch_observation.results = [
         CanonicalBranchObservation(
             task_id=_TASK_A,
@@ -759,16 +742,13 @@ def test_the_full_sweep_services_the_bounded_current_work_set(harness_factory) -
             GitHubReconciliationSweepUnitStatus.RECONCILED,
         ),
         (GitHubReconciliationSweepFamily.ISSUE, GitHubReconciliationSweepUnitStatus.RECONCILED),
-        (GitHubReconciliationSweepFamily.RELATIONS, GitHubReconciliationSweepUnitStatus.RECONCILED),
         (GitHubReconciliationSweepFamily.ISSUE, GitHubReconciliationSweepUnitStatus.RECONCILED),
-        (GitHubReconciliationSweepFamily.RELATIONS, GitHubReconciliationSweepUnitStatus.RECONCILED),
         (GitHubReconciliationSweepFamily.BRANCH, GitHubReconciliationSweepUnitStatus.RECONCILED),
     ]
     # The issue work set is the open-projection/current-Task union, ordered by
     # stable identity, resolved to their durable address numbers.
     assert [call["issue_number"] for call in harness.issue_reconcile.calls] == [51, 52]
-    assert [call["github_issue_id"] for call in harness.dependencies.calls] == [501, 502]
-    assert [call["github_issue_id"] for call in harness.hierarchy.calls] == [501, 502]
+    # Issue #609: no relationship capability exists on the sweep at all.
     assert harness.branch_observation.calls == [{"workspace_id": _WORKSPACE_A, "task_id": _TASK_A}]
     # The current-work filters are the SQL predicates themselves.
     issues_sql = next(sql for sql, _ in conn.executed if "from openorc.github_issues" in sql)
@@ -794,9 +774,6 @@ def test_no_webhook_requirements_drift_is_detected_without_rewriting_the_baselin
     harness.issue_reconcile.results = [
         _issue_reconciliation(fingerprint=_FINGERPRINT_NEW, requirements_changed=True)
     ]
-    harness.dependencies.results = [DependencySyncResult(blocked=False, changed=False)]
-    harness.hierarchy.results = [HierarchySyncResult(changed=False)]
-
     result = run_github_reconciliation_sweep(harness.pool, _github_client(), refresh_id=_REFRESH_ID)
 
     issue_outcome = next(
@@ -831,9 +808,6 @@ def test_unchanged_requirements_report_no_drift(harness_factory) -> None:
             fingerprint=_FINGERPRINT_BASE, requirements_changed=False, previous_fingerprint=None
         )
     ]
-    harness.dependencies.results = [DependencySyncResult(blocked=False, changed=False)]
-    harness.hierarchy.results = [HierarchySyncResult(changed=False)]
-
     result = run_github_reconciliation_sweep(harness.pool, _github_client(), refresh_id=_REFRESH_ID)
 
     issue_outcome = next(
@@ -861,9 +835,6 @@ def test_a_never_started_task_reports_no_baseline_comparison(harness_factory) ->
     harness.issue_reconcile.results = [
         _issue_reconciliation(fingerprint=_FINGERPRINT_NEW, requirements_changed=True)
     ]
-    harness.dependencies.results = [DependencySyncResult(blocked=False, changed=False)]
-    harness.hierarchy.results = [HierarchySyncResult(changed=False)]
-
     result = run_github_reconciliation_sweep(harness.pool, _github_client(), refresh_id=_REFRESH_ID)
 
     issue_outcome = next(
@@ -895,9 +866,6 @@ def test_an_issue_without_a_current_task_reports_no_baseline_comparison(
     harness.issue_reconcile.results = [
         _issue_reconciliation(fingerprint=_FINGERPRINT_NEW, requirements_changed=True)
     ]
-    harness.dependencies.results = [DependencySyncResult(blocked=False, changed=False)]
-    harness.hierarchy.results = [HierarchySyncResult(changed=False)]
-
     result = run_github_reconciliation_sweep(harness.pool, _github_client(), refresh_id=_REFRESH_ID)
 
     issue_outcome = next(
@@ -909,9 +877,11 @@ def test_an_issue_without_a_current_task_reports_no_baseline_comparison(
     _assert_no_durable_writes(harness)
 
 
-def test_a_no_webhook_hierarchy_change_is_recovered_without_blocking_consequence(
-    harness_factory,
-) -> None:
+def test_the_sweep_never_runs_a_relationship_unit(harness_factory) -> None:
+    """Issue #609: dependencies are advisory Create-Task input and hierarchy is
+    GitHub's own concern — the sweep composes no dependency/hierarchy
+    capability, writes no relationship mirror, and emits no relationship
+    event, whatever the issue's relationship state on GitHub."""
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
@@ -922,51 +892,19 @@ def test_a_no_webhook_hierarchy_change_is_recovered_without_blocking_consequence
     harness.issue_reconcile.results = [
         _issue_reconciliation(fingerprint=_FINGERPRINT_BASE, requirements_changed=False)
     ]
-    harness.dependencies.results = [DependencySyncResult(blocked=False, changed=False)]
-    harness.hierarchy.results = [HierarchySyncResult(changed=True)]
 
     result = run_github_reconciliation_sweep(harness.pool, _github_client(), refresh_id=_REFRESH_ID)
 
-    relations_outcome = next(
-        outcome
-        for outcome in result.outcomes
-        if outcome.family is GitHubReconciliationSweepFamily.RELATIONS
-    )
-    # Hierarchy is presentation-only: the change is recovered and reported
-    # with no blocking/executability semantics anywhere in the sweep.
-    assert relations_outcome.status is GitHubReconciliationSweepUnitStatus.RECONCILED
-    assert relations_outcome.hierarchy_changed is True
-    assert relations_outcome.dependency_blocked is False
-    assert relations_outcome.dependency_mirror_changed is False
-    _assert_no_durable_writes(harness)
-
-
-def test_a_no_webhook_dependency_blocking_change_is_discovered(harness_factory) -> None:
-    harness = harness_factory()
-    conn = harness.conn
-    conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [_open_issue_row(github_issue_id=501, issue_number=51)])
-    conn.on("from openorc.tasks", [])
-    conn.on("from openorc.tasks", [])
-    conn.on("order by received_at, id limit %s", [])
-    harness.issue_reconcile.results = [
-        _issue_reconciliation(fingerprint=_FINGERPRINT_BASE, requirements_changed=False)
+    # Only the issue family covers the work-set issue; no relationship
+    # outcome exists and no relationship mirror SQL runs anywhere.
+    assert [outcome.family for outcome in result.outcomes if outcome.github_issue_id == 501] == [
+        GitHubReconciliationSweepFamily.ISSUE
     ]
-    harness.dependencies.results = [DependencySyncResult(blocked=True, changed=True)]
-    harness.hierarchy.results = [HierarchySyncResult(changed=False)]
-
-    result = run_github_reconciliation_sweep(harness.pool, _github_client(), refresh_id=_REFRESH_ID)
-
-    relations_outcome = next(
-        outcome
-        for outcome in result.outcomes
-        if outcome.family is GitHubReconciliationSweepFamily.RELATIONS
+    assert [call["issue_number"] for call in harness.issue_reconcile.calls] == [51]
+    assert not any(
+        "github_issue_dependencies" in sql or "github_issue_hierarchy" in sql
+        for sql, _ in conn.executed
     )
-    # GitHub newly reports the issue as blocked: the normalized fact is
-    # reported; deciding BLOCKED belongs to the later workflow services.
-    assert relations_outcome.status is GitHubReconciliationSweepUnitStatus.RECONCILED
-    assert relations_outcome.dependency_blocked is True
-    assert relations_outcome.dependency_mirror_changed is True
     _assert_no_durable_writes(harness)
 
 
@@ -1476,15 +1414,6 @@ def test_one_units_failure_does_not_corrupt_independent_units(harness_factory) -
     harness.issue_reconcile.results = [
         _issue_reconciliation(fingerprint=_FINGERPRINT_BASE, requirements_changed=False)
     ]
-    harness.dependencies.results = [
-        DependencySyncResult(blocked=False, changed=False),
-        DependencySyncResult(blocked=False, changed=False),
-    ]
-    harness.hierarchy.results = [
-        HierarchySyncResult(changed=False),
-        HierarchySyncResult(changed=False),
-    ]
-
     result = run_github_reconciliation_sweep(harness.pool, _github_client(), refresh_id=_REFRESH_ID)
 
     issue_outcomes = [
@@ -1492,23 +1421,13 @@ def test_one_units_failure_does_not_corrupt_independent_units(harness_factory) -
         for outcome in result.outcomes
         if outcome.family is GitHubReconciliationSweepFamily.ISSUE
     ]
-    relations_outcomes = [
-        outcome
-        for outcome in result.outcomes
-        if outcome.family is GitHubReconciliationSweepFamily.RELATIONS
-    ]
     # The failed issue unit is classified and the sweep continues: the
-    # independent relations unit for the same issue and both units for the
-    # second issue all completed. No unit forced another to roll back.
+    # second issue's unit completed. No unit forced another to roll back.
     assert [o.status for o in issue_outcomes] == [
         GitHubReconciliationSweepUnitStatus.FAILED_KNOWN,
         GitHubReconciliationSweepUnitStatus.RECONCILED,
     ]
     assert [o.github_issue_id for o in issue_outcomes] == [1, 2]
-    assert [o.status for o in relations_outcomes] == [
-        GitHubReconciliationSweepUnitStatus.RECONCILED,
-        GitHubReconciliationSweepUnitStatus.RECONCILED,
-    ]
 
 
 def test_an_uncertain_outcome_is_surfaced_without_destructive_guessing(
@@ -1522,9 +1441,6 @@ def test_an_uncertain_outcome_is_surfaced_without_destructive_guessing(
     conn.on("from openorc.tasks", [])
     conn.on("order by received_at, id limit %s", [])
     harness.issue_reconcile.errors = {0: ExternalOperationUncertainError("outcome unknown")}
-    harness.dependencies.results = [DependencySyncResult(blocked=False, changed=False)]
-    harness.hierarchy.results = [HierarchySyncResult(changed=False)]
-
     result = run_github_reconciliation_sweep(harness.pool, _github_client(), refresh_id=_REFRESH_ID)
 
     issue_outcome = next(
@@ -1549,9 +1465,6 @@ def test_access_loss_is_a_normalized_fact_without_credential_fallback(
     conn.on("from openorc.tasks", [])
     conn.on("order by received_at, id limit %s", [])
     harness.issue_reconcile.errors = {0: AuthorizationError("access lost")}
-    harness.dependencies.results = [DependencySyncResult(blocked=False, changed=False)]
-    harness.hierarchy.results = [HierarchySyncResult(changed=False)]
-
     result = run_github_reconciliation_sweep(harness.pool, _github_client(), refresh_id=_REFRESH_ID)
 
     issue_outcome = next(
@@ -1576,9 +1489,6 @@ def test_an_unexpected_error_is_contained_with_safe_classification(
     conn.on("from openorc.tasks", [])
     conn.on("order by received_at, id limit %s", [])
     harness.issue_reconcile.errors = {0: RuntimeError("boom with secret material")}
-    harness.dependencies.results = [DependencySyncResult(blocked=False, changed=False)]
-    harness.hierarchy.results = [HierarchySyncResult(changed=False)]
-
     with caplog.at_level(logging.WARNING, logger="openorc.services.github_reconciliation_recovery"):
         result = run_github_reconciliation_sweep(
             harness.pool, _github_client(), refresh_id=_REFRESH_ID
@@ -1615,8 +1525,6 @@ def test_repeated_unchanged_sweep_is_an_idempotent_noop(harness_factory) -> None
                 previous_fingerprint=None,
             )
         ]
-        harness.dependencies.results = [DependencySyncResult(blocked=False, changed=False)]
-        harness.hierarchy.results = [HierarchySyncResult(changed=False)]
         return run_github_reconciliation_sweep(
             harness.pool, _github_client(), refresh_id=_REFRESH_ID
         )
@@ -1635,11 +1543,8 @@ def test_repeated_unchanged_sweep_is_an_idempotent_noop(harness_factory) -> None
         outcome.status is GitHubReconciliationSweepUnitStatus.RECONCILED
         and not outcome.issue_requirements_changed
         and not outcome.issue_state_changed
-        and not outcome.dependency_mirror_changed
-        and not outcome.hierarchy_changed
         for outcome in second.outcomes
-        if outcome.family
-        in (GitHubReconciliationSweepFamily.ISSUE, GitHubReconciliationSweepFamily.RELATIONS)
+        if outcome.family is GitHubReconciliationSweepFamily.ISSUE
     )
 
 
@@ -1653,8 +1558,6 @@ def test_a_partial_failure_sweep_is_safe_to_rerun(harness_factory) -> None:
         conn.on("from openorc.tasks", [])
         conn.on("from openorc.tasks", [])
         conn.on("order by received_at, id limit %s", [])
-        harness.dependencies.results = [DependencySyncResult(blocked=False, changed=False)]
-        harness.hierarchy.results = [HierarchySyncResult(changed=False)]
 
     failing = harness_factory()
     _script(failing)

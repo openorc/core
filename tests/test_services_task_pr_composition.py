@@ -579,6 +579,9 @@ class _FakeGitHub:
     def validate_user_installation_repository_access(self, **_kwargs: Any) -> Any:
         raise AssertionError("publication credential validation belongs to B8")
 
+    def get_issue_dependencies_summary(self, **_kwargs: Any) -> Any:
+        raise AssertionError("this fake must not consult dependencies")
+
     def validate_installation_repository_access(self, **_kwargs: Any) -> Any:
         raise AssertionError("the E8 seam must not compose raw validation operations")
 
@@ -590,18 +593,6 @@ class _FakeGitHub:
 
     def get_installation_capabilities(self, github_installation_id: int) -> Any:
         raise AssertionError("the E8 seam must not compose raw adapter operations")
-
-    def get_issue_blocked_by(self, **_kwargs: Any) -> Any:
-        raise AssertionError("the E8 seam must not observe relationships")
-
-    def get_issue_sub_issues(self, **_kwargs: Any) -> Any:
-        raise AssertionError("the E8 seam must not observe relationships")
-
-    def get_issue_parent(self, **_kwargs: Any) -> Any:
-        raise AssertionError("the E8 seam must not observe relationships")
-
-    def resolve_related_issue_endpoints(self, **_kwargs: Any) -> Any:
-        raise AssertionError("the E8 seam must not resolve endpoints")
 
 
 class _FakeResolver:

@@ -33,10 +33,9 @@ Read-side support (#375): the authorized issue read surface consumes
 :func:`find_github_issue_by_id` (one projection by its internal UUID, scoped
 to the addressed Workspace Repository) and
 :func:`list_repository_github_issues_page` (the deterministic keyset-paged,
-state-filtered bounded list). :func:`stamp_github_issue_relations_observation`
-records the minimal observation-evidence instants for the successful
-relations synchronizations (#60) so the read surface can distinguish an
-authoritative empty relation observation from "never observed".
+state-filtered bounded list). The #60 relations observation-evidence
+instants remain as inert transitional columns (issue #609): no code writes
+or reads them until issue #610 removes the legacy presentation.
 
 Violated database invariants surface as driver exceptions (for example
 ``psycopg.errors.UniqueViolation``); translating the classified outcomes
@@ -87,7 +86,6 @@ __all__ = [
     "list_repository_github_issues",
     "list_repository_github_issues_page",
     "reconcile_github_issue",
-    "stamp_github_issue_relations_observation",
 ]
 
 _GITHUB_ISSUE_COLUMNS = (
@@ -661,49 +659,3 @@ def list_repository_github_issues_page(
             ),
         ).fetchall()
     return [_github_issue_from_row(row) for row in rows]
-
-
-def stamp_github_issue_relations_observation(
-    pool: DatabasePool,
-    *,
-    workspace_id: UUID,
-    repository_id: UUID,
-    github_issue_id: int,
-    hierarchy: bool = False,
-    dependencies: bool = False,
-) -> None:
-    """Record the minimal observation-evidence instants of a successful sync.
-
-    Called only by a relations synchronization that completed successfully:
-    the addressed evidence column(s) advance to the observation instant so
-    the read surface can distinguish an authoritative empty relation
-    observation from "never observed". A failed or unobservable relations
-    read never calls this, so the prior evidence stays byte-identical — the
-    mirrors' own no-stamp rule (issue #60) extended to the evidence. The
-    evidence is presentation observation context, never workflow fact.
-    """
-    if not hierarchy and not dependencies:
-        raise ValueError("at least one evidence family must be stamped")
-    # The supported evidence combinations are static SQL: the dynamic-identifier
-    # builder never applies to value-free SET clauses.
-    if hierarchy and dependencies:
-        statement = (
-            "update openorc.github_issues set "
-            "hierarchy_observed_at = now(), dependencies_observed_at = now() "
-            "where workspace_id = %s and repository_id = %s and github_issue_id = %s"
-        )
-    elif hierarchy:
-        statement = (
-            "update openorc.github_issues set hierarchy_observed_at = now() "
-            "where workspace_id = %s and repository_id = %s and github_issue_id = %s"
-        )
-    else:
-        statement = (
-            "update openorc.github_issues set dependencies_observed_at = now() "
-            "where workspace_id = %s and repository_id = %s and github_issue_id = %s"
-        )
-    with transaction(pool) as conn:
-        conn.execute(
-            statement,
-            (workspace_id, repository_id, github_issue_id),
-        )

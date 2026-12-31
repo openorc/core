@@ -226,7 +226,10 @@ def test_tools_list_advertises_exactly_the_approved_catalog(
         assert tool["title"]
         assert tool["description"]
         assert tool["inputSchema"]["type"] == "object"
-        assert tool["outputSchema"]["type"] == "object"
+        # The create_task intake outcome is the one typed discriminated
+        # union (issue #609): a oneOf over the success and confirmation
+        # branches, both typed objects.
+        assert tool["outputSchema"].get("type") == "object" or "oneOf" in tool["outputSchema"]
         annotations = tool["annotations"]
         read_only = tool["name"] in {
             "list_workspaces",

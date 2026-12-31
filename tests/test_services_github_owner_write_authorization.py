@@ -252,6 +252,9 @@ class FakeGitHubAppClient:
     def close_pull_request(self, **_kwargs: Any) -> Any:
         raise AssertionError("this fake must not close pull requests")
 
+    def get_issue_dependencies_summary(self, **_kwargs: Any) -> Any:
+        raise AssertionError("this fake must not consult dependencies")
+
     def validate_installation_repository_access(self, **_kwargs: Any) -> Any:
         raise AssertionError("the boundary never composes raw #58 validation operations")
 
@@ -275,18 +278,6 @@ class FakeGitHubAppClient:
 
     def get_installation_capabilities(self, github_installation_id: int) -> Any:
         raise AssertionError("the boundary never reads capabilities")
-
-    def get_issue_blocked_by(self, **_kwargs: Any) -> Any:
-        raise AssertionError("the boundary never observes relationships")
-
-    def get_issue_sub_issues(self, **_kwargs: Any) -> Any:
-        raise AssertionError("the boundary never observes relationships")
-
-    def get_issue_parent(self, **_kwargs: Any) -> Any:
-        raise AssertionError("the boundary never observes relationships")
-
-    def resolve_related_issue_endpoints(self, **_kwargs: Any) -> Any:
-        raise AssertionError("the boundary never resolves related endpoints")
 
 
 def test_owner_write_authorization_composes_the_barrier_then_the_owner_boundary() -> None:

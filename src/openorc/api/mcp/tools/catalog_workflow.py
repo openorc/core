@@ -105,8 +105,10 @@ _MILESTONE_SCHEMA: dict[str, object] = object_schema(
     },
     ["id", "number", "title", "state", "html_url", "description", "due_on"],
 )
-# One composed relation endpoint with its same-Workspace resolution facts
-# (a null number/title/state/html_url is an unresolved same-Workspace peer).
+# One legacy relation endpoint shape. Issue #609: the retained legacy
+# parent/sub_issues/blocked_by fields are transitional compatibility and
+# present as null/unavailable until issue #610 removes them; the field
+# schemas stay nullable for that transition.
 _RELATION_REF_SCHEMA: dict[str, object] = object_schema(
     {
         "github_repository_id": INT_FIELD,
@@ -1250,10 +1252,39 @@ _COST_CONTINUE_OUTCOME_SCHEMA: dict[str, object] = object_schema(
         "continuation_outcome",
     ],
 )
-_CREATE_TASK_RESULT_SCHEMA: dict[str, object] = object_schema(
-    {"task": _COMMAND_SNAPSHOT_SCHEMA, "created": {"type": "boolean"}},
-    ["task", "created"],
+_CREATE_TASK_SUCCESS_SCHEMA: dict[str, object] = object_schema(
+    {
+        "outcome": {"type": "string", "const": "task_created"},
+        "task": _COMMAND_SNAPSHOT_SCHEMA,
+        "created": {"type": "boolean"},
+    },
+    ["outcome", "task", "created"],
 )
+_CREATE_TASK_CONFIRMATION_SCHEMA: dict[str, object] = object_schema(
+    {
+        "outcome": {"type": "string", "const": "confirmation_required"},
+        "warning": {
+            "type": "string",
+            "enum": ["outstanding", "unknown"],
+            "description": (
+                "'outstanding' carries the positively observed count of open "
+                "blockers; 'unknown' means the dependency status could not be "
+                "observed and is explicitly unknown"
+            ),
+        },
+        "outstanding_count": _NULLABLE_INT,
+        "issue_html_url": _NULLABLE_TEXT,
+    },
+    ["outcome", "warning", "outstanding_count", "issue_html_url"],
+)
+# The typed discriminated intake outcome: the success branch carries the
+# Task; the confirmation branch carries NO Task — an advisory warning only.
+# The object type stays on the envelope (the SDK wire requires it); the
+# oneOf discriminates the two branches.
+_CREATE_TASK_RESULT_SCHEMA: dict[str, object] = {
+    "type": "object",
+    "oneOf": [_CREATE_TASK_SUCCESS_SCHEMA, _CREATE_TASK_CONFIRMATION_SCHEMA],
+}
 _START_TASK_RESULT_SCHEMA: dict[str, object] = object_schema(
     {"task": _START_SNAPSHOT_SCHEMA, "queue_wake_outcome": _NULLABLE_TEXT},
     ["task", "queue_wake_outcome"],
@@ -1725,23 +1756,68 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
         description=(
             "Intake the exact existing GitHub issue (its internal projection "
             "UUID from get_issue, within the addressed Workspace Repository) "
-            "as a new Task when the backend eligibility positively holds: "
-            "open issue, no blocking dependency, usable installation route, "
-            "no current Task for the stable identity, operational account. "
-            "An offered create_task action is navigation, never "
-            "authorization — eligibility is freshly re-proved here and an "
-            "ineligible intake is refused. No state token exists for intake. "
-            "A concurrent duplicate converges onto the existing current Task "
-            "with created=false, preserving exactly one current Task per "
-            "issue. A successful intake creates a ready_to_plan Task and "
-            "never enqueues or plans; follow with get_task, then start_task "
-            "with the returned state_token when the Owner decides to start."
+            "as a new Task when the backend hard eligibility holds: open "
+            "issue, usable installation route, no current Task for the "
+            "stable identity, operational account. Dependencies are "
+            "advisory: when GitHub reports a positive count of open blockers "
+            "(warning 'outstanding' with outstanding_count) or the "
+            "dependency status is explicitly unknown (warning 'unknown'), "
+            "the tool returns outcome 'confirmation_required' with the "
+            "issue's native link and NO Task — inform the Owner or act "
+            "under explicit delegated authority, then re-invoke with the "
+            "matching dependencies_acknowledgement ({kind: 'outstanding', "
+            "outstanding_count: N} or {kind: 'unknown'}); never auto-confirm "
+            "a warning from OAuth consent alone. A re-invocation re-proves "
+            "everything freshly: a changed warning returns the new warning, "
+            "a now-clear issue creates without one. An offered create_task "
+            "action is navigation, never authorization, and a concurrent "
+            "duplicate converges onto the existing current Task with "
+            "created=false, preserving exactly one current Task per issue. "
+            "A successful intake creates a ready_to_plan Task and never "
+            "enqueues or plans; follow with get_task, then start_task with "
+            "the returned state_token when the Owner decides to start."
         ),
         input_schema=object_schema(
             {
                 "workspace_id": UUID_FIELD,
                 "repository_id": UUID_FIELD,
                 "issue_id": UUID_FIELD,
+                "dependencies_acknowledgement": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {
+                            "type": "string",
+                            "enum": ["outstanding", "unknown"],
+                            "description": (
+                                "'outstanding' acknowledges the reported count "
+                                "of open blockers and requires "
+                                "outstanding_count; 'unknown' acknowledges the "
+                                "explicitly unknown dependency status and must "
+                                "not carry a count"
+                            ),
+                        },
+                        "outstanding_count": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": (
+                                "the exact positive outstanding count the "
+                                "previous confirmation_required warning reported"
+                            ),
+                        },
+                    },
+                    "required": ["kind"],
+                    "additionalProperties": False,
+                    "allOf": [
+                        {
+                            "if": {"properties": {"kind": {"const": "outstanding"}}},
+                            "then": {"required": ["outstanding_count"]},
+                        },
+                        {
+                            "if": {"properties": {"kind": {"const": "unknown"}}},
+                            "then": {"not": {"required": ["outstanding_count"]}},
+                        },
+                    ],
+                },
             },
             ["workspace_id", "repository_id", "issue_id"],
             additional_properties=True,

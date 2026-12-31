@@ -25,7 +25,9 @@ execution:
   branches/PR records of current Tasks, and the delivery routes inside the
   scope whose processing is still unresolved. Historical/closed subjects
   with no current Task never enter the known-relevant set, and nothing is
-  ever crawled on GitHub;
+  ever crawled on GitHub. Issue #609: no relationship unit exists —
+  dependencies are advisory Create-Task input and hierarchy is GitHub's own
+  concern, so no sweep reads, writes, or wakes from them;
 - performs no GitHub I/O itself outside the composed units: every unit
   composes an existing focused capability that owns its own short
   transactions around its external reads, so no database transaction ever
@@ -60,7 +62,6 @@ is never GitHub truth.
 
 from __future__ import annotations
 
-import dataclasses
 import logging
 from dataclasses import dataclass
 from enum import StrEnum
@@ -92,7 +93,6 @@ from openorc.persistence.tasks import list_current_repository_tasks
 from openorc.services import (
     canonical_branch,
     commit_checks_projection,
-    github_issue_relations,
     github_reconciliation,
     github_webhook_dispatch,
     task_cancellation,
@@ -155,7 +155,6 @@ class GitHubReconciliationSweepFamily(StrEnum):
     REPOSITORY = "repository"
     ISSUE_LISTING = "issue_listing"
     ISSUE = "issue"
-    RELATIONS = "relations"
     BRANCH = "branch"
     PULL_REQUEST = "pull_request"
     CHECKS = "checks"
@@ -225,11 +224,6 @@ class GitHubReconciliationSweepOutcome:
     # completeness and skipped-pseudo-issue counts (issue #375).
     issue_listing_complete: bool | None = None
     issue_listing_pr_entries_skipped: int | None = None
-    # Relations unit facts: the dependency (blocking-sequencing) mirror and
-    # the presentation-only hierarchy mirror transitions.
-    dependency_blocked: bool | None = None
-    dependency_mirror_changed: bool = False
-    hierarchy_changed: bool = False
     # Branch unit facts: the observed bound-branch head (read model).
     branch_observed: bool = False
     branch_head_sha: str | None = None
@@ -676,115 +670,6 @@ def _sweep_issue_listing_unit(
         for entry in synchronization.entries
     ]
     return listing_outcome, entry_outcomes
-
-
-def _sweep_relations_unit(
-    pool: DatabasePool,
-    github: GitHubAppClient,
-    *,
-    workspace_id: UUID,
-    repository_id: UUID,
-    github_issue_id: int,
-    issue_number: int,
-) -> GitHubReconciliationSweepOutcome:
-    """Re-synchronize one work-set issue's dependency and hierarchy mirrors.
-
-    The dependency unit (authoritative input to later sequencing/eligibility
-    decisions) runs first; the hierarchy unit (presentation-only, never
-    blocking/executability semantics) runs only after a completed dependency
-    unit, and its own failure classifies the outcome without discarding the
-    already-durable dependency facts. Every composed capability leaves its
-    mirror byte-identical on failure.
-    """
-    outcome = GitHubReconciliationSweepOutcome(
-        family=GitHubReconciliationSweepFamily.RELATIONS,
-        status=GitHubReconciliationSweepUnitStatus.RECONCILED,
-        workspace_id=workspace_id,
-        repository_id=repository_id,
-        github_issue_id=github_issue_id,
-    )
-    try:
-        dependency_result = github_issue_relations.synchronize_repository_issue_dependencies(
-            pool,
-            github,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
-            issue_number=issue_number,
-            github_issue_id=github_issue_id,
-        )
-    except AuthorizationError:
-        return _access_lost_outcome(
-            GitHubReconciliationSweepFamily.RELATIONS,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
-            task_id=None,
-            github_issue_id=github_issue_id,
-            delivery_guid=None,
-        )
-    except ApplicationError as error:
-        return _known_failure_outcome(
-            GitHubReconciliationSweepFamily.RELATIONS,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
-            task_id=None,
-            github_issue_id=github_issue_id,
-            delivery_guid=None,
-            error=error,
-        )
-    except Exception as error:  # noqa: BLE001 - contained with safe classification
-        return _unexpected_failure_outcome(
-            GitHubReconciliationSweepFamily.RELATIONS,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
-            task_id=None,
-            github_issue_id=github_issue_id,
-            delivery_guid=None,
-            error=error,
-        )
-    outcome = dataclasses.replace(
-        outcome,
-        dependency_blocked=dependency_result.blocked,
-        dependency_mirror_changed=dependency_result.changed,
-    )
-    try:
-        hierarchy_result = github_issue_relations.synchronize_repository_issue_hierarchy(
-            pool,
-            github,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
-            issue_number=issue_number,
-            github_issue_id=github_issue_id,
-        )
-    except AuthorizationError:
-        return _access_lost_outcome(
-            GitHubReconciliationSweepFamily.RELATIONS,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
-            task_id=None,
-            github_issue_id=github_issue_id,
-            delivery_guid=None,
-        )
-    except ApplicationError as error:
-        return _known_failure_outcome(
-            GitHubReconciliationSweepFamily.RELATIONS,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
-            task_id=None,
-            github_issue_id=github_issue_id,
-            delivery_guid=None,
-            error=error,
-        )
-    except Exception as error:  # noqa: BLE001 - contained with safe classification
-        return _unexpected_failure_outcome(
-            GitHubReconciliationSweepFamily.RELATIONS,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
-            task_id=None,
-            github_issue_id=github_issue_id,
-            delivery_guid=None,
-            error=error,
-        )
-    return dataclasses.replace(outcome, hierarchy_changed=hierarchy_result.changed)
 
 
 def _sweep_branch_unit(
@@ -1483,16 +1368,6 @@ def run_github_reconciliation_sweep(
                         github_issue_id=github_issue_id,
                         issue_number=issue_number,
                         current_task=current_task,
-                    )
-                )
-                outcomes.append(
-                    _sweep_relations_unit(
-                        pool,
-                        github,
-                        workspace_id=repository.workspace_id,
-                        repository_id=repository.id,
-                        github_issue_id=github_issue_id,
-                        issue_number=issue_number,
                     )
                 )
 

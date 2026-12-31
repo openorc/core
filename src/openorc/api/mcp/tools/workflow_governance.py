@@ -107,6 +107,11 @@ from openorc.services.errors import (
     NotFoundError,
 )
 from openorc.services.task_implementation_authorization import ImplementationGateOpened
+from openorc.services.task_intake import (
+    DependencyWarningKind,
+    TaskDependencyAcknowledgement,
+    TaskIntakeConfirmationRequired,
+)
 from openorc.services.task_pr_authorization import PrAuthorizationGateOpened
 from openorc.services.task_reviewer_conversation_projection import (
     build_cline_reviewer_conversation_factory,
@@ -294,73 +299,17 @@ def _github_issue_milestone(milestone: GitHubIssueMilestone | None) -> dict[str,
     }
 
 
-def _github_issue_relation(
-    endpoint: Any,
-    resolved: Mapping[tuple[int, int], github_issue_reads.ResolvedRelatedIssue],
-) -> dict[str, object]:
-    """Map one relation endpoint with its same-Workspace resolution facts."""
-    facts = resolved.get((endpoint.github_repository_id, endpoint.github_issue_id))
-    return {
-        "github_repository_id": endpoint.github_repository_id,
-        "github_issue_id": endpoint.github_issue_id,
-        "number": None if facts is None else facts.number,
-        "title": None if facts is None else facts.title,
-        "state": None if facts is None else facts.state.value,
-        "html_url": None if facts is None else facts.html_url,
-    }
-
-
-def _presented(entries: tuple[Any, ...]) -> tuple[tuple[Any, ...], int]:
-    """Return the transparently bounded presentation and the durable total."""
-    return entries[: github_issue_reads.RELATION_PRESENTATION_BOUND], len(entries)
-
-
 def _github_issue_relations(
     item: github_issue_reads.RepositoryIssueListItem,
-) -> tuple[
-    dict[str, object] | None,
-    list[dict[str, object]] | None,
-    int | None,
-    list[dict[str, object]] | None,
-    int | None,
-]:
-    """Map one item's composed parent/sub-issue/blocked-by presentation.
+) -> tuple[None, None, None, None, None]:
+    """Present the retained legacy relation fields as null/unavailable (issue #609).
 
-    Each relationship family projects independently through its durable
-    observation evidence: an unobserved family presents null collections and
-    null totals — never a fabricated empty observation — while an observed
-    family presents its bounded collection with the durable total.
+    GitHub owns issue hierarchy and dependencies, so no relationship mirror
+    is read or presented: the retained parent/sub_issues/blocked_by fields
+    stay null with null totals — never stale edges, never invented empty
+    observed sets — until issue #610 removes them from the tool schemas.
     """
-    projection = item.projection
-    hierarchy_observed = projection.hierarchy_observed_at is not None
-    dependencies_observed = projection.dependencies_observed_at is not None
-    sub_presented, sub_total = _presented(item.sub_issues)
-    blocked_presented, blocked_total = _presented(item.blocked_by)
-    parent = (
-        None
-        if not hierarchy_observed or item.parent is None
-        else _github_issue_relation(item.parent, item.resolved_related)
-    )
-    sub_issues = (
-        None
-        if not hierarchy_observed
-        else [_github_issue_relation(endpoint, item.resolved_related) for endpoint in sub_presented]
-    )
-    blocked_by = (
-        None
-        if not dependencies_observed
-        else [
-            _github_issue_relation(endpoint, item.resolved_related)
-            for endpoint in blocked_presented
-        ]
-    )
-    return (
-        parent,
-        sub_issues,
-        None if not hierarchy_observed else sub_total,
-        blocked_by,
-        None if not dependencies_observed else blocked_total,
-    )
+    return None, None, None, None, None
 
 
 def _github_issue_block(
@@ -1399,12 +1348,47 @@ async def _get_owner_gate_discussion_status(
     }
 
 
+def _dependency_acknowledgement_argument(
+    arguments: dict[str, object],
+) -> TaskDependencyAcknowledgement | None:
+    """The optional typed dependency acknowledgement, validated fail closed."""
+    raw = arguments.get("dependencies_acknowledgement")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise InvalidCommandError("dependencies_acknowledgement must be an object")
+    kind = raw.get("kind")
+    if kind not in ("outstanding", "unknown"):
+        raise InvalidCommandError(
+            "the dependency acknowledgement kind must be 'outstanding' or 'unknown'"
+        )
+    count = raw.get("outstanding_count")
+    if kind == "outstanding":
+        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+            raise InvalidCommandError(
+                "an outstanding dependency acknowledgement must carry the "
+                "positive outstanding count"
+            )
+        return TaskDependencyAcknowledgement(
+            kind=DependencyWarningKind.OUTSTANDING, outstanding_count=count
+        )
+    if count is not None:
+        raise InvalidCommandError("an unknown dependency acknowledgement must not carry a count")
+    return TaskDependencyAcknowledgement(kind=DependencyWarningKind.UNKNOWN)
+
+
 async def _create_task(call: Any, arguments: dict[str, object]) -> dict[str, object]:
     """Intake the exact existing issue when the backend eligibility holds.
 
     The offered create_task action is navigation, never authorization: the
-    service freshly re-proves the exact authority and the full eligibility,
+    service freshly re-proves the exact authority and the hard eligibility,
     and a concurrent duplicate converges onto the existing current Task.
+    Issue #609: a positive outstanding dependency count or an explicitly
+    unknown dependency status — without a matching acknowledgement — is the
+    structured ``confirmation_required`` advisory decision (no Task, no
+    durable state); the Operator informs the Owner or acts under explicit
+    delegated authority and re-invokes with the matching acknowledgement,
+    never auto-confirming a warning from OAuth consent alone.
     """
     workspace_id = uuid_argument(arguments, "workspace_id")
     repository_id = uuid_argument(arguments, "repository_id")
@@ -1418,8 +1402,21 @@ async def _create_task(call: Any, arguments: dict[str, object]) -> dict[str, obj
         workspace_id=workspace_id,
         repository_id=repository_id,
         issue_id=issue_id,
+        dependencies_acknowledgement=_dependency_acknowledgement_argument(arguments),
     )
-    return {"task": _command_snapshot(intake.task), "created": intake.created}
+    if isinstance(intake, TaskIntakeConfirmationRequired):
+        warning = intake.warning
+        return {
+            "outcome": "confirmation_required",
+            "warning": warning.kind.value,
+            "outstanding_count": warning.outstanding_count,
+            "issue_html_url": warning.issue_html_url,
+        }
+    return {
+        "outcome": "task_created",
+        "task": _command_snapshot(intake.task),
+        "created": intake.created,
+    }
 
 
 async def _start_task(call: Any, arguments: dict[str, object]) -> dict[str, object]:

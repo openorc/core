@@ -53,8 +53,6 @@ from openorc.adapters.github.errors import GitHubOutcomeUncertainError
 __all__ = [
     "GITHUB_INSTALLATION_PATH",
     "GITHUB_INSTALLATION_REPOSITORIES_PATH",
-    "GITHUB_ISSUE_DEPENDENCIES_BLOCKED_BY_PATH",
-    "GITHUB_ISSUE_SUB_ISSUES_PATH",
     "GITHUB_MINT_INSTALLATION_TOKEN_PATH",
     "GITHUB_GRAPHQL_PATH",
     "GITHUB_REPOSITORY_ISSUE_PATH",
@@ -176,16 +174,8 @@ GITHUB_REPOSITORY_PULL_REQUESTS_COLLECTION_PATH = "/repos/{owner}/{repo}/pulls"
 GITHUB_COMMIT_CHECK_RUNS_PATH = "/repos/{owner}/{repo}/commits/{ref}/check-runs"
 GITHUB_COMMIT_COMBINED_STATUS_PATH = "/repos/{owner}/{repo}/commits/{ref}/status"
 
-# Documented issue-relationship read paths (issue #60; REST API endpoints for
-# issue dependencies and sub-issues).
-GITHUB_ISSUE_DEPENDENCIES_BLOCKED_BY_PATH = (
-    "/repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by"
-)
-GITHUB_ISSUE_SUB_ISSUES_PATH = "/repos/{owner}/{repo}/issues/{issue_number}/sub_issues"
-
-# The documented GitHub GraphQL endpoint: the one authoritative surface that
-# can express an issue's parent ABSENCE (the nullable ``Issue.parent`` field);
-# the REST parent endpoint documents no distinct successful no-parent answer.
+# The documented GitHub GraphQL endpoint: the read-only POST surface the
+# issue dependencies-summary observation (issue #609) is answered through.
 GITHUB_GRAPHQL_PATH = "/graphql"
 
 # Documented user-to-server installation/repository access surfaces (issue
