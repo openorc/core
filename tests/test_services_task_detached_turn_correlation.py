@@ -5330,3 +5330,37 @@ def test_a_late_terminal_observation_after_archival_leaves_the_retained_receipt_
     assert not any(
         sql.startswith("insert into openorc.task_hub_run_early_completions") for sql in executed
     )
+
+
+def test_a_retained_admitted_initialization_receipt_is_never_settled_after_archival(
+    triage: _RecordingTriage,
+) -> None:
+    """Issue #608: the provisional-identity resolution path proves the same
+    under-lock archival boundary. A retained admitted initialization receipt
+    of an archived attempt — including one deliberately kept by a controlled
+    abandonment — is immutable history: late failure or interruption evidence
+    resolved by the provisional external identity settles nothing, stages
+    nothing, and leaves the receipt exactly as committed."""
+    conn = ScriptedConnection()
+    _script_binding_lookup(conn, found=False)
+    _script_initialization_receipt_lookup(conn, _initialization_receipt_row())
+    _script_task_lock(conn, status="cancelled", archived=True)
+
+    outcome = settle_observed_turn_completion(
+        _pool(conn),
+        workspace_id=_WORKSPACE_ID,
+        connection_id=_CONNECTION_ID,
+        classifier=_CLASSIFIER,
+        evidence=_establishment_evidence(kind=DetachedTurnObservationKind.FAILED),
+    )
+
+    assert outcome.kind is TurnSettlementKind.LEFT_UNRESOLVED
+    assert outcome.receipt is None
+    assert triage.calls == []
+    executed = [" ".join(sql.split()) for sql, _ in conn.executed]
+    # The retained receipt was never locked, staged, or settled.
+    assert not any(
+        "from openorc.task_hub_run_receipts" in sql and "for update" in sql for sql in executed
+    )
+    assert not any("set status = 'settled'" in sql for sql in executed)
+    assert not any("update openorc.task_agent_sessions" in sql for sql in executed)

@@ -3763,6 +3763,21 @@ def settle_observed_turn_completion(
                     return TurnSettlementOutcome(
                         kind=TurnSettlementKind.NO_OUTSTANDING_RUN, receipt=None
                     )
+                if locked_task.archived_at is not None:
+                    # The archival boundary (issue #608), proven under the same
+                    # Task row lock that serializes against the archival
+                    # commit: a retained initialization receipt of an archived
+                    # attempt — including one deliberately kept by a
+                    # controlled abandonment — is immutable history, so late
+                    # failure or interruption evidence settles nothing and
+                    # stages nothing; the receipt stays exactly as committed.
+                    logger.info(
+                        "the observed initialization completion arrived after its "
+                        "task was archived; the retained receipt stays untouched"
+                    )
+                    return TurnSettlementOutcome(
+                        kind=TurnSettlementKind.LEFT_UNRESOLVED, receipt=None
+                    )
                 locked = turn_records.get_task_detached_turn_receipt_for_update(
                     transaction_pool, receipt_id=initialization_receipt.id
                 )

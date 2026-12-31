@@ -3461,3 +3461,115 @@ def test_a_changed_binding_invalidates_interest_at_the_delivery_boundary(
     assert observer._presentation_consumer_counts == {}
     assert not source_connection_attached(observer)  # resources retired with it
     assert _dispose_count(backend) == 1
+
+
+def test_reconnect_consults_only_current_sessions_and_retires_the_archived_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Issue #608 mixed reconnect regression: a Task that archives while its
+    # session's connection is down gets no runtime call at either reconnect
+    # boundary — its retained entry is retired without re-observation and
+    # without a status-only consultation — while a current session sharing
+    # the same connection still reconnects and consults.
+    conn = ScriptedConnection()
+    other_session_id = uuid4()
+    other_task_id = uuid4()
+    other_external = "ext-session-2"
+    other_binding = (
+        other_session_id,
+        _WORKSPACE_ID,
+        other_task_id,
+        "producer",
+        _CONNECTION_ID,
+        other_external,
+        "ready",
+        {"adapter": "cline"},
+        None,
+        None,
+        None,
+        _OBSERVED,
+        None,
+        _OBSERVED,
+        _OBSERVED,
+        None,
+        None,
+    )
+    bindings = _BindingRow(
+        rows={
+            _EXTERNAL_SESSION: _binding_row(),
+            other_external: other_binding,
+        }
+    )
+    _script_bindings(conn, bindings)
+    other_receipt_id = uuid4()
+    other_receipt = (
+        other_receipt_id,
+        _WORKSPACE_ID,
+        other_task_id,
+        other_session_id,
+        "implementation_execution",
+        "execution",
+        uuid4(),
+        "implementation_result",
+        "hub-run-2",
+        TaskDetachedTurnReceiptStatus.ADMITTED.value,
+        {},
+        None,
+        _OBSERVED,
+        None,
+    )
+    _script_outstanding_receipts(
+        conn,
+        _ReceiptRow(rows={_SESSION_ID: _admitted_receipt_row(), other_session_id: other_receipt}),
+    )
+    # The archival gate: both Tasks are current until the other session's
+    # Task archives; afterwards only the primary stays current.
+    other_archived = {"flag": False}
+
+    def archival_gate(conn: ScriptedConnection) -> Any:
+        _sql, params = conn.executed[-1]
+        assert params is not None
+        if params[0] == other_task_id and other_archived["flag"]:
+            return None
+        return (1,)
+
+    conn.on_repeat(_sql_has("archived_at is null limit 1"), archival_gate)
+    backend = FakeClineSdkBackend()
+    fresh_backend_runs = [{"runId": _RUN_ID, "state": "failed", "error": "session not found"}]
+    backend.queue_list_runs(_EXTERNAL_SESSION, fresh_backend_runs)
+    settle = _SettleRecorder(outcome_kind=TurnSettlementKind.SETTLED_VALIDATED_RESULT)
+    observer = _test_observer(monkeypatch, conn, backends=[backend], settle=settle)
+    _register(observer)
+    observer.register_session(
+        workspace_id=_WORKSPACE_ID,
+        task_id=other_task_id,
+        task_agent_session_id=other_session_id,
+        connection_id=_CONNECTION_ID,
+        external_session_id=other_external,
+    )
+
+    # The other session's Task archives while the connection stays up; its
+    # registry entry is left unobserved, exactly like a connection loss
+    # would leave it for the reconnect reconciliation.
+    other_archived["flag"] = True
+    with observer._lock:
+        observer._sessions[other_session_id].observed = False
+    subscribes_before = len(_subscribe_calls(backend))
+    classify = _ClassifyRecorder()
+    monkeypatch.setattr(
+        observation_module, "classify_acknowledged_turn_status", classify, raising=True
+    )
+
+    observer._reconcile_reconnected_connection(connection_id=_CONNECTION_ID)
+
+    # The archived session was never re-observed and never consulted; its
+    # entry is retired. The current session on the same connection was still
+    # consulted for its outstanding admitted receipt — the reconnect's only
+    # runtime call.
+    assert _subscribe_calls(backend)[subscribes_before:] == []
+    assert other_session_id not in observer._sessions
+    assert _SESSION_ID in observer._sessions
+    assert [(call[0], call[1], call[2]) for call in classify.calls] == [
+        (_WORKSPACE_ID, _TASK_ID, _RECEIPT_ID)
+    ]
+    assert settle.calls == []

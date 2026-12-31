@@ -2523,14 +2523,6 @@ class DetachedTurnObservationHost:
 
     def _reconcile_session_receipt(self, entry: _SessionObservation) -> None:
         """Recheck one entry's outstanding receipt and consult status evidence."""
-        # The archival boundary re-proven at the runtime call boundary (issue
-        # #608): an archived attempt's session is retired without any
-        # status-only consultation or follow-up work.
-        if self._task_subject_archived(entry):
-            released = self._detach_entry(entry)
-            if released is not None:
-                self._release_lease_quietly(released)
-            return
         try:
             receipt = get_outstanding_task_detached_turn_receipt(
                 self._pool_provider(), task_agent_session_id=entry.task_agent_session_id
@@ -2551,6 +2543,16 @@ class DetachedTurnObservationHost:
             return
         if receipt.status is not TaskDetachedTurnReceiptStatus.ADMITTED:
             return  # still claimed: the acknowledgement attach owns any staged completion
+        # The archival boundary re-proven immediately before the runtime call
+        # (issue #608): an archival committed during the outstanding-receipt
+        # lookup still stops here — the retained admitted receipt leads to no
+        # new status-only consultation or follow-up work, and the archived
+        # entry is retired without any runtime intervention.
+        if self._task_subject_archived(entry):
+            released = self._detach_entry(entry)
+            if released is not None:
+                self._release_lease_quietly(released)
+            return
         try:
             status_evidence = self._source.consult_status_evidence(
                 connection_id=entry.connection_id,
