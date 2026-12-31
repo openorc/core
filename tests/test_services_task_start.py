@@ -520,6 +520,12 @@ def _script_baseline(conn: ScriptedConnection) -> None:
     )
     conn.on_repeat(_sql_has("from openorc.github_installations where id"), _installation_row())
     conn.on_repeat(_sql_has("openorc.connections", "for update"), [_connection_row()])
+    # The evidence write phase's currentness probe (issue #610): the parent
+    # Task row locked by the same lock archival takes — not archived here.
+    conn.on_repeat(
+        _sql_has("select archived_at is not null from openorc.tasks"),
+        (False,),
+    )
     conn.on_repeat(_sql_has("task_issue_evidence", "for update"), _evidence_row())
     conn.on_repeat(
         _sql_has("update openorc.task_issue_evidence"),
@@ -687,16 +693,20 @@ def test_owner_start_only_queues_and_arranges_the_post_commit_wake() -> None:
     assert "for key share" in conn.executed[0][0]
     assert "openorc.workspaces" in conn.executed[1][0]
     assert "openorc.tasks" in conn.executed[2][0]
-    # Phase C: the per-Workspace advisory lock precedes the locked re-read.
+    # Phase C: within the arbitration composition, the per-Workspace advisory
+    # lock precedes the arbitration's own locked re-read. (Issue #610: the
+    # verification's evidence write phase legitimately locks the parent Task
+    # row earlier, in its own short transaction — the archival-shared lock;
+    # the invariant that matters is the advisory lock inside arbitration.)
     lock_index = next(
         index for index, (sql, _) in enumerate(conn.executed) if "pg_advisory_xact_lock" in sql
     )
-    re_read_index = next(
+    arbitration_re_read_index = next(
         index
         for index, (sql, _) in enumerate(conn.executed)
-        if "for update" in sql and "openorc.tasks" in sql
+        if index > lock_index and "for update" in sql and "openorc.tasks" in sql
     )
-    assert lock_index < re_read_index
+    assert lock_index < arbitration_re_read_index
     # The queue entry is one guarded write: the fresh fingerprint and the
     # then-current Workspace budget freeze in the SAME statement (capture
     # parameter position 1), and the DB-clock CASE stamps queued_at exactly

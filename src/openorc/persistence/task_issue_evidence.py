@@ -188,7 +188,7 @@ def create_task_issue_evidence(conn: Any, *, evidence: TaskIssueEvidence) -> Non
         "insert into openorc.task_issue_evidence "
         "(task_id, workspace_id, repository_id, github_issue_id, issue_number, "
         "title, html_url, state, latest_requirements_fingerprint, provenance, "
-        "provider_updated_at) "
+        "observed_at, provider_updated_at) "
         "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now(), %s)",
         (
             evidence.task_id,
@@ -221,19 +221,28 @@ def update_task_issue_evidence(
 ) -> tuple[bool, bool]:
     """Apply one authoritative observation of the exact current Task, change-only.
 
-    The caller owns the transaction and the currentness/lock proof: only an
-    applicable authoritative observation of the exact CURRENT Task may call
-    this, and the conditional write keeps same-value observations true no-ops
-    (``updated_at``/``observed_at`` preserved). Scope and stable identity are
-    immutable; the update fires only while the owning Task is still current
-    (``archived_at is null``): an archived attempt's evidence can never be
-    mutated by an in-flight observation (issue #608). Returns ``(applied,
+    The caller owns the transaction; the evidence row is already locked by
+    the caller's :func:`lock_task_issue_evidence` read. The owning Task row
+    is locked FIRST — the same row lock archival takes — so the currentness
+    check below serializes with a concurrent archival instead of racing it:
+    an archived attempt's evidence can never be mutated by an in-flight
+    observation (issue #608), and the archived fact is reported truthfully
+    rather than being indistinguishable from a no-op. Same-value
+    observations are true no-ops (``updated_at``/``observed_at``
+    preserved); scope and stable identity are immutable. Returns ``(applied,
     archived)``: ``applied`` is the change-only write fact; ``archived``
     reports a positively observed archival — a moved-on Task whose evidence
-    this invocation correctly did not touch. A ``False``/``False`` pair
-    means the evidence row is absent — a durable invariant failure the
-    caller fails closed on, never a fabricated row.
+    this invocation correctly did not touch. ``archived`` is never returned
+    for a missing row: the caller's locked read is the missing-row guard.
     """
+    locked = conn.execute(
+        "select archived_at is not null from openorc.tasks where id = %s for update",
+        (task_id,),
+    ).fetchone()
+    if locked is None:  # pragma: no cover - the parent Task cannot vanish
+        return False, False
+    if bool(locked[0]):
+        return False, True
     row = conn.execute(
         "update openorc.task_issue_evidence set "
         "title = %s, state = %s, latest_requirements_fingerprint = %s, "
@@ -265,6 +274,4 @@ def update_task_issue_evidence(
             provider_updated_at,
         ),
     ).fetchone()
-    if row is None:
-        return False, False
-    return True, bool(row[1])
+    return row is not None, False

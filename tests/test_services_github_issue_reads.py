@@ -34,6 +34,7 @@ from openorc.services.errors import (
     ExternalOperationUncertainError,
     InvalidCommandError,
     NotFoundError,
+    StaleOperationError,
 )
 
 _PROFILE_ID = uuid4()
@@ -178,9 +179,14 @@ def read_seam(monkeypatch: pytest.MonkeyPatch):
     def _guard(pool: Any, **command: Any) -> None:
         calls["guard"].append(command)
 
+    resolved_route = _route()
+
     def _route_resolver(pool: Any, **command: Any) -> Any:
         calls["route"].append(command)
-        return _route()
+        # One stable resolution: the same route object serves the address
+        # proof, the issue request, and the post-read re-validation — exactly
+        # the single-route authority the read contract requires (issue #610).
+        return resolved_route
 
     def _current_tasks(pool: Any, **command: Any) -> dict[int, Any]:
         calls["current_tasks"].append(command)
@@ -404,3 +410,82 @@ def test_the_list_rejects_an_invalid_state_filter(read_seam) -> None:
         )
     assert github.address_calls == []
     assert github.page_calls == []
+
+
+def test_a_route_change_during_the_list_read_fails_closed(read_seam, monkeypatch) -> None:
+    """Issue #610 review: provider data read under a superseded installation
+    is never presented — the binding is re-proved before composition."""
+    _calls, _state = read_seam
+    github = _FakeGitHub(
+        page=GitHubRepositoryIssuePage(
+            issues=(_observation(),),
+            pull_request_entries_skipped=0,
+            has_more=False,
+        )
+    )
+    real_resolver = github_issue_reads.resolve_system_repository_installation_route
+    resolutions: list[Any] = []
+
+    def _resolver(pool: Any, **command: Any) -> Any:
+        route = real_resolver(pool, **command)
+        resolutions.append(route)
+        if len(resolutions) > 1:
+            # The post-read re-validation observes the binding moved on.
+            return type(
+                "Route",
+                (),
+                {
+                    "repository": route.repository,
+                    "installation_id": uuid4(),
+                    "github_installation_id": route.github_installation_id,
+                },
+            )()
+        return route
+
+    monkeypatch.setattr(
+        github_issue_reads, "resolve_system_repository_installation_route", _resolver
+    )
+    with pytest.raises(StaleOperationError):
+        github_issue_reads.list_repository_issues_for_owner(
+            _POOL,
+            github,  # type: ignore[arg-type]
+            profile_id=_PROFILE_ID,
+            workspace_id=_WORKSPACE_ID,
+            repository_id=_REPOSITORY_ID,
+            state="open",
+            cursor=None,
+        )
+    # The provider page was read, but the moved-on result never composed.
+    assert len(github.page_calls) == 1
+
+
+def test_a_route_change_during_the_detail_read_fails_closed(read_seam, monkeypatch) -> None:
+    _calls, _state = read_seam
+    github = _FakeGitHub(detail=_observation())
+    real_resolver = github_issue_reads.resolve_system_repository_installation_route
+
+    def _resolver(pool: Any, **command: Any) -> Any:
+        route = real_resolver(pool, **command)
+        return type(
+            "Route",
+            (),
+            {
+                "repository": route.repository,
+                "installation_id": uuid4(),  # moved on before composition
+                "github_installation_id": route.github_installation_id,
+            },
+        )()
+
+    monkeypatch.setattr(
+        github_issue_reads, "resolve_system_repository_installation_route", _resolver
+    )
+    with pytest.raises(StaleOperationError):
+        github_issue_reads.get_repository_issue_for_owner_by_number(
+            _POOL,
+            github,  # type: ignore[arg-type]
+            profile_id=_PROFILE_ID,
+            workspace_id=_WORKSPACE_ID,
+            repository_id=_REPOSITORY_ID,
+            issue_number=_ISSUE_NUMBER,
+        )
+    assert len(github.detail_calls) == 1

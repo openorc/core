@@ -231,8 +231,15 @@ begin
 end;
 $binder$;
 
+-- The binder fires on EVERY insert or update (not merely an update of
+-- task_id): a scope- or identity-only UPDATE cannot bypass the derivation,
+-- so the duplicated columns can never disagree with the parent Task — the
+-- independent foreign keys alone would still permit a mismatched but valid
+-- scope. The task_id itself is the primary key and never rewritten; the
+-- trigger re-derives the child facts from the immutable parent on every
+-- write path.
 create trigger bind_task_issue_evidence_to_task
-    before insert or update of task_id on openorc.task_issue_evidence
+    before insert or update on openorc.task_issue_evidence
     for each row execute function openorc.bind_task_issue_evidence_to_task ();
 
 -- Writes to Task-owned evidence emit the appropriate Task hint: the

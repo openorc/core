@@ -51,6 +51,7 @@ from openorc.services.errors import (
     ExternalOperationUncertainError,
     InvalidCommandError,
     NotFoundError,
+    StaleOperationError,
 )
 from openorc.services.github_installation_route import (
     resolve_system_repository_installation_route,
@@ -201,20 +202,17 @@ def _require_issue_number_command(value: object) -> None:
         )
 
 
-def _fresh_repository_address(
-    pool: DatabasePool, github: GitHubAppClient, *, workspace_id: UUID, repository_id: UUID
-) -> tuple[str, str, int]:
-    """Resolve the route and observe the FRESH provider address for the stable ID.
+def _fresh_repository_address(github: GitHubAppClient, *, route: Any) -> tuple[str, str, int]:
+    """Observe the FRESH provider address through the CALLER'S resolved route.
 
-    The durable route proves which installation may act; the fresh
+    Issue #610 review: ONE route serves the whole read — the address proof
+    and the issue request authenticate with the same installation identity,
+    never a second (possibly divergent) resolution. The fresh
     ``get_installation_repository`` observation returns the owner/name FOR
     THE MATCHED STABLE GitHub repository ID — membership alone never
     addresses, so a rename or transfer cannot redirect the read to another
     repository. Only the freshly returned owner/name is used.
     """
-    route = resolve_system_repository_installation_route(
-        pool, workspace_id=workspace_id, repository_id=repository_id
-    )
     github_repository_id = route.repository.identity.github_repository_id
     try:
         observation = github.get_installation_repository(
@@ -329,9 +327,7 @@ def list_repository_issues_for_owner(
             )
         else:
             page = 1
-        owner_login, repository_name, _ = _fresh_repository_address(
-            pool, github, workspace_id=workspace_id, repository_id=repository_id
-        )
+        owner_login, repository_name, _ = _fresh_repository_address(github, route=route)
         try:
             page_observation = github.get_repository_issue_page(
                 github_installation_id=route.github_installation_id,
@@ -358,6 +354,17 @@ def list_repository_issues_for_owner(
             repository_id=repository_id,
             observations=observations,
         )
+        # The binding is re-proved after the provider reads and BEFORE any
+        # composition: a route that moved between resolution and the page
+        # read fails closed — the data was read under a superseded
+        # installation and is never presented (issue #610 review).
+        current_route = resolve_system_repository_installation_route(
+            pool, workspace_id=workspace_id, repository_id=repository_id
+        )
+        if current_route.installation_id != route.installation_id:
+            raise StaleOperationError(
+                "the repository's github installation route changed during the read"
+            )
         # Honest continuation semantics: a filtered page can be empty while
         # the provider still has more pages, so ``has_more`` — the provider's
         # own Link fact — is the only continuation authority.
@@ -407,9 +414,7 @@ def get_repository_issue_for_owner_by_number(
         route = resolve_system_repository_installation_route(
             pool, workspace_id=workspace_id, repository_id=repository_id
         )
-        owner_login, repository_name, _ = _fresh_repository_address(
-            pool, github, workspace_id=workspace_id, repository_id=repository_id
-        )
+        owner_login, repository_name, _ = _fresh_repository_address(github, route=route)
         try:
             observation = github.get_repository_issue(
                 github_installation_id=route.github_installation_id,
@@ -425,6 +430,15 @@ def get_repository_issue_for_owner_by_number(
             GitHubOutcomeUncertainError,
         ) as error:
             raise _translate_github_outcome(error) from error
+        # The binding is re-proved after the provider reads and BEFORE any
+        # composition (issue #610 review) — see the list path.
+        current_route = resolve_system_repository_installation_route(
+            pool, workspace_id=workspace_id, repository_id=repository_id
+        )
+        if current_route.installation_id != route.installation_id:
+            raise StaleOperationError(
+                "the repository's github installation route changed during the read"
+            )
         if observation.is_pull_request:
             # A PR viewed through the issues endpoint is a typed decline,
             # never a pseudo-issue presentation.

@@ -683,6 +683,12 @@ def _script_b3_reconciliation(conn: ScriptedConnection) -> None:
     conn.on(_REPO_READ, _repository_row())
     conn.on(_INSTALLATION_READ, _installation_row())
     conn.on(_REPO_READ_LOCKED, _repository_row())
+    # The evidence write phase's currentness probe (issue #610): the parent
+    # Task row locked by the same lock archival takes — not archived here.
+    conn.on_repeat(
+        _sql_has("select archived_at is not null from openorc.tasks"),
+        (False,),
+    )
     conn.on(_ISSUE_READ_LOCKED, _issue_row())
     conn.on(_ISSUE_UPDATE, (_TASK_ID, False))
 
@@ -964,6 +970,10 @@ def test_a_stale_observed_fingerprint_refuses_without_any_write() -> None:
     conn.on(_REPO_READ, _repository_row())
     conn.on(_INSTALLATION_READ, _installation_row())
     conn.on(_REPO_READ_LOCKED, _repository_row())
+    conn.on(
+        _sql_has("select archived_at is not null from openorc.tasks"),
+        (False,),
+    )
     conn.on(_ISSUE_READ_LOCKED, _issue_row(fingerprint=_FINGERPRINT, title="Found a bug"))
     conn.on(_ISSUE_UPDATE, (_TASK_ID, False))
     with pytest.raises(ConflictError, match="cannot acknowledge a stale observation"):

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any, LiteralString, cast
 
@@ -48,6 +49,20 @@ from tests.integration.persistence_fixtures import (
 )
 
 pytestmark = pytest.mark.integration
+
+
+class _SingleConnPoolShim:
+    """Minimal DatabasePool shim over one autocommit test connection."""
+
+    def __init__(self, connection: Connection[Any]) -> None:
+        self._connection = connection
+
+    def connection(self) -> AbstractContextManager[Connection[Any]]:
+        return nullcontext(self._connection)
+
+    def close(self) -> None:
+        self._connection.close()
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MIGRATIONS_DIR = REPO_ROOT / "supabase" / "migrations"
@@ -277,14 +292,48 @@ def test_the_cutover_migration_backfills_a_populated_pre_cutover_schema(
     ).fetchone()
     assert active_mirror_triggers is not None and int(active_mirror_triggers[0]) == 0
 
+    # The parent binder re-derives the child facts on EVERY write: a scope- or
+    # identity-only UPDATE cannot introduce a mismatch with the parent Task.
+    staged_conn.execute(
+        "update openorc.task_issue_evidence set workspace_id = %s, repository_id = %s, "
+        "github_issue_id = 111, issue_number = 1 where task_id = %s",
+        (uuid.uuid4(), uuid.uuid4(), current_task_id),
+    )
+    rebound = staged_conn.execute(
+        "select workspace_id, repository_id, github_issue_id, issue_number "
+        "from openorc.task_issue_evidence where task_id = %s",
+        (current_task_id,),
+    ).fetchone()
+    assert rebound is not None
+    assert (rebound[0], rebound[1], rebound[2], rebound[3]) == (
+        workspace_id,
+        repository_id,
+        9701,
+        301,
+    )
+
 
 def test_an_archived_attempt_evidence_stays_frozen_under_a_fresh_attempt(
     migrated_database: str,
 ) -> None:
     """After a representative last current observation, archive the Task, create
-    a fresh independent attempt for the same issue, observe it — the archived
-    attempt's evidence is unchanged (issue #610, reusing #608's guards)."""
+    a fresh independent attempt for the same issue, and run the PRODUCTION
+    guarded evidence operations — the archived attempt's evidence stays
+    byte-identical and the production guard reports the archived skip
+    (issue #610, reusing #608's guards)."""
+    from openorc.domain.task_issue_evidence import (
+        TaskIssueEvidence,
+        TaskIssueEvidenceProvenance,
+        TaskIssueEvidenceState,
+    )
+    from openorc.persistence.task_issue_evidence import (
+        create_task_issue_evidence,
+        update_task_issue_evidence,
+    )
+    from openorc.persistence.transactions import transaction
+
     with connect(migrated_database, autocommit=True) as writer:
+        pool = _SingleConnPoolShim(writer)
         profile_id = _insert_profile(writer)
         workspace_id = _insert_workspace(writer, owner_profile_id=profile_id)
         installation_id = _insert_installation(writer, workspace_id=workspace_id)
@@ -298,11 +347,21 @@ def test_an_archived_attempt_evidence_stays_frozen_under_a_fresh_attempt(
             "values (%s, %s, %s, 9801, 401, 'completed', %s, now())",
             (archived_task_id, workspace_id, repository_id, _FINGERPRINT_BASE),
         )
-        writer.execute(
-            "insert into openorc.task_issue_evidence (task_id, title, state, "
-            "latest_requirements_fingerprint) values (%s, 'archived title', 'closed', %s)",
-            (archived_task_id, _FINGERPRINT_BASE),
-        )
+        with transaction(pool) as conn:
+            create_task_issue_evidence(
+                conn,
+                evidence=TaskIssueEvidence(
+                    task_id=archived_task_id,
+                    workspace_id=workspace_id,
+                    repository_id=repository_id,
+                    github_issue_id=9801,
+                    issue_number=401,
+                    title="archived title",
+                    state=TaskIssueEvidenceState.CLOSED,
+                    provenance=TaskIssueEvidenceProvenance.OBSERVED,
+                    latest_requirements_fingerprint=_FINGERPRINT_BASE,
+                ),
+            )
         before = writer.execute(
             "select title, state, latest_requirements_fingerprint, provenance, "
             "observed_at, updated_at from openorc.task_issue_evidence where task_id = %s",
@@ -310,25 +369,61 @@ def test_an_archived_attempt_evidence_stays_frozen_under_a_fresh_attempt(
         ).fetchone()
         assert before is not None
 
-        # The fresh independent attempt for the same issue carries only its
-        # own evidence; the guarded observation of the new attempt never
-        # touches the archived row.
+        # The fresh independent attempt for the same issue: 'planning' with
+        # its accepted baseline (the fingerprint-status CHECK), carrying only
+        # its own evidence via the production creation function.
         fresh_task_id = uuid.uuid4()
         writer.execute(
             "insert into openorc.tasks (id, workspace_id, repository_id, github_issue_id, "
-            "github_issue_number, status) values (%s, %s, %s, 9801, 401, 'planning')",
-            (fresh_task_id, workspace_id, repository_id),
+            "github_issue_number, status, source_requirements_fingerprint) "
+            "values (%s, %s, %s, 9801, 401, 'planning', %s)",
+            (fresh_task_id, workspace_id, repository_id, _FINGERPRINT_NEW),
         )
-        writer.execute(
-            "insert into openorc.task_issue_evidence (task_id, title, state, "
-            "latest_requirements_fingerprint) values (%s, 'fresh title', 'open', %s)",
-            (fresh_task_id, _FINGERPRINT_NEW),
-        )
-        writer.execute(
-            "update openorc.task_issue_evidence set title = 'freshly observed', "
-            "state = 'closed' where task_id = %s",
-            (fresh_task_id,),
-        )
+        with transaction(pool) as conn:
+            create_task_issue_evidence(
+                conn,
+                evidence=TaskIssueEvidence(
+                    task_id=fresh_task_id,
+                    workspace_id=workspace_id,
+                    repository_id=repository_id,
+                    github_issue_id=9801,
+                    issue_number=401,
+                    title="fresh title",
+                    state=TaskIssueEvidenceState.OPEN,
+                    provenance=TaskIssueEvidenceProvenance.OBSERVED,
+                    latest_requirements_fingerprint=_FINGERPRINT_NEW,
+                ),
+            )
+        # The PRODUCTION guarded update against the fresh attempt applies;
+        # the same operation aimed at the ARCHIVED attempt is the truthful
+        # archived skip — nothing is written.
+        with transaction(pool) as conn:
+            applied_fresh, _ = update_task_issue_evidence(
+                conn,
+                task_id=fresh_task_id,
+                workspace_id=workspace_id,
+                repository_id=repository_id,
+                github_issue_id=9801,
+                title="freshly observed",
+                state=TaskIssueEvidenceState.CLOSED,
+                latest_requirements_fingerprint=_FINGERPRINT_NEW,
+                html_url=None,
+                provider_updated_at=None,
+            )
+            applied_archived, archived_reported = update_task_issue_evidence(
+                conn,
+                task_id=archived_task_id,
+                workspace_id=workspace_id,
+                repository_id=repository_id,
+                github_issue_id=9801,
+                title="must not apply",
+                state=TaskIssueEvidenceState.OPEN,
+                latest_requirements_fingerprint=_FINGERPRINT_NEW,
+                html_url=None,
+                provider_updated_at=None,
+            )
+        assert applied_fresh is True
+        assert (applied_archived, archived_reported) == (False, True)
 
         after = writer.execute(
             "select title, state, latest_requirements_fingerprint, provenance, "
@@ -341,6 +436,59 @@ def test_an_archived_attempt_evidence_stays_frozen_under_a_fresh_attempt(
             (fresh_task_id,),
         ).fetchone()
         assert fresh is not None and fresh[0] == "freshly observed" and fresh[1] == "closed"
+
+
+def test_successful_intake_creates_evidence_through_the_real_persistence(
+    migrated_database: str,
+) -> None:
+    """Issue #610 review: successful intake exercises the real evidence
+    creation function against the real schema — the row exists, the DB clock
+    stamps observed_at, and the parent-binding trigger derives the scope."""
+    from openorc.domain.task_issue_evidence import (
+        TaskIssueEvidence,
+        TaskIssueEvidenceProvenance,
+        TaskIssueEvidenceState,
+    )
+    from openorc.persistence.task_issue_evidence import (
+        create_task_issue_evidence,
+        find_task_issue_evidence,
+    )
+
+    with connect(migrated_database, autocommit=True) as writer:
+        profile_id = _insert_profile(writer)
+        workspace_id = _insert_workspace(writer, owner_profile_id=profile_id)
+        installation_id = _insert_installation(writer, workspace_id=workspace_id)
+        repository_id = _insert_repository(
+            writer, workspace_id=workspace_id, github_installation_id=installation_id
+        )
+        task_id = uuid.uuid4()
+        writer.execute(
+            "insert into openorc.tasks (id, workspace_id, repository_id, github_issue_id, "
+            "github_issue_number, status) values (%s, %s, %s, 9901, 501, 'ready_to_plan')",
+            (task_id, workspace_id, repository_id),
+        )
+        with connect(migrated_database) as tx_connection, tx_connection.transaction():
+            create_task_issue_evidence(
+                tx_connection,
+                evidence=TaskIssueEvidence(
+                    task_id=task_id,
+                    workspace_id=uuid.uuid4(),  # deliberately wrong: derived from parent
+                    repository_id=uuid.uuid4(),
+                    github_issue_id=111,
+                    issue_number=1,
+                    title="Found a bug",
+                    state=TaskIssueEvidenceState.OPEN,
+                    provenance=TaskIssueEvidenceProvenance.OBSERVED,
+                    latest_requirements_fingerprint=_FINGERPRINT_BASE,
+                ),
+            )
+        evidence = find_task_issue_evidence(_SingleConnPoolShim(writer), task_id=task_id)
+        assert evidence is not None
+        # The parent binding derived the true scope and identity; the DB
+        # clock stamped the observation instant.
+        assert (evidence.workspace_id, evidence.repository_id) == (workspace_id, repository_id)
+        assert (evidence.github_issue_id, evidence.issue_number) == (9901, 501)
+        assert evidence.observed_at is not None
 
 
 class _RouteCollector:
