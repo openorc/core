@@ -953,16 +953,19 @@ class TaskDependencyAcknowledgementCommand(BaseModel):
 
 
 class RepositoryIssueTaskCreateCommand(BaseModel):
-    """The optional intake command body (issue #609).
+    """The optional intake command body (issues #609, #610).
 
-    The only input is the typed optional dependency acknowledgement: an
-    initial invocation without one proceeds when GitHub reports zero
-    outstanding dependencies and receives the ``confirmation_required``
-    advisory decision otherwise. No other command input exists — the
-    addressed issue and the caller's authenticated Profile carry everything
-    else.
+    ``expected_github_issue_id`` is the caller's expected stable GitHub
+    issue ID of the addressed issue number (issue #610): the command proves
+    the fresh provider issue matches BOTH the address and this stable
+    identity before admission — the number alone can never silently rebind
+    a Task or a confirmation. The typed optional dependency acknowledgement
+    (issue #609) is unchanged: an initial invocation without one proceeds
+    when GitHub reports zero outstanding dependencies and receives the
+    ``confirmation_required`` advisory decision otherwise.
     """
 
+    expected_github_issue_id: StrictInt | None = None
     dependencies_acknowledgement: TaskDependencyAcknowledgementCommand | None = None
 
 

@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
@@ -251,9 +250,17 @@ def _issue_projection(workspace_id: UUID) -> GitHubIssueProjection:
 
 
 def _issue_item(workspace_id: UUID) -> SimpleNamespace:
-    """One composed RepositoryIssueListItem (issue #609: no relation facts)."""
+    """One composed RepositoryIssueListItem (issue #610: native facts only)."""
+    projection = _issue_projection(workspace_id)
     return SimpleNamespace(
-        projection=_issue_projection(workspace_id),
+        github_issue_id=projection.identity.github_issue_id,
+        issue_number=projection.issue_number,
+        title=projection.title,
+        state=projection.state.value,
+        html_url=projection.html_url,
+        created_at=projection.provider_created_at,
+        updated_at=projection.provider_updated_at,
+        closed_at=projection.provider_closed_at,
         current_task=None,
         create_task_action=True,
     )
@@ -349,54 +356,30 @@ def test_tools_list_advertises_the_c4_catalog_inside_the_composed_catalog(
 # --- the get_issue selector matrix -----------------------------------------------
 
 
-def test_get_issue_dispatches_both_selectors_to_the_identical_canonical_detail(
+def test_get_issue_addresses_the_exact_issue_number(
     settings_factory: Callable[..., Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Issue #610: get_issue addresses GitHub's targeted issue-number read —
+    no selector matrix and no internal projection UUID."""
     client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
     token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
     _install_pool_seam(monkeypatch)
+    _install_github_client_seam(monkeypatch)
     workspace_id = uuid4()
     repository_id = uuid4()
-    issue_id = uuid4()
-    projection = replace(_issue_projection(workspace_id), id=issue_id)
-    item = SimpleNamespace(
-        projection=projection,
-        current_task=None,
-        create_task_action=True,
-    )
-    by_id_calls: list[dict[str, Any]] = []
+    item = _issue_item(workspace_id)
     by_number_calls: list[dict[str, Any]] = []
-
-    def fake_by_id(*args: Any, **kwargs: Any) -> SimpleNamespace:
-        by_id_calls.append(kwargs)
-        return SimpleNamespace(item=item)
 
     def fake_by_number(*args: Any, **kwargs: Any) -> SimpleNamespace:
         by_number_calls.append(kwargs)
-        return SimpleNamespace(item=item)
+        return SimpleNamespace(item=item, body="Full nullable requirements body.")
 
-    monkeypatch.setattr(
-        "openorc.services.github_issue_reads.get_repository_issue_for_owner", fake_by_id
-    )
     monkeypatch.setattr(
         "openorc.services.github_issue_reads.get_repository_issue_for_owner_by_number",
         fake_by_number,
     )
     with client:
-        by_uuid = _result(
-            _call_tool(
-                client,
-                token,
-                "get_issue",
-                {
-                    "workspace_id": str(workspace_id),
-                    "repository_id": str(repository_id),
-                    "lookup_by": "issue_id",
-                    "issue_id": str(issue_id),
-                },
-            )
-        )
         by_number = _result(
             _call_tool(
                 client,
@@ -405,30 +388,20 @@ def test_get_issue_dispatches_both_selectors_to_the_identical_canonical_detail(
                 {
                     "workspace_id": str(workspace_id),
                     "repository_id": str(repository_id),
-                    "lookup_by": "issue_number",
                     "issue_number": 543,
                 },
             )
         )
-    # Each selector dispatches to exactly its owning shared service with the
-    # exact admitted scope; the other address is never consulted.
-    assert len(by_id_calls) == 1
     assert len(by_number_calls) == 1
-    assert by_id_calls[0]["issue_id"] == issue_id
-    assert by_id_calls[0]["profile_id"] == PROFILE_ID
     assert by_number_calls[0]["issue_number"] == 543
-    # The identical canonical read model: the full nullable body, the stable
-    # GitHub identity, the repository-local number, and the internal
-    # projection UUID every subsequent command addresses.
-    assert by_uuid == by_number
-    structured = by_uuid["structuredContent"]
+    assert by_number_calls[0]["profile_id"] == PROFILE_ID
+    structured = by_number["structuredContent"]
     assert structured["github"]["id"] == 987654
     assert structured["github"]["number"] == 543
     assert structured["github"]["body"] == "Full nullable requirements body."
-    assert structured["openorc"]["id"] == str(issue_id)
+    assert "id" not in structured["openorc"]
     assert structured["openorc"]["actions"] == ["create_task"]
-    assert json.loads(by_uuid["content"][0]["text"]) == structured
-    _assert_tool_conforms(by_uuid, "get_issue")
+    assert json.loads(by_number["content"][0]["text"]) == structured
     _assert_tool_conforms(by_number, "get_issue")
 
 
@@ -439,6 +412,7 @@ def test_list_issues_delegates_the_exact_scope_and_preserves_the_cursor(
     client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
     token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
     _install_pool_seam(monkeypatch)
+    _install_github_client_seam(monkeypatch)
     workspace_id = uuid4()
     repository_id = uuid4()
     calls: list[dict[str, Any]] = []
@@ -481,7 +455,6 @@ def test_list_tasks_scope_conditionals_and_per_scope_archival_defaults(
     _install_pool_seam(monkeypatch)
     workspace_id = uuid4()
     repository_id = uuid4()
-    issue_id = uuid4()
     task = _task(workspace_id, status=TaskStatus.READY_TO_PLAN)
     calls: list[dict[str, Any]] = []
 
@@ -500,12 +473,12 @@ def test_list_tasks_scope_conditionals_and_per_scope_archival_defaults(
                     "workspace_id": str(workspace_id),
                     "scope": "issue",
                     "repository_id": str(repository_id),
-                    "issue_id": str(issue_id),
+                    "github_issue_id": 987654,
                 },
             )
         )
     assert calls[0]["archival"] == "all"  # the issue-attempt-history default
-    assert calls[0]["issue_id"] == issue_id
+    assert calls[0]["github_issue_id"] == 987654
     assert calls[0]["profile_id"] == PROFILE_ID
     assert result["structuredContent"]["items"][0]["openorc"]["id"] == str(task.id)
     _assert_tool_conforms(result, "list_tasks")
@@ -1156,7 +1129,6 @@ def test_create_task_re_proves_eligibility_through_the_service(
     _install_github_client_seam(monkeypatch)
     workspace_id = uuid4()
     repository_id = uuid4()
-    issue_id = uuid4()
     task = _task(workspace_id)
     calls: list[dict[str, Any]] = []
 
@@ -1165,7 +1137,7 @@ def test_create_task_re_proves_eligibility_through_the_service(
         return SimpleNamespace(task=task, created=True)
 
     monkeypatch.setattr(
-        "openorc.services.task_intake.intake_repository_task_for_issue_projection_for_owner",
+        "openorc.services.task_intake.intake_repository_task_for_owner",
         fake_intake,
     )
     with client:
@@ -1177,14 +1149,16 @@ def test_create_task_re_proves_eligibility_through_the_service(
                 {
                     "workspace_id": str(workspace_id),
                     "repository_id": str(repository_id),
-                    "issue_id": str(issue_id),
+                    "issue_number": 543,
+                    "github_issue_id": 987654,
                 },
             )
         )
     assert calls[0]["pool"] is pool
     assert calls[0]["profile_id"] == PROFILE_ID
     assert calls[0]["workspace_id"] == workspace_id
-    assert calls[0]["issue_id"] == issue_id
+    assert calls[0]["issue_number"] == 543
+    assert calls[0]["expected_github_issue_id"] == 987654
     assert calls[0]["dependencies_acknowledgement"] is None
     structured = result["structuredContent"]
     assert structured["outcome"] == "task_created"
@@ -1224,7 +1198,7 @@ def test_create_task_returns_the_typed_confirmation_required_decision(
         )
 
     monkeypatch.setattr(
-        "openorc.services.task_intake.intake_repository_task_for_issue_projection_for_owner",
+        "openorc.services.task_intake.intake_repository_task_for_owner",
         fake_intake,
     )
     with client:
@@ -1236,7 +1210,8 @@ def test_create_task_returns_the_typed_confirmation_required_decision(
                 {
                     "workspace_id": str(workspace_id),
                     "repository_id": str(uuid4()),
-                    "issue_id": str(uuid4()),
+                    "issue_number": 543,
+                    "github_issue_id": 987654,
                 },
             )
         )
@@ -1272,7 +1247,7 @@ def test_create_task_passes_the_matching_acknowledgement_through(
         return SimpleNamespace(task=task, created=True)
 
     monkeypatch.setattr(
-        "openorc.services.task_intake.intake_repository_task_for_issue_projection_for_owner",
+        "openorc.services.task_intake.intake_repository_task_for_owner",
         fake_intake,
     )
     with client:
@@ -1284,7 +1259,8 @@ def test_create_task_passes_the_matching_acknowledgement_through(
                 {
                     "workspace_id": str(workspace_id),
                     "repository_id": str(uuid4()),
-                    "issue_id": str(uuid4()),
+                    "issue_number": 543,
+                    "github_issue_id": 987654,
                     "dependencies_acknowledgement": {
                         "kind": "unknown",
                     },
@@ -1315,7 +1291,8 @@ def test_create_task_rejects_an_inconsistent_acknowledgement(
             {
                 "workspace_id": str(uuid4()),
                 "repository_id": str(uuid4()),
-                "issue_id": str(uuid4()),
+                "issue_number": 543,
+                "github_issue_id": 987654,
                 "dependencies_acknowledgement": {"kind": "outstanding"},
             },
         )
@@ -1326,7 +1303,8 @@ def test_create_task_rejects_an_inconsistent_acknowledgement(
             {
                 "workspace_id": str(uuid4()),
                 "repository_id": str(uuid4()),
-                "issue_id": str(uuid4()),
+                "issue_number": 543,
+                "github_issue_id": 987654,
                 "dependencies_acknowledgement": {"kind": "unknown", "outstanding_count": 1},
             },
         )
@@ -1337,7 +1315,8 @@ def test_create_task_rejects_an_inconsistent_acknowledgement(
             {
                 "workspace_id": str(uuid4()),
                 "repository_id": str(uuid4()),
-                "issue_id": str(uuid4()),
+                "issue_number": 543,
+                "github_issue_id": 987654,
                 "dependencies_acknowledgement": {"kind": "whatever"},
             },
         )

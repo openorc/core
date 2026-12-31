@@ -38,6 +38,7 @@ against a real Postgres. No live GitHub or Postgres access.
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -50,6 +51,7 @@ from openorc.adapters.github import (
     GitHubIssueObservation,
     GitHubRepositoryObservation,
 )
+from openorc.adapters.github.observations import GitHubRepositoryIssuePage
 from openorc.domain.tasks import TaskStatus
 from openorc.persistence.pool import DatabasePool
 from openorc.services import task_start
@@ -61,7 +63,6 @@ from openorc.services.task_start import (
     TaskCapacityConfigurationError,
     TaskEligibilityContradictedError,
     TaskEligibilityFailure,
-    TaskSourceIdentityLossError,
     TaskStartStateConflictError,
     find_unclaimed_bootstrap_handoff,
     reevaluate_queued_tasks,
@@ -78,7 +79,7 @@ _EXTERNAL_INSTALLATION_ID = 12345678
 _GITHUB_REPOSITORY_ID = 987654321
 _GITHUB_ISSUE_ID = 503
 _ISSUE_NUMBER = 42
-_FINGERPRINT = "a" * 64
+_FINGERPRINT = hashlib.sha256(b"Found a bug\x00Steps").hexdigest()
 _TASK_ID = uuid.uuid4()
 _STATE_TOKEN = uuid.uuid4()
 _CONNECTION_ID = uuid.uuid4()
@@ -241,19 +242,21 @@ def _repository_row() -> tuple[Any, ...]:
     )
 
 
-def _issue_projection_row(
+def _evidence_row(
     state: str = "open", github_issue_id: int = _GITHUB_ISSUE_ID, fingerprint: str = _FINGERPRINT
 ) -> tuple[Any, ...]:
+    """One openorc.task_issue_evidence row in column order (issue #610)."""
     return (
-        uuid.uuid4(),
+        _TASK_ID,
         _WORKSPACE_ID,
         _REPOSITORY_ID,
         github_issue_id,
         _ISSUE_NUMBER,
         "Found a bug",
-        "Steps",
+        "https://github.com/octocat/hello-world/issues/42",
         state,
         fingerprint,
+        "observed",
         _OBSERVED,
         _OBSERVED,
         _OBSERVED,
@@ -389,8 +392,31 @@ class FakeGitHubAppClient:
     zero means a database transaction was open across external I/O.
     """
 
-    def __init__(self, *, pool: Any = None) -> None:
+    def get_repository_issue_page(
+        self,
+        *,
+        github_installation_id: int,
+        owner_login: str,
+        repository_name: str,
+        state: str,
+        page: int,
+    ) -> GitHubRepositoryIssuePage:
+        raise AssertionError("get_repository_issue_page is not expected by this test")
+
+    def __init__(
+        self,
+        *,
+        pool: Any = None,
+        issue_github_issue_id: int = _GITHUB_ISSUE_ID,
+        issue_state: str = "open",
+        issue_title: str = "Found a bug",
+        issue_body: str = "Steps",
+    ) -> None:
         self._pool = pool
+        self._issue_github_issue_id = issue_github_issue_id
+        self._issue_state = issue_state
+        self._issue_title = issue_title
+        self._issue_body = issue_body
         self.calls: list[str] = []
         self.active_connections_during_calls: list[int] = []
 
@@ -422,11 +448,11 @@ class FakeGitHubAppClient:
     ) -> GitHubIssueObservation:
         self._record("issue")
         return GitHubIssueObservation(
-            github_issue_id=_GITHUB_ISSUE_ID,
+            github_issue_id=self._issue_github_issue_id,
             issue_number=issue_number,
-            title="Found a bug",
-            body="Steps",
-            state="open",
+            title=self._issue_title,
+            body=self._issue_body,
+            state=self._issue_state,
             provider_updated_at=_OBSERVED,
             is_pull_request=False,
             state_reason=None,
@@ -494,11 +520,21 @@ def _script_baseline(conn: ScriptedConnection) -> None:
     )
     conn.on_repeat(_sql_has("from openorc.github_installations where id"), _installation_row())
     conn.on_repeat(_sql_has("openorc.connections", "for update"), [_connection_row()])
-    conn.on_repeat(_sql_has("update openorc.github_issues"), _issue_projection_row())
-    conn.on_repeat(_sql_has("openorc.github_issues", "for update"), _issue_projection_row())
+    # The evidence write phase's currentness probe (issue #610): the parent
+    # Task row locked by the same lock archival takes — not archived here.
     conn.on_repeat(
-        _sql_lacks(_sql_has("from openorc.github_issues"), "for update", "update openorc"),
-        _issue_projection_row(),
+        _sql_has("select archived_at is not null from openorc.tasks"),
+        (False,),
+    )
+    conn.on_repeat(_sql_has("task_issue_evidence", "for update"), _evidence_row())
+    conn.on_repeat(
+        _sql_has("update openorc.task_issue_evidence"),
+        (_TASK_ID, False),
+    )
+    conn.on_repeat(_sql_has("from openorc.task_issue_evidence where task_id"), _evidence_row())
+    conn.on_repeat(
+        _sql_lacks(_sql_has("from openorc.task_issue_evidence"), "for update"),
+        _evidence_row(),
     )
     conn.on_repeat(
         _role_is("producer")(_sql_has("workflow_role_bindings")), _binding_row("producer")
@@ -657,16 +693,20 @@ def test_owner_start_only_queues_and_arranges_the_post_commit_wake() -> None:
     assert "for key share" in conn.executed[0][0]
     assert "openorc.workspaces" in conn.executed[1][0]
     assert "openorc.tasks" in conn.executed[2][0]
-    # Phase C: the per-Workspace advisory lock precedes the locked re-read.
+    # Phase C: within the arbitration composition, the per-Workspace advisory
+    # lock precedes the arbitration's own locked re-read. (Issue #610: the
+    # verification's evidence write phase legitimately locks the parent Task
+    # row earlier, in its own short transaction — the archival-shared lock;
+    # the invariant that matters is the advisory lock inside arbitration.)
     lock_index = next(
         index for index, (sql, _) in enumerate(conn.executed) if "pg_advisory_xact_lock" in sql
     )
-    re_read_index = next(
+    arbitration_re_read_index = next(
         index
         for index, (sql, _) in enumerate(conn.executed)
-        if "for update" in sql and "openorc.tasks" in sql
+        if index > lock_index and "for update" in sql and "openorc.tasks" in sql
     )
-    assert lock_index < re_read_index
+    assert lock_index < arbitration_re_read_index
     # The queue entry is one guarded write: the fresh fingerprint and the
     # then-current Workspace budget freeze in the SAME statement (capture
     # parameter position 1), and the DB-clock CASE stamps queued_at exactly
@@ -886,14 +926,13 @@ def test_requirements_edited_since_intake_start_and_freeze_the_fresh_fingerprint
     github = FakeGitHubAppClient()
     # The issue's requirements changed after intake (issue #233): the Task
     # carries NO pre-start baseline, so there is nothing to compare against
-    # and the start proceeds. The freshly reconciled "b"*64 fingerprint is
-    # what Phase B observes (the locked reconcile read and its returning
-    # write) and what the arbitration's durable guard re-reads.
-    fresh = _issue_projection_row(fingerprint="b" * 64)
-    conn.on(_sql_has("openorc.github_issues", "for update"), fresh)
-    conn.on(_sql_has("update openorc.github_issues"), fresh)
+    # and the start proceeds. The freshly observed fingerprint (the guarded
+    # observation's own computed digest) is what Phase B applies to the
+    # Task-owned evidence and what the arbitration's durable guard re-reads.
+    fresh = _evidence_row(fingerprint=_FINGERPRINT)
+    conn.on(_sql_has("task_issue_evidence", "for update"), fresh)
     conn.on_repeat(
-        _sql_lacks(_sql_has("from openorc.github_issues"), "for update", "update openorc"),
+        _sql_lacks(_sql_has("from openorc.task_issue_evidence"), "for update"),
         fresh,
     )
     _script_success_start(conn)
@@ -911,41 +950,37 @@ def test_requirements_edited_since_intake_start_and_freeze_the_fresh_fingerprint
         if "update openorc.tasks" in sql and params is not None and params[0] == "queued"
     ]
     assert len(queued_updates) == 1
-    assert queued_updates[0][1][1] == "b" * 64
+    assert queued_updates[0][1][1] == _FINGERPRINT
     assert "coalesce(source_requirements_fingerprint" in queued_updates[0][0]
 
 
-def test_a_stale_durable_projection_refuses_the_start_without_freezing_a_baseline() -> None:
+def test_missing_owned_evidence_fails_the_start_closed_without_freezing() -> None:
+    """Issue #610: the guarded observation writes exactly what it observed —
+    the old fresh-vs-durable contradiction is structurally impossible at
+    this seam. The remaining durable inconsistency (missing evidence) is
+    the typed fail-closed conflict: never queues, never freezes."""
     conn = ScriptedConnection()
     github = FakeGitHubAppClient()
-    # Phase B freshly reconciles "b"*64 (the locked read and its returning
-    # write), but the durable projection the arbitration guard re-reads
-    # still says "a"*64: the durable facts contradict the fingerprint being
-    # frozen, so the guard refuses — never queues, never freezes, and the
-    # Task stays ready_to_plan with no baseline.
-    fresh = _issue_projection_row(fingerprint="b" * 64)
-    conn.on(_sql_has("openorc.github_issues", "for update"), fresh)
-    conn.on(_sql_has("update openorc.github_issues"), fresh)
+    conn.on(_sql_has("task_issue_evidence", "for update"), None)
     _script_success_start(conn)
 
-    with pytest.raises(TaskEligibilityContradictedError) as excinfo:
+    with pytest.raises(ConflictError):
         start_task_for_owner(_pool(conn), github, **_start_kwargs())
 
-    assert excinfo.value.reason is TaskEligibilityFailure.FINGERPRINT_DRIFT
     assert "issue" in github.calls
     _assert_no_task_writes(conn)
     _assert_no_session_reservations(conn)
 
 
 def test_source_identity_loss_fails_closed() -> None:
+    """Issue #610: the fresh authoritative read binding a different stable
+    identity is the observation primitive's typed conflict — never a silent
+    re-binding of the Task's source."""
     conn = ScriptedConnection()
-    github = FakeGitHubAppClient()
-    moved = _issue_projection_row(github_issue_id=999_999)
-    conn.on(_sql_has("openorc.github_issues", "for update"), moved)
-    conn.on(_sql_has("update openorc.github_issues"), moved)
+    github = FakeGitHubAppClient(issue_github_issue_id=999_999)
     _script_success_start(conn)
 
-    with pytest.raises(TaskSourceIdentityLossError):
+    with pytest.raises(ConflictError):
         start_task_for_owner(_pool(conn), github, **_start_kwargs())
 
     _assert_no_task_writes(conn)
@@ -973,10 +1008,7 @@ def test_a_dependency_change_never_blocks_start_or_fifo_admission() -> None:
 
 def test_closed_issue_is_not_startable() -> None:
     conn = ScriptedConnection()
-    github = FakeGitHubAppClient()
-    closed = _issue_projection_row(state="closed")
-    conn.on(_sql_has("openorc.github_issues", "for update"), closed)
-    conn.on(_sql_has("update openorc.github_issues"), closed)
+    github = FakeGitHubAppClient(issue_state="closed")
     _script_success_start(conn)
 
     with pytest.raises(NotFoundError):
@@ -1248,14 +1280,14 @@ def test_a_partial_continuation_cursor_is_invalid_before_any_effect() -> None:
 
 
 def test_target_eligibility_contradiction_comes_from_the_mirror_only() -> None:
-    from openorc.services.task_start import TaskEligibilityContradictedError
 
     conn = ScriptedConnection()
     github = FakeGitHubAppClient()
     conn.on(
-        _sql_lacks(_sql_has("from openorc.github_issues"), "for update", "update openorc"),
-        _issue_projection_row(state="closed"),
+        _sql_lacks(_sql_has("from openorc.task_issue_evidence"), "for update"),
+        _evidence_row(state="closed"),
     )
+    conn.on_repeat(_sql_has("task_issue_evidence", "for update"), _evidence_row(state="closed"))
     _script_success_start(conn)
     _queue_page(conn, [])
 
@@ -1264,7 +1296,7 @@ def test_target_eligibility_contradiction_comes_from_the_mirror_only() -> None:
 
     assert excinfo.value.reason is TaskEligibilityFailure.CLOSED_IN_PROJECTION
     # The fresh GitHub path succeeded (Phase B ran); the contradiction was
-    # observed against the durable mirror alone.
+    # observed against the durable Task-owned evidence alone.
     assert "issue" in github.calls
     _assert_no_task_writes(conn)
 
@@ -1409,10 +1441,11 @@ def _script_success_start(
 def test_sweep_surfaces_conditions_without_stalling_remaining_candidates() -> None:
     conn = ScriptedConnection()
     candidate_b_id = uuid.uuid4()
-    # First guard read (oldest candidate): the mirror reports the issue closed.
+    # First guard read (oldest candidate): the Task-owned evidence reports
+    # the issue closed (issue #610).
     conn.on(
-        _sql_lacks(_sql_has("from openorc.github_issues"), "for update", "update openorc"),
-        _issue_projection_row(state="closed"),
+        _sql_lacks(_sql_has("from openorc.task_issue_evidence"), "for update"),
+        _evidence_row(state="closed"),
     )
     _script_baseline(conn)
     _script_task_reads(conn, task_id=_TASK_ID, row=_task_row())

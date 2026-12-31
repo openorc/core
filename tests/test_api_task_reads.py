@@ -91,10 +91,23 @@ def _issue_projection(workspace_id: Any, repository_id: Any) -> GitHubIssueProje
     )
 
 
-def _summary_item(task: Any, issue: Any, pull_request: Any = None) -> TaskSummaryItem:
+def _issue_facts() -> Any:
+    """One TaskIssueFacts summary (issue #610's evidence-backed shape)."""
+    from openorc.services.task_reads import TaskIssueFacts
+
+    return TaskIssueFacts(
+        github_issue_id=6550419907,
+        issue_number=375,
+        title="Example issue",
+        state="open",
+        html_url="https://github.com/example/repo/issues/375",
+    )
+
+
+def _summary_item(task: Any, issue: Any = None, pull_request: Any = None) -> TaskSummaryItem:
     return TaskSummaryItem(
         task=task,
-        github_issue=issue,
+        github_issue=issue if issue is not None else _issue_facts(),
         pull_request=pull_request,
         cost=TaskCostFacts(
             retained_cost_usd=Decimal("2.47"),
@@ -193,7 +206,14 @@ def test_the_workspace_list_is_bounded_cursor_paged_and_defaults_to_current(
     item = body["items"][0]
     # The ownership separation: a null github block (no observed projection
     # facts) beside the OpenOrc workflow facts with exact decimal strings.
-    assert item["github"] == {"issue": None, "pull_request": None}
+    assert item["github"]["issue"] == {
+        "id": 6550419907,
+        "number": 375,
+        "title": "Example issue",
+        "state": "open",
+        "html_url": "https://github.com/example/repo/issues/375",
+    }
+    assert item["github"]["pull_request"] is None
     assert item["openorc"]["id"] == str(task_id)
     assert item["openorc"]["status"] == "waiting_for_owner"
     assert item["openorc"]["cost"] == {
@@ -246,18 +266,19 @@ def test_the_issue_attempts_list_defaults_to_all_archival(
 ) -> None:
     workspace_id = uuid.uuid4()
     repository_id = uuid.uuid4()
-    issue_id = uuid.uuid4()
+    github_issue_id = 6550419907
     seam = service_seam()
     client = _client(settings_factory(), owner_profile)
 
     response = client.get(
-        f"/api/v1/workspaces/{workspace_id}/repositories/{repository_id}/issues/{issue_id}/tasks"
+        f"/api/v1/workspaces/{workspace_id}/repositories/{repository_id}"
+        f"/issues/by-id/{github_issue_id}/tasks"
     )
 
     assert response.status_code == 200
     assert seam["lists"][0]["kind"] == "issue"
     assert seam["lists"][0]["archival"] == "all"
-    assert seam["lists"][0]["issue_id"] == issue_id
+    assert seam["lists"][0]["github_issue_id"] == github_issue_id
 
 
 def test_the_repository_list_is_scoped_to_the_addressed_repository(
@@ -331,7 +352,7 @@ def test_the_detail_carries_the_current_gate_subject_menu_and_actions(
         repository_id,
         canonical_feature_branch="openorc/issue-375",
     )
-    issue = _issue_projection(workspace_id, repository_id)
+    issue = _issue_facts()
     gate = OwnerGate(
         id=uuid.uuid4(),
         workspace_id=workspace_id,

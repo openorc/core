@@ -162,7 +162,7 @@ def _pool(conn: ScriptedConnection) -> DatabasePool:
 _ACCOUNT_BARRIER = _sql_has("from openorc.profiles", "for key share")
 _TASK_READ = _sql_lacks(_sql_has("from openorc.tasks where id"), "for update")
 _TASK_READ_LOCKED = _sql_has("from openorc.tasks where id", "for update")
-_ISSUE_FIND = _sql_lacks(_sql_has("from openorc.github_issues"), "for update")
+_ISSUE_FIND = _sql_has("from openorc.task_issue_evidence where task_id")
 _BLOCK_INSERT = _sql_has("insert into openorc.task_blocks")
 _GATES_INSERT = _sql_has("insert into openorc.owner_gates")
 _TASK_GATE_WRITE = _sql_has("update openorc.tasks", "current_owner_gate_id")
@@ -238,29 +238,20 @@ def _task_row(
 
 
 def _issue_row(*, fingerprint: str = _FINGERPRINT) -> tuple[Any, ...]:
+    """One openorc.task_issue_evidence row in column order (issue #610)."""
     return (
-        uuid.uuid4(),
+        _TASK_ID,
         _WORKSPACE_ID,
         _REPOSITORY_ID,
         _GITHUB_ISSUE_ID,
         _ISSUE_NUMBER,
         "Found a bug",
-        "Requirements body",
+        "https://github.com/octocat/hello-world/issues/42",
         "open",
         fingerprint,
+        "observed",
         _OBSERVED,
         _OBSERVED,
-        _OBSERVED,
-        None,
-        "https://github.com/octocat/hello-world/issues/42",
-        _OBSERVED,
-        None,
-        None,
-        [],
-        [],
-        None,
-        None,
-        None,
     )
 
 
@@ -361,7 +352,7 @@ def test_a_matching_fingerprint_returns_the_fresh_value_without_any_write() -> N
     fingerprint = compare_source_fingerprint_or_block(
         _pool(conn),
         task=_task(),
-        projection=_projection(),
+        fresh_fingerprint=_FINGERPRINT,
         profile_id=_OWNER_PROFILE_ID,
         expected_state_token=_STATE_TOKEN,
     )
@@ -378,39 +369,11 @@ def test_a_closed_projection_state_is_not_a_comparison_outcome() -> None:
     fingerprint = compare_source_fingerprint_or_block(
         _pool(ScriptedConnection()),
         task=_task(),
-        projection=_projection(state="closed"),
+        fresh_fingerprint=_FINGERPRINT,
         profile_id=_OWNER_PROFILE_ID,
         expected_state_token=_STATE_TOKEN,
     )
     assert fingerprint == _FINGERPRINT
-
-
-def test_a_different_stable_identity_refuses_without_drift() -> None:
-    conn = ScriptedConnection()
-    other = GitHubIssueProjection(
-        id=uuid.uuid4(),
-        workspace_id=_WORKSPACE_ID,
-        repository_id=_REPOSITORY_ID,
-        identity=GitHubIssueIdentity(github_issue_id=999),
-        issue_number=_ISSUE_NUMBER,
-        title="Found a bug",
-        body="Requirements body",
-        state=GitHubIssueState.OPEN,
-        requirements_fingerprint=_DRIFTED_FINGERPRINT,
-        provider_updated_at=_OBSERVED,
-        created_at=_OBSERVED,
-        updated_at=_OBSERVED,
-    )
-    with pytest.raises(ConflictError, match="different stable issue identity"):
-        compare_source_fingerprint_or_block(
-            _pool(conn),
-            task=_task(),
-            projection=other,
-            profile_id=_OWNER_PROFILE_ID,
-            expected_state_token=_STATE_TOKEN,
-        )
-    assert _count(conn, _BLOCK_INSERT) == 0
-    assert conn.executed == []
 
 
 def test_a_confirmed_change_takes_the_shared_atomic_drift_block_path() -> None:
@@ -420,7 +383,7 @@ def test_a_confirmed_change_takes_the_shared_atomic_drift_block_path() -> None:
         compare_source_fingerprint_or_block(
             _pool(conn),
             task=_task(),
-            projection=_projection(fingerprint=_ACKNOWLEDGED_FINGERPRINT),
+            fresh_fingerprint=_ACKNOWLEDGED_FINGERPRINT,
             profile_id=_OWNER_PROFILE_ID,
             expected_state_token=_STATE_TOKEN,
         )
@@ -454,7 +417,7 @@ def test_a_later_distinct_change_declares_its_own_exact_evidence() -> None:
         compare_source_fingerprint_or_block(
             _pool(conn),
             task=_task(fingerprint=_ACKNOWLEDGED_FINGERPRINT),
-            projection=_projection(fingerprint=_DRIFTED_FINGERPRINT),
+            fresh_fingerprint=_DRIFTED_FINGERPRINT,
             profile_id=_OWNER_PROFILE_ID,
             expected_state_token=_STATE_TOKEN,
         )
@@ -476,7 +439,7 @@ def test_a_stale_drift_block_applies_nothing() -> None:
     task = _task_row()
     conn.on(_TASK_READ_LOCKED, task)
     conn.on(_TASK_READ, task)
-    conn.on(_ISSUE_FIND, _issue_row())  # the projection already matches
+    conn.on(_ISSUE_FIND, _issue_row())  # the evidence already matches
     with pytest.raises(StaleOperationError, match="no longer differ"):
         block_source_requirements_drift(
             _pool(conn),
@@ -492,11 +455,12 @@ def test_a_stale_drift_block_applies_nothing() -> None:
 # --- the durable staleness re-proof --------------------------------------------------
 
 
-def test_the_durable_re_proof_returns_the_projection_on_a_match() -> None:
+def test_the_durable_re_proof_returns_the_evidence_on_a_match() -> None:
     conn = ScriptedConnection()
     conn.on(_ISSUE_FIND, _issue_row())
-    projection = require_unchanged_durable_source_state(_pool(conn), task=_task())
-    assert projection.requirements_fingerprint == _FINGERPRINT
+    evidence = require_unchanged_durable_source_state(_pool(conn), task=_task())
+    assert evidence.latest_requirements_fingerprint == _FINGERPRINT
+    assert evidence.github_issue_id == _GITHUB_ISSUE_ID
 
 
 def test_the_durable_re_proof_refuses_a_durable_drift() -> None:
@@ -506,7 +470,7 @@ def test_the_durable_re_proof_refuses_a_durable_drift() -> None:
         require_unchanged_durable_source_state(_pool(conn), task=_task())
 
 
-def test_the_durable_re_proof_refuses_a_missing_projection() -> None:
+def test_the_durable_re_proof_refuses_missing_evidence() -> None:
     conn = ScriptedConnection()
     conn.on(_ISSUE_FIND, None)
     with pytest.raises(ConflictError, match="no longer available"):

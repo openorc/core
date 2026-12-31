@@ -43,6 +43,7 @@ from openorc.adapters.github import (
     GitHubIssueObservation,
     GitHubRepositoryObservation,
 )
+from openorc.adapters.github.observations import GitHubRepositoryIssuePage
 from openorc.domain.connections import WorkflowRole
 from openorc.domain.executions import ExecutionDomainError, ExecutionStatus
 from openorc.domain.github_issues import github_issue_requirements_fingerprint
@@ -87,6 +88,17 @@ class _FakeGitHubAppClient:
         raise AssertionError("this fake must not observe the open-issue listing")
 
     """A local fixed-observation client for the durable-composition checks."""
+
+    def get_repository_issue_page(
+        self,
+        *,
+        github_installation_id: int,
+        owner_login: str,
+        repository_name: str,
+        state: str,
+        page: int,
+    ) -> GitHubRepositoryIssuePage:
+        raise AssertionError("get_repository_issue_page is not expected by this test")
 
     def get_installation_repository(
         self, *, github_installation_id: int, github_repository_id: int
@@ -262,6 +274,21 @@ def _insert_task(
         "source_requirements_fingerprint) "
         "values (%s, %s, %s, %s, %s, 'planning', %s)",
         (task_id, workspace_id, repository_id, 7703, 42, _FINGERPRINT),
+    )
+    # Issue #610: the Task's owned current issue evidence — the
+    # authorization re-proofs read this evidence, not the retired mirror.
+    conn.execute(
+        "insert into openorc.task_issue_evidence "
+        "(task_id, workspace_id, repository_id, github_issue_id, issue_number, "
+        "title, html_url, state, latest_requirements_fingerprint, provenance) "
+        "values (%s, %s, %s, 7703, 42, 'Found a bug', %s, 'open', %s, 'observed')",
+        (
+            task_id,
+            workspace_id,
+            repository_id,
+            "https://github.com/octocat/hello-world/issues/" + str(42),
+            _FINGERPRINT,
+        ),
     )
     return task_id
 

@@ -59,6 +59,8 @@ __all__ = [
     "create_task",
     "find_current_task_by_branch",
     "find_current_task_for_issue",
+    "find_current_task_for_issue_number",
+    "find_current_tasks_for_issues",
     "get_task",
     "get_task_for_update",
     "get_task_planning_bootstrap_claim",
@@ -412,6 +414,58 @@ def find_current_task_for_issue(
             "where repository_id = %s and github_issue_id = %s "
             "and archived_at is null",
             (repository_id, github_issue_id),
+        ).fetchone()
+    return None if row is None else _task_from_row(row)
+
+
+def find_current_tasks_for_issues(
+    pool: DatabasePool, *, repository_id: UUID, github_issue_ids: Sequence[int]
+) -> dict[int, Task]:
+    """Return the current Tasks of the addressed stable issue identities, batched.
+
+    The bounded batched current-Task join behind the on-demand issue-page
+    composition (issue #610): ONE query over the page's stable issue
+    identities scoped to the exact Repository, never a per-row fan-out.
+    An identity without a current Task is the honest absent fact; the
+    current (non-archived) uniqueness is served by the same partial unique
+    index ``tasks_repository_issue_current_uniq``.
+    """
+    distinct_ids = list(dict.fromkeys(github_issue_ids))
+    if not distinct_ids:
+        return {}
+    for issue_id in distinct_ids:
+        if isinstance(issue_id, bool) or not isinstance(issue_id, int) or issue_id <= 0:
+            raise TaskDomainError("github_issue_ids must all be positive integers")
+    with transaction(pool) as conn:
+        rows = conn.execute(
+            f"select {_TASK_COLUMNS} from openorc.tasks "
+            "where repository_id = %s and github_issue_id = any(%s) "
+            "and archived_at is null order by github_issue_id, id",
+            (repository_id, distinct_ids),
+        ).fetchall()
+    return {task.github_issue_id: task for task in map(_task_from_row, rows)}
+
+
+def find_current_task_for_issue_number(
+    pool: DatabasePool, *, repository_id: UUID, issue_number: int
+) -> Task | None:
+    """Return the one current Task for a repository-local issue number, or ``None``.
+
+    The webhook issue-state dispatch's pre-selection (issue #610): the exact
+    current (non-archived) attempt is selected from persistence BEFORE any
+    provider read, so a Task-less issue never causes provider work. Serves
+    current-Task resolution through the same partial unique index as the
+    stable-identity lookup; the caller binds the fresh read's stable
+    identity to the selected Task before any evidence write.
+    """
+    if isinstance(issue_number, bool) or not isinstance(issue_number, int) or issue_number <= 0:
+        raise TaskDomainError("issue_number must be a positive integer")
+    with transaction(pool) as conn:
+        row = conn.execute(
+            f"select {_TASK_COLUMNS} from openorc.tasks "
+            "where repository_id = %s and github_issue_number = %s "
+            "and archived_at is null",
+            (repository_id, issue_number),
         ).fetchone()
     return None if row is None else _task_from_row(row)
 

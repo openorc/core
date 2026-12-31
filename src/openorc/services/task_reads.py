@@ -76,7 +76,6 @@ from openorc.domain.gates import (
     OwnerGateType,
     exceptional_owner_gate_actions,
 )
-from openorc.domain.github_issues import GitHubIssueProjection
 from openorc.domain.intents import (
     TaskInterruptIntentStatus,
     TaskPullRequestCloseIntentStatus,
@@ -88,6 +87,7 @@ from openorc.domain.pull_requests import TaskPullRequest
 from openorc.domain.reviews import ReviewIteration, ReviewLoop, ReviewLoopStatus
 from openorc.domain.runtime_requests import RuntimeRequest, RuntimeRequestStatus
 from openorc.domain.sessions import TaskAgentSession, TaskSessionLifecycleStatus
+from openorc.domain.task_issue_evidence import TaskIssueEvidence
 from openorc.domain.tasks import Task, TaskStatus
 from openorc.observability import annotate_span, application_span
 from openorc.persistence.blocks import list_current_task_blocks_for_tasks
@@ -95,15 +95,14 @@ from openorc.persistence.detached_turns import (
     list_task_detached_turn_receipts_for_original_attempt,
 )
 from openorc.persistence.gates import list_owner_gates_by_ids
-from openorc.persistence.github_issues import (
-    find_github_issue_by_id,
-    find_github_issue_projections_by_identity,
-)
 from openorc.persistence.pool import DatabasePool
 from openorc.persistence.pull_requests import get_task_pull_request_for_task
 from openorc.persistence.sessions import (
     list_task_agent_sessions_for_tasks,
     sum_task_retained_session_costs_for_tasks,
+)
+from openorc.persistence.task_issue_evidence import (
+    find_task_issue_evidence_by_ids,
 )
 from openorc.persistence.task_reads import TaskObservationRecord, load_task_observation
 from openorc.persistence.tasks import (
@@ -274,13 +273,40 @@ class TaskSummaryItem:
     """
 
     task: Task
-    github_issue: GitHubIssueProjection | None
+    github_issue: TaskIssueFacts | None
     pull_request: TaskPullRequest | None
     cost: TaskCostFacts
     current_gate: TaskGateSummary | None
     current_block: TaskBlockSummary | None
     actions: tuple[str, ...]
     queue_position: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class TaskIssueFacts:
+    """One Task's owned issue facts for the summary/detail wire (issue #610).
+
+    Composed from the Task's own evidence — the last observed stable
+    identity, number, title, state, and native link — never a mirror scan:
+    Task summaries/details and attempt history read Task-owned evidence
+    even without live GitHub.
+    """
+
+    github_issue_id: int
+    issue_number: int
+    title: str
+    state: str
+    html_url: str | None
+
+    @classmethod
+    def from_evidence(cls, evidence: TaskIssueEvidence) -> TaskIssueFacts:
+        return cls(
+            github_issue_id=evidence.github_issue_id,
+            issue_number=evidence.issue_number,
+            title=evidence.title,
+            state=evidence.state.value,
+            html_url=evidence.html_url,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -843,7 +869,7 @@ def _compose_summary(
     *,
     task: Task,
     observation: TaskObservationRecord,
-    issue: GitHubIssueProjection | None,
+    issue: TaskIssueFacts | None,
     pull_request: TaskPullRequest | None,
     account_operational: bool,
 ) -> TaskSummaryItem:
@@ -1012,22 +1038,29 @@ def list_issue_tasks_for_owner(
     profile_id: UUID,
     workspace_id: UUID,
     repository_id: UUID,
-    issue_id: UUID,
+    github_issue_id: int,
     statuses: Sequence[TaskStatus],
     archival: str = "all",
     cursor: str | None = None,
 ) -> tuple[list[TaskSummaryItem], str | None]:
-    """List every attempt for one G2a issue projection (issue #376).
+    """List every Task attempt for one stable GitHub issue identity (issue #610).
 
-    The exact G2a issue projection UUID is the only address; a foreign
-    Workspace or absent projection is the uniform not-found outcome. Every
-    Task is one attempt — there is no separate Attempt entity — and the
-    list includes archived attempts by default.
+    The authorized DB-only attempt history address: the exact
+    Workspace/Repository and the stable GitHub issue ID — no provider
+    lookup, no mirror projection, and no projection UUID. Every Task is one
+    attempt — there is no separate Attempt entity — and the list includes
+    archived attempts by default. An authorized absent attempt set is
+    empty, never a claim that the issue exists or does not exist in GitHub.
     """
     _require_uuid_command(profile_id, "profile_id")
     _require_uuid_command(workspace_id, "workspace_id")
     _require_uuid_command(repository_id, "repository_id")
-    _require_uuid_command(issue_id, "issue_id")
+    if (
+        isinstance(github_issue_id, bool)
+        or not isinstance(github_issue_id, int)
+        or github_issue_id <= 0
+    ):
+        raise InvalidCommandError("github_issue_id must be a positive integer")
     _validate_page_filters(statuses, archival)
     after = _validate_page_cursor(cursor)
     with application_span(_READS_TRACER_SCOPE, _LIST_SPAN_NAME) as span:
@@ -1036,18 +1069,11 @@ def list_issue_tasks_for_owner(
             pool, profile_id=profile_id, workspace_id=workspace_id, repository_id=repository_id
         )
         with composed_read_transaction(pool) as tx_view:
-            projection = find_github_issue_by_id(
-                tx_view, workspace_id=workspace_id, repository_id=repository_id, issue_id=issue_id
-            )
-            if projection is None:
-                raise NotFoundError(
-                    "the requested github issue is not available in this repository"
-                )
             tasks = list_issue_tasks_page(
                 tx_view,
                 workspace_id=workspace_id,
                 repository_id=repository_id,
-                github_issue_id=projection.identity.github_issue_id,
+                github_issue_id=github_issue_id,
                 statuses=statuses,
                 archival=archival,
                 after_created_at=None if after is None else after[0],
@@ -1084,9 +1110,10 @@ def _compose_list_item(
     evidence, exactly as the detail projection supplies them: an eligible
     READY Reviewer is never suppressed because the list is a summary.
     """
-    issue = find_github_issue_projections_by_identity(
-        tx_view, repository_id=task.repository_id, github_issue_ids=[task.github_issue_id]
-    ).get(task.github_issue_id)
+    evidence = find_task_issue_evidence_by_ids(
+        tx_view, repository_id=task.repository_id, task_ids=[task.id]
+    ).get(task.id)
+    issue = None if evidence is None else TaskIssueFacts.from_evidence(evidence)
     pull_request = get_task_pull_request_for_task(tx_view, task_id=task.id)
     gate = (
         None
@@ -1120,7 +1147,7 @@ def _compose_list_item(
         send_claims=(),
         planning_bootstrap=None,
         pull_request=pull_request,
-        issue_projection=issue,
+        issue_facts=evidence,
         session_costs_known_total_usd=None if costs is None else costs.known_total_usd,
         session_costs_has_unobserved=False if costs is None else costs.has_unobserved_sessions,
     )
@@ -1171,7 +1198,11 @@ def get_task_for_owner(
                 tx_view,
                 task=task,
                 observation=observation,
-                issue=observation.issue_projection,
+                issue=(
+                    None
+                    if observation.issue_facts is None
+                    else TaskIssueFacts.from_evidence(observation.issue_facts)
+                ),
                 pull_request=observation.pull_request,
                 account_operational=_account_operational(tx_view, profile_id=profile_id),
             )

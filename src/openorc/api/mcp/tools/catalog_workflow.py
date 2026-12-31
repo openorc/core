@@ -138,11 +138,6 @@ def _github_issue_block_schema(*, with_body: bool) -> dict[str, object]:
         "labels": _nullable_array(_LABEL_SCHEMA),
         "assignees": _nullable_array(_GITHUB_ISSUE_USER_SCHEMA),
         "milestone": {"anyOf": [_MILESTONE_SCHEMA, {"type": "null"}]},
-        "parent": {"anyOf": [_RELATION_REF_SCHEMA, {"type": "null"}]},
-        "sub_issues": _nullable_array(_RELATION_REF_SCHEMA),
-        "sub_issues_total": _NULLABLE_INT,
-        "blocked_by": _nullable_array(_RELATION_REF_SCHEMA),
-        "blocked_by_total": _NULLABLE_INT,
     }
     if with_body:
         properties = {"body": _NULLABLE_TEXT, **properties}
@@ -160,11 +155,6 @@ def _github_issue_block_schema(*, with_body: bool) -> dict[str, object]:
         "labels",
         "assignees",
         "milestone",
-        "parent",
-        "sub_issues",
-        "sub_issues_total",
-        "blocked_by",
-        "blocked_by_total",
     ]
     if with_body:
         required = ["body", *required]
@@ -179,7 +169,6 @@ _GITHUB_ISSUE_DETAIL_BLOCK_SCHEMA = _github_issue_block_schema(with_body=True)
 # backend-generated navigation, never granted authority.
 _OPENORC_ISSUE_BLOCK_SCHEMA: dict[str, object] = object_schema(
     {
-        "id": UUID_FIELD,
         "workspace_id": UUID_FIELD,
         "repository_id": UUID_FIELD,
         "current_task": _nullable_object(
@@ -187,7 +176,7 @@ _OPENORC_ISSUE_BLOCK_SCHEMA: dict[str, object] = object_schema(
         ),
         "actions": _ID_ARRAY,
     },
-    ["id", "workspace_id", "repository_id", "current_task", "actions"],
+    ["workspace_id", "repository_id", "current_task", "actions"],
 )
 _ISSUE_LIST_ITEM_SCHEMA: dict[str, object] = object_schema(
     {
@@ -1314,41 +1303,18 @@ _GET_ISSUE_INPUT_SCHEMA: dict[str, object] = object_schema(
     {
         "workspace_id": UUID_FIELD,
         "repository_id": UUID_FIELD,
-        "lookup_by": {
-            "type": "string",
-            "enum": ["issue_id", "issue_number"],
-            "description": (
-                "the explicit lookup selector: 'issue_id' requires the internal "
-                "issue projection UUID; 'issue_number' requires the "
-                "repository-local GitHub issue number"
-            ),
-        },
-        "issue_id": UUID_FIELD,
         "issue_number": _ISSUE_NUMBER_FIELD,
     },
-    ["workspace_id", "repository_id", "lookup_by"],
-    additional_properties=True,
-    conditionals=[
-        {
-            "if": {"properties": {"lookup_by": {"const": "issue_id"}}, "required": ["lookup_by"]},
-            "then": {"required": ["issue_id"], "not": {"required": ["issue_number"]}},
-        },
-        {
-            "if": {
-                "properties": {"lookup_by": {"const": "issue_number"}},
-                "required": ["lookup_by"],
-            },
-            "then": {"required": ["issue_number"], "not": {"required": ["issue_id"]}},
-        },
-    ],
+    ["workspace_id", "repository_id", "issue_number"],
 )
+
 _SCOPE_FIELD: dict[str, object] = {
     "type": "string",
     "enum": ["workspace", "repository", "issue"],
     "description": (
         "the explicit list scope: 'workspace' lists the Workspace's Tasks, "
         "'repository' requires the exact repository_id, and 'issue' requires "
-        "both the repository_id and the exact issue_id"
+        "both the repository_id and the exact stable github_issue_id"
     ),
 }
 _ARCHIVAL_FIELD: dict[str, object] = {
@@ -1433,7 +1399,8 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
         description=(
             "List Tasks at the explicitly typed scope: 'workspace' (its ID "
             "from list_workspaces), 'repository' (additionally the exact "
-            "repository_id), or 'issue' (requires both repository_id and issue_id) — "
+            "repository_id), or 'issue' (requires both repository_id and the "
+            "stable github_issue_id) — "
             "there is no implicit widening. Each Task is one attempt. The "
             "archival defaults differ by scope and are never overridden "
             "silently: the issue attempt history includes archived attempts "
@@ -1450,7 +1417,7 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
                 "workspace_id": UUID_FIELD,
                 "scope": _SCOPE_FIELD,
                 "repository_id": UUID_FIELD,
-                "issue_id": UUID_FIELD,
+                "github_issue_id": INT_FIELD,
                 "status": _STATUS_FILTER_FIELD,
                 "archival": _ARCHIVAL_FIELD,
                 "cursor": {
@@ -1466,7 +1433,7 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
                     "then": {
                         "allOf": [
                             {"not": {"required": ["repository_id"]}},
-                            {"not": {"required": ["issue_id"]}},
+                            {"not": {"required": ["github_issue_id"]}},
                         ]
                     },
                 },
@@ -1475,11 +1442,14 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
                         "properties": {"scope": {"const": "repository"}},
                         "required": ["scope"],
                     },
-                    "then": {"required": ["repository_id"], "not": {"required": ["issue_id"]}},
+                    "then": {
+                        "required": ["repository_id"],
+                        "not": {"required": ["github_issue_id"]},
+                    },
                 },
                 {
                     "if": {"properties": {"scope": {"const": "issue"}}, "required": ["scope"]},
-                    "then": {"required": ["repository_id", "issue_id"]},
+                    "then": {"required": ["repository_id", "github_issue_id"]},
                 },
             ],
         ),
@@ -1781,7 +1751,17 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
             {
                 "workspace_id": UUID_FIELD,
                 "repository_id": UUID_FIELD,
-                "issue_id": UUID_FIELD,
+                "issue_number": _ISSUE_NUMBER_FIELD,
+                "github_issue_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": (
+                        "the caller's expected stable GitHub issue ID of the "
+                        "addressed issue number (issue #610): the command proves "
+                        "the fresh provider issue matches BOTH the address and "
+                        "this stable identity before admission"
+                    ),
+                },
                 "dependencies_acknowledgement": {
                     "type": "object",
                     "properties": {
@@ -1819,7 +1799,7 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
                     ],
                 },
             },
-            ["workspace_id", "repository_id", "issue_id"],
+            ["workspace_id", "repository_id", "issue_number", "github_issue_id"],
             additional_properties=True,
         ),
         output_schema=_CREATE_TASK_RESULT_SCHEMA,

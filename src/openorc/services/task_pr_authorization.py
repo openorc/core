@@ -126,12 +126,12 @@ from openorc.domain.tasks import Task, TaskStatus
 from openorc.observability import annotate_span, application_span
 from openorc.persistence import executions as execution_records
 from openorc.persistence import gates as gate_records
-from openorc.persistence import github_issues as issue_records
 from openorc.persistence import pull_requests as pull_request_records
 from openorc.persistence import reviews as review_records
 from openorc.persistence import sessions as session_records
 from openorc.persistence import tasks as task_records
 from openorc.persistence.pool import DatabasePool
+from openorc.persistence.task_issue_evidence import find_task_issue_evidence
 from openorc.protocol.models import IMPLEMENTATION_RESULT_FAMILY, SCHEMA_VERSION
 from openorc.services import event_coordination
 from openorc.services.canonical_branch import observe_routed_repository_branch
@@ -143,7 +143,7 @@ from openorc.services.errors import (
     NotFoundError,
     StaleOperationError,
 )
-from openorc.services.github_reconciliation import reconcile_repository_issue
+from openorc.services.github_reconciliation import reconcile_current_task_issue
 from openorc.services.operation_attempt_evidence import InvocationAttemptEvidence
 from openorc.services.profile_lifecycle_guard import require_account_operational
 from openorc.services.task_cancellation import cancel_task_composition
@@ -428,16 +428,12 @@ def _require_unchanged_source_state(transaction_pool: DatabasePool, *, task: Tas
     closure alone is deliberately not a condition here (issue #507):
     openness is the Owner merge request's own approval condition.
     """
-    projection = issue_records.find_github_issue(
-        transaction_pool,
-        repository_id=task.repository_id,
-        github_issue_id=task.github_issue_id,
-    )
-    if projection is None or projection.identity.github_issue_id != task.github_issue_id:
+    evidence = find_task_issue_evidence(transaction_pool, task_id=task.id)
+    if evidence is None or evidence.github_issue_id != task.github_issue_id:
         raise ConflictError(
-            "the task's source issue projection is no longer available under its stable identity"
+            "the task's source issue evidence is no longer available under its stable identity"
         )
-    if projection.requirements_fingerprint != task.source_requirements_fingerprint:
+    if evidence.latest_requirements_fingerprint != task.source_requirements_fingerprint:
         raise ConflictError(
             "the task's source requirements changed during presentation; re-run the "
             "presentation to record the github_source_changed block"
@@ -476,22 +472,16 @@ def _verify_source_authority(
     gate.
     """
     task = claim.task
-    reconciliation = reconcile_repository_issue(
+    reconciliation = reconcile_current_task_issue(
         pool,
         github,
-        workspace_id=task.workspace_id,
-        repository_id=task.repository_id,
+        task=task,
         issue_number=task.github_issue_number,
     )
-    projection = reconciliation.issue
-    if projection.identity.github_issue_id != task.github_issue_id:
-        raise ConflictError(
-            "the addressed github issue number resolves to a different stable issue identity"
-        )
     compare_source_fingerprint_or_block(
         pool,
         task=task,
-        projection=projection,
+        fresh_fingerprint=reconciliation.requirements_fingerprint,
         profile_id=claim.profile_id,
         expected_state_token=claim.expected_state_token,
     )

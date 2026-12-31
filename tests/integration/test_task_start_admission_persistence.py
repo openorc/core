@@ -47,6 +47,7 @@ from openorc.adapters.github import (
     GitHubIssueObservation,
     GitHubRepositoryObservation,
 )
+from openorc.adapters.github.observations import GitHubRepositoryIssuePage
 from openorc.domain.connections import WorkflowRole
 from openorc.domain.github_issues import github_issue_requirements_fingerprint
 from openorc.domain.tasks import TaskStatus
@@ -101,6 +102,17 @@ class _ScriptedGitHub:
         raise AssertionError("this fake must not observe the open-issue listing")
 
     """Minimal canned adapter for the start path's fresh B3 revalidation."""
+
+    def get_repository_issue_page(
+        self,
+        *,
+        github_installation_id: int,
+        owner_login: str,
+        repository_name: str,
+        state: str,
+        page: int,
+    ) -> GitHubRepositoryIssuePage:
+        raise AssertionError("get_repository_issue_page is not expected by this test")
 
     def get_installation_repository(
         self, *, github_installation_id: int, github_repository_id: int
@@ -343,6 +355,28 @@ def _insert_task(
             # Intake records NO source baseline (issue #233): Owner Start
             # freezes it atomically with the ready_to_plan transition.
             fingerprint,
+        ),
+    )
+    # Issue #610: the Task's owned issue evidence — the durable eligibility
+    # guard reads this evidence, not the retired mirror. The observed
+    # fingerprint is the fixture's constant digest (the real intake's last
+    # observation), seeded INDEPENDENTLY of the accepted baseline: a
+    # never-started Task's baseline is NULL (comparing nothing), and the
+    # Start that freezes an accepted baseline freezes exactly this observed
+    # digest, so the guard compares equal. The observed state is open.
+    conn.execute(
+        "insert into openorc.task_issue_evidence "
+        "(task_id, workspace_id, repository_id, github_issue_id, issue_number, "
+        "title, html_url, state, latest_requirements_fingerprint, provenance) "
+        "values (%s, %s, %s, %s, %s, 'Found a bug', %s, 'open', %s, 'observed')",
+        (
+            task_id,
+            workspace_id,
+            repository_id,
+            github_issue_id,
+            github_issue_number,
+            f"https://github.com/octocat/hello-world/issues/{github_issue_number}",
+            _FINGERPRINT,
         ),
     )
     return task_id, state_token
@@ -913,14 +947,14 @@ def test_eligibility_contradicted_candidate_is_never_advanced(conn: Connection[A
     task_id, state_token = _insert_task(
         conn, workspace_id=workspace_id, repository_id=repository_id
     )
-    _insert_issue_projection(
-        conn,
-        workspace_id=workspace_id,
-        repository_id=repository_id,
-        github_issue_id=100000,
-        issue_number=100,
-        state="closed",
+    # Issue #610: the candidate's OWN Task-owned evidence reports the issue
+    # closed — the durable eligibility guard reads the evidence, not the
+    # retired mirror.
+    writer_closed = conn.execute(
+        "update openorc.task_issue_evidence set state = 'closed' where task_id = %s",
+        (task_id,),
     )
+    assert writer_closed.rowcount == 1
     queued = _queue_task(conn, task_id, state_token)
     pool = cast(DatabasePool, _SingleConnectionPool(conn))
 

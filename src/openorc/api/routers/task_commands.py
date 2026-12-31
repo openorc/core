@@ -28,7 +28,7 @@ from decimal import Decimal
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Path, Request
 
 from openorc.api.dependencies.application_errors import (
     DOCUMENTED_AUTH_401,
@@ -61,7 +61,7 @@ router = APIRouter(tags=["tasks"])
 AuthenticatedProfile = Annotated[Profile, Depends(authenticated_profile)]
 
 _ISSUE_TASKS_PATH = (
-    "/workspaces/{workspace_id}/repositories/{repository_id}/issues/{issue_id}/tasks"
+    "/workspaces/{workspace_id}/repositories/{repository_id}/issues/by-number/{issue_number}/tasks"
 )
 _TASK_START_PATH = "/workspaces/{workspace_id}/tasks/{task_id}/start"
 
@@ -109,13 +109,17 @@ def create_repository_issue_task(
     profile: AuthenticatedProfile,
     workspace_id: UUID,
     repository_id: UUID,
-    issue_id: UUID,
+    issue_number: Annotated[int, Path(gt=0)],
     command: RepositoryIssueTaskCreateCommand | None = None,
 ) -> RepositoryIssueTaskOutcomeRead:
     """Intake one addressed GitHub issue as a Task (issue-level ``create_task``).
 
-    Addressed by the exact issue projection UUID within the Workspace
-    Repository. The command freshly revalidates the authenticated Owner's
+    Addressed by the exact repository-local issue number within the
+    Workspace Repository, carrying the caller's expected stable GitHub issue
+    ID (issue #610): the command proves the fresh provider issue matches
+    BOTH the address and the expected stable identity before admission —
+    the number alone can never silently rebind a Task or a confirmation.
+    The command freshly revalidates the authenticated Owner's
     exact Workspace/Repository authority and the hard GitHub eligibility
     (open issue, usable installation route, no current Task for the stable
     identity, operational account) — an offered action is not
@@ -144,13 +148,14 @@ def create_repository_issue_task(
             kind=task_intake.DependencyWarningKind(wire_acknowledgement.kind),
             outstanding_count=wire_acknowledgement.outstanding_count,
         )
-    intake = task_intake.intake_repository_task_for_issue_projection_for_owner(
+    intake = task_intake.intake_repository_task_for_owner(
         get_database_pool(settings),
         resolve_github_app_client(settings),
         profile_id=profile.id,
         workspace_id=workspace_id,
         repository_id=repository_id,
-        issue_id=issue_id,
+        issue_number=issue_number,
+        expected_github_issue_id=(None if command is None else command.expected_github_issue_id),
         dependencies_acknowledgement=acknowledgement,
     )
     if isinstance(intake, task_intake.TaskIntakeConfirmationRequired):

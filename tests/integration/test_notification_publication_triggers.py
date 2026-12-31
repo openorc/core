@@ -242,42 +242,69 @@ def test_committed_audit_insertion_publishes_one_workflow_event_hint(
     assert collector.quiesce(timeout=1.0) == []
 
 
-def test_issue_metadata_changes_publish_issue_and_workspace_hints(
+def test_mirror_writes_publish_nothing_and_evidence_writes_publish_task_hints(
     writer: Connection[Any], pool: _SingleConnectionPool, collector: NotificationCollector
 ) -> None:
+    """Issue #610: the legacy issue mirror is inert — no publication reads or
+    writes it — and Task-owned evidence writes publish the Task hint they
+    belong to, with a genuine no-op evidence update publishing nothing."""
     profile_id = _insert_profile(writer)
     workspace_id, repository_id, _ = _seed_workspace_graph(writer, owner_profile_id=profile_id)
     issue_id = _insert_issue(
         writer, workspace_id=workspace_id, repository_id=repository_id, github_issue_id=7701
     )
+    task_id = _insert_task(writer, workspace_id=workspace_id, repository_id=repository_id)
     collector.quiesce()
 
-    writer.execute(
-        "update openorc.github_issues set title = %s where id = %s",
-        ("renamed issue", issue_id),
-    )
-    hints = _hints(collector, count=2)
-    assert _hint_identities(hints) == {
-        (workspace_id, NotificationResourceType.ISSUE, issue_id),
-        (workspace_id, NotificationResourceType.WORKSPACE, workspace_id),
-    }
-
-    # A genuine unchanged UPDATE is suppressed whole-row.
+    # A legacy mirror write publishes nothing: its trigger is retired.
     writer.execute(
         "update openorc.github_issues set title = %s where id = %s",
         ("renamed issue", issue_id),
     )
     assert collector.quiesce(timeout=1.0) == []
 
+    # The Task-owned evidence write publishes the Task hint.
     writer.execute(
-        "update openorc.github_issues set state = %s where id = %s",
-        ("closed", issue_id),
+        "insert into openorc.task_issue_evidence (task_id, title, state, provenance) "
+        "values (%s, %s, %s, 'observed')",
+        (task_id, "observed title", "open"),
     )
-    hints = _hints(collector, count=2)
-    assert _hint_identities(hints) == {
-        (workspace_id, NotificationResourceType.ISSUE, issue_id),
-        (workspace_id, NotificationResourceType.WORKSPACE, workspace_id),
-    }
+    hints = _hints(collector, count=1)
+    assert hints == [_data_changed(workspace_id, NotificationResourceType.TASK, task_id)]
+
+    # A change-only evidence write (a real fact change) publishes again.
+    writer.execute(
+        "update openorc.task_issue_evidence set state = %s where task_id = %s",
+        ("closed", task_id),
+    )
+    hints = _hints(collector, count=1)
+    assert hints == [_data_changed(workspace_id, NotificationResourceType.TASK, task_id)]
+
+    # A genuine unchanged evidence UPDATE is suppressed (no-op semantics).
+    writer.execute(
+        "update openorc.task_issue_evidence set state = %s where task_id = %s",
+        ("closed", task_id),
+    )
+    assert collector.quiesce(timeout=1.0) == []
+
+    # The evidence row's scope and identity derive from the parent Task: a
+    # row for a nonexistent parent Task is REJECTED by the BEFORE binder
+    # (it has no parent row to derive the scope/identity from — the binder
+    # raises before the foreign key is consulted), never silently accepted.
+    from psycopg.errors import RaiseException  # noqa: PLC0415
+
+    with pytest.raises(RaiseException):
+        writer.execute(
+            "insert into openorc.task_issue_evidence (task_id, title, state, provenance) "
+            "values (%s, %s, %s, 'observed')",
+            (uuid4(), "orphan evidence", "open"),
+        )
+    assert collector.quiesce(timeout=1.0) == []
+    bound = writer.execute(
+        "select workspace_id, repository_id from openorc.task_issue_evidence where task_id = %s",
+        (task_id,),
+    ).fetchone()
+    assert bound is not None and bound[0] == workspace_id and bound[1] == repository_id
 
 
 def test_task_child_writes_map_to_task_hints(
@@ -579,7 +606,7 @@ def test_deletion_publishes_old_identities_through_cascades(
 ) -> None:
     profile_id = _insert_profile(writer)
     workspace_id, repository_id, _ = _seed_workspace_graph(writer, owner_profile_id=profile_id)
-    issue_id = _insert_issue(
+    _insert_issue(
         writer, workspace_id=workspace_id, repository_id=repository_id, github_issue_id=7701
     )
     task_id = _insert_task(writer, workspace_id=workspace_id, repository_id=repository_id)
@@ -593,15 +620,13 @@ def test_deletion_publishes_old_identities_through_cascades(
 
     deleted = deletion_repositories.delete_repository(pool, repository_id)
     assert deleted is not None
-    # The task delete publishes its task hint; the cascaded issue-projection
-    # delete publishes the issue and workspace hints; the repository delete
-    # publishes the repository hint. The fixture task's issue identity is
-    # unobserved, so exactly these four coalesced deliveries arrive.
-    hints = _hints(collector, count=4)
+    # The task delete publishes its task and repository hints; the cascaded
+    # issue-projection delete publishes nothing (the mirror is inert,
+    # issue #610); the repository delete's own hint coalesces into the same
+    # repository payload. Exactly two coalesced deliveries arrive.
+    hints = _hints(collector, count=2)
     assert _hint_identities(hints) == {
         (workspace_id, NotificationResourceType.TASK, task_id),
-        (workspace_id, NotificationResourceType.ISSUE, issue_id),
-        (workspace_id, NotificationResourceType.WORKSPACE, workspace_id),
         (workspace_id, NotificationResourceType.REPOSITORY, repository_id),
     }
 
@@ -625,9 +650,6 @@ def test_queue_membership_changes_publish_workspace_hints(
 ) -> None:
     profile_id = _insert_profile(writer)
     workspace_id, repository_id, _ = _seed_workspace_graph(writer, owner_profile_id=profile_id)
-    issue_id = _insert_issue(
-        writer, workspace_id=workspace_id, repository_id=repository_id, github_issue_id=7701
-    )
     collector.quiesce()
 
     # Intake: READY_TO_PLAN with no frozen fingerprint (the intake contract).
@@ -644,7 +666,7 @@ def test_queue_membership_changes_publish_workspace_hints(
     hints = _hints(collector, count=2)
     assert _hint_identities(hints) == {
         (workspace_id, NotificationResourceType.TASK, intake.id),
-        (workspace_id, NotificationResourceType.ISSUE, issue_id),
+        (workspace_id, NotificationResourceType.REPOSITORY, repository_id),
     }
 
     # Owner Start: the guarded transition freezes the requirements baseline
@@ -661,7 +683,7 @@ def test_queue_membership_changes_publish_workspace_hints(
     hints = _hints(collector, count=3)
     assert _hint_identities(hints) == {
         (workspace_id, NotificationResourceType.TASK, intake.id),
-        (workspace_id, NotificationResourceType.ISSUE, issue_id),
+        (workspace_id, NotificationResourceType.REPOSITORY, repository_id),
         (workspace_id, NotificationResourceType.WORKSPACE, workspace_id),
     }
 
@@ -676,14 +698,14 @@ def test_queue_membership_changes_publish_workspace_hints(
     hints = _hints(collector, count=3)
     assert _hint_identities(hints) == {
         (workspace_id, NotificationResourceType.TASK, intake.id),
-        (workspace_id, NotificationResourceType.ISSUE, issue_id),
+        (workspace_id, NotificationResourceType.REPOSITORY, repository_id),
         (workspace_id, NotificationResourceType.WORKSPACE, workspace_id),
     }
 
     # A non-queued intake publishes no workspace hint (a different observed
     # issue keeps the one-current-Task-per-issue invariant intact; still no
     # frozen fingerprint before an Owner Start).
-    second_issue_id = _insert_issue(
+    _insert_issue(
         writer, workspace_id=workspace_id, repository_id=repository_id, github_issue_id=7702
     )
     collector.quiesce()
@@ -698,7 +720,7 @@ def test_queue_membership_changes_publish_workspace_hints(
     hints = _hints(collector, count=2)
     assert _hint_identities(hints) == {
         (workspace_id, NotificationResourceType.TASK, idle.id),
-        (workspace_id, NotificationResourceType.ISSUE, second_issue_id),
+        (workspace_id, NotificationResourceType.REPOSITORY, repository_id),
     }
 
 
@@ -735,14 +757,20 @@ def test_mutations_publish_only_their_own_workspace_hints(
         "update openorc.tasks set canonical_feature_branch = %s where id = %s",
         (f"feature/{uuid4().hex[:8]}", first_task),
     )
-    hints = _hints(collector, count=1)
-    assert hints == [_data_changed(first_workspace, NotificationResourceType.TASK, first_task)]
+    hints = _hints(collector, count=2)
+    assert _hint_identities(hints) == {
+        (first_workspace, NotificationResourceType.TASK, first_task),
+        (first_workspace, NotificationResourceType.REPOSITORY, first_repository),
+    }
     writer.execute(
         "update openorc.tasks set canonical_feature_branch = %s where id = %s",
         (f"feature/{uuid4().hex[:8]}", second_task),
     )
-    hints = _hints(collector, count=1)
-    assert hints == [_data_changed(second_workspace, NotificationResourceType.TASK, second_task)]
+    hints = _hints(collector, count=2)
+    assert _hint_identities(hints) == {
+        (second_workspace, NotificationResourceType.TASK, second_task),
+        (second_workspace, NotificationResourceType.REPOSITORY, second_repository),
+    }
 
 
 def test_installation_changes_conservatively_invalidate_the_workspace(

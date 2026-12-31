@@ -170,21 +170,29 @@ def list_github_webhook_delivery_routes(
     ]
 
 
-def mark_github_webhook_delivery_route_resolved(pool: DatabasePool, *, route_id: UUID) -> bool:
-    """Record one route's completion evidence (``resolved_at``); idempotent.
+def mark_github_webhook_delivery_route_resolved(
+    pool: DatabasePool, *, route_id: UUID, settlement_outcome: str
+) -> bool:
+    """Record one route's completion evidence and settlement outcome; idempotent.
 
     The scoped recovery's minimal per-route completion evidence (issue
-    #375): the route's routed reconciliation completed or typedly declined.
-    The conditional update makes repeated recoveries true no-ops. ``False``
-    means the route row is absent (it cannot be resolved).
+    #375), extended by issue #610: the settlement outcome — ``reconciled``
+    for a completed routed reconciliation, ``declined`` for a typed decline —
+    is recorded atomically with ``resolved_at`` by the same conditional
+    update, because the completion timestamp alone cannot distinguish a
+    reconciliation from a decline. The conditional update makes repeated
+    recoveries true no-ops. ``False`` means the route row is absent (it
+    cannot be resolved).
     """
+    if settlement_outcome not in ("reconciled", "declined"):
+        raise ValueError("settlement_outcome must be 'reconciled' or 'declined'")
     with transaction(pool) as conn:
         row = conn.execute(
             "update openorc.github_webhook_delivery_routes "
-            "set resolved_at = now() "
+            "set resolved_at = now(), settlement_outcome = %s "
             "where id = %s and resolved_at is null "
             "returning id",
-            (route_id,),
+            (settlement_outcome, route_id),
         ).fetchone()
     return row is not None
 

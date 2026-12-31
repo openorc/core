@@ -1,307 +1,491 @@
-"""Focused tests for the authorized GitHub issue read services (issue #546).
+"""Focused tests for the on-demand GitHub issue read services (issue #610).
 
-Proven here: the additive repository-scoped by-number detail read is the
-same authorized composition as the established UUID read — the exact
-Owner authorization guard first, then the projection resolved only within
-the proven Repository's durable projection through the existing
-repository-local unique persistence helper, composed into the identical
-read model (internal projection UUID, stable GitHub identity, current Task
-and offered ``create_task`` action). Also proven: the uniform not-found for
-a missing or foreign projection, the closed-fail invalid-input contract
-before any guard or persistence call, and that the read is database-only
-and side-effect free.
-
-The read helper fakes are deliberately narrow: any un-faked persistence
-call (for example the bounded list scan or a live-GitHub adapter path)
-would fail loudly against the inert pool, so the asserted call records
-prove the focused unique lookup and the absence of scans, refreshes and
-mutations. The persistence uniqueness/lookup matrix itself is owned by
-``tests/test_persistence_github_issues.py`` and is never re-proven here.
+Proven here: the list is ONE bounded live provider page read through the
+FRESH route-bound repository address (observed for the stable GitHub
+repository ID — membership alone never addresses), composed with ONE
+batched current-Task join and ONE page-level eligibility assessment — never
+a per-row fan-out, a listing walk, or a per-entry second read. The opaque
+continuation is bound to the exact Repository and filter and fails closed
+on a foreign, mismatched, or malformed cursor BEFORE any provider work. A
+filtered empty page with a provider continuation still advances; provider
+err/uncertain outcomes surface as typed failures, never as a successful
+complete empty listing. The detail is GitHub's targeted issue-number read:
+a PR-shaped response, an inaccessible subject, or a number/identity
+mismatch is the uniform not-found outcome, and the full nullable body is
+carried on detail only. The reads are strictly side-effect free.
 """
 
 from __future__ import annotations
 
-import uuid
 from datetime import UTC, datetime
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
-from openorc.domain.github_issues import (
-    GitHubIssueIdentity,
-    GitHubIssueProjection,
-    GitHubIssueState,
-    github_issue_requirements_fingerprint,
+from openorc.adapters.github.errors import GitHubOutcomeUncertainError
+from openorc.adapters.github.observations import (
+    GitHubIssueObservation,
+    GitHubRepositoryIssuePage,
+    GitHubRepositoryObservation,
 )
 from openorc.services import github_issue_reads
-from openorc.services.errors import InvalidCommandError, NotFoundError
+from openorc.services.errors import (
+    ExternalOperationUncertainError,
+    InvalidCommandError,
+    NotFoundError,
+    StaleOperationError,
+)
 
-_OBSERVED = datetime(2026, 11, 23, 12, 0, 0, tzinfo=UTC)
-_FINGERPRINT = github_issue_requirements_fingerprint("Found a bug", "Steps")
-_PROFILE_ID = uuid.uuid4()
-_WORKSPACE_ID = uuid.uuid4()
-_REPOSITORY_ID = uuid.uuid4()
-_ISSUE_NUMBER = 546
-_POOL: Any = object()  # The read services never touch the pool beyond the fakes.
+_PROFILE_ID = uuid4()
+_WORKSPACE_ID = uuid4()
+_REPOSITORY_ID = uuid4()
+_GITHUB_REPOSITORY_ID = 815121913
+_GITHUB_INSTALLATION_ID = 4242
 _GITHUB_ISSUE_ID = 2721435142
+_ISSUE_NUMBER = 610
+_OBSERVED = datetime(2026, 12, 31, 12, 0, 0, tzinfo=UTC)
+_POOL: Any = object()
 
 
-def _projection(
-    *,
-    repository_id: Any = _REPOSITORY_ID,
-    issue_number: int = _ISSUE_NUMBER,
-) -> GitHubIssueProjection:
-    return GitHubIssueProjection(
-        id=uuid.uuid4(),
-        workspace_id=_WORKSPACE_ID,
-        repository_id=repository_id,
-        identity=GitHubIssueIdentity(github_issue_id=_GITHUB_ISSUE_ID),
+class _FakeGitHub:
+    """A fake adapter recording the on-demand reads it was asked to perform."""
+
+    def __init__(
+        self,
+        *,
+        page: GitHubRepositoryIssuePage | None = None,
+        detail: GitHubIssueObservation | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self.page = page
+        self.detail = detail
+        self.error = error
+        self.address_calls: list[dict[str, Any]] = []
+        self.page_calls: list[dict[str, Any]] = []
+        self.detail_calls: list[dict[str, Any]] = []
+
+    def get_installation_repository(
+        self, *, github_installation_id: int, github_repository_id: int
+    ) -> GitHubRepositoryObservation:
+        self.address_calls.append(
+            {
+                "github_installation_id": github_installation_id,
+                "github_repository_id": github_repository_id,
+            }
+        )
+        return GitHubRepositoryObservation(
+            github_repository_id=github_repository_id,
+            owner_login="octocat",
+            name="hello-world",
+            html_url="https://github.com/octocat/hello-world",
+            is_private=False,
+            default_branch="main",
+        )
+
+    def get_repository_issue_page(
+        self,
+        *,
+        github_installation_id: int,
+        owner_login: str,
+        repository_name: str,
+        state: str,
+        page: int,
+    ) -> GitHubRepositoryIssuePage:
+        self.page_calls.append(
+            {
+                "github_installation_id": github_installation_id,
+                "owner_login": owner_login,
+                "repository_name": repository_name,
+                "state": state,
+                "page": page,
+            }
+        )
+        if self.error is not None:
+            raise self.error
+        assert self.page is not None
+        return self.page
+
+    def get_repository_issue(
+        self,
+        *,
+        github_installation_id: int,
+        owner_login: str,
+        repository_name: str,
+        issue_number: int,
+    ) -> GitHubIssueObservation:
+        self.detail_calls.append(
+            {
+                "github_installation_id": github_installation_id,
+                "owner_login": owner_login,
+                "repository_name": repository_name,
+                "issue_number": issue_number,
+            }
+        )
+        if self.error is not None:
+            raise self.error
+        assert self.detail is not None
+        return self.detail
+
+
+def _route() -> Any:
+    repository = type(
+        "Repo",
+        (),
+        {"identity": type("Identity", (), {"github_repository_id": _GITHUB_REPOSITORY_ID})()},
+    )()
+    return type(
+        "Route",
+        (),
+        {
+            "repository": repository,
+            "installation_id": uuid4(),
+            "github_installation_id": _GITHUB_INSTALLATION_ID,
+        },
+    )()
+
+
+def _observation(*, issue_number: int = _ISSUE_NUMBER, is_pull_request: bool = False) -> Any:
+    return GitHubIssueObservation(
+        github_issue_id=_GITHUB_ISSUE_ID,
         issue_number=issue_number,
-        title="Add repository-scoped GitHub issue lookup by issue number",
-        body="Resolve the durable projection by number.",
-        state=GitHubIssueState.OPEN,
-        requirements_fingerprint=_FINGERPRINT,
+        title="Replace durable issue mirroring with on-demand reads",
+        body="The authorized issue body.",
+        state="open",
         provider_updated_at=_OBSERVED,
-        created_at=_OBSERVED,
-        updated_at=_OBSERVED,
+        is_pull_request=is_pull_request,
         state_reason=None,
-        html_url="https://github.com/openorc/core/issues/546",
+        html_url="https://github.com/openorc/core/issues/610",
         provider_created_at=_OBSERVED,
         provider_closed_at=None,
         user=None,
         labels=(),
         assignees=(),
         milestone=None,
-        hierarchy_observed_at=_OBSERVED,
-        dependencies_observed_at=None,
-    )
-
-
-def _detail(pool: Any, *, issue_id: Any = None, issue_number: int = _ISSUE_NUMBER) -> Any:
-    if issue_id is None:
-        return github_issue_reads.get_repository_issue_for_owner_by_number(
-            pool,
-            profile_id=_PROFILE_ID,
-            workspace_id=_WORKSPACE_ID,
-            repository_id=_REPOSITORY_ID,
-            issue_number=issue_number,
-        )
-    return github_issue_reads.get_repository_issue_for_owner(
-        pool,
-        profile_id=_PROFILE_ID,
-        workspace_id=_WORKSPACE_ID,
-        repository_id=_REPOSITORY_ID,
-        issue_id=issue_id,
     )
 
 
 @pytest.fixture
 def read_seam(monkeypatch: pytest.MonkeyPatch):
-    """Fake the guard and the focused read-only persistence boundary."""
+    """Fake the guard, the route resolution, and the batched DB composition."""
     calls: dict[str, list[dict[str, Any]]] = {
         "guard": [],
-        "by_id": [],
-        "by_number": [],
-        "current_task": [],
+        "route": [],
+        "current_tasks": [],
         "eligibility": [],
     }
-    state: dict[str, Any] = {"projection": None, "owned_repository_id": _REPOSITORY_ID}
+    state: dict[str, Any] = {"current_tasks": {}, "page_level_eligible": True}
 
     def _guard(pool: Any, **command: Any) -> None:
         calls["guard"].append(command)
-        if command["repository_id"] != state["owned_repository_id"]:
-            raise NotFoundError("the requested repository is not available in this workspace")
 
-    def _by_id(pool: Any, **command: Any) -> Any:
-        calls["by_id"].append(command)
-        projection = state["projection"]
-        if command["workspace_id"] != _WORKSPACE_ID or command["repository_id"] != _REPOSITORY_ID:
-            return None
-        if projection is None or projection.id != command["issue_id"]:
-            return None
-        return projection
+    resolved_route = _route()
 
-    def _by_number(pool: Any, **command: Any) -> Any:
-        calls["by_number"].append(command)
-        projection = state["projection"]
-        if projection is None:
-            return None
-        # The durable projection is repository-local: it resolves only when
-        # the addressed repository is the projection's own repository.
-        if projection.repository_id != command["repository_id"]:
-            return None
-        if projection.issue_number != command["issue_number"]:
-            return None
-        return projection
+    def _route_resolver(pool: Any, **command: Any) -> Any:
+        calls["route"].append(command)
+        # One stable resolution: the same route object serves the address
+        # proof, the issue request, and the post-read re-validation — exactly
+        # the single-route authority the read contract requires (issue #610).
+        return resolved_route
 
-    def _current_task(pool: Any, **command: Any) -> None:
-        calls["current_task"].append(command)
-        return None
+    def _current_tasks(pool: Any, **command: Any) -> dict[int, Any]:
+        calls["current_tasks"].append(command)
+        return state["current_tasks"]
 
     def _eligibility(pool: Any, **command: Any) -> bool:
         calls["eligibility"].append(command)
-        return True
+        return state["page_level_eligible"]
 
     monkeypatch.setattr(github_issue_reads, "require_workspace_repository", _guard)
-    monkeypatch.setattr(github_issue_reads, "find_github_issue_by_id", _by_id)
-    monkeypatch.setattr(github_issue_reads, "find_github_issue_by_number", _by_number)
-    monkeypatch.setattr(github_issue_reads, "find_current_task_for_issue", _current_task)
-    monkeypatch.setattr(github_issue_reads, "durably_eligible_for_create_task_action", _eligibility)
-    return {"calls": calls, "state": state}
+    monkeypatch.setattr(
+        github_issue_reads, "resolve_system_repository_installation_route", _route_resolver
+    )
+    monkeypatch.setattr(github_issue_reads, "find_current_tasks_for_issues", _current_tasks)
+    monkeypatch.setattr(github_issue_reads, "page_level_create_task_eligibility", _eligibility)
+    return calls, state
 
 
-def test_by_number_and_uuid_reads_resolve_the_same_authorized_detail(read_seam) -> None:
-    projection = _projection()
-    read_seam["state"]["projection"] = projection
+def test_the_list_reads_one_fresh_addressed_provider_page(read_seam) -> None:
+    calls, _state = read_seam
+    github = _FakeGitHub(
+        page=GitHubRepositoryIssuePage(
+            issues=(_observation(),),
+            pull_request_entries_skipped=0,
+            has_more=True,
+        )
+    )
 
-    by_number = _detail(object())
-    by_uuid = _detail(object(), issue_id=projection.id)
+    items, next_cursor = github_issue_reads.list_repository_issues_for_owner(
+        _POOL,
+        github,  # type: ignore[arg-type]
+        profile_id=_PROFILE_ID,
+        workspace_id=_WORKSPACE_ID,
+        repository_id=_REPOSITORY_ID,
+        state="open",
+        cursor=None,
+    )
 
-    assert by_number == by_uuid
-    assert by_number.item.projection is projection
-    assert by_number.item.projection.id == projection.id
-    assert by_number.item.projection.identity.github_issue_id == _GITHUB_ISSUE_ID
-    assert by_number.item.create_task_action is True
-    assert by_number.item.current_task is None
-
-    # Both reads prove the exact Workspace/Repository scope first.
-    expected_guard = {
-        "profile_id": _PROFILE_ID,
-        "workspace_id": _WORKSPACE_ID,
-        "repository_id": _REPOSITORY_ID,
-    }
-    assert read_seam["calls"]["guard"] == [expected_guard, expected_guard]
-    # The number resolved only within the proven Repository's projection,
-    # through the focused unique lookups (no list scan, no live GitHub call,
-    # no mutation — the only recorded composition calls are read-side).
-    assert read_seam["calls"]["by_number"] == [
-        {"repository_id": _REPOSITORY_ID, "issue_number": _ISSUE_NUMBER}
-    ]
-    assert read_seam["calls"]["by_id"] == [
+    # Exactly one fresh stable-ID address observation and ONE page read —
+    # never a walk and never a per-entry second read.
+    assert github.address_calls == [
         {
-            "workspace_id": _WORKSPACE_ID,
-            "repository_id": _REPOSITORY_ID,
-            "issue_id": projection.id,
+            "github_installation_id": _GITHUB_INSTALLATION_ID,
+            "github_repository_id": _GITHUB_REPOSITORY_ID,
         }
     ]
-    for name in ("current_task", "eligibility"):
-        assert len(read_seam["calls"][name]) == 2
-    # Issue #609: no relationship mirror read, no same-Workspace related
-    # projection resolution — those composition steps no longer exist.
-    assert "parent" not in read_seam["calls"]
-    assert "sub_issues" not in read_seam["calls"]
-    assert "blocked_by" not in read_seam["calls"]
-    assert "related_repository" not in read_seam["calls"]
-
-
-def test_the_by_number_lookup_is_scoped_to_the_proven_repository(read_seam) -> None:
-    # The same issue number in another repository of this Workspace is never
-    # returned: the guard resolves the addressed repository, and the lookup
-    # happens only against that repository's own durable projection.
-    read_seam["state"]["projection"] = _projection(repository_id=uuid.uuid4())
-
-    with pytest.raises(NotFoundError, match="not available in this repository"):
-        _detail(object())
-
-    assert read_seam["calls"]["guard"] == [
-        {
-            "profile_id": _PROFILE_ID,
-            "workspace_id": _WORKSPACE_ID,
-            "repository_id": _REPOSITORY_ID,
-        }
+    assert len(github.page_calls) == 1
+    assert github.page_calls[0]["state"] == "open"
+    assert github.page_calls[0]["page"] == 1
+    assert github.detail_calls == []
+    # One batched current-Task join and ONE page-level eligibility read.
+    assert calls["current_tasks"] == [
+        {"repository_id": _REPOSITORY_ID, "github_issue_ids": [_GITHUB_ISSUE_ID]}
     ]
-    assert read_seam["calls"]["by_number"] == [
-        {"repository_id": _REPOSITORY_ID, "issue_number": _ISSUE_NUMBER}
-    ]
+    assert len(calls["eligibility"]) == 1
+    # The composed item and the honest continuation.
+    assert len(items) == 1
+    assert items[0].github_issue_id == _GITHUB_ISSUE_ID
+    assert items[0].current_task is None
+    assert items[0].create_task_action is True
+    assert next_cursor is not None
+    assert (
+        github_issue_reads.decode_issue_page_cursor(
+            str(next_cursor),
+            repository_id=_REPOSITORY_ID,
+            github_repository_id=_GITHUB_REPOSITORY_ID,
+            state="open",
+        )
+        == 2
+    )
 
 
-def test_a_foreign_repository_is_the_uniform_not_found_before_any_lookup(
+def test_a_filtered_empty_page_can_still_have_a_continuation(read_seam) -> None:
+    _calls, _state = read_seam
+    github = _FakeGitHub(
+        page=GitHubRepositoryIssuePage(
+            issues=(),
+            pull_request_entries_skipped=2,
+            has_more=True,
+        )
+    )
+
+    items, next_cursor = github_issue_reads.list_repository_issues_for_owner(
+        _POOL,
+        github,  # type: ignore[arg-type]
+        profile_id=_PROFILE_ID,
+        workspace_id=_WORKSPACE_ID,
+        repository_id=_REPOSITORY_ID,
+        state="all",
+        cursor=None,
+    )
+
+    # A filtered empty page is honest: PR entries were skipped, and the
+    # provider's own continuation still advances the read.
+    assert items == []
+    assert next_cursor is not None
+    assert (
+        github_issue_reads.decode_issue_page_cursor(
+            str(next_cursor),
+            repository_id=_REPOSITORY_ID,
+            github_repository_id=_GITHUB_REPOSITORY_ID,
+            state="all",
+        )
+        == 2
+    )
+
+
+def test_a_foreign_or_mismatched_cursor_fails_closed_before_provider_work(read_seam) -> None:
+    _calls, _state = read_seam
+    github = _FakeGitHub(
+        page=GitHubRepositoryIssuePage(issues=(), pull_request_entries_skipped=0, has_more=False)
+    )
+    foreign_cursor = github_issue_reads.encode_issue_page_cursor(
+        repository_id=uuid4(),
+        github_repository_id=_GITHUB_REPOSITORY_ID,
+        state="open",
+        page=2,
+    )
+
+    with pytest.raises(InvalidCommandError):
+        github_issue_reads.list_repository_issues_for_owner(
+            _POOL,
+            github,  # type: ignore[arg-type]
+            profile_id=_PROFILE_ID,
+            workspace_id=_WORKSPACE_ID,
+            repository_id=_REPOSITORY_ID,
+            state="open",
+            cursor=foreign_cursor,
+        )
+    with pytest.raises(InvalidCommandError):
+        github_issue_reads.list_repository_issues_for_owner(
+            _POOL,
+            github,  # type: ignore[arg-type]
+            profile_id=_PROFILE_ID,
+            workspace_id=_WORKSPACE_ID,
+            repository_id=_REPOSITORY_ID,
+            state="closed",  # a filter mismatch fails closed
+            cursor=github_issue_reads.encode_issue_page_cursor(
+                repository_id=_REPOSITORY_ID,
+                github_repository_id=_GITHUB_REPOSITORY_ID,
+                state="open",
+                page=2,
+            ),
+        )
+
+    # No provider work of any kind happened for the rejected cursors.
+    assert github.address_calls == []
+    assert github.page_calls == []
+
+
+def test_a_provider_uncertain_outcome_is_never_a_successful_empty_listing(
     read_seam,
 ) -> None:
-    foreign_repository_id = uuid.uuid4()
+    _calls, _state = read_seam
+    github = _FakeGitHub(error=GitHubOutcomeUncertainError("outcome unknown"))
 
-    with pytest.raises(
-        NotFoundError, match="the requested repository is not available in this workspace"
-    ):
-        github_issue_reads.get_repository_issue_for_owner_by_number(
+    with pytest.raises(ExternalOperationUncertainError):
+        github_issue_reads.list_repository_issues_for_owner(
             _POOL,
-            profile_id=_PROFILE_ID,
-            workspace_id=_WORKSPACE_ID,
-            repository_id=foreign_repository_id,
-            issue_number=_ISSUE_NUMBER,
-        )
-
-    assert read_seam["calls"]["guard"] == [
-        {
-            "profile_id": _PROFILE_ID,
-            "workspace_id": _WORKSPACE_ID,
-            "repository_id": foreign_repository_id,
-        }
-    ]
-    # The uniform anti-probing refusal ran before any persistence lookup.
-    assert read_seam["calls"]["by_number"] == []
-
-
-def test_a_missing_projection_is_the_uniform_not_found(read_seam) -> None:
-    read_seam["state"]["projection"] = None
-
-    with pytest.raises(NotFoundError, match="not available in this repository"):
-        _detail(object())
-    with pytest.raises(NotFoundError, match="not available in this repository"):
-        _detail(object(), issue_id=uuid.uuid4())
-
-    # A missing projection maps to the established inaccessible-subject
-    # outcome on both read addresses.
-    assert len(read_seam["calls"]["guard"]) == 2
-    assert len(read_seam["calls"]["by_number"]) == 1
-    assert len(read_seam["calls"]["by_id"]) == 1
-
-
-@pytest.mark.parametrize("bad_number", [0, -1, 5.0, "546", True, None, 2**63, 2**64])
-def test_invalid_numbers_fail_closed_before_any_call(read_seam, bad_number) -> None:
-    with pytest.raises(
-        InvalidCommandError,
-        match="issue_number must be a positive integer within the persisted numeric domain",
-    ):
-        github_issue_reads.get_repository_issue_for_owner_by_number(
-            _POOL,
+            github,  # type: ignore[arg-type]
             profile_id=_PROFILE_ID,
             workspace_id=_WORKSPACE_ID,
             repository_id=_REPOSITORY_ID,
-            issue_number=bad_number,
+            state="open",
+            cursor=None,
         )
 
-    # Out-of-domain numbers never reach the guard or the persistence layer.
-    assert read_seam["calls"]["guard"] == []
-    assert read_seam["calls"]["by_number"] == []
+
+def test_the_detail_read_is_the_targeted_issue_number_read(read_seam) -> None:
+    _calls, _state = read_seam
+    github = _FakeGitHub(detail=_observation())
+
+    detail = github_issue_reads.get_repository_issue_for_owner_by_number(
+        _POOL,
+        github,  # type: ignore[arg-type]
+        profile_id=_PROFILE_ID,
+        workspace_id=_WORKSPACE_ID,
+        repository_id=_REPOSITORY_ID,
+        issue_number=_ISSUE_NUMBER,
+    )
+
+    # Exactly one targeted read — no listing scan, no discovery — and the
+    # full nullable body is carried on the detail only.
+    assert github.page_calls == []
+    assert len(github.detail_calls) == 1
+    assert github.detail_calls[0]["issue_number"] == _ISSUE_NUMBER
+    assert detail.item.github_issue_id == _GITHUB_ISSUE_ID
+    assert detail.body == "The authorized issue body."
 
 
-def test_invalid_identity_inputs_fail_closed_before_any_call(read_seam) -> None:
-    with pytest.raises(InvalidCommandError):
+def test_a_pr_shaped_detail_response_is_the_uniform_not_found(read_seam) -> None:
+    _calls, _state = read_seam
+    github = _FakeGitHub(detail=_observation(is_pull_request=True))
+
+    with pytest.raises(NotFoundError):
         github_issue_reads.get_repository_issue_for_owner_by_number(
             _POOL,
-            profile_id="not-a-uuid",  # type: ignore[arg-type]
+            github,  # type: ignore[arg-type]
+            profile_id=_PROFILE_ID,
             workspace_id=_WORKSPACE_ID,
             repository_id=_REPOSITORY_ID,
             issue_number=_ISSUE_NUMBER,
         )
+    # The PR-shaped answer is typedly declined, never projected.
+    assert len(github.detail_calls) == 1
+
+
+def test_the_list_rejects_an_invalid_state_filter(read_seam) -> None:
+    _calls, _state = read_seam
+    github = _FakeGitHub()
+
     with pytest.raises(InvalidCommandError):
+        github_issue_reads.list_repository_issues_for_owner(
+            _POOL,
+            github,  # type: ignore[arg-type]
+            profile_id=_PROFILE_ID,
+            workspace_id=_WORKSPACE_ID,
+            repository_id=_REPOSITORY_ID,
+            state="merged",
+            cursor=None,
+        )
+    assert github.address_calls == []
+    assert github.page_calls == []
+
+
+def test_a_route_change_during_the_list_read_fails_closed(read_seam, monkeypatch) -> None:
+    """Issue #610 review: provider data read under a superseded installation
+    is never presented — the binding is re-proved before composition."""
+    _calls, _state = read_seam
+    github = _FakeGitHub(
+        page=GitHubRepositoryIssuePage(
+            issues=(_observation(),),
+            pull_request_entries_skipped=0,
+            has_more=False,
+        )
+    )
+    real_resolver = github_issue_reads.resolve_system_repository_installation_route
+    resolutions: list[Any] = []
+
+    def _resolver(pool: Any, **command: Any) -> Any:
+        route = real_resolver(pool, **command)
+        resolutions.append(route)
+        if len(resolutions) > 1:
+            # The post-read re-validation observes the binding moved on.
+            return type(
+                "Route",
+                (),
+                {
+                    "repository": route.repository,
+                    "installation_id": uuid4(),
+                    "github_installation_id": route.github_installation_id,
+                },
+            )()
+        return route
+
+    monkeypatch.setattr(
+        github_issue_reads, "resolve_system_repository_installation_route", _resolver
+    )
+    with pytest.raises(StaleOperationError):
+        github_issue_reads.list_repository_issues_for_owner(
+            _POOL,
+            github,  # type: ignore[arg-type]
+            profile_id=_PROFILE_ID,
+            workspace_id=_WORKSPACE_ID,
+            repository_id=_REPOSITORY_ID,
+            state="open",
+            cursor=None,
+        )
+    # The provider page was read, but the moved-on result never composed.
+    assert len(github.page_calls) == 1
+
+
+def test_a_route_change_during_the_detail_read_fails_closed(read_seam, monkeypatch) -> None:
+    _calls, _state = read_seam
+    github = _FakeGitHub(detail=_observation())
+    real_resolver = github_issue_reads.resolve_system_repository_installation_route
+
+    def _resolver(pool: Any, **command: Any) -> Any:
+        route = real_resolver(pool, **command)
+        return type(
+            "Route",
+            (),
+            {
+                "repository": route.repository,
+                "installation_id": uuid4(),  # moved on before composition
+                "github_installation_id": route.github_installation_id,
+            },
+        )()
+
+    monkeypatch.setattr(
+        github_issue_reads, "resolve_system_repository_installation_route", _resolver
+    )
+    with pytest.raises(StaleOperationError):
         github_issue_reads.get_repository_issue_for_owner_by_number(
             _POOL,
+            github,  # type: ignore[arg-type]
             profile_id=_PROFILE_ID,
             workspace_id=_WORKSPACE_ID,
             repository_id=_REPOSITORY_ID,
-            issue_number="546",  # type: ignore[arg-type]
+            issue_number=_ISSUE_NUMBER,
         )
-    with pytest.raises(InvalidCommandError):
-        github_issue_reads.get_repository_issue_for_owner(
-            _POOL,
-            profile_id=_PROFILE_ID,
-            workspace_id=_WORKSPACE_ID,
-            repository_id=_REPOSITORY_ID,
-            issue_id="not-a-uuid",  # type: ignore[arg-type]
-        )
-
-    assert read_seam["calls"]["guard"] == []
-    assert read_seam["calls"]["by_number"] == []
-    assert read_seam["calls"]["by_id"] == []
+    assert len(github.detail_calls) == 1

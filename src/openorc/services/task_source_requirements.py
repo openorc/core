@@ -52,12 +52,12 @@ from uuid import UUID
 
 from openorc.domain.blocking_cases import Level3BlockingCondition
 from openorc.domain.blocks import TaskBlockReason
-from openorc.domain.github_issues import GitHubIssueProjection
+from openorc.domain.task_issue_evidence import TaskIssueEvidence
 from openorc.domain.tasks import Task
 from openorc.observability import application_span
-from openorc.persistence import github_issues as issue_records
 from openorc.persistence import tasks as task_records
 from openorc.persistence.pool import DatabasePool
+from openorc.persistence.task_issue_evidence import find_task_issue_evidence
 from openorc.services import event_coordination
 from openorc.services.errors import ConflictError, NotFoundError, StaleOperationError
 from openorc.services.profile_lifecycle_guard import require_account_operational
@@ -84,32 +84,28 @@ _OPENORC_ACTOR = event_coordination.WorkflowActorContext(
 
 def require_unchanged_durable_source_state(
     transaction_pool: DatabasePool, *, task: Task
-) -> GitHubIssueProjection:
-    """Re-prove the durable source projection against the Task's baseline.
+) -> TaskIssueEvidence:
+    """Re-prove the Task's durable source evidence against its baseline.
 
     The composition-level staleness re-proof shared by the presentation
-    transactions: the projection must exist under the Task's stable issue
-    identity and carry the exact baseline fingerprint. The freshly written
-    projection is returned so a boundary can apply its own additional
-    approval conditions to the same read. A drift observed here durably is
-    reported for a re-run that records the atomic ``github_source_changed``
-    block; no closure condition is applied (each boundary owns its own).
+    transactions (issue #610): the Task's own evidence must exist and carry
+    the exact baseline fingerprint. The evidence is returned so a boundary
+    can apply its own additional approval conditions to the same read. A
+    drift observed here durably is reported for a re-run that records the
+    atomic ``github_source_changed`` block; no closure condition is applied
+    (each boundary owns its own).
     """
-    projection = issue_records.find_github_issue(
-        transaction_pool,
-        repository_id=task.repository_id,
-        github_issue_id=task.github_issue_id,
-    )
-    if projection is None or projection.identity.github_issue_id != task.github_issue_id:
+    evidence = find_task_issue_evidence(transaction_pool, task_id=task.id)
+    if evidence is None or evidence.github_issue_id != task.github_issue_id:
         raise ConflictError(
-            "the task's source issue projection is no longer available under its stable identity"
+            "the task's source issue evidence is no longer available under its stable identity"
         )
-    if projection.requirements_fingerprint != task.source_requirements_fingerprint:
+    if evidence.latest_requirements_fingerprint != task.source_requirements_fingerprint:
         raise ConflictError(
             "the task's source requirements changed during presentation; re-run the "
             "presentation to record the github_source_changed block"
         )
-    return projection
+    return evidence
 
 
 def block_source_requirements_drift(
@@ -157,17 +153,12 @@ def block_source_requirements_drift(
             task_id=task_id,
             expected_state_token=expected_state_token,
         )
-        projection = issue_records.find_github_issue(
-            transaction_pool,
-            repository_id=task.repository_id,
-            github_issue_id=task.github_issue_id,
-        )
-        if projection is None or projection.identity.github_issue_id != task.github_issue_id:
+        evidence = find_task_issue_evidence(transaction_pool, task_id=task_id)
+        if evidence is None or evidence.github_issue_id != task.github_issue_id:
             raise ConflictError(
-                "the task's source issue projection is no longer available under its "
-                "stable identity"
+                "the task's source issue evidence is no longer available under its stable identity"
             )
-        if projection.requirements_fingerprint == task.source_requirements_fingerprint:
+        if evidence.latest_requirements_fingerprint == task.source_requirements_fingerprint:
             raise StaleOperationError(
                 "the durable source requirements no longer differ from the task's "
                 "baseline; the drift block is stale"
@@ -182,7 +173,7 @@ def block_source_requirements_drift(
         block_context = {
             "github_issue_id": task.github_issue_id,
             "expected_fingerprint": task.source_requirements_fingerprint,
-            "observed_fingerprint": projection.requirements_fingerprint,
+            "observed_fingerprint": evidence.latest_requirements_fingerprint,
         }
         gate_type = classify_blocking_case(
             Level3BlockingCondition.GITHUB_ISSUE_REQUIREMENTS_CHANGE,
@@ -208,28 +199,24 @@ def compare_source_fingerprint_or_block(
     pool: DatabasePool,
     *,
     task: Task,
-    projection: GitHubIssueProjection,
+    fresh_fingerprint: str,
     profile_id: UUID,
     expected_state_token: UUID,
 ) -> str:
     """The one shared requirements-fingerprint comparison (issue #289).
 
-    The freshly reconciled projection must carry the Task's stable issue
-    identity — comparing a different issue's fingerprint would be
-    meaningless — and its requirements fingerprint must equal the Task's
-    stored ``source_requirements_fingerprint``. A match returns the fresh
-    fingerprint and the caller follows its existing gate-presentation path
-    unchanged. A confirmed change takes the shared atomic drift-block path
-    and raises the typed workflow conflict: the Task is blocked as
-    ``github_source_changed`` pending owner recovery, and no presentation
-    proceeds. Issue closure is deliberately not a comparison outcome.
+    The caller's fresh authoritative fingerprint — bound to the Task's
+    stable issue identity by the observation primitive (issue #610) — must
+    equal the Task's stored ``source_requirements_fingerprint``. A match
+    returns the fresh fingerprint and the caller follows its existing
+    gate-presentation path unchanged. A confirmed change takes the shared
+    atomic drift-block path and raises the typed workflow conflict: the
+    Task is blocked as ``github_source_changed`` pending owner recovery,
+    and no presentation proceeds. Issue closure is deliberately not a
+    comparison outcome.
     """
-    if projection.identity.github_issue_id != task.github_issue_id:
-        raise ConflictError(
-            "the addressed github issue number resolves to a different stable issue identity"
-        )
-    if projection.requirements_fingerprint == task.source_requirements_fingerprint:
-        return projection.requirements_fingerprint
+    if fresh_fingerprint == task.source_requirements_fingerprint:
+        return fresh_fingerprint
     block_source_requirements_drift(
         pool,
         profile_id=profile_id,

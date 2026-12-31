@@ -82,7 +82,7 @@ from openorc.persistence.pull_requests import (
     find_current_task_pull_request_by_number,
     list_current_task_pull_requests_for_repository,
 )
-from openorc.persistence.tasks import is_current_task
+from openorc.persistence.tasks import find_current_task_for_issue_number, is_current_task
 from openorc.services import (
     commit_checks_projection,
     github_reconciliation,
@@ -413,11 +413,14 @@ def dispatch_github_webhook_delivery(
         # itself. The unscoped path stamps every route exactly as its
         # all-routes rule requires; the scoped path stamps only its own.
         for persisted_route, outcome in zip(selected_routes, route_outcomes, strict=True):
-            if outcome.status in (
-                GitHubWebhookDispatchRouteStatus.RECONCILED,
-                GitHubWebhookDispatchRouteStatus.DECLINED,
-            ):
-                mark_github_webhook_delivery_route_resolved(pool, route_id=persisted_route.id)
+            if outcome.status is GitHubWebhookDispatchRouteStatus.RECONCILED:
+                mark_github_webhook_delivery_route_resolved(
+                    pool, route_id=persisted_route.id, settlement_outcome="reconciled"
+                )
+            elif outcome.status is GitHubWebhookDispatchRouteStatus.DECLINED:
+                mark_github_webhook_delivery_route_resolved(
+                    pool, route_id=persisted_route.id, settlement_outcome="declined"
+                )
         # The delivery leaves the recovery set only when nothing remains
         # outstanding across its whole routed fan-out — never solely because
         # one selected route completed.
@@ -540,21 +543,22 @@ def _dispatch_issue_state(
     delivery: GitHubWebhookDelivery,
     route: GitHubWebhookResolvedRoute,
 ) -> GitHubWebhookDispatchRouteStatus:
-    """Route an issue notification into scoped issue reconciliation only.
+    """Route an issue notification to its exact current Task only (issue #610).
 
-    Issue discovery is a UI/read-model concern (issue #233): the notification
-    refreshes the authoritative B3 issue projection and NEVER creates a
-    Task, records a ``task_created`` event, or issues any Owner/task
-    command. Issue #609: no relationship reconciliation happens here —
-    dependencies are advisory Create-Task input and hierarchy is GitHub's
-    own concern, so neither mirror is read, written, or woken from a
-    webhook. Every issue state (open or closed) reconciles; duplicate,
+    The exact current (non-archived) Task is selected from persistence
+    BEFORE any provider read: an issue with no current Task causes NO
+    provider read and no Task mutation — its repository-scope intake
+    invalidation is published by the committed route-settlement trigger
+    when the route settles. With a current Task, the guarded current-Task
+    observation performs the exact authoritative issue read and applies the
+    Task-owned evidence change-only under the Task lock; duplicate,
     replayed, delayed, and out-of-order notifications converge because the
-    reconciliation re-reads current authoritative GitHub state. An absent
-    Workspace subject is a typed expected decline; generic reconciliation
-    conflicts (stable identity or issue-number mismatch, a PR-shaped
-    number, an unserializable write) are known failures that stay
-    recoverable; Task workflow consequences belong to Phase 2E.
+    observation re-reads current authoritative GitHub state. A Task that
+    archives while the reads are in flight is the typed archived-subject
+    outcome handled as a successful skip (issue #608) — never an archive
+    mutation. An absent Workspace subject is a typed expected decline;
+    generic observation conflicts (a stable-identity or issue-number
+    mismatch, a PR-shaped number) are known failures that stay recoverable.
     """
     if delivery.github_issue_number is None:
         logger.warning(
@@ -565,19 +569,34 @@ def _dispatch_issue_state(
             route.repository_id,
         )
         return GitHubWebhookDispatchRouteStatus.FAILED_UNEXPECTED
+    current_task = find_current_task_for_issue_number(
+        pool,
+        repository_id=route.repository_id,
+        issue_number=delivery.github_issue_number,
+    )
+    if current_task is None:
+        # No current Task: no provider read, no reconciliation, no Task
+        # mutation. The route still completes on its authorized route — the
+        # repository-scope intake invalidation is the settlement trigger's
+        # committed publication.
+        return GitHubWebhookDispatchRouteStatus.RECONCILED
     try:
-        github_reconciliation.reconcile_repository_issue(
+        github_reconciliation.reconcile_current_task_issue(
             pool,
             github,
-            workspace_id=route.workspace_id,
-            repository_id=route.repository_id,
+            task=current_task,
             issue_number=delivery.github_issue_number,
         )
+    except ArchivedSubjectError:
+        # Issue #608: the Task archived while the observation was in flight —
+        # the in-flight result is ignored as a Task mutation: a successful
+        # skip, never a failure and never an archive mutation.
+        return GitHubWebhookDispatchRouteStatus.RECONCILED
     except NotFoundError:
         # Typed expected product outcome: an absent Workspace subject (an
         # absent or foreign-Workspace repository, an unconfigured/foreign
         # route, or a missing/foreign installation). Nothing remains
-        # outstanding. Reconciliation conflicts do NOT decline here: they
+        # outstanding. Observation conflicts do NOT decline here: they
         # stay known failures below and remain recoverable.
         return GitHubWebhookDispatchRouteStatus.DECLINED
     except ApplicationError as error:

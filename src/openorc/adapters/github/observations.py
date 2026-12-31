@@ -296,6 +296,26 @@ class GitHubRepositoryIssueListing:
     complete: bool
 
 
+@dataclass(frozen=True, slots=True)
+class GitHubRepositoryIssuePage:
+    """One bounded provider issue page of one repository (issue #610).
+
+    ``issues`` carries every successfully parsed, repository-bound non-PR
+    issue entry of the requested page. ``pull_request_entries_skipped``
+    counts the documented ``pull_request`` entries the page observed and
+    rejected as pseudo-issues — typed evidence, never projected issues.
+    ``has_more`` is the provider's own pagination fact for this page (a
+    ``Link`` ``next`` relation was observed): a filtered page can be empty
+    while ``has_more`` stays true, and a bounded page without a next
+    relation is the honest end of the listing — closure or deletion is
+    never inferred either way.
+    """
+
+    issues: tuple[GitHubIssueObservation, ...]
+    pull_request_entries_skipped: int
+    has_more: bool
+
+
 def _parse_issue_object(
     payload: object, *, owner_login: str, repository_name: str
 ) -> GitHubIssueObservation:

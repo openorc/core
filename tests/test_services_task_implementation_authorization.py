@@ -50,6 +50,7 @@ from openorc.adapters.github import (
     GitHubIssueObservation,
     GitHubRepositoryObservation,
 )
+from openorc.adapters.github.observations import GitHubRepositoryIssuePage
 from openorc.domain.gates import OwnerGateStatus, OwnerGateType
 from openorc.domain.github_issues import github_issue_requirements_fingerprint
 from openorc.domain.operational_failures import (
@@ -228,9 +229,9 @@ _EVENT_INSERT = _sql_has("insert into openorc.workflow_events")
 _REPO_READ = _sql_lacks(_sql_has("from openorc.repositories"), "for update")
 _REPO_READ_LOCKED = _sql_has("from openorc.repositories", "for update")
 _INSTALLATION_READ = _sql_has("from openorc.github_installations")
-_ISSUE_READ_LOCKED = _sql_has("from openorc.github_issues", "for update")
-_ISSUE_FIND = _sql_lacks(_sql_has("from openorc.github_issues"), "for update")
-_ISSUE_UPDATE = _sql_has("update openorc.github_issues set")
+_ISSUE_READ_LOCKED = _sql_has("from openorc.task_issue_evidence", "for update")
+_ISSUE_FIND = _sql_has("from openorc.task_issue_evidence where task_id = %s")
+_ISSUE_UPDATE = _sql_has("update openorc.task_issue_evidence set")
 _BLOCK_INSERT = _sql_has("insert into openorc.task_blocks")
 _CURRENT_BLOCKS_READ = _sql_has("from openorc.task_blocks", "resolved_at is null")
 
@@ -382,29 +383,20 @@ def _issue_row(
     state: str = "open",
     github_issue_id: int = _GITHUB_ISSUE_ID,
 ) -> tuple[Any, ...]:
+    """One openorc.task_issue_evidence row in column order (issue #610)."""
     return (
-        uuid.uuid4(),
+        _TASK_ID,
         _WORKSPACE_ID,
         _REPOSITORY_ID,
         github_issue_id,
         42,
         "Found a bug",
-        "Requirements body",
+        "https://github.com/octocat/hello-world/issues/42",
         state,
         fingerprint,
+        "observed",
         _OBSERVED,
         _OBSERVED,
-        _OBSERVED,
-        None,
-        "https://github.com/octocat/hello-world/issues/42",
-        _OBSERVED,
-        None,
-        None,
-        [],
-        [],
-        None,
-        None,
-        None,
     )
 
 
@@ -536,6 +528,17 @@ class FakeGitHubAppClient:
             raise self._issue_error
         return self._issue_observation
 
+    def get_repository_issue_page(
+        self,
+        *,
+        github_installation_id: int,
+        owner_login: str,
+        repository_name: str,
+        state: str,
+        page: int,
+    ) -> GitHubRepositoryIssuePage:
+        raise AssertionError("get_repository_issue_page is not expected by this test")
+
     def get_issue_dependencies_summary(self, **_kwargs: Any) -> Any:
         raise AssertionError("this fake must not consult dependencies")
 
@@ -622,9 +625,14 @@ def _script_b3_reconciliation(
     conn.on(_REPO_READ, _repository_row())
     conn.on(_INSTALLATION_READ, _installation_row())
     conn.on(_REPO_READ_LOCKED, _repository_row())
+    # The evidence write phase's currentness probe (issue #610): the parent
+    # Task row locked by the same lock archival takes — not archived here.
+    conn.on_repeat(
+        _sql_has("select archived_at is not null from openorc.tasks"),
+        (False,),
+    )
     conn.on(_ISSUE_READ_LOCKED, locked_issue_row if locked_issue_row is not None else _issue_row())
-    if updated_issue_row is not None:
-        conn.on(_ISSUE_UPDATE, updated_issue_row)
+    conn.on(_ISSUE_UPDATE, (_TASK_ID, False))
 
 
 def _script_presentation(
@@ -1033,7 +1041,7 @@ def test_an_attributed_access_condition_becomes_the_applicable_operational_error
         raise AuthorizationError("the addressed repository is not accessible")
 
     monkeypatch.setattr(
-        task_implementation_authorization, "reconcile_repository_issue", _access_lost
+        task_implementation_authorization, "reconcile_current_task_issue", _access_lost
     )
 
     with pytest.raises(ExternalOperationFailedError) as excinfo:
@@ -1065,7 +1073,7 @@ def test_an_unattributed_access_condition_keeps_its_plain_refusal(
         raise AuthorizationError("the addressed repository is not accessible")
 
     monkeypatch.setattr(
-        task_implementation_authorization, "reconcile_repository_issue", _access_lost
+        task_implementation_authorization, "reconcile_current_task_issue", _access_lost
     )
 
     with pytest.raises(AuthorizationError):

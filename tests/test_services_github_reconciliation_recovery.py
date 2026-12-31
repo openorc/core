@@ -61,8 +61,7 @@ from openorc.services.errors import (
     StaleOperationError,
 )
 from openorc.services.github_reconciliation import (
-    RepositoryIssueListingSynchronization,
-    RepositoryIssueReconciliation,
+    CurrentTaskIssueReconciliation,
     RepositoryObservationReconciliation,
 )
 from openorc.services.github_reconciliation_recovery import (
@@ -257,7 +256,6 @@ class Harness:
         self.dispatch = ScriptedCapability(self.pool_fake)
         self.merge_completion = ScriptedCapability(self.pool_fake)
         self.pr_closure_cancellation = ScriptedCapability(self.pool_fake)
-        self.issue_listing = ScriptedCapability(self.pool_fake)
         self.refresh_claims = ScriptedCapability(self.pool_fake)
         self.refresh_completions = ScriptedCapability(self.pool_fake)
 
@@ -276,17 +274,6 @@ def harness_factory(monkeypatch: pytest.MonkeyPatch):
                 repository=_durable_repository(), metadata_changed=False
             )
         ]
-        # The #375 listing synchronization composes once per scope repository
-        # with an empty, complete observation by default: the listing family
-        # contributes its own typed outcome without extra issue entries.
-        harness.issue_listing.results = [
-            RepositoryIssueListingSynchronization(
-                repository=_durable_repository(),
-                listing_complete=True,
-                pull_request_entries_skipped=0,
-                entries=(),
-            )
-        ]
         # The durable refresh record claim/completion fakes: the execution
         # claims the record and stamps its terminal outcome through the CAS
         # fakes, so no refresh SQL ever runs against the scripted connection.
@@ -298,11 +285,6 @@ def harness_factory(monkeypatch: pytest.MonkeyPatch):
             harness.repository_observation,
         )
         monkeypatch.setattr(
-            github_reconciliation,
-            "synchronize_repository_open_issue_listing",
-            harness.issue_listing,
-        )
-        monkeypatch.setattr(
             github_reconciliation_recovery, "claim_github_refresh", harness.refresh_claims
         )
         monkeypatch.setattr(
@@ -311,7 +293,7 @@ def harness_factory(monkeypatch: pytest.MonkeyPatch):
             harness.refresh_completions,
         )
         monkeypatch.setattr(
-            github_reconciliation, "reconcile_repository_issue", harness.issue_reconcile
+            github_reconciliation, "reconcile_current_task_issue", harness.issue_reconcile
         )
         monkeypatch.setattr(
             canonical_branch,
@@ -562,15 +544,22 @@ def _issue_reconciliation(
     state_changed: bool = False,
     requirements_changed: bool = True,
     previous_fingerprint: str | None = _FINGERPRINT_BASE,
-) -> RepositoryIssueReconciliation:
-    return RepositoryIssueReconciliation(
+) -> CurrentTaskIssueReconciliation:
+    _ = created  # issue #610: evidence updates never create issues
+    return CurrentTaskIssueReconciliation(
         repository=_durable_repository(),
         repository_metadata_changed=False,
-        issue=_durable_issue_projection(fingerprint=fingerprint),
-        issue_created=created,
+        github_issue_id=501,
+        issue_number=51,
+        title="Tracked issue",
+        state=GitHubIssueState.OPEN,
+        requirements_fingerprint=fingerprint,
+        html_url=None,
+        previous_fingerprint=previous_fingerprint,
+        previous_state=None,
         issue_state_changed=state_changed,
         requirements_changed=requirements_changed,
-        previous_fingerprint=previous_fingerprint,
+        issue_presentation_changed=(not state_changed and not requirements_changed),
         installation_id=_INSTALLATION_A,
         external_github_installation_id=_EXTERNAL_INSTALLATION_ID,
         fresh_owner_login="octocat",
@@ -685,10 +674,9 @@ def test_the_full_sweep_services_the_bounded_current_work_set(harness_factory) -
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    # One open tracked issue (501) plus one Task-backed issue (502) form the
-    # issue work set. A closed historical issue with no current Task is in
-    # neither source (it is not in the open listing and has no current Task),
-    # so it can never enter the sweep.
+    # Issue #610: the work set is exactly the current-Tasks issues (502) —
+    # an open mirrored backlog issue with no current Task (501) can never
+    # enter the sweep, and closure is never inferred from any listing.
     conn.on("from openorc.github_issues", [_open_issue_row(github_issue_id=501, issue_number=51)])
     conn.on(
         "from openorc.tasks",
@@ -737,22 +725,17 @@ def test_the_full_sweep_services_the_bounded_current_work_set(harness_factory) -
             GitHubReconciliationSweepFamily.REPOSITORY,
             GitHubReconciliationSweepUnitStatus.RECONCILED,
         ),
-        (
-            GitHubReconciliationSweepFamily.ISSUE_LISTING,
-            GitHubReconciliationSweepUnitStatus.RECONCILED,
-        ),
-        (GitHubReconciliationSweepFamily.ISSUE, GitHubReconciliationSweepUnitStatus.RECONCILED),
         (GitHubReconciliationSweepFamily.ISSUE, GitHubReconciliationSweepUnitStatus.RECONCILED),
         (GitHubReconciliationSweepFamily.BRANCH, GitHubReconciliationSweepUnitStatus.RECONCILED),
     ]
-    # The issue work set is the open-projection/current-Task union, ordered by
-    # stable identity, resolved to their durable address numbers.
-    assert [call["issue_number"] for call in harness.issue_reconcile.calls] == [51, 52]
+    # Issue #610: only the current Task's issue (52) reconciles — no backlog
+    # enumeration, no mirror union.
+    assert [call["issue_number"] for call in harness.issue_reconcile.calls] == [52]
     # Issue #609: no relationship capability exists on the sweep at all.
     assert harness.branch_observation.calls == [{"workspace_id": _WORKSPACE_A, "task_id": _TASK_A}]
-    # The current-work filters are the SQL predicates themselves.
-    issues_sql = next(sql for sql, _ in conn.executed if "from openorc.github_issues" in sql)
-    assert "state = %s" in issues_sql
+    # Issue #610: the work-set filter is the SQL predicate itself — the
+    # current (non-archived) Task set, with no mirror listing read at all.
+    assert not any("from openorc.github_issues" in sql for sql, _ in conn.executed)
     tasks_sql = next(sql for sql, _ in conn.executed if "from openorc.tasks" in sql)
     assert "archived_at is null" in tasks_sql
     _assert_no_durable_writes(harness)
@@ -853,13 +836,10 @@ def test_a_never_started_task_reports_no_baseline_comparison(harness_factory) ->
     _assert_no_durable_writes(harness)
 
 
-def test_an_issue_without_a_current_task_reports_no_baseline_comparison(
-    harness_factory,
-) -> None:
+def test_an_issue_without_a_current_task_is_never_enumerated(harness_factory) -> None:
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [_open_issue_row(github_issue_id=501, issue_number=51)])
     conn.on("from openorc.tasks", [])
     conn.on("from openorc.tasks", [])
     conn.on("order by received_at, id limit %s", [])
@@ -868,12 +848,12 @@ def test_an_issue_without_a_current_task_reports_no_baseline_comparison(
     ]
     result = run_github_reconciliation_sweep(harness.pool, _github_client(), refresh_id=_REFRESH_ID)
 
-    issue_outcome = next(
-        outcome
-        for outcome in result.outcomes
-        if outcome.family is GitHubReconciliationSweepFamily.ISSUE
+    # Issue #610: an issue with no current Task never enters the sweep —
+    # reconciliation work follows current Tasks, never backlog size.
+    assert not any(
+        outcome.family is GitHubReconciliationSweepFamily.ISSUE for outcome in result.outcomes
     )
-    assert issue_outcome.task_baseline_drift is None
+    assert harness.issue_reconcile.calls == []
     _assert_no_durable_writes(harness)
 
 
@@ -885,8 +865,10 @@ def test_the_sweep_never_runs_a_relationship_unit(harness_factory) -> None:
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [_open_issue_row(github_issue_id=501, issue_number=51)])
-    conn.on("from openorc.tasks", [])
+    conn.on(
+        "from openorc.tasks",
+        [_task_row(github_issue_id=501, issue_number=51)],
+    )
     conn.on("from openorc.tasks", [])
     conn.on("order by received_at, id limit %s", [])
     harness.issue_reconcile.results = [
@@ -971,10 +953,6 @@ def test_missed_pr_head_state_and_merge_are_discovered_with_the_exact_head_check
             GitHubReconciliationSweepUnitStatus.RECONCILED,
         ),
         (
-            GitHubReconciliationSweepFamily.ISSUE_LISTING,
-            GitHubReconciliationSweepUnitStatus.RECONCILED,
-        ),
-        (
             GitHubReconciliationSweepFamily.PULL_REQUEST,
             GitHubReconciliationSweepUnitStatus.RECONCILED,
         ),
@@ -983,7 +961,7 @@ def test_missed_pr_head_state_and_merge_are_discovered_with_the_exact_head_check
     # The narrow E10a completion consequence fired exactly once for the
     # observed merge and added no extra outcome of its own.
     assert harness.merge_completion.calls == [{"workspace_id": _WORKSPACE_A, "task_id": _TASK_A}]
-    _, _, pr_outcome, checks_outcome = result.outcomes
+    _, pr_outcome, checks_outcome = result.outcomes
     assert pr_outcome.pull_request_updated is True
     assert pr_outcome.pull_request_head_changed is True
     assert pr_outcome.pull_request_state_changed is True
@@ -1067,10 +1045,6 @@ def test_a_failed_closed_unmerged_consequence_stays_visible_and_rerunnable(
     assert [(outcome.family, outcome.status) for outcome in result.outcomes] == [
         (
             GitHubReconciliationSweepFamily.REPOSITORY,
-            GitHubReconciliationSweepUnitStatus.RECONCILED,
-        ),
-        (
-            GitHubReconciliationSweepFamily.ISSUE_LISTING,
             GitHubReconciliationSweepUnitStatus.RECONCILED,
         ),
         (
@@ -1401,13 +1375,12 @@ def test_one_units_failure_does_not_corrupt_independent_units(harness_factory) -
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
     conn.on(
-        "from openorc.github_issues",
+        "from openorc.tasks",
         [
-            _open_issue_row(github_issue_id=1, issue_number=1),
-            _open_issue_row(github_issue_id=2, issue_number=2),
+            _task_row(github_issue_id=1, issue_number=1),
+            _task_row(github_issue_id=2, issue_number=2),
         ],
     )
-    conn.on("from openorc.tasks", [])
     conn.on("from openorc.tasks", [])
     conn.on("order by received_at, id limit %s", [])
     harness.issue_reconcile.errors = {0: ExternalOperationFailedError("known provider condition")}
@@ -1436,8 +1409,10 @@ def test_an_uncertain_outcome_is_surfaced_without_destructive_guessing(
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [_open_issue_row(github_issue_id=501, issue_number=51)])
-    conn.on("from openorc.tasks", [])
+    conn.on(
+        "from openorc.tasks",
+        [_task_row(github_issue_id=501, issue_number=51)],
+    )
     conn.on("from openorc.tasks", [])
     conn.on("order by received_at, id limit %s", [])
     harness.issue_reconcile.errors = {0: ExternalOperationUncertainError("outcome unknown")}
@@ -1460,8 +1435,10 @@ def test_access_loss_is_a_normalized_fact_without_credential_fallback(
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [_open_issue_row(github_issue_id=501, issue_number=51)])
-    conn.on("from openorc.tasks", [])
+    conn.on(
+        "from openorc.tasks",
+        [_task_row(github_issue_id=501, issue_number=51)],
+    )
     conn.on("from openorc.tasks", [])
     conn.on("order by received_at, id limit %s", [])
     harness.issue_reconcile.errors = {0: AuthorizationError("access lost")}
@@ -1484,8 +1461,10 @@ def test_an_unexpected_error_is_contained_with_safe_classification(
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [_open_issue_row(github_issue_id=501, issue_number=51)])
-    conn.on("from openorc.tasks", [])
+    conn.on(
+        "from openorc.tasks",
+        [_task_row(github_issue_id=501, issue_number=51)],
+    )
     conn.on("from openorc.tasks", [])
     conn.on("order by received_at, id limit %s", [])
     harness.issue_reconcile.errors = {0: RuntimeError("boom with secret material")}
@@ -1513,9 +1492,9 @@ def test_repeated_unchanged_sweep_is_an_idempotent_noop(harness_factory) -> None
         conn = harness.conn
         conn.on("from openorc.repositories", [_repository_row()])
         conn.on(
-            "from openorc.github_issues", [_open_issue_row(github_issue_id=501, issue_number=51)]
+            "from openorc.tasks",
+            [_task_row(github_issue_id=501, issue_number=51)],
         )
-        conn.on("from openorc.tasks", [])
         conn.on("from openorc.tasks", [])
         conn.on("order by received_at, id limit %s", [])
         harness.issue_reconcile.results = [
@@ -1553,9 +1532,9 @@ def test_a_partial_failure_sweep_is_safe_to_rerun(harness_factory) -> None:
         conn = harness.conn
         conn.on("from openorc.repositories", [_repository_row()])
         conn.on(
-            "from openorc.github_issues", [_open_issue_row(github_issue_id=501, issue_number=51)]
+            "from openorc.tasks",
+            [_task_row(github_issue_id=501, issue_number=51)],
         )
-        conn.on("from openorc.tasks", [])
         conn.on("from openorc.tasks", [])
         conn.on("order by received_at, id limit %s", [])
 
