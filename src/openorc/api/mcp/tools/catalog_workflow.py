@@ -164,9 +164,9 @@ def _github_issue_block_schema(*, with_body: bool) -> dict[str, object]:
 _GITHUB_ISSUE_LIST_BLOCK_SCHEMA = _github_issue_block_schema(with_body=False)
 _GITHUB_ISSUE_DETAIL_BLOCK_SCHEMA = _github_issue_block_schema(with_body=True)
 
-# The ownership-separated OpenOrc block: the internal projection UUID is the
-# canonical command address, and the offered ``create_task`` action is
-# backend-generated navigation, never granted authority.
+# The ownership-separated OpenOrc block: the stable GitHub identity
+# (repository + issue number) is the address, and the offered ``create_task``
+# action is backend-generated navigation, never granted authority.
 _OPENORC_ISSUE_BLOCK_SCHEMA: dict[str, object] = object_schema(
     {
         "workspace_id": UUID_FIELD,
@@ -1350,16 +1350,15 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
         name="list_issues",
         title="List Issues",
         description=(
-            "List one Workspace Repository's authorized GitHub issue "
-            "projections (Workspace and Repository IDs from list_repositories "
-            "or get_repository). The bounded page is deterministically "
-            "ordered by issue number and advanced by the opaque next_cursor "
-            "when more items exist; the state filter defaults to open. Items "
-            "carry the ownership-separated projection without issue bodies. "
-            "This is a durable-projection read, never live GitHub state — "
-            "request_github_refresh updates recorded facts. Follow with "
-            "get_issue for an exact issue, then create_task when it is "
-            "offered."
+            "List one Workspace Repository's authorized GitHub issues with a "
+            "bounded on-demand GitHub read (Workspace and Repository IDs from "
+            "list_repositories or get_repository): ONE bounded provider page "
+            "is read with GitHub's native issue-state filter and the provider's "
+            "returned order is preserved; the page is advanced by the opaque "
+            "next_cursor when more items exist, and the state filter defaults "
+            "to open. Items carry the ownership-separated issue facts without "
+            "issue bodies. Follow with get_issue for an exact issue, then "
+            "create_task when it is offered."
         ),
         input_schema=object_schema(
             {
@@ -1368,7 +1367,10 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
                 "state": {
                     "type": "string",
                     "enum": ["open", "closed", "all"],
-                    "description": "the durable issue state filter (default open)",
+                    "description": (
+                        "GitHub's native issue-state filter applied to the "
+                        "bounded provider page (default open)"
+                    ),
                 },
                 "cursor": {
                     "type": "string",
@@ -1385,26 +1387,20 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
         name="get_issue",
         title="Get Issue",
         description=(
-            "Read one exact issue's canonical detail — the full nullable "
-            "requirements body, its current Task, and the offered create_task "
-            "action — addressed by workspace_id and repository_id (from "
-            "list_repositories) and the explicit lookup_by selector: "
-            "'issue_id' with the internal issue projection UUID from "
-            "list_issues, or 'issue_number' with the repository-local GitHub "
-            "issue number (e.g. 543 for openorc/core#543). Both selectors "
-            "resolve the identical canonical read model whose openorc.id is "
-            "the internal projection UUID every subsequent command ("
-            "create_task, list_tasks, get_task) addresses; the GitHub number "
-            "is only an alternate read address. No lookup is ever inferred "
-            "from a missing field and there is no fallback address. A missing "
-            "or inaccessible projection — including an issue not yet mirrored "
-            "— is a uniform not-available outcome; point "
-            "request_github_refresh at the repository and re-query, it is "
-            "never invoked here."
+            "Read one exact issue's canonical detail with a bounded "
+            "on-demand GitHub read — the full nullable requirements body, "
+            "its current Task, and the offered create_task action — "
+            "addressed by workspace_id and repository_id (from "
+            "list_repositories) plus the exact repository-local GitHub "
+            "issue_number (e.g. 543 for openorc/core#543); GitHub's "
+            "targeted issue-number read is fresh, never a listing scan. "
+            "There is no alternate or fallback address and no lookup is "
+            "inferred; when the issue cannot be read the read fails with "
+            "the service's typed error and no alternate lookup."
         ),
         input_schema=_GET_ISSUE_INPUT_SCHEMA,
         output_schema=_ISSUE_DETAIL_SCHEMA,
-        # The canonical read is a same-address repeatable projection.
+        # The targeted read is side-effect free and repeatable.
         annotations=tool_annotations(read_only=True, idempotent=True),
     ),
     Tool(
@@ -1738,9 +1734,11 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
         name="create_task",
         title="Create Task",
         description=(
-            "Intake the exact existing GitHub issue (its internal projection "
-            "UUID from get_issue, within the addressed Workspace Repository) "
-            "as a new Task when the backend hard eligibility holds: open "
+            "Intake the exact existing GitHub issue (its repository-local "
+            "issue_number plus the stable numeric github_issue_id for "
+            "identity validation, from get_issue or list_issues, within "
+            "the addressed Workspace Repository) as a new Task when the "
+            "backend hard eligibility holds: open "
             "issue, usable installation route, no current Task for the "
             "stable identity, operational account. Dependencies are "
             "advisory: when GitHub reports a positive count of open blockers "
