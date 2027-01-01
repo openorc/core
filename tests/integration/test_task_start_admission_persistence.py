@@ -300,33 +300,6 @@ def _ownership_chain(conn: Connection[Any]) -> tuple[uuid.UUID, uuid.UUID, uuid.
     return profile_id, workspace_id, repository_id
 
 
-def _insert_issue_projection(
-    conn: Connection[Any],
-    *,
-    workspace_id: uuid.UUID,
-    repository_id: uuid.UUID,
-    github_issue_id: int,
-    issue_number: int,
-    state: str = "open",
-    fingerprint: str = _FINGERPRINT,
-) -> None:
-    conn.execute(
-        "insert into openorc.github_issues "
-        "(workspace_id, repository_id, github_issue_id, issue_number, title, body, "
-        "state, requirements_fingerprint) values (%s, %s, %s, %s, %s, %s, %s, %s)",
-        (
-            workspace_id,
-            repository_id,
-            github_issue_id,
-            issue_number,
-            "Found a bug",
-            "Steps",
-            state,
-            fingerprint,
-        ),
-    )
-
-
 def _insert_task(
     conn: Connection[Any],
     *,
@@ -763,14 +736,6 @@ def test_sweep_never_overtakes_the_older_waiter_and_holds_the_release_boundary(
         github_issue_id=300000,
         github_issue_number=300,
     )
-    for issue_id, number in ((200000, 200), (300000, 300)):
-        _insert_issue_projection(
-            conn,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
-            github_issue_id=issue_id,
-            issue_number=number,
-        )
     # Cross-connection racers need committed, visible seed rows; the owned
     # graph is removed again through the Auth-root cascade below.
     conn.commit()
@@ -887,13 +852,6 @@ def test_concurrent_sweeps_never_duplicate_reservations_or_events(
     task_id, state_token = _insert_task(
         conn, workspace_id=workspace_id, repository_id=repository_id
     )
-    _insert_issue_projection(
-        conn,
-        workspace_id=workspace_id,
-        repository_id=repository_id,
-        github_issue_id=100000,
-        issue_number=100,
-    )
     _queue_task(conn, task_id, state_token)
     # Cross-connection racers need committed, visible seed rows; the owned
     # graph is removed again through the Auth-root cascade below.
@@ -985,13 +943,6 @@ def test_structurally_infeasible_candidate_surfaces_the_configuration_condition(
     task_id, state_token = _insert_task(
         conn, workspace_id=workspace_id, repository_id=repository_id
     )
-    _insert_issue_projection(
-        conn,
-        workspace_id=workspace_id,
-        repository_id=repository_id,
-        github_issue_id=100000,
-        issue_number=100,
-    )
     queued = _queue_task(conn, task_id, state_token)
     pool = cast(DatabasePool, _SingleConnectionPool(conn))
 
@@ -1027,14 +978,6 @@ def test_no_capacity_oversubscription_when_the_target_races_the_queue(
         github_issue_id=300000,
         github_issue_number=300,
     )
-    for issue_id, number in ((100000, 100), (300000, 300)):
-        _insert_issue_projection(
-            conn,
-            workspace_id=workspace_id,
-            repository_id=repository_id,
-            github_issue_id=issue_id,
-            issue_number=number,
-        )
     _queue_task(conn, first_id, first_token)
     pool = cast(DatabasePool, _SingleConnectionPool(conn))
 

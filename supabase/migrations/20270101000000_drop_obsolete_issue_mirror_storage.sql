@@ -1,0 +1,52 @@
+-- Retire the obsolete GitHub issue mirror storage (issue #613).
+--
+-- Parent umbrella: #607. The non-destructive #610 functional cutover
+-- (20261231000000_add_task_issue_evidence_and_retire_issue_mirror_reads.sql)
+-- removed the mirror publication triggers and functions and replaced every
+-- mirror lookup with Task-owned issue evidence. Since that qualified cutover
+-- (deployed as Core v0.8.0 and Owner-qualified on 2027-01-01) the four mirror
+-- tables below are operationally inert: no active Core code path, trigger, or
+-- publication reads or writes them.
+--
+-- Pre-drop audit (recorded before this migration was authored):
+--
+-- - The committed migration chain references the four tables only inside the
+--   mirror migrations themselves (20260925000000, 20260926000000,
+--   20261124000000) and the already-retired publication machinery the #610
+--   migration dropped. Every other `github_issue` reference is an independent
+--   column on another aggregate (tasks.github_issue_id/number,
+--   github_webhook_deliveries.github_issue_number), the retained
+--   `github_issue_change` gate-type vocabulary, or a comment.
+-- - The relation mirrors deliberately carry NO foreign key into
+--   `openorc.github_issues` (related endpoints are plain stable GitHub facts,
+--   issue #60), so their only foreign keys are the true-ownership
+--   `(repository_id, workspace_id) -> repositories` CASCADE edges that drop
+--   with their own tables. No inbound foreign key, non-internal trigger,
+--   external normal-relation dependency, or Core/Cloud SQL function
+--   references any of the four tables.
+-- - Cloud (openorc/cloud) consumes Core releases unchanged through the
+--   deployment pipeline and its API consumers use only the #610 native
+--   addressing; the Cloud v0.8.0 cutover runbook assigns the physical
+--   removal to this issue. Verified read-only at
+--   openorc/cloud@385967f56b3a5ad2f2bc81d388b8507649233e27.
+--
+-- This is an ordinary append-only forward migration: historical migrations
+-- are untouched and still execute in their original sequence. The drops are
+-- deliberately restrictive (no CASCADE) — the audit above established that
+-- nothing outside the mirror family depends on these tables, and a surprise
+-- dependency must fail loudly here, never destroy shared state.
+--
+-- The `repositories_id_workspace_id_key` unique hook that the #59 projection
+-- migration introduced alongside the mirror is NOT dropped: other
+-- Workspace-owned children compose their composite foreign keys against it
+-- (the #53/#57 pattern). The bounded `openorc.github_refreshes` history is
+-- likewise untouched.
+--
+-- A build older than the #610 cutover must never run against a database this
+-- migration has been applied to (the same deployment precondition the #610
+-- rollout already established).
+
+drop table openorc.github_issue_dependencies;
+drop table openorc.github_issue_sub_issues;
+drop table openorc.github_issue_hierarchy;
+drop table openorc.github_issues;

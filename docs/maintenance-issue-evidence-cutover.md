@@ -51,6 +51,12 @@ applying the migration:
 
 ## After qualification
 
-Physical deletion of the retired mirror tables, constraints, and unused SQL
-artifacts belongs to issue #613, only after a qualified #610 release. Do
-not drop anything as part of this rollout.
+The physical deletion of the retired mirror tables, constraints, and unused
+SQL artifacts is an append-only forward Core migration (issue #613,
+`20270101000000_drop_obsolete_issue_mirror_storage.sql`), applied through the
+existing Core migration mechanism only after a qualified #610 release. The
+rollout itself never drops anything, and no destructive mirror cleanup
+belongs to Cloud. Once the #613 migration is applied, a build older than the
+#613 release must never run against the migrated database — the same
+deployment precondition this runbook already establishes for pre-#610
+builds.
