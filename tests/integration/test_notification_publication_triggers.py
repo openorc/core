@@ -7,9 +7,8 @@ collects the raw published payloads. Representative shared trigger families
 are parameterized rather than exhaustive per-mutation tests:
 
 - committed audit insertion publishes one workflow_event hint;
-- non-audit GitHub issue metadata changes publish the issue hint plus the
-  conservative workspace hint, and a genuine unchanged UPDATE publishes
-  nothing;
+- non-audit Task-owned issue evidence changes publish the task hint, and a
+  genuine unchanged UPDATE publishes nothing;
 - Task child writes map to task hints, and retained cost checkpoint writes
   publish while the high-water no-op does not;
 - refresh admission/claim/completion publish refresh + repository hints, and
@@ -22,8 +21,8 @@ are parameterized rather than exhaustive per-mutation tests:
 - GitHub user authorization changes fan out to the owned Workspaces;
 - deletion publishes OLD identities through cascades, including the removed
   Workspace's own identity for stream invalidation;
-- queue membership changes publish the workspace hint alongside the task and
-  issue hints;
+- queue membership changes publish the workspace hint alongside the task
+  hint;
 - a mutation in one Workspace never publishes another Workspace's hints;
 - a rolled-back application mutation publishes nothing (one representative
   case; the full commit/savepoint matrix is G4a's established suite).
@@ -187,33 +186,6 @@ def _data_changed(
     )
 
 
-def _insert_issue(
-    conn: Connection[Any],
-    *,
-    workspace_id: Any,
-    repository_id: Any,
-    github_issue_id: int,
-    title: str = "issue title",
-) -> Any:
-    issue_id = uuid4()
-    conn.execute(
-        "insert into openorc.github_issues "
-        "(id, workspace_id, repository_id, github_issue_id, issue_number, title, body, "
-        "state, requirements_fingerprint) "
-        "values (%s, %s, %s, %s, %s, %s, null, 'open', %s)",
-        (
-            issue_id,
-            workspace_id,
-            repository_id,
-            github_issue_id,
-            github_issue_id,
-            title,
-            _FINGERPRINT,
-        ),
-    )
-    return issue_id
-
-
 def _seed_workspace_graph(conn: Connection[Any], *, owner_profile_id: Any) -> tuple[Any, Any, Any]:
     workspace_id = _insert_workspace(conn, owner_profile_id)
     installation_id = _insert_installation(conn, workspace_id=workspace_id)
@@ -242,26 +214,28 @@ def test_committed_audit_insertion_publishes_one_workflow_event_hint(
     assert collector.quiesce(timeout=1.0) == []
 
 
-def test_mirror_writes_publish_nothing_and_evidence_writes_publish_task_hints(
+def test_evidence_writes_publish_task_hints_and_the_retired_mirror_is_absent(
     writer: Connection[Any], pool: _SingleConnectionPool, collector: NotificationCollector
 ) -> None:
-    """Issue #610: the legacy issue mirror is inert — no publication reads or
-    writes it — and Task-owned evidence writes publish the Task hint they
-    belong to, with a genuine no-op evidence update publishing nothing."""
+    """Issue #610 retired the mirror publications; issue #613 physically
+    removed the mirror storage. Task-owned evidence writes publish the Task
+    hint they belong to, with a genuine no-op evidence update publishing
+    nothing, and the dropped mirror tables are absent from the migrated
+    schema."""
     profile_id = _insert_profile(writer)
     workspace_id, repository_id, _ = _seed_workspace_graph(writer, owner_profile_id=profile_id)
-    issue_id = _insert_issue(
-        writer, workspace_id=workspace_id, repository_id=repository_id, github_issue_id=7701
-    )
     task_id = _insert_task(writer, workspace_id=workspace_id, repository_id=repository_id)
     collector.quiesce()
 
-    # A legacy mirror write publishes nothing: its trigger is retired.
-    writer.execute(
-        "update openorc.github_issues set title = %s where id = %s",
-        ("renamed issue", issue_id),
-    )
-    assert collector.quiesce(timeout=1.0) == []
+    # The retired mirror storage is gone: no mirror write is representable
+    # at all (the #613 forward migration dropped the tables restrictively).
+    absent = writer.execute(
+        "select to_regclass('openorc.github_issues') is null, "
+        "to_regclass('openorc.github_issue_hierarchy') is null, "
+        "to_regclass('openorc.github_issue_dependencies') is null, "
+        "to_regclass('openorc.github_issue_sub_issues') is null"
+    ).fetchone()
+    assert absent is not None and all(absent)
 
     # The Task-owned evidence write publishes the Task hint.
     writer.execute(
@@ -606,9 +580,6 @@ def test_deletion_publishes_old_identities_through_cascades(
 ) -> None:
     profile_id = _insert_profile(writer)
     workspace_id, repository_id, _ = _seed_workspace_graph(writer, owner_profile_id=profile_id)
-    _insert_issue(
-        writer, workspace_id=workspace_id, repository_id=repository_id, github_issue_id=7701
-    )
     task_id = _insert_task(writer, workspace_id=workspace_id, repository_id=repository_id)
     project_row = writer.execute(
         "select project_id from openorc.repositories where id = %s",
@@ -620,10 +591,11 @@ def test_deletion_publishes_old_identities_through_cascades(
 
     deleted = deletion_repositories.delete_repository(pool, repository_id)
     assert deleted is not None
-    # The task delete publishes its task and repository hints; the cascaded
-    # issue-projection delete publishes nothing (the mirror is inert,
-    # issue #610); the repository delete's own hint coalesces into the same
-    # repository payload. Exactly two coalesced deliveries arrive.
+    # The task delete publishes its task and repository hints; the mirror
+    # storage is physically retired (issue #613) so there is no cascaded
+    # issue-projection delete at all; the repository delete's own hint
+    # coalesces into the same repository payload. Exactly two coalesced
+    # deliveries arrive.
     hints = _hints(collector, count=2)
     assert _hint_identities(hints) == {
         (workspace_id, NotificationResourceType.TASK, task_id),
@@ -705,9 +677,6 @@ def test_queue_membership_changes_publish_workspace_hints(
     # A non-queued intake publishes no workspace hint (a different observed
     # issue keeps the one-current-Task-per-issue invariant intact; still no
     # frozen fingerprint before an Owner Start).
-    _insert_issue(
-        writer, workspace_id=workspace_id, repository_id=repository_id, github_issue_id=7702
-    )
     collector.quiesce()
     idle = task_repositories.create_task(
         pool,
@@ -734,15 +703,6 @@ def test_mutations_publish_only_their_own_workspace_hints(
     )
     second_workspace, second_repository, _ = _seed_workspace_graph(
         writer, owner_profile_id=other_profile_id
-    )
-    _insert_issue(
-        writer, workspace_id=first_workspace, repository_id=first_repository, github_issue_id=7701
-    )
-    _insert_issue(
-        writer,
-        workspace_id=second_workspace,
-        repository_id=second_repository,
-        github_issue_id=7701,
     )
     first_task = _insert_task(writer, workspace_id=first_workspace, repository_id=first_repository)
     second_task = _insert_task(

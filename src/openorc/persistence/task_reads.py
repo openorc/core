@@ -28,9 +28,11 @@ deletion/gates precedent); no mapper is re-implemented here.
 Repository-scoped batched lookups for the authorized list composition live
 beside their owning repositories:
 ``persistence.pull_requests.get_task_pull_requests_for_tasks``,
-``persistence.github_issues.find_github_issue_projections_by_identity``,
 ``persistence.gates.list_owner_gates_by_ids``, and
-``persistence.sessions.sum_task_retained_session_costs_for_tasks``.
+``persistence.sessions.sum_task_retained_session_costs_for_tasks``. The
+composed read's issue facts come from the Task-owned
+``openorc.task_issue_evidence`` row joined here directly (issue #610); the
+retired GitHub issue mirror has no representation in any read.
 """
 
 from __future__ import annotations

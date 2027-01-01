@@ -434,10 +434,6 @@ def _script_processed(conn: ScriptedConnection, delivery_id: uuid.UUID | None) -
     conn.on("set processed_at = now()", None if delivery_id is None else (delivery_id,))
 
 
-def _script_issues(conn: ScriptedConnection, rows: list[tuple[Any, ...]]) -> None:
-    conn.on("from openorc.github_issues", rows)
-
-
 def _script_pull_request(conn: ScriptedConnection, row: tuple[Any, ...] | None) -> None:
     conn.on("limit 1", row)
 

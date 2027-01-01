@@ -648,7 +648,6 @@ def _script_one_repo_sweep(harness: Harness, *, tick: int | None = None) -> None
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
     # Family 2's bounded current-work issue set (open projections).
-    conn.on("from openorc.github_issues", [])
     # Family 2's current Tasks.
     conn.on("from openorc.tasks", [])
     # Family 3 re-derives the current Tasks fresh.
@@ -677,7 +676,6 @@ def test_the_full_sweep_services_the_bounded_current_work_set(harness_factory) -
     # Issue #610: the work set is exactly the current-Tasks issues (502) —
     # an open mirrored backlog issue with no current Task (501) can never
     # enter the sweep, and closure is never inferred from any listing.
-    conn.on("from openorc.github_issues", [_open_issue_row(github_issue_id=501, issue_number=51)])
     conn.on(
         "from openorc.tasks",
         [
@@ -747,7 +745,6 @@ def test_no_webhook_requirements_drift_is_detected_without_rewriting_the_baselin
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [_open_issue_row(github_issue_id=501, issue_number=51)])
     conn.on(
         "from openorc.tasks",
         [_task_row(github_issue_id=501, issue_number=51, fingerprint=_FINGERPRINT_BASE)],
@@ -779,7 +776,6 @@ def test_unchanged_requirements_report_no_drift(harness_factory) -> None:
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [_open_issue_row(github_issue_id=501, issue_number=51)])
     conn.on(
         "from openorc.tasks",
         [_task_row(github_issue_id=501, issue_number=51, fingerprint=_FINGERPRINT_BASE)],
@@ -808,7 +804,6 @@ def test_a_never_started_task_reports_no_baseline_comparison(harness_factory) ->
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [_open_issue_row(github_issue_id=501, issue_number=51)])
     conn.on(
         "from openorc.tasks",
         [_task_row(github_issue_id=501, issue_number=51, status="ready_to_plan", fingerprint=None)],
@@ -894,7 +889,6 @@ def test_a_missed_branch_head_change_is_discovered(harness_factory) -> None:
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [])
     # Family 2's current Tasks (none — the branch subject enters through
     # family 3's fresh re-derivation only).
     conn.on("from openorc.tasks", [])
@@ -933,7 +927,6 @@ def test_missed_pr_head_state_and_merge_are_discovered_with_the_exact_head_check
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [])
     conn.on("from openorc.tasks", [])
     conn.on(
         "from openorc.tasks",
@@ -982,7 +975,6 @@ def test_a_missed_closed_unmerged_pr_is_a_normalized_fact(harness_factory) -> No
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [])
     conn.on("from openorc.tasks", [])
     conn.on(
         "from openorc.tasks",
@@ -1023,7 +1015,6 @@ def test_a_failed_closed_unmerged_consequence_stays_visible_and_rerunnable(
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [])
     conn.on("from openorc.tasks", [])
     conn.on(
         "from openorc.tasks",
@@ -1068,7 +1059,6 @@ def _script_two_task_pr_sweep(harness: Harness) -> None:
     """Script one sweep over two current Tasks, each with a canonical PR."""
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [])
     conn.on("from openorc.tasks", [])
     conn.on(
         "from openorc.tasks",
@@ -1159,7 +1149,6 @@ def test_duplicate_and_out_of_order_deliveries_converge_oldest_first(harness_fac
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [])
     conn.on("from openorc.tasks", [])
     conn.on("from openorc.tasks", [])
     older = datetime(2026, 9, 27, 11, 0, 0, tzinfo=UTC)
@@ -1199,7 +1188,6 @@ def test_a_failed_delivery_dispatch_stays_recoverable_and_uncertainty_has_preced
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [])
     conn.on("from openorc.tasks", [])
     conn.on("from openorc.tasks", [])
     conn.on(
@@ -1235,7 +1223,6 @@ def test_the_delivery_recovery_work_set_is_scoped_and_bounded(harness_factory) -
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [])
     conn.on("from openorc.tasks", [])
     conn.on("from openorc.tasks", [])
     conn.on("order by received_at, id limit %s", [])
@@ -1265,7 +1252,6 @@ def test_a_repository_scope_refresh_filters_the_delivery_work_set(harness_factor
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [])
     conn.on("from openorc.tasks", [])
     conn.on("from openorc.tasks", [])
     conn.on("order by received_at, id limit %s", [])
@@ -1294,7 +1280,6 @@ def test_the_dispatch_reenters_the_boundary_with_the_durable_scope(harness_facto
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [])
     conn.on("from openorc.tasks", [])
     conn.on("from openorc.tasks", [])
     conn.on("order by received_at, id limit %s", [_delivery_row(delivery_guid="guid-1")])
@@ -1316,7 +1301,6 @@ def test_a_partially_resolved_shared_delivery_reconciles_in_scope(harness_factor
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [])
     conn.on("from openorc.tasks", [])
     conn.on("from openorc.tasks", [])
     conn.on("order by received_at, id limit %s", [_delivery_row(delivery_guid="guid-shared")])
@@ -1348,7 +1332,6 @@ def test_a_delivery_without_applicable_route_outcomes_stays_a_known_failure(
     harness = harness_factory()
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [])
     conn.on("from openorc.tasks", [])
     conn.on("from openorc.tasks", [])
     conn.on("order by received_at, id limit %s", [_delivery_row(delivery_guid="guid-1")])
@@ -1612,7 +1595,6 @@ def test_a_branch_subject_archiving_at_the_capability_is_a_clean_decline(
     }
     conn = harness.conn
     conn.on("from openorc.repositories", [_repository_row()])
-    conn.on("from openorc.github_issues", [])
     conn.on("from openorc.tasks", [])
     conn.on(
         "from openorc.tasks",

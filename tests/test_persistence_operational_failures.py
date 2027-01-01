@@ -14,6 +14,8 @@ integration-marked suites.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, cast
 from uuid import uuid4
@@ -29,7 +31,71 @@ from openorc.persistence.operational_failures import (
     list_outstanding_authorized_retry_attempts,
 )
 from openorc.persistence.pool import DatabasePool
-from tests.test_persistence_github_issues import FakePool, ScriptedConnection
+
+
+class FakeCursor:
+    def __init__(
+        self,
+        row: tuple[Any, ...] | None,
+        rows: list[tuple[Any, ...]] | None = None,
+    ) -> None:
+        self._row = row
+        self._rows = rows if rows is not None else ([] if row is None else [row])
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        return self._row
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return list(self._rows)
+
+
+class ScriptedConnection:
+    """Routes each execute to the next matching scripted SQL handler."""
+
+    def __init__(self) -> None:
+        self.executed: list[tuple[str, tuple[Any, ...] | None]] = []
+        self._handlers: list[
+            tuple[str, tuple[Any, ...] | list[tuple[Any, ...]] | None | Exception]
+        ] = []
+
+    def on(
+        self, sql_marker: str, result: tuple[Any, ...] | list[tuple[Any, ...]] | None | Exception
+    ) -> None:
+        self._handlers.append((sql_marker.lower(), result))
+
+    def execute(self, sql: str, params: tuple[Any, ...] | None = None) -> FakeCursor:
+        self.executed.append((sql, params))
+        lowered = " ".join(sql.split()).lower()
+        for index, (marker, result) in enumerate(self._handlers):
+            if marker in lowered:
+                del self._handlers[index]
+                if isinstance(result, Exception):
+                    raise result
+                if isinstance(result, list):
+                    return FakeCursor(None, result)
+                return FakeCursor(result)
+        raise AssertionError(f"no scripted handler matched: {sql}")
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        # Nested psycopg transaction blocks (SAVEPOINTs under composition).
+        yield
+
+
+class FakePool:
+    def __init__(self, conn: ScriptedConnection) -> None:
+        self._conn = conn
+
+    def connection(self) -> Any:
+        @contextmanager
+        def managed() -> Iterator[ScriptedConnection]:
+            yield self._conn
+
+        return managed()
+
+    def close(self) -> None:
+        raise AssertionError("operational-failure persistence tests never close pools")
+
 
 _OBSERVED = datetime(2026, 11, 22, 12, 0, 0, tzinfo=timezone(timedelta(hours=2)))
 _UTC_OBSERVED = datetime(2026, 11, 22, 10, 0, 0, tzinfo=UTC)

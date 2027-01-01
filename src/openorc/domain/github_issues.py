@@ -47,7 +47,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, fields
-from datetime import UTC, datetime
+from datetime import datetime
 from enum import StrEnum
 from uuid import UUID
 
@@ -60,16 +60,8 @@ __all__ = [
     "GitHubIssueProjection",
     "GitHubIssueState",
     "GitHubIssueUserRef",
-    "github_issue_assignees_from_json",
-    "github_issue_assignees_json",
     "github_issue_field_names",
-    "github_issue_labels_from_json",
-    "github_issue_labels_json",
-    "github_issue_milestone_from_json",
-    "github_issue_milestone_json",
     "github_issue_requirements_fingerprint",
-    "github_issue_user_from_json",
-    "github_issue_user_json",
 ]
 
 _FINGERPRINT_PATTERN = re.compile(r"^[0-9a-f]{64}$")
@@ -355,140 +347,6 @@ def github_issue_field_names() -> frozenset[str]:
     bounded native-field subsets, not raw provider payload.
     """
     return frozenset(field.name for field in fields(GitHubIssueProjection))
-
-
-def _canonical_user_json(value: GitHubIssueUserRef) -> dict[str, object]:
-    return {"id": value.id, "login": value.login}
-
-
-def github_issue_user_json(value: GitHubIssueUserRef | None) -> dict[str, object] | None:
-    """Return the canonical JSON shape of one nullable user/assignee fact."""
-    return None if value is None else _canonical_user_json(value)
-
-
-def github_issue_user_from_json(value: object) -> GitHubIssueUserRef | None:
-    """Restore one nullable user/assignee fact from its canonical JSON shape.
-
-    A SQL ``NULL`` and JSON ``null`` both mean the fact is unobserved (or
-    GitHub-reported absent); a malformed stored shape is a durable invariant
-    failure, never a silent reinterpretation.
-    """
-    if value is None:
-        return None
-    if not isinstance(value, dict):
-        raise GitHubIssueDomainError("stored user presentation JSON is malformed")
-    return GitHubIssueUserRef(
-        id=value.get("id"),  # type: ignore[arg-type]
-        login=value.get("login"),  # type: ignore[arg-type]
-    )
-
-
-def github_issue_labels_json(
-    values: tuple[GitHubIssueLabel, ...] | None,
-) -> list[dict[str, object]] | None:
-    """Return the canonical JSON shape of the nullable label collection."""
-    if values is None:
-        return None
-    return [
-        {
-            "id": label.id,
-            "name": label.name,
-            "color": label.color,
-            "description": label.description,
-        }
-        for label in values
-    ]
-
-
-def github_issue_labels_from_json(
-    value: object,
-) -> tuple[GitHubIssueLabel, ...] | None:
-    """Restore the nullable label collection from its canonical JSON shape."""
-    if value is None:
-        return None
-    if not isinstance(value, list):
-        raise GitHubIssueDomainError("stored labels presentation JSON is malformed")
-    labels: list[GitHubIssueLabel] = []
-    for entry in value:
-        if not isinstance(entry, dict):
-            raise GitHubIssueDomainError("stored label presentation JSON is malformed")
-        labels.append(
-            GitHubIssueLabel(
-                id=entry.get("id"),  # type: ignore[arg-type]
-                name=entry.get("name"),  # type: ignore[arg-type]
-                color=entry.get("color"),
-                description=entry.get("description"),
-            )
-        )
-    return tuple(labels)
-
-
-def github_issue_assignees_json(
-    values: tuple[GitHubIssueUserRef, ...] | None,
-) -> list[dict[str, object]] | None:
-    """Return the canonical JSON shape of the nullable assignee collection."""
-    if values is None:
-        return None
-    return [_canonical_user_json(value) for value in values]
-
-
-def github_issue_assignees_from_json(
-    value: object,
-) -> tuple[GitHubIssueUserRef, ...] | None:
-    """Restore the nullable assignee collection from its canonical JSON shape."""
-    if value is None:
-        return None
-    if not isinstance(value, list):
-        raise GitHubIssueDomainError("stored assignees presentation JSON is malformed")
-    assignees: list[GitHubIssueUserRef] = []
-    for entry in value:
-        if not isinstance(entry, dict):
-            raise GitHubIssueDomainError("stored assignee presentation JSON is malformed")
-        assignees.append(
-            GitHubIssueUserRef(
-                id=entry.get("id"),  # type: ignore[arg-type]
-                login=entry.get("login"),  # type: ignore[arg-type]
-            )
-        )
-    return tuple(assignees)
-
-
-def github_issue_milestone_json(value: GitHubIssueMilestone | None) -> dict[str, object] | None:
-    """Return the canonical JSON shape of the nullable milestone fact."""
-    if value is None:
-        return None
-    return {
-        "id": value.id,
-        "number": value.number,
-        "title": value.title,
-        "description": value.description,
-        "state": value.state,
-        "html_url": value.html_url,
-        "due_on": None if value.due_on is None else value.due_on.astimezone(UTC).isoformat(),
-    }
-
-
-def github_issue_milestone_from_json(value: object) -> GitHubIssueMilestone | None:
-    """Restore the nullable milestone fact from its canonical JSON shape."""
-    if value is None:
-        return None
-    if not isinstance(value, dict):
-        raise GitHubIssueDomainError("stored milestone presentation JSON is malformed")
-    due_on_raw = value.get("due_on")
-    due_on = None
-    if due_on_raw is not None:
-        if not isinstance(due_on_raw, str):
-            raise GitHubIssueDomainError("stored milestone due instant is malformed")
-        due_on = datetime.fromisoformat(due_on_raw)
-    return GitHubIssueMilestone(
-        id=value.get("id"),  # type: ignore[arg-type]
-        number=value.get("number"),  # type: ignore[arg-type]
-        title=value.get("title"),  # type: ignore[arg-type]
-        state=value.get("state"),  # type: ignore[arg-type]
-        html_url=value.get("html_url"),  # type: ignore[arg-type]
-        description=value.get("description"),
-        due_on=due_on,
-    )
 
 
 @dataclass(frozen=True, slots=True)

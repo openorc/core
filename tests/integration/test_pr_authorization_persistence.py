@@ -44,16 +44,11 @@ from openorc.adapters.github.observations import GitHubRepositoryIssuePage
 from openorc.domain.blocks import TaskBlockReason
 from openorc.domain.executions import ExecutionStatus
 from openorc.domain.gates import OwnerGateStatus, OwnerGateType
-from openorc.domain.github_issues import (
-    GitHubIssueObservedFacts,
-    GitHubIssueState,
-    github_issue_requirements_fingerprint,
-)
+from openorc.domain.github_issues import github_issue_requirements_fingerprint
 from openorc.domain.reviews import ReviewLoopPurpose, ReviewLoopStatus, ReviewOutcome
 from openorc.domain.tasks import TaskStatus
 from openorc.persistence import executions as execution_repositories
 from openorc.persistence import gates as gate_repositories
-from openorc.persistence import github_issues as issue_repositories
 from openorc.persistence import planning as planning_repositories
 from openorc.persistence import reviews as review_repositories
 from openorc.persistence import tasks as task_repositories
@@ -355,7 +350,7 @@ def _row_count(conn: Connection[Any], sql: str, params: tuple[Any, ...]) -> int:
 def _pr_authorization_fixture(conn: Connection[Any]) -> dict[str, Any]:
     """The presentation-ready durable fixture.
 
-    Ownership chain, the durable issue projection at the Task's baseline
+    Ownership chain, the Task-owned issue evidence at the observed provider
     fingerprint, one current PlanRevision, one CLOSED planning loop whose
     finalized iteration 1 is the Reviewer ACCEPTED clearance, the
     Owner-approved historical IMPLEMENTATION_AUTHORIZATION gate bound to
@@ -373,22 +368,6 @@ def _pr_authorization_fixture(conn: Connection[Any]) -> dict[str, Any]:
         conn, workspace_id=workspace_id, repository_id=repository_id, fingerprint=_FINGERPRINT
     )
     pool = cast(DatabasePool, _SingleConnectionPool(conn))
-
-    projected = issue_repositories.reconcile_github_issue(
-        pool,
-        workspace_id=workspace_id,
-        repository_id=repository_id,
-        github_issue_id=_GITHUB_ISSUE_ID,
-        facts=GitHubIssueObservedFacts(
-            issue_number=_ISSUE_NUMBER,
-            title="Found a bug",
-            body="Requirements body",
-            state=GitHubIssueState.OPEN,
-            requirements_fingerprint=_FINGERPRINT,
-            provider_updated_at=None,
-        ),
-    )
-    assert projected.outcome is issue_repositories.GitHubIssueReconcileOutcome.INSERTED
 
     revision = planning_repositories.create_plan_revision(
         pool,

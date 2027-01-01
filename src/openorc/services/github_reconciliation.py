@@ -529,8 +529,8 @@ class RepositoryObservationReconciliation:
     ``repository`` is the post-write durable record; ``metadata_changed``
     says whether the authoritative observation actually advanced the mutable
     metadata (an unchanged observation is a true durable no-op). Failed or
-    unobservable reads leave the prior mirror byte-identical — errors are
-    never reinterpreted as authoritative state.
+    unobservable reads leave the prior repository metadata byte-identical —
+    errors are never reinterpreted as authoritative state.
     """
 
     repository: Repository
