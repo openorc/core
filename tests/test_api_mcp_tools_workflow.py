@@ -16,8 +16,9 @@ so those records are real domain objects.
 
 Coverage is proportional to the leaf: the composed 44-tool catalog carries
 the C4 tools exactly once with truthful annotations; the ``get_issue``
-selector matrix dispatches exclusively on ``lookup_by`` with identical
-canonical detail and zero service calls for invalid selectors; the scoped
+read addresses GitHub's targeted repository-local issue number —
+no selector matrix and no internal projection UUID (issue #610, with
+discovery metadata aligned by issue #623); the scoped
 list reads preserve their filters, cursors and per-scope archival defaults;
 ``list_workflow_events`` exposes the complete existing audit vocabulary (an
 event outside the ten selected C5 notification types is projected, proving
@@ -369,7 +370,83 @@ def test_tools_list_advertises_the_c4_catalog_inside_the_composed_catalog(
     assert by_name["authorize_implementation"]["annotations"]["openWorldHint"] is False
 
 
-# --- the get_issue selector matrix -----------------------------------------------
+def test_issue_discovery_metadata_describes_native_addresses(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #623: the issue tools' discovery metadata describes the native
+    addresses and the bounded on-demand reads, consistent with the
+    supported schemas — no retired projection/mirror/selector claims."""
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE)
+    with client:
+        result = _result(_list_tools(client, token))
+    by_name = {tool["name"]: tool for tool in result["tools"]}
+
+    # list_issues is addressed by Workspace and Repository: ONE bounded
+    # provider page with GitHub's native state filter, the provider's
+    # returned order preserved, and an opaque cursor continuation — no
+    # durable-projection claim, no ordering promise, no refresh guidance.
+    list_issues = by_name["list_issues"]
+    assert "bounded on-demand GitHub read" in list_issues["description"]
+    assert "Workspace and Repository IDs" in list_issues["description"]
+    assert "provider's returned order is preserved" in list_issues["description"]
+    for retired in (
+        "durable-projection",
+        "deterministically",
+        "request_github_refresh",
+        "projection",
+        "mirror",
+    ):
+        assert retired not in list_issues["description"]
+    state = list_issues["inputSchema"]["properties"]["state"]
+    # The state filter description names GitHub's filter; the accepted
+    # values, default and request shape are unchanged.
+    assert state["enum"] == ["open", "closed", "all"]
+    assert state["description"] == (
+        "GitHub's native issue-state filter applied to the bounded provider page (default open)"
+    )
+
+    # get_issue additionally requires the repository-local issue number:
+    # the on-demand targeted read, a uniform not-available outcome, no
+    # selector matrix, no fallback address, no refresh guidance.
+    get_issue = by_name["get_issue"]
+    assert "on-demand GitHub read" in get_issue["description"]
+    assert "issue_number" in get_issue["description"]
+    assert "uniform not-available outcome" in get_issue["description"]
+    assert "fallback" in get_issue["description"]
+    assert get_issue["inputSchema"]["required"] == [
+        "workspace_id",
+        "repository_id",
+        "issue_number",
+    ]
+    for retired in (
+        "lookup_by",
+        "issue_id",
+        "projection UUID",
+        "mirror",
+        "request_github_refresh",
+    ):
+        assert retired not in get_issue["description"]
+        assert retired not in get_issue["inputSchema"]["properties"]
+
+    # create_task addresses the issue natively and validates the stable
+    # numeric identity at intake — no projection-UUID address.
+    create_task = by_name["create_task"]
+    assert "issue_number" in create_task["description"]
+    assert "github_issue_id" in create_task["description"]
+    assert "identity validation" in create_task["description"]
+    assert "projection UUID" not in create_task["description"]
+    assert "lookup_by" not in create_task["description"]
+    assert create_task["inputSchema"]["required"] == [
+        "workspace_id",
+        "repository_id",
+        "issue_number",
+        "github_issue_id",
+    ]
+
+
+# --- get_issue native addressing -------------------------------------------------
 
 
 def test_get_issue_addresses_the_exact_issue_number(
