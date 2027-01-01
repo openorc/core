@@ -1395,8 +1395,8 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
             "issue_number (e.g. 543 for openorc/core#543); GitHub's "
             "targeted issue-number read is fresh, never a listing scan. "
             "There is no alternate or fallback address and no lookup is "
-            "inferred. A missing or inaccessible issue is a uniform "
-            "not-available outcome."
+            "inferred; when the issue cannot be read the read fails with "
+            "the service's typed error and no alternate lookup."
         ),
         input_schema=_GET_ISSUE_INPUT_SCHEMA,
         output_schema=_ISSUE_DETAIL_SCHEMA,

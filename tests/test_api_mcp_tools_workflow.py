@@ -408,13 +408,16 @@ def test_issue_discovery_metadata_describes_native_addresses(
     )
 
     # get_issue additionally requires the repository-local issue number:
-    # the on-demand targeted read, a uniform not-available outcome, no
-    # selector matrix, no fallback address, no refresh guidance.
+    # the on-demand targeted read, no selector matrix, no fallback address,
+    # no refresh guidance, and no promised single failure outcome (provider
+    # authorization and not-found failures surface their distinct typed
+    # errors).
     get_issue = by_name["get_issue"]
     assert "on-demand GitHub read" in get_issue["description"]
     assert "issue_number" in get_issue["description"]
-    assert "uniform not-available outcome" in get_issue["description"]
+    assert "typed error" in get_issue["description"]
     assert "fallback" in get_issue["description"]
+    assert "uniform" not in get_issue["description"]
     assert get_issue["inputSchema"]["required"] == [
         "workspace_id",
         "repository_id",
