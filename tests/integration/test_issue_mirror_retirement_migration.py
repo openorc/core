@@ -19,6 +19,9 @@ asserted end to end:
   aggregate rows (current and archived, stable identities, accepted
   baselines), the Task-owned evidence rows byte-identical, the canonical
   TaskPullRequest, and the retained workflow-event audit fact;
+- the production scoped read — the #610 issue-attempt history keyed by
+  Workspace, Repository and stable GitHub issue ID — returns the identical
+  current and archived attempts before and after the drop;
 - the shared ``repositories_id_workspace_id_key`` hook and the
   ``openorc.github_refreshes`` history are untouched;
 - notification publication machinery carries no reference to a dropped
@@ -35,12 +38,16 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, LiteralString, cast
 
 import pytest
 from psycopg import Connection, connect
 
+from openorc.domain.tasks import TaskStatus
+from openorc.persistence.pool import DatabasePool
+from openorc.persistence.tasks import list_issue_tasks_page
 from tests.integration.persistence_fixtures import (
     _insert_installation,
     _insert_profile,
@@ -211,6 +218,38 @@ def _snapshot(conn: Connection[Any]) -> tuple[Any, Any, Any, Any]:
     return tasks, evidence, pull_requests, events
 
 
+class _StagedPoolShim:
+    """Minimal DatabasePool shim over the staged test connection."""
+
+    def __init__(self, connection: Connection[Any]) -> None:
+        self._connection = connection
+
+    def connection(self) -> Any:
+        return nullcontext(self._connection)
+
+    def close(self) -> None:
+        raise AssertionError("the staged retirement suite never closes the shared connection")
+
+
+def _scoped_attempt_history(
+    pool: DatabasePool,
+    *,
+    workspace_id: uuid.UUID,
+    repository_id: uuid.UUID,
+    github_issue_id: int,
+) -> list[Any]:
+    """The production scoped read (#610 attempt history): DB-only, no mirror."""
+    return list_issue_tasks_page(
+        pool,
+        workspace_id=workspace_id,
+        repository_id=repository_id,
+        github_issue_id=github_issue_id,
+        statuses=(TaskStatus.PLANNING, TaskStatus.COMPLETED),
+        archival="all",
+        limit=10,
+    )
+
+
 def test_the_retirement_migration_drops_the_mirror_tables_and_preserves_the_aggregate(
     staged_conn: Connection[Any],
 ) -> None:
@@ -283,6 +322,30 @@ def test_the_retirement_migration_drops_the_mirror_tables_and_preserves_the_aggr
         (workspace_id, current_task_id, profile_id, current_task_id),
     )
     before = _snapshot(staged_conn)
+    pool = cast(DatabasePool, _StagedPoolShim(staged_conn))
+    scoped_before_current = _scoped_attempt_history(
+        pool,
+        workspace_id=workspace_id,
+        repository_id=repository_id,
+        github_issue_id=8801,
+    )
+    scoped_before_archived = _scoped_attempt_history(
+        pool,
+        workspace_id=workspace_id,
+        repository_id=repository_id,
+        github_issue_id=8802,
+    )
+
+    # The production scoped read resolves the exact expected attempts before
+    # the drop: the current planning attempt and the archived completed
+    # attempt, keyed only by Workspace/Repository/stable issue identity.
+    assert [task.id for task in scoped_before_current] == [current_task_id]
+    assert scoped_before_current[0].status is TaskStatus.PLANNING
+    assert scoped_before_current[0].github_issue_id == 8801
+    assert [task.id for task in scoped_before_archived] == [archived_task_id]
+    assert scoped_before_archived[0].status is TaskStatus.COMPLETED
+    assert scoped_before_archived[0].archived_at is not None
+    assert scoped_before_archived[0].github_issue_id == 8802
 
     # Stage 3: the committed #613 retirement migration.
     _apply(staged_conn, retirement_path)
@@ -301,6 +364,24 @@ def test_the_retirement_migration_drops_the_mirror_tables_and_preserves_the_aggr
     after = _snapshot(staged_conn)
     assert after == before
 
+    # The same production scoped read returns the identical current and
+    # archived attempts after the drop: the mirror retirement changed no
+    # authorized read result.
+    scoped_after_current = _scoped_attempt_history(
+        pool,
+        workspace_id=workspace_id,
+        repository_id=repository_id,
+        github_issue_id=8801,
+    )
+    scoped_after_archived = _scoped_attempt_history(
+        pool,
+        workspace_id=workspace_id,
+        repository_id=repository_id,
+        github_issue_id=8802,
+    )
+    assert scoped_after_current == scoped_before_current
+    assert scoped_after_archived == scoped_before_archived
+
     # The shared repositories hook and the bounded refresh history are
     # untouched by the restrictive drops.
     hook = staged_conn.execute(
@@ -312,10 +393,15 @@ def test_the_retirement_migration_drops_the_mirror_tables_and_preserves_the_aggr
     refreshes = staged_conn.execute("select to_regclass('openorc.github_refreshes')").fetchone()
     assert refreshes is not None and refreshes[0] is not None
 
-    # The live publication machinery references no dropped relation.
+    # The live publication machinery references no dropped relation. The
+    # pg_get_functiondef call is guarded by a CASE branch (SQL evaluation
+    # order inside WHERE is not otherwise guaranteed) so it only receives
+    # eligible openorc normal-function entries — aggregates in other schemas
+    # would otherwise raise WrongObjectType.
     references = staged_conn.execute(
         "select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace "
-        "where n.nspname = 'openorc' and pg_get_functiondef(p.oid) ~ "
+        "where case when n.nspname = 'openorc' and p.prokind = 'f' "
+        "then pg_get_functiondef(p.oid) else '' end ~ "
         "'github_issues|github_issue_hierarchy|github_issue_dependencies|"
         "github_issue_sub_issues'"
     ).fetchone()
