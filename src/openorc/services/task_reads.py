@@ -501,14 +501,23 @@ def encode_archived_at_page_cursor(last_archived_at: datetime, last_task_id: UUI
 
 
 def decode_archived_at_page_cursor(cursor: str) -> tuple[datetime, UUID]:
-    """Decode one #627 archive-order cursor, or raise the typed invalid command."""
+    """Decode one #627 archive-order cursor, or raise the typed invalid command.
+
+    Out-of-range epoch-microsecond values (never produced by the encoder,
+    only by hostile or corrupt input) are the typed invalid command too, so
+    a continuation can never escape the application-error mapping as a
+    server error.
+    """
     try:
         raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("ascii")
         prefix, micros_text, task_id_text = raw.split(":", 2)
         if prefix != "a":
             raise ValueError("unexpected cursor prefix")
-        return datetime.fromtimestamp(int(micros_text) / 1_000_000, tz=UTC), UUID(task_id_text)
-    except (ValueError, UnicodeDecodeError) as error:
+        return (
+            datetime.fromtimestamp(int(micros_text) / 1_000_000, tz=UTC),
+            UUID(task_id_text),
+        )
+    except (ValueError, UnicodeDecodeError, OverflowError, OSError) as error:
         raise InvalidCommandError("the page cursor is not a valid Task page cursor") from error
 
 

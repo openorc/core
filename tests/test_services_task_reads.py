@@ -20,6 +20,7 @@ detached-turn, #339, G2a, and persistence suites — never repeated here.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -1389,9 +1390,13 @@ def _summary_item_for(task: Any) -> Any:
 def _archive_order_population() -> list[Any]:
     """A mixed current/archived Workspace population (issue #627).
 
-    53 archived attempts whose archive order is the reverse of their
-    creation order, with an exact ``archived_at`` tie group of three, plus
-    seven current attempts the archive filter must always exclude.
+    53 archived attempts whose archive order is the exact reverse of their
+    creation order with every other instant distinct, plus a deliberate
+    three-way ``archived_at`` tie group that straddles the first page's
+    cutoff — two tied rows end page one and the third tied row (the
+    smallest id) opens page two, so the id-desc tiebreaker decides the
+    continuation. Seven current attempts stay excluded by the archive
+    filter throughout.
     """
     rows: list[Any] = []
     for index in range(1, 8):
@@ -1404,9 +1409,11 @@ def _archive_order_population() -> list[Any]:
             )
         )
     for index in range(1, 54):
-        # The archive instant is the reverse of the creation order; the
-        # tie group {3, 4, 5} shares one exact archival instant.
-        archive_minute = 52 if index in (3, 4, 5) else 55 - index
+        # Distinct archival instants in the exact reverse of the creation
+        # order; tasks 49-51 share task 50's exact instant, which lands at
+        # the first page's cutoff (positions 49-50 on page one, 51 on page
+        # two under the id-desc tiebreak).
+        archive_minute = 5 if index in (49, 50, 51) else 55 - index
         rows.append(
             _task(
                 id=uuid.uuid4(),
@@ -1517,24 +1524,26 @@ def test_the_workspace_archive_order_pages_newest_archived_first(
 
     assert len(items) == task_reads.TASK_PAGE_LIMIT
     # Exact archival filtering: no current attempt ever appears, and the
-    # archive order is the reverse of the creation order.
+    # descending archive order is observably the reverse of the ascending
+    # creation order (distinct instants elsewhere in the fixture).
     assert all(item.task.archived_at is not None for item in items)
     archive_minutes = [
         int((cast(datetime, item.task.archived_at) - _OBSERVED).total_seconds() // 60)
         for item in items
     ]
-    assert archive_minutes[0] == 54
-    assert archive_minutes[1] == 53
-    # The exact tie group shares one archival instant, contiguous and
-    # ordered by the id-desc tiebreaker.
-    tie_ids = {item.task.id for item in items[2:5]}
-    tie_minutes = {archive_minutes[index] for index in (2, 3, 4)}
-    assert tie_minutes == {52}
-    tie_tasks = [task for task in rows if task.id in tie_ids]
-    assert {task.archived_at for task in tie_tasks} == {_OBSERVED + timedelta(minutes=52)}
-    assert [item.task.id for item in items[2:5]] == [
-        task.id for task in sorted(tie_tasks, key=lambda task: task.id, reverse=True)
+    created_minutes = [
+        int((item.task.created_at - _OBSERVED).total_seconds() // 60) for item in items
     ]
+    assert archive_minutes[:48] == list(range(54, 6, -1))
+    assert created_minutes[:48] == list(range(1, 49))
+    # The three-way tie straddles the page cutoff: positions 49-50 close
+    # page one under the id-desc tiebreak, and their instants are exactly
+    # equal.
+    assert {archive_minutes[48], archive_minutes[49]} == {5}
+    assert items[48].task.id > items[49].task.id
+    tie_ids = {items[48].task.id, items[49].task.id}
+    tie_tasks = [task for task in rows if task.id in tie_ids]
+    assert {task.archived_at for task in tie_tasks} == {_OBSERVED + timedelta(minutes=5)}
     # The bound continuation carries the page's last (archived_at, id) key.
     last = items[-1].task
     assert calls[0]["order"] == "archived_at_desc"
@@ -1609,6 +1618,23 @@ def test_the_archive_order_continuation_resumes_across_pages(
     assert second_cursor is None
     assert all((item.task.archived_at, item.task.id) < decoded for item in second_items)
     assert not any(item.task.id in {seen.task.id for seen in items} for item in second_items)
+    # The tie group straddles the cutoff: page two opens with the exact
+    # tied row the id-desc tiebreaker held back — same instant as the
+    # first page's last key, smaller id — followed by the remaining
+    # distinct instants in descending order. No omission, no duplicate.
+    assert second_items[0].task.archived_at == decoded[0]
+    assert second_items[0].task.id < decoded[1]
+    second_minutes = [
+        int((cast(datetime, item.task.archived_at) - _OBSERVED).total_seconds() // 60)
+        for item in second_items
+    ]
+    assert second_minutes == [5, 3, 2]
+    page_one_ids = {seen.task.id for seen in items}
+    page_two_ids = {item.task.id for item in second_items}
+    archived_ids = {task.id for task in rows if task.archived_at is not None}
+    assert not (page_one_ids & page_two_ids)
+    assert page_one_ids | page_two_ids == archived_ids
+    assert len(page_one_ids | page_two_ids) == 53
     assert calls[1]["after_archived_at"] == decoded[0]
     assert calls[1]["after_task_id"] == decoded[1]
     assert calls[1]["after_created_at"] is None
@@ -1686,3 +1712,17 @@ def test_the_archive_order_cursor_codec_is_prefix_disjoint() -> None:
         decode_archived_at_page_cursor(creation_cursor)
     with pytest.raises(InvalidCommandError):
         decode_archived_at_page_cursor("not-a-cursor")
+
+
+def test_an_out_of_range_archive_cursor_is_the_typed_invalid_query() -> None:
+    """A hostile or corrupt continuation with an out-of-range epoch-micros
+    value is the typed invalid command — never an escaped OverflowError
+    that would bypass the REST 422 and MCP application-error mappings."""
+    huge = base64.urlsafe_b64encode(f"a:{10**25}:{uuid.uuid4()}".encode("ascii")).decode("ascii")
+    with pytest.raises(InvalidCommandError):
+        decode_archived_at_page_cursor(huge)
+    negative = base64.urlsafe_b64encode(f"a:-{10**25}:{uuid.uuid4()}".encode("ascii")).decode(
+        "ascii"
+    )
+    with pytest.raises(InvalidCommandError):
+        decode_archived_at_page_cursor(negative)
