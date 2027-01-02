@@ -1335,6 +1335,15 @@ _ARCHIVAL_FIELD: dict[str, object] = {
     "type": "string",
     "enum": ["current", "archived", "all"],
 }
+_ORDER_FIELD: dict[str, object] = {
+    "type": "string",
+    "enum": ["archived_at_desc"],
+    "description": (
+        "the opt-in page order: archived_at_desc lists archived attempts "
+        "newest-archived-first by their archival instant and is valid only "
+        "with archival=archived"
+    ),
+}
 _STATUS_FILTER_FIELD: dict[str, object] = {
     "type": "array",
     "items": {"type": "string", "enum": [status.value for status in TaskStatus]},
@@ -1416,7 +1425,12 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
             "silently: the issue attempt history includes archived attempts "
             "by default (all), while the Workspace and Repository lists "
             "default to current (non-archived) attempts — pass archival "
-            "explicitly to change either. The bounded page is "
+            "explicitly to change either. The default page order is the "
+            "ascending creation order; the opt-in order=archived_at_desc — "
+            "valid only with archival=archived — lists archived attempts "
+            "newest-archived-first by their archival instant, with its own "
+            "opaque cursor that is never interchangeable with the "
+            "creation-order cursor. The bounded page is "
             "deterministically ordered and advanced by the opaque "
             "next_cursor; the status filter defaults to every canonical "
             "status. Items carry the summary with the backend-generated "
@@ -1430,6 +1444,7 @@ WORKFLOW_CATALOG_TOOLS: tuple[Tool, ...] = (
                 "github_issue_id": INT_FIELD,
                 "status": _STATUS_FILTER_FIELD,
                 "archival": _ARCHIVAL_FIELD,
+                "order": _ORDER_FIELD,
                 "cursor": {
                     "type": "string",
                     "description": "the previous page's opaque next_cursor",

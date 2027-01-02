@@ -1407,3 +1407,141 @@ def test_a_malformed_page_cursor_or_limit_is_rejected_before_sql() -> None:
             archival="current",
             limit=0,
         )
+
+
+def test_the_archived_at_desc_page_carries_the_full_descending_predicate() -> None:
+    """The #627 newest-archived-first page: one representative descending
+    Workspace case asserting the executed scope, status, and non-null
+    archival predicates, the strictly-before ``(archived_at, id)``
+    continuation with its bound timestamp, task id, and limit, and the
+    descending ordering."""
+    workspace_id = uuid.uuid4()
+    continuation_task_id = uuid.uuid4()
+    archive_instant = _observed_at()
+    utc_instant = _utc_observed_at()
+    pool = _page_pool([])
+
+    tasks = list_workspace_tasks_page(
+        pool,
+        workspace_id=workspace_id,
+        statuses=(TaskStatus.CANCELLED, TaskStatus.COMPLETED),
+        archival="archived",
+        limit=50,
+        order="archived_at_desc",
+        after_archived_at=archive_instant,
+        after_task_id=continuation_task_id,
+    )
+
+    assert tasks == []
+    sql, params = cast(Any, pool)._conn.executed[0]
+    assert "from openorc.tasks" in sql
+    assert "workspace_id = %s" in sql
+    assert "status in ('cancelled', 'completed')" in sql
+    # The exact archived archival predicate: the descending keyset never
+    # compares a NULL archived_at.
+    assert "and archived_at is not null" in sql
+    assert "(archived_at, id) < (%s, %s)" in sql
+    assert "order by archived_at desc, id desc limit %s" in sql
+    assert params[0] == workspace_id
+    # The continuation key is bound to the UTC-normalized instant and the
+    # exact task id; the limit trails as the last parameter.
+    assert params[1] == utc_instant
+    assert params[2] == continuation_task_id
+    assert params[3] == 50
+    assert "order by created_at" not in sql
+
+
+def test_a_workspace_page_without_the_order_keeps_the_creation_order_sql() -> None:
+    """No selector: the established ascending creation-order page is
+    composed unchanged, including under explicit archival=archived."""
+    workspace_id = uuid.uuid4()
+    continuation_task_id = uuid.uuid4()
+    pool = _page_pool([])
+
+    list_workspace_tasks_page(
+        pool,
+        workspace_id=workspace_id,
+        statuses=(TaskStatus.CANCELLED,),
+        archival="archived",
+        after_created_at=_observed_at(),
+        after_task_id=continuation_task_id,
+        limit=10,
+    )
+
+    sql, _ = cast(Any, pool)._conn.executed[0]
+    assert "(created_at, id) > (%s, %s)" in sql
+    assert "order by created_at, id limit %s" in sql
+    assert "archived_at desc" not in sql
+
+
+def test_an_incompatible_or_malformed_archive_order_is_rejected_before_sql() -> None:
+    """The #627 selector is valid only with archival=archived; a mismatched
+    continuation key or a naive key timestamp is refused before any SQL."""
+    workspace_id = uuid.uuid4()
+    pool = _page_pool([])
+
+    # The archive order with either non-archived archival filter is refused.
+    with pytest.raises(TaskDomainError):
+        list_workspace_tasks_page(
+            pool,
+            workspace_id=workspace_id,
+            statuses=(TaskStatus.CANCELLED,),
+            archival="current",
+            limit=10,
+            order="archived_at_desc",
+        )
+    with pytest.raises(TaskDomainError):
+        list_workspace_tasks_page(
+            pool,
+            workspace_id=workspace_id,
+            statuses=(TaskStatus.CANCELLED,),
+            archival="all",
+            limit=10,
+            order="archived_at_desc",
+        )
+    # An unsupported order value is refused.
+    with pytest.raises(TaskDomainError):
+        list_workspace_tasks_page(
+            pool,
+            workspace_id=workspace_id,
+            statuses=(TaskStatus.CANCELLED,),
+            archival="archived",
+            limit=10,
+            order="created_at_desc",
+        )
+    # The two orders' continuation keys never mix in one page.
+    with pytest.raises(TaskDomainError):
+        list_workspace_tasks_page(
+            pool,
+            workspace_id=workspace_id,
+            statuses=(TaskStatus.CANCELLED,),
+            archival="archived",
+            after_created_at=_observed_at(),
+            after_task_id=uuid.uuid4(),
+            limit=10,
+            order="archived_at_desc",
+            after_archived_at=_observed_at(),
+        )
+    # The descending key timestamp must be timezone-aware.
+    with pytest.raises(TaskDomainError):
+        list_workspace_tasks_page(
+            pool,
+            workspace_id=workspace_id,
+            statuses=(TaskStatus.CANCELLED,),
+            archival="archived",
+            limit=10,
+            order="archived_at_desc",
+            after_archived_at=_observed_at().replace(tzinfo=None),
+            after_task_id=uuid.uuid4(),
+        )
+    with pytest.raises(TaskDomainError):
+        list_workspace_tasks_page(
+            pool,
+            workspace_id=workspace_id,
+            statuses=(TaskStatus.CANCELLED,),
+            archival="archived",
+            limit=10,
+            order="archived_at_desc",
+            after_archived_at=_observed_at(),
+        )
+    assert cast(Any, pool)._conn.executed == []

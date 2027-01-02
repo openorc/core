@@ -24,7 +24,7 @@ import contextlib
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -46,11 +46,17 @@ from openorc.domain.reviews import (
     ReviewOutcome,
 )
 from openorc.domain.sessions import TaskAgentSession, TaskSessionLifecycleStatus
+from openorc.domain.tasks import TaskStatus
 from openorc.persistence.task_reads import TaskObservationRecord
 from openorc.services import task_reads
+from openorc.services.errors import InvalidCommandError
 from openorc.services.task_pending_runtime_interactions import TaskCurrentWork
 from openorc.services.task_reads import (
+    TaskCostFacts,
+    TaskSummaryItem,
+    decode_archived_at_page_cursor,
     decode_task_page_cursor,
+    encode_archived_at_page_cursor,
     encode_task_page_cursor,
 )
 
@@ -1353,3 +1359,330 @@ def test_list_and_detail_summaries_carry_the_same_current_work(
     monkeypatch.setattr(task_reads, "list_task_current_work", _current_work([]))
     idle = task_reads._compose_list_item(_RecordingPool(), task=task, profile_id=uuid.uuid4())
     assert idle.current_work == ()
+
+
+# ---------------------------------------------------------------------------
+# The #627 opt-in newest-archived-first page order.
+#
+# The cursor prefixes keep the two continuation spaces opaque and disjoint;
+# the archival-compatibility guard stays the shared service boundary for
+# both transports. The paging loop runs for real over a focused in-memory
+# page provider implementing both orders' filter/keyset semantics over
+# canned Task rows — the SQL shape is owned by the persistence suite.
+# ---------------------------------------------------------------------------
+
+
+def _summary_item_for(task: Any) -> Any:
+    return TaskSummaryItem(
+        task=task,
+        github_issue=None,
+        pull_request=None,
+        cost=TaskCostFacts(None, None, None, False),
+        current_gate=None,
+        current_block=None,
+        current_work=(),
+        actions=(),
+        queue_position=None,
+    )
+
+
+def _archive_order_population() -> list[Any]:
+    """A mixed current/archived Workspace population (issue #627).
+
+    53 archived attempts whose archive order is the reverse of their
+    creation order, with an exact ``archived_at`` tie group of three, plus
+    seven current attempts the archive filter must always exclude.
+    """
+    rows: list[Any] = []
+    for index in range(1, 8):
+        rows.append(
+            _task(
+                id=uuid.uuid4(),
+                workspace_id=_WORKSPACE_ID,
+                status="ready_to_plan",
+                created_at=_OBSERVED + timedelta(minutes=index),
+            )
+        )
+    for index in range(1, 54):
+        # The archive instant is the reverse of the creation order; the
+        # tie group {3, 4, 5} shares one exact archival instant.
+        archive_minute = 52 if index in (3, 4, 5) else 55 - index
+        rows.append(
+            _task(
+                id=uuid.uuid4(),
+                workspace_id=_WORKSPACE_ID,
+                status="cancelled",
+                created_at=_OBSERVED + timedelta(minutes=index),
+                archived_at=_OBSERVED + timedelta(minutes=archive_minute),
+            )
+        )
+    return rows
+
+
+@contextlib.contextmanager
+def _read_tx(pool: Any) -> Any:
+    yield pool
+
+
+def _page_provider(rows: list[Any], calls: list[dict[str, Any]]) -> Any:
+    """The in-memory page provider implementing both orders' semantics."""
+
+    def provider(
+        pool: Any,
+        *,
+        workspace_id: Any,
+        statuses: Any,
+        archival: str,
+        after_created_at: Any = None,
+        after_task_id: Any = None,
+        limit: int,
+        order: str | None = None,
+        after_archived_at: Any = None,
+    ) -> list[Any]:
+        calls.append(
+            {
+                "order": order,
+                "archival": archival,
+                "after_created_at": after_created_at,
+                "after_task_id": after_task_id,
+                "after_archived_at": after_archived_at,
+                "limit": limit,
+            }
+        )
+        if archival == "archived":
+            selected = [task for task in rows if task.archived_at is not None]
+        elif archival == "current":
+            selected = [task for task in rows if task.archived_at is None]
+        else:
+            selected = list(rows)
+        selected = [
+            task
+            for task in selected
+            if task.workspace_id == workspace_id and task.status in statuses
+        ]
+        if order is None:
+            assert after_archived_at is None
+            ordered = sorted(selected, key=lambda task: (task.created_at, task.id))
+            if after_created_at is not None:
+                ordered = [
+                    task
+                    for task in ordered
+                    if (task.created_at, task.id) > (after_created_at, after_task_id)
+                ]
+        else:
+            assert after_created_at is None
+            ordered = sorted(selected, key=lambda task: (task.archived_at, task.id), reverse=True)
+            if after_archived_at is not None:
+                ordered = [
+                    task
+                    for task in ordered
+                    if (task.archived_at, task.id) < (after_archived_at, after_task_id)
+                ]
+        return ordered[:limit]
+
+    return provider
+
+
+def _listing_seam(monkeypatch: pytest.MonkeyPatch, rows: list[Any]) -> list[dict[str, Any]]:
+    """Focus the service's paging loop on the in-memory page provider."""
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(task_reads, "require_profile_workspace", lambda pool, **kwargs: None)
+    monkeypatch.setattr(task_reads, "composed_read_transaction", _read_tx)
+    monkeypatch.setattr(task_reads, "list_workspace_tasks_page", _page_provider(rows, calls))
+    monkeypatch.setattr(
+        task_reads,
+        "_compose_list_item",
+        lambda tx_view, *, task, profile_id: _summary_item_for(task),
+    )
+    return calls
+
+
+def test_the_workspace_archive_order_pages_newest_archived_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The #627 archive order: mixed population, archive order different
+    from creation order, exact archival filtering, an id-desc tie group,
+    and a bounded multi-page continuation with the disjoint cursor."""
+    rows = _archive_order_population()
+    calls = _listing_seam(monkeypatch, rows)
+
+    items, cursor = task_reads.list_workspace_tasks_for_owner(
+        _ReadPool(),
+        profile_id=uuid.uuid4(),
+        workspace_id=_WORKSPACE_ID,
+        statuses=tuple(TaskStatus),
+        archival="archived",
+        order="archived_at_desc",
+    )
+
+    assert len(items) == task_reads.TASK_PAGE_LIMIT
+    # Exact archival filtering: no current attempt ever appears, and the
+    # archive order is the reverse of the creation order.
+    assert all(item.task.archived_at is not None for item in items)
+    archive_minutes = [
+        int((cast(datetime, item.task.archived_at) - _OBSERVED).total_seconds() // 60)
+        for item in items
+    ]
+    assert archive_minutes[0] == 54
+    assert archive_minutes[1] == 53
+    # The exact tie group shares one archival instant, contiguous and
+    # ordered by the id-desc tiebreaker.
+    tie_ids = {item.task.id for item in items[2:5]}
+    tie_minutes = {archive_minutes[index] for index in (2, 3, 4)}
+    assert tie_minutes == {52}
+    tie_tasks = [task for task in rows if task.id in tie_ids]
+    assert {task.archived_at for task in tie_tasks} == {_OBSERVED + timedelta(minutes=52)}
+    assert [item.task.id for item in items[2:5]] == [
+        task.id for task in sorted(tie_tasks, key=lambda task: task.id, reverse=True)
+    ]
+    # The bound continuation carries the page's last (archived_at, id) key.
+    last = items[-1].task
+    assert calls[0]["order"] == "archived_at_desc"
+    assert calls[0]["after_archived_at"] is None
+    assert calls[0]["limit"] == task_reads.TASK_PAGE_LIMIT + 1
+    assert cursor is not None
+    decoded = decode_archived_at_page_cursor(cursor)
+    assert decoded == (last.archived_at, last.id)
+
+
+def test_the_legacy_page_without_the_order_keeps_the_creation_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No selector: the established ascending creation order, the legacy
+    ``t:`` cursor, and the explicit archived filter are all unchanged."""
+    rows = _archive_order_population()
+    calls = _listing_seam(monkeypatch, rows)
+
+    items, cursor = task_reads.list_workspace_tasks_for_owner(
+        _ReadPool(),
+        profile_id=uuid.uuid4(),
+        workspace_id=_WORKSPACE_ID,
+        statuses=(TaskStatus.CANCELLED,),
+        archival="archived",
+        cursor=encode_task_page_cursor(_OBSERVED, uuid.uuid4()),
+    )
+
+    assert len(items) == task_reads.TASK_PAGE_LIMIT
+    created_minutes = [
+        int((item.task.created_at - _OBSERVED).total_seconds() // 60) for item in items
+    ]
+    assert created_minutes == list(range(1, 51))
+    assert all(item.task.archived_at is not None for item in items)
+    assert calls[0]["order"] is None
+    assert cursor is not None
+    decoded = decode_task_page_cursor(cursor)
+    assert decoded[0] == _OBSERVED + timedelta(minutes=50)
+    assert decoded[1] == items[-1].task.id
+
+
+def test_the_archive_order_continuation_resumes_across_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bounded continuation: page two continues strictly before the
+    first page's last ``(archived_at, id)`` key, never skipping or
+    duplicating, and stops without a further cursor."""
+    rows = _archive_order_population()
+    calls = _listing_seam(monkeypatch, rows)
+
+    items, cursor = task_reads.list_workspace_tasks_for_owner(
+        _ReadPool(),
+        profile_id=uuid.uuid4(),
+        workspace_id=_WORKSPACE_ID,
+        statuses=tuple(TaskStatus),
+        archival="archived",
+        order="archived_at_desc",
+    )
+    assert cursor is not None
+    decoded = decode_archived_at_page_cursor(cursor)
+
+    second_items, second_cursor = task_reads.list_workspace_tasks_for_owner(
+        _ReadPool(),
+        profile_id=uuid.uuid4(),
+        workspace_id=_WORKSPACE_ID,
+        statuses=tuple(TaskStatus),
+        archival="archived",
+        cursor=cursor,
+        order="archived_at_desc",
+    )
+
+    assert len(second_items) == len(rows) - 7 - task_reads.TASK_PAGE_LIMIT
+    assert second_cursor is None
+    assert all((item.task.archived_at, item.task.id) < decoded for item in second_items)
+    assert not any(item.task.id in {seen.task.id for seen in items} for item in second_items)
+    assert calls[1]["after_archived_at"] == decoded[0]
+    assert calls[1]["after_task_id"] == decoded[1]
+    assert calls[1]["after_created_at"] is None
+
+
+def test_the_order_selector_and_cursor_prefixes_are_cross_validated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The shared boundary: the archive order requires archival=archived,
+    an unsupported order is invalid, and each order's cursor is refused
+    under the other before any pool is touched."""
+    pool = _RecordingPool()
+
+    with pytest.raises(InvalidCommandError):
+        task_reads.list_workspace_tasks_for_owner(
+            pool,
+            profile_id=uuid.uuid4(),
+            workspace_id=_WORKSPACE_ID,
+            statuses=tuple(TaskStatus),
+            archival="current",
+            order="archived_at_desc",
+        )
+    with pytest.raises(InvalidCommandError):
+        task_reads.list_issue_tasks_for_owner(
+            pool,
+            profile_id=uuid.uuid4(),
+            workspace_id=_WORKSPACE_ID,
+            repository_id=_REPOSITORY_ID,
+            github_issue_id=9001,
+            statuses=tuple(TaskStatus),
+            order="archived_at_desc",
+        )
+    with pytest.raises(InvalidCommandError):
+        task_reads.list_workspace_tasks_for_owner(
+            pool,
+            profile_id=uuid.uuid4(),
+            workspace_id=_WORKSPACE_ID,
+            statuses=tuple(TaskStatus),
+            archival="archived",
+            order="created_at_desc",
+        )
+    with pytest.raises(InvalidCommandError):
+        task_reads.list_workspace_tasks_for_owner(
+            pool,
+            profile_id=uuid.uuid4(),
+            workspace_id=_WORKSPACE_ID,
+            statuses=tuple(TaskStatus),
+            archival="archived",
+            cursor=encode_archived_at_page_cursor(_OBSERVED, uuid.uuid4()),
+        )
+    with pytest.raises(InvalidCommandError):
+        task_reads.list_workspace_tasks_for_owner(
+            pool,
+            profile_id=uuid.uuid4(),
+            workspace_id=_WORKSPACE_ID,
+            statuses=tuple(TaskStatus),
+            archival="archived",
+            cursor=encode_task_page_cursor(_OBSERVED, uuid.uuid4()),
+            order="archived_at_desc",
+        )
+
+
+def test_the_archive_order_cursor_codec_is_prefix_disjoint() -> None:
+    """The ``a:`` cursor round-trips its ``(archived_at, id)`` key and is
+    never decodable as a creation-order cursor (and vice versa)."""
+    instant = datetime(2026, 11, 30, 8, 15, 30, tzinfo=UTC)
+    task_id = uuid.uuid4()
+    cursor = encode_archived_at_page_cursor(instant, task_id)
+    assert decode_archived_at_page_cursor(cursor) == (instant, task_id)
+    with pytest.raises(InvalidCommandError):
+        decode_task_page_cursor(cursor)
+    creation_cursor = encode_task_page_cursor(instant, task_id)
+    assert decode_task_page_cursor(creation_cursor) == (instant, task_id)
+    with pytest.raises(InvalidCommandError):
+        decode_archived_at_page_cursor(creation_cursor)
+    with pytest.raises(InvalidCommandError):
+        decode_archived_at_page_cursor("not-a-cursor")

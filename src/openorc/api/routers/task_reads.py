@@ -281,12 +281,14 @@ def _page_tasks(
     statuses: tuple[TaskStatus, ...] | None,
     archival: str,
     cursor: str | None,
+    order: str | None = None,
 ) -> TaskListRead:
     statuses_tuple = statuses if statuses is not None else tuple(TaskStatus)
     items, next_cursor = list_fn(
         statuses=statuses_tuple,
         archival=archival,
         cursor=cursor,
+        order=order,
     )
     return TaskListRead(
         items=[_summary_to_wire(item) for item in items],
@@ -311,13 +313,26 @@ def list_workspace_tasks(
     cursor: Annotated[
         str | None, Query(description="The previous page's opaque next_cursor")
     ] = None,
+    order: Annotated[
+        str | None,
+        Query(
+            pattern="^(archived_at_desc)$",
+            description=(
+                "Opt-in page order: archived_at_desc lists archived attempts "
+                "newest-archived-first and is valid only with archival=archived"
+            ),
+        ),
+    ] = None,
 ) -> TaskListRead:
     """List one Workspace's authorized Tasks.
 
     Bounded, deterministically ordered (``(created_at, id)`` keyset), and
     advanced by the opaque ``next_cursor`` when more items exist. The
     archival filter defaults to current (non-archived) attempts; the status
-    filter defaults to every canonical status. List items carry the
+    filter defaults to every canonical status. The #627 opt-in
+    ``order=archived_at_desc`` — valid only with ``archival=archived`` —
+    presents archived attempts newest-archived-first by ``(archived_at,
+    id)`` with its own opaque cursor. List items carry the
     ownership-separated summary and the backend-generated actions.
     """
     settings: Settings = request.app.state.settings
@@ -333,6 +348,7 @@ def list_workspace_tasks(
         statuses=parsed,
         archival=archival,
         cursor=cursor,
+        order=order,
     )
 
 
@@ -354,11 +370,23 @@ def list_repository_tasks(
     cursor: Annotated[
         str | None, Query(description="The previous page's opaque next_cursor")
     ] = None,
+    order: Annotated[
+        str | None,
+        Query(
+            pattern="^(archived_at_desc)$",
+            description=(
+                "Opt-in page order: archived_at_desc lists archived attempts "
+                "newest-archived-first and is valid only with archival=archived"
+            ),
+        ),
+    ] = None,
 ) -> TaskListRead:
     """List one Workspace Repository's authorized Tasks.
 
     Bounded, deterministically ordered, and advanced by the opaque
-    ``next_cursor``. The archival filter defaults to current attempts.
+    ``next_cursor``. The archival filter defaults to current attempts. The
+    #627 opt-in ``order=archived_at_desc`` — valid only with
+    ``archival=archived`` — presents archived attempts newest-archived-first.
     """
     settings: Settings = request.app.state.settings
     parsed = _parse_statuses(status)
@@ -374,6 +402,7 @@ def list_repository_tasks(
         statuses=parsed,
         archival=archival,
         cursor=cursor,
+        order=order,
     )
 
 
@@ -396,12 +425,25 @@ def list_repository_issue_tasks(
     cursor: Annotated[
         str | None, Query(description="The previous page's opaque next_cursor")
     ] = None,
+    order: Annotated[
+        str | None,
+        Query(
+            pattern="^(archived_at_desc)$",
+            description=(
+                "Opt-in page order: archived_at_desc lists archived attempts "
+                "newest-archived-first and is valid only with archival=archived"
+            ),
+        ),
+    ] = None,
 ) -> TaskListRead:
     """List every Task attempt recorded for one stable GitHub issue identity.
 
     Each Task is one attempt — there is no separate Attempt entity — and the
     list includes archived attempts by default. Bounded, deterministically
-    ordered, and advanced by the opaque ``next_cursor``.
+    ordered, and advanced by the opaque ``next_cursor``. The #627 opt-in
+    ``order=archived_at_desc`` — valid only with ``archival=archived`` —
+    presents archived attempts newest-archived-first by ``(archived_at,
+    id)``.
     """
     settings: Settings = request.app.state.settings
     parsed = _parse_statuses(status)
@@ -418,6 +460,7 @@ def list_repository_issue_tasks(
         statuses=parsed,
         archival=archival,
         cursor=cursor,
+        order=order,
     )
 
 

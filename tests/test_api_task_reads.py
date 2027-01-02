@@ -13,6 +13,7 @@ seam proves delegation and the transport proves the wire.
 from __future__ import annotations
 
 import base64
+import contextlib
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -262,6 +263,7 @@ def test_the_workspace_list_is_bounded_cursor_paged_and_defaults_to_current(
             "statuses": tuple(TaskStatus),
             "archival": "current",
             "cursor": None,
+            "order": None,
         }
     ]
 
@@ -310,6 +312,102 @@ def test_the_issue_attempts_list_defaults_to_all_archival(
     assert seam["lists"][0]["kind"] == "issue"
     assert seam["lists"][0]["archival"] == "all"
     assert seam["lists"][0]["github_issue_id"] == github_issue_id
+    assert seam["lists"][0]["order"] is None
+
+
+@pytest.fixture()
+def shared_listing_seam(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """The REAL list services over a focused in-memory page provider.
+
+    The shared service — its order/archival validation boundary included —
+    runs for real; only the page reads and the authorization guards are
+    focused, so the transport's delegation and the typed 422 rejection of
+    an incompatible selector are proven where they actually happen.
+    """
+    calls: list[dict[str, Any]] = []
+
+    def _provider(
+        pool: Any,
+        *,
+        statuses: Any,
+        archival: str,
+        limit: int,
+        order: str | None = None,
+        **_kwargs: Any,
+    ) -> list[Any]:
+        calls.append({"order": order, "archival": archival, "limit": limit})
+        return []
+
+    @contextlib.contextmanager
+    def _read_tx(pool: Any) -> Any:
+        yield pool
+
+    monkeypatch.setattr(task_reads_router, "get_database_pool", lambda settings: object())
+    monkeypatch.setattr(task_reads, "require_profile_workspace", lambda pool, **kwargs: None)
+    monkeypatch.setattr(task_reads, "require_workspace_repository", lambda pool, **kwargs: None)
+    monkeypatch.setattr(task_reads, "composed_read_transaction", _read_tx)
+    monkeypatch.setattr(task_reads, "list_workspace_tasks_page", _provider)
+    monkeypatch.setattr(task_reads, "list_repository_tasks_page", _provider)
+    monkeypatch.setattr(task_reads, "list_issue_tasks_page", _provider)
+    return calls
+
+
+def test_the_archived_at_desc_order_delegates_and_rejects_incompatibly(
+    shared_listing_seam, settings_factory, owner_profile
+) -> None:
+    """The #627 opt-in order through the real shared service: passed
+    verbatim under explicit archival=archived; an incompatible archival
+    selector is the typed 422 invalid query, never a switched filter."""
+    workspace_id = uuid.uuid4()
+    repository_id = uuid.uuid4()
+    github_issue_id = 6550419907
+    client = _client(settings_factory(), owner_profile)
+
+    response = client.get(
+        f"/api/v1/workspaces/{workspace_id}/tasks",
+        params={"archival": "archived", "order": "archived_at_desc"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {"items": [], "next_cursor": None}
+    assert shared_listing_seam[0]["order"] == "archived_at_desc"
+    assert shared_listing_seam[0]["archival"] == "archived"
+    assert shared_listing_seam[0]["limit"] == 51
+
+    # The repository and issue-attempt scopes carry the selector verbatim.
+    response = client.get(
+        f"/api/v1/workspaces/{workspace_id}/repositories/{repository_id}/tasks",
+        params={"archival": "archived", "order": "archived_at_desc"},
+    )
+    assert response.status_code == 200
+    response = client.get(
+        f"/api/v1/workspaces/{workspace_id}/repositories/{repository_id}"
+        f"/issues/by-id/{github_issue_id}/tasks",
+        params={"archival": "archived", "order": "archived_at_desc"},
+    )
+    assert response.status_code == 200
+    assert shared_listing_seam[2]["order"] == "archived_at_desc"
+
+    # The archive order with the current default archival is refused.
+    response = client.get(
+        f"/api/v1/workspaces/{workspace_id}/tasks",
+        params={"order": "archived_at_desc"},
+    )
+    assert response.status_code == 422
+    # So is the archive order with an explicit non-archived archival.
+    response = client.get(
+        f"/api/v1/workspaces/{workspace_id}/tasks",
+        params={"archival": "all", "order": "archived_at_desc"},
+    )
+    assert response.status_code == 422
+    assert len(shared_listing_seam) == 3
+
+    # An unsupported order value is FastAPI's 422 query validation.
+    response = client.get(
+        f"/api/v1/workspaces/{workspace_id}/tasks",
+        params={"archival": "archived", "order": "created_at_desc"},
+    )
+    assert response.status_code == 422
+    assert len(shared_listing_seam) == 3
 
 
 def test_the_repository_list_is_scoped_to_the_addressed_repository(
