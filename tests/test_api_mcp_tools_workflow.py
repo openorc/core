@@ -655,6 +655,92 @@ def test_list_tasks_rejects_scope_mismatches_with_zero_service_calls(
     assert called == []
 
 
+def test_list_tasks_rejects_the_incompatible_archive_order_through_the_shared_service(
+    settings_factory: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #627: the order/archival compatibility stays with the shared
+    list services — no MCP-specific pre-dispatch duplication. An
+    incompatible combination reaches the shared service and surfaces as the
+    established typed ``isError`` result; a supported call delegates the
+    order verbatim to the same service."""
+    import contextlib
+
+    client, key, _, _ = _mcp_client(settings_factory, monkeypatch)
+    token = _client_token(key, aud=RESOURCE, subject=PROFILE_ID)
+    _install_pool_seam(monkeypatch)
+    workspace_id = uuid4()
+    calls: list[dict[str, Any]] = []
+
+    def fake_page(
+        pool: Any,
+        *,
+        statuses: Any,
+        archival: str,
+        limit: int,
+        order: str | None = None,
+        **_kwargs: Any,
+    ) -> list[Any]:
+        calls.append({"order": order, "archival": archival, "limit": limit})
+        return []
+
+    @contextlib.contextmanager
+    def fake_read_tx(pool: Any) -> Any:
+        yield pool
+
+    # Focus the shared service's inner page seam only: the service itself —
+    # its order/archival validation boundary included — runs for real.
+    monkeypatch.setattr(
+        "openorc.services.task_reads.require_profile_workspace", lambda pool, **kwargs: None
+    )
+    monkeypatch.setattr("openorc.services.task_reads.composed_read_transaction", fake_read_tx)
+    monkeypatch.setattr("openorc.services.task_reads.list_workspace_tasks_page", fake_page)
+    monkeypatch.setattr("openorc.services.task_reads.list_repository_tasks_page", fake_page)
+    monkeypatch.setattr("openorc.services.task_reads.list_issue_tasks_page", fake_page)
+
+    with client:
+        incompatible = _call_tool(
+            client,
+            token,
+            "list_tasks",
+            {"workspace_id": str(workspace_id), "scope": "workspace", "order": "archived_at_desc"},
+        )
+        unsupported = _call_tool(
+            client,
+            token,
+            "list_tasks",
+            {"workspace_id": str(workspace_id), "scope": "workspace", "order": "created_at_desc"},
+        )
+        supported = _call_tool(
+            client,
+            token,
+            "list_tasks",
+            {
+                "workspace_id": str(workspace_id),
+                "scope": "workspace",
+                "archival": "archived",
+                "order": "archived_at_desc",
+            },
+        )
+
+    # The shared service rejected the incompatible combination through the
+    # established typed isError result: the only page read recorded is the
+    # supported call's — the incompatible combination never reached it.
+    incompatible_result = incompatible.json()["result"]
+    assert incompatible_result["isError"] is True
+    assert "requires archival" in incompatible_result["content"][0]["text"]
+
+    # An order value outside the advertised closed vocabulary is the
+    # protocol-level invalid-params rejection (schema validation).
+    assert unsupported.json()["error"]["code"] == INVALID_PARAMS
+
+    # The supported combination reaches the shared service verbatim.
+    supported_result = _result(supported)
+    assert supported_result["structuredContent"] == {"items": [], "next_cursor": None}
+    assert calls == [{"order": "archived_at_desc", "archival": "archived", "limit": 51}]
+    _assert_tool_conforms(supported_result, "list_tasks")
+
+
 # --- canonical Task reads ----------------------------------------------------------
 
 

@@ -573,6 +573,22 @@ def list_task_queue_recovery_workspaces(pool: DatabasePool, *, limit: int) -> li
 # includes archived by default (each Task is one attempt).
 TASK_ARCHIVAL_FILTERS: tuple[str, ...] = ("current", "archived", "all")
 
+# The #627 opt-in page-order vocabulary: absent (the established ascending
+# ``(created_at, id)`` creation order) or the newest-archived-first order.
+# Exactly one value exists; the list is closed and no generic sorting
+# framework is introduced.
+TASK_PAGE_ORDER_ARCHIVED_AT_DESC = "archived_at_desc"
+TASK_PAGE_ORDERS: tuple[str, ...] = (TASK_PAGE_ORDER_ARCHIVED_AT_DESC,)
+
+
+def _validate_page_order(order: str | None) -> str | None:
+    """Validate one page-order selector and its compatibility requirement."""
+    if order is None:
+        return None
+    if order not in TASK_PAGE_ORDERS:
+        raise TaskDomainError("Task page orders must be one of archived_at_desc")
+    return order
+
 
 def _archival_predicate(archival: str) -> str:
     """Return the SQL archival predicate for one validated archival filter."""
@@ -583,8 +599,16 @@ def _archival_predicate(archival: str) -> str:
     return ""
 
 
-def _validate_task_page_filters(statuses: Sequence[TaskStatus], archival: str) -> tuple[str, str]:
-    """Validate the #376 page filters and return their SQL fragments."""
+def _validate_task_page_filters(
+    statuses: Sequence[TaskStatus], archival: str, order: str | None = None
+) -> tuple[str, str]:
+    """Validate the #376/#627 page filters and return their SQL fragments.
+
+    The ``archived_at_desc`` order is valid only with the exact
+    ``archived`` archival filter: the descending keyset never compares a
+    NULL ``archived_at``, and an incompatible selector is refused rather
+    than silently switching either the filter or the ordering.
+    """
     if not statuses:
         raise TaskDomainError("a Task page query requires at least one canonical status")
     for status in statuses:
@@ -592,6 +616,9 @@ def _validate_task_page_filters(statuses: Sequence[TaskStatus], archival: str) -
             raise TaskDomainError("Task page status filters must be TaskStatus values")
     if archival not in TASK_ARCHIVAL_FILTERS:
         raise TaskDomainError("Task page archival filters must be one of current, archived, all")
+    _validate_page_order(order)
+    if order is not None and archival != "archived":
+        raise TaskDomainError("the archived_at_desc order requires the archived archival filter")
     status_list = ", ".join(f"'{status.value}'" for status in statuses)
     return f" and status in ({status_list})", _archival_predicate(archival)
 
@@ -604,26 +631,50 @@ def _task_page_rows(
     after_created_at: datetime | None,
     after_task_id: UUID | None,
     limit: int,
+    order: str | None = None,
+    after_archived_at: datetime | None = None,
 ) -> list[Task]:
-    """Run one deterministic keyset page query for the #376 Task reads.
+    """Run one deterministic keyset page query for the #376/#627 Task reads.
 
-    Ordered by the durable ``(created_at, id)`` key; each page continues
-    strictly after the caller's last examined key, so admitted/archived rows
-    leaving the filter never shift a page boundary. The limit+1 probe is the
-    caller's has-more evidence (the G2a list convention).
+    Without an order selector this is the established ascending
+    ``(created_at, id)`` creation-order page: each page continues strictly
+    after the caller's last examined key, so admitted/archived rows leaving
+    the filter never shift a page boundary. With the #627
+    ``archived_at_desc`` order the page is newest-archived-first by the
+    durable ``(archived_at, id)`` key, continuing strictly before the
+    caller's last examined key — the id tiebreaker keeps rows sharing an
+    archival instant in stable order across pages, never skipped or
+    duplicated within an unchanged result set. ``archived_at`` is
+    non-null for every compared key because the order requires the exact
+    ``archived`` filter. The limit+1 probe is the caller's has-more
+    evidence (the G2a list convention).
     """
+    _validate_page_order(order)
     predicate = where
     if after_created_at is not None:
+        if order is not None:
+            raise TaskDomainError("a page continuation must carry exactly one order's cursor key")
         if not isinstance(after_task_id, UUID):
             raise TaskDomainError("the Task page cursor must carry both key parts")
         if after_created_at.tzinfo is None:
             raise TaskDomainError("the Task page cursor timestamp must be timezone-aware")
         predicate += " and (created_at, id) > (%s, %s)"
         params.extend([normalize_utc(after_created_at), after_task_id])
+    if after_archived_at is not None:
+        if order is None:
+            raise TaskDomainError("a page continuation must carry exactly one order's cursor key")
+        if not isinstance(after_task_id, UUID):
+            raise TaskDomainError("the Task page cursor must carry both key parts")
+        if after_archived_at.tzinfo is None:
+            raise TaskDomainError("the Task page cursor timestamp must be timezone-aware")
+        predicate += " and (archived_at, id) < (%s, %s)"
+        params.extend([normalize_utc(after_archived_at), after_task_id])
     params.append(limit)
+    ordering = (
+        "order by archived_at desc, id desc" if order is not None else "order by created_at, id"
+    )
     rows = conn.execute(
-        f"select {_TASK_COLUMNS} from openorc.tasks "
-        f"where {predicate} order by created_at, id limit %s",
+        f"select {_TASK_COLUMNS} from openorc.tasks where {predicate} {ordering} limit %s",
         tuple(params),
     ).fetchall()
     return [_task_from_row(row) for row in rows]
@@ -638,19 +689,24 @@ def list_workspace_tasks_page(
     after_created_at: datetime | None = None,
     after_task_id: UUID | None = None,
     limit: int,
+    order: str | None = None,
+    after_archived_at: datetime | None = None,
 ) -> list[Task]:
     """Return one bounded page of the Workspace's Tasks for the #376 list.
 
-    The authorized Workspace Task list's keyset page (issue #376): filtered
-    by canonical statuses and the archival mode, deterministically ordered
-    by ``(created_at, id)``, advanced by the opaque cursor. Database-only;
-    never a scope check (the service layer authorizes).
+    The authorized Workspace Task list's keyset page (issues #376/#627):
+    filtered by canonical statuses and the archival mode, deterministically
+    ordered by ``(created_at, id)`` or — with the opt-in
+    ``archived_at_desc`` selector, valid only with the exact ``archived``
+    filter — newest-archived-first by ``(archived_at, id)``, advanced by the
+    opaque cursor. Database-only; never a scope check (the service layer
+    authorizes).
     """
     if not isinstance(workspace_id, UUID):
         raise TaskDomainError("workspace_id must be a UUID")
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         raise TaskDomainError("limit must be a positive integer")
-    status_fragment, archival_fragment = _validate_task_page_filters(statuses, archival)
+    status_fragment, archival_fragment = _validate_task_page_filters(statuses, archival, order)
     with transaction(pool) as conn:
         return _task_page_rows(
             conn,
@@ -659,6 +715,8 @@ def list_workspace_tasks_page(
             after_created_at=after_created_at,
             after_task_id=after_task_id,
             limit=limit,
+            order=order,
+            after_archived_at=after_archived_at,
         )
 
 
@@ -672,11 +730,13 @@ def list_repository_tasks_page(
     after_created_at: datetime | None = None,
     after_task_id: UUID | None = None,
     limit: int,
+    order: str | None = None,
+    after_archived_at: datetime | None = None,
 ) -> list[Task]:
     """Return one bounded page of the Workspace Repository's Tasks (#376).
 
-    The authorized Repository Task list's keyset page (issue #376), scoped to
-    the exact Workspace Repository pairing.
+    The authorized Repository Task list's keyset page (issues #376/#627),
+    scoped to the exact Workspace Repository pairing.
     """
     if not isinstance(workspace_id, UUID):
         raise TaskDomainError("workspace_id must be a UUID")
@@ -684,7 +744,7 @@ def list_repository_tasks_page(
         raise TaskDomainError("repository_id must be a UUID")
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         raise TaskDomainError("limit must be a positive integer")
-    status_fragment, archival_fragment = _validate_task_page_filters(statuses, archival)
+    status_fragment, archival_fragment = _validate_task_page_filters(statuses, archival, order)
     with transaction(pool) as conn:
         return _task_page_rows(
             conn,
@@ -693,6 +753,8 @@ def list_repository_tasks_page(
             after_created_at=after_created_at,
             after_task_id=after_task_id,
             limit=limit,
+            order=order,
+            after_archived_at=after_archived_at,
         )
 
 
@@ -707,13 +769,17 @@ def list_issue_tasks_page(
     after_created_at: datetime | None = None,
     after_task_id: UUID | None = None,
     limit: int,
+    order: str | None = None,
+    after_archived_at: datetime | None = None,
 ) -> list[Task]:
     """Return one bounded page of one issue's attempts (#376).
 
     Every Task attempt for the exact stable issue identity — including
     archived attempts by default per the caller's archival filter —
-    deterministically ordered by ``(created_at, id)``. Each Task is one
-    attempt; there is no separate Attempt entity.
+    deterministically ordered by ``(created_at, id)`` or, with the #627
+    ``archived_at_desc`` selector, newest-archived-first by
+    ``(archived_at, id)``. Each Task is one attempt; there is no separate
+    Attempt entity.
     """
     if not isinstance(workspace_id, UUID):
         raise TaskDomainError("workspace_id must be a UUID")
@@ -727,7 +793,7 @@ def list_issue_tasks_page(
         raise TaskDomainError("github_issue_id must be a positive integer")
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         raise TaskDomainError("limit must be a positive integer")
-    status_fragment, archival_fragment = _validate_task_page_filters(statuses, archival)
+    status_fragment, archival_fragment = _validate_task_page_filters(statuses, archival, order)
     with transaction(pool) as conn:
         return _task_page_rows(
             conn,
@@ -739,6 +805,8 @@ def list_issue_tasks_page(
             after_created_at=after_created_at,
             after_task_id=after_task_id,
             limit=limit,
+            order=order,
+            after_archived_at=after_archived_at,
         )
 
 

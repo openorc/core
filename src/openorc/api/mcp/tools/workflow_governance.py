@@ -205,6 +205,21 @@ def _archival_argument(arguments: Mapping[str, object], scope: str) -> str:
     return "all" if scope == "issue" else "current"
 
 
+def _order_argument(arguments: Mapping[str, object]) -> str | None:
+    """The #627 opt-in page-order selector, absent by default.
+
+    Shaping validates only the closed vocabulary; the archival-compatibility
+    requirement stays with the shared list services, so an incompatible
+    combination is the established typed rejection for both transports.
+    """
+    raw = arguments.get("order")
+    if raw is None:
+        return None
+    if raw != "archived_at_desc":
+        raise InvalidCommandError("the order filter must be archived_at_desc")
+    return str(raw)
+
+
 def _event_type_argument(arguments: Mapping[str, object]) -> WorkflowEventType | None:
     raw = arguments.get("event_type")
     if raw is None:
@@ -1126,6 +1141,7 @@ async def _list_tasks(call: Any, arguments: dict[str, object]) -> dict[str, obje
     workspace_id = uuid_argument(arguments, "workspace_id")
     statuses = _statuses_argument(arguments)
     scope = arguments.get("scope")
+    order = _order_argument(arguments)
 
     def page() -> tuple[list[task_reads.TaskSummaryItem], str | None]:
         if scope == "workspace":
@@ -1136,6 +1152,7 @@ async def _list_tasks(call: Any, arguments: dict[str, object]) -> dict[str, obje
                 statuses=statuses,
                 archival=_archival_argument(arguments, "workspace"),
                 cursor=_cursor_argument(arguments),
+                order=order,
             )
         if scope == "repository":
             return task_reads.list_repository_tasks_for_owner(
@@ -1146,6 +1163,7 @@ async def _list_tasks(call: Any, arguments: dict[str, object]) -> dict[str, obje
                 statuses=statuses,
                 archival=_archival_argument(arguments, "repository"),
                 cursor=_cursor_argument(arguments),
+                order=order,
             )
         if scope == "issue":
             return task_reads.list_issue_tasks_for_owner(
@@ -1157,6 +1175,7 @@ async def _list_tasks(call: Any, arguments: dict[str, object]) -> dict[str, obje
                 statuses=statuses,
                 archival=_archival_argument(arguments, "issue"),
                 cursor=_cursor_argument(arguments),
+                order=order,
             )
         raise InvalidCommandError("the scope must be workspace, repository or issue")
 

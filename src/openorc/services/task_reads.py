@@ -106,6 +106,7 @@ from openorc.persistence.task_issue_evidence import (
 )
 from openorc.persistence.task_reads import TaskObservationRecord, load_task_observation
 from openorc.persistence.tasks import (
+    TASK_PAGE_ORDER_ARCHIVED_AT_DESC,
     count_workspace_queued_tasks_before,
     list_issue_tasks_page,
     list_repository_tasks_page,
@@ -148,9 +149,11 @@ __all__ = [
     "TaskSessionFacts",
     "TaskSummaryItem",
     "TaskTerminalizationFacts",
+    "decode_archived_at_page_cursor",
     "decode_task_page_cursor",
-    "terminalization_facts",
+    "encode_archived_at_page_cursor",
     "encode_task_page_cursor",
+    "terminalization_facts",
     "get_task_for_owner",
     "list_issue_tasks_for_owner",
     "list_repository_tasks_for_owner",
@@ -479,6 +482,42 @@ def decode_task_page_cursor(cursor: str) -> tuple[datetime, UUID]:
             raise ValueError("unexpected cursor prefix")
         return datetime.fromtimestamp(int(micros_text) / 1_000_000, tz=UTC), UUID(task_id_text)
     except (ValueError, UnicodeDecodeError) as error:
+        raise InvalidCommandError("the page cursor is not a valid Task page cursor") from error
+
+
+def encode_archived_at_page_cursor(last_archived_at: datetime, last_task_id: UUID) -> str:
+    """Return the #627 opaque cursor for one archive-order page's last key.
+
+    The ``(archived_at, id)`` continuation key of the opt-in
+    ``archived_at_desc`` order. The distinct ``a:`` prefix keeps a
+    continuation for one order from ever being interpreted as the other:
+    each order's decoder accepts only its own prefix, so a creation-order
+    cursor presented to an archive-order request (and vice versa) is the
+    typed invalid command, never a silently reinterpreted continuation.
+    """
+    micros = int(last_archived_at.astimezone(UTC).timestamp() * 1_000_000)
+    raw = f"a:{micros}:{last_task_id}".encode("ascii")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def decode_archived_at_page_cursor(cursor: str) -> tuple[datetime, UUID]:
+    """Decode one #627 archive-order cursor, or raise the typed invalid command.
+
+    Out-of-range epoch-microsecond values (never produced by the encoder,
+    only by hostile or corrupt input) are the typed invalid command too, so
+    a continuation can never escape the application-error mapping as a
+    server error.
+    """
+    try:
+        raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("ascii")
+        prefix, micros_text, task_id_text = raw.split(":", 2)
+        if prefix != "a":
+            raise ValueError("unexpected cursor prefix")
+        return (
+            datetime.fromtimestamp(int(micros_text) / 1_000_000, tz=UTC),
+            UUID(task_id_text),
+        )
+    except (ValueError, UnicodeDecodeError, OverflowError, OSError) as error:
         raise InvalidCommandError("the page cursor is not a valid Task page cursor") from error
 
 
@@ -980,11 +1019,58 @@ def _validate_page_filters(statuses: Sequence[TaskStatus], archival: str) -> Non
         raise InvalidCommandError("the archival filter must be one of current, archived, all")
 
 
+def _validate_page_order(order: str | None, archival: str) -> None:
+    """Validate the #627 opt-in order selector and its compatibility.
+
+    Exactly one order value exists: ``archived_at_desc``, valid only with
+    the explicit ``archival=archived`` filter — an unsupported order or an
+    incompatible archival selector is the typed invalid command, never a
+    silently switched filter or ordering.
+    """
+    if order is None:
+        return
+    if order != TASK_PAGE_ORDER_ARCHIVED_AT_DESC:
+        raise InvalidCommandError("the order filter must be archived_at_desc")
+    if archival != "archived":
+        raise InvalidCommandError("the archived_at_desc order requires archival=archived")
+
+
 def _validate_page_cursor(cursor: str | None) -> tuple[datetime, UUID] | None:
     """Validate the opaque page cursor."""
     if cursor is None:
         return None
     return decode_task_page_cursor(cursor)
+
+
+def _validate_page_cursor_for_order(
+    cursor: str | None, order: str | None
+) -> tuple[datetime, UUID] | None:
+    """Decode the page cursor under the request's order selector (#627).
+
+    The creation-order request accepts only the legacy ``t:`` cursor; the
+    ``archived_at_desc`` order accepts only its ``a:`` cursor. A mismatched
+    continuation is the typed invalid command in either direction.
+    """
+    if cursor is None:
+        return None
+    if order is None:
+        return decode_task_page_cursor(cursor)
+    return decode_archived_at_page_cursor(cursor)
+
+
+def _encode_page_cursor_for_order(task: Task, order: str | None) -> str:
+    """Return one page's ``next_cursor`` under the request's order (#627).
+
+    The creation order encodes the legacy ``t:`` ``(created_at, id)`` key;
+    the ``archived_at_desc`` order encodes its ``a:`` ``(archived_at, id)``
+    key. The prefixes keep the two continuation spaces opaque and disjoint.
+    The archive order runs only under the exact ``archived`` filter, so the
+    page's last row always carries its completed archival instant.
+    """
+    if order is None:
+        return encode_task_page_cursor(task.created_at, task.id)
+    assert task.archived_at is not None
+    return encode_archived_at_page_cursor(task.archived_at, task.id)
 
 
 def list_workspace_tasks_for_owner(
@@ -995,19 +1081,25 @@ def list_workspace_tasks_for_owner(
     statuses: Sequence[TaskStatus],
     archival: str = "current",
     cursor: str | None = None,
+    order: str | None = None,
 ) -> tuple[list[TaskSummaryItem], str | None]:
     """List one Workspace's Tasks for the authenticated Owner (issue #376).
 
     Owner-authorized, database-only, and side-effect free: bounded,
-    deterministically ordered (``(created_at, id)`` keyset), and advanced by
-    the opaque ``next_cursor`` when more items exist. The archival filter
-    defaults to current (non-archived) attempts. Every item carries the
-    ownership-separated summary and the backend-generated actions.
+    deterministically ordered, and advanced by the opaque ``next_cursor``
+    when more items exist. The default order is the ascending
+    ``(created_at, id)`` keyset; the #627 opt-in ``order=archived_at_desc``
+    — valid only with ``archival=archived`` — presents archived attempts
+    newest-archived-first by ``(archived_at, id)`` with its own cursor
+    prefix. The archival filter defaults to current (non-archived)
+    attempts. Every item carries the ownership-separated summary and the
+    backend-generated actions.
     """
     _require_uuid_command(profile_id, "profile_id")
     _require_uuid_command(workspace_id, "workspace_id")
     _validate_page_filters(statuses, archival)
-    after = _validate_page_cursor(cursor)
+    _validate_page_order(order, archival)
+    after = _validate_page_cursor_for_order(cursor, order)
     with application_span(_READS_TRACER_SCOPE, _LIST_SPAN_NAME) as span:
         annotate_span(span, operation=_LIST_SPAN_NAME)
         require_profile_workspace(pool, profile_id=profile_id, workspace_id=workspace_id)
@@ -1017,9 +1109,11 @@ def list_workspace_tasks_for_owner(
                 workspace_id=workspace_id,
                 statuses=statuses,
                 archival=archival,
-                after_created_at=None if after is None else after[0],
+                after_created_at=None if (after is None or order is not None) else after[0],
                 after_task_id=None if after is None else after[1],
                 limit=TASK_PAGE_LIMIT + 1,
+                order=order,
+                after_archived_at=None if (after is None or order is None) else after[0],
             )
             has_more = len(tasks) > TASK_PAGE_LIMIT
             tasks = tasks[:TASK_PAGE_LIMIT]
@@ -1027,9 +1121,7 @@ def list_workspace_tasks_for_owner(
                 _compose_list_item(tx_view, task=task, profile_id=profile_id) for task in tasks
             ]
             next_cursor = (
-                encode_task_page_cursor(tasks[-1].created_at, tasks[-1].id)
-                if has_more and tasks
-                else None
+                _encode_page_cursor_for_order(tasks[-1], order) if has_more and tasks else None
             )
         return items, next_cursor
 
@@ -1043,17 +1135,21 @@ def list_repository_tasks_for_owner(
     statuses: Sequence[TaskStatus],
     archival: str = "current",
     cursor: str | None = None,
+    order: str | None = None,
 ) -> tuple[list[TaskSummaryItem], str | None]:
     """List one Workspace Repository's Tasks for the authenticated Owner (#376).
 
     Owner-authorized, database-only, and side-effect free; the archival
-    filter defaults to current (non-archived) attempts.
+    filter defaults to current (non-archived) attempts. The #627
+    ``order=archived_at_desc`` selector is valid only with
+    ``archival=archived`` and orders the page newest-archived-first.
     """
     _require_uuid_command(profile_id, "profile_id")
     _require_uuid_command(workspace_id, "workspace_id")
     _require_uuid_command(repository_id, "repository_id")
     _validate_page_filters(statuses, archival)
-    after = _validate_page_cursor(cursor)
+    _validate_page_order(order, archival)
+    after = _validate_page_cursor_for_order(cursor, order)
     with application_span(_READS_TRACER_SCOPE, _LIST_SPAN_NAME) as span:
         annotate_span(span, operation=_LIST_SPAN_NAME)
         require_workspace_repository(
@@ -1066,9 +1162,11 @@ def list_repository_tasks_for_owner(
                 repository_id=repository_id,
                 statuses=statuses,
                 archival=archival,
-                after_created_at=None if after is None else after[0],
+                after_created_at=None if (after is None or order is not None) else after[0],
                 after_task_id=None if after is None else after[1],
                 limit=TASK_PAGE_LIMIT + 1,
+                order=order,
+                after_archived_at=None if (after is None or order is None) else after[0],
             )
             has_more = len(tasks) > TASK_PAGE_LIMIT
             tasks = tasks[:TASK_PAGE_LIMIT]
@@ -1076,9 +1174,7 @@ def list_repository_tasks_for_owner(
                 _compose_list_item(tx_view, task=task, profile_id=profile_id) for task in tasks
             ]
             next_cursor = (
-                encode_task_page_cursor(tasks[-1].created_at, tasks[-1].id)
-                if has_more and tasks
-                else None
+                _encode_page_cursor_for_order(tasks[-1], order) if has_more and tasks else None
             )
         return items, next_cursor
 
@@ -1093,6 +1189,7 @@ def list_issue_tasks_for_owner(
     statuses: Sequence[TaskStatus],
     archival: str = "all",
     cursor: str | None = None,
+    order: str | None = None,
 ) -> tuple[list[TaskSummaryItem], str | None]:
     """List every Task attempt for one stable GitHub issue identity (issue #610).
 
@@ -1100,8 +1197,10 @@ def list_issue_tasks_for_owner(
     Workspace/Repository and the stable GitHub issue ID — no provider
     lookup, no mirror projection, and no projection UUID. Every Task is one
     attempt — there is no separate Attempt entity — and the list includes
-    archived attempts by default. An authorized absent attempt set is
-    empty, never a claim that the issue exists or does not exist in GitHub.
+    archived attempts by default. The #627 ``order=archived_at_desc``
+    selector is valid only with the explicit ``archival=archived`` filter
+    (the issue-attempt default remains ``all``, ascending) and orders the
+    page newest-archived-first by ``(archived_at, id)``.
     """
     _require_uuid_command(profile_id, "profile_id")
     _require_uuid_command(workspace_id, "workspace_id")
@@ -1113,7 +1212,8 @@ def list_issue_tasks_for_owner(
     ):
         raise InvalidCommandError("github_issue_id must be a positive integer")
     _validate_page_filters(statuses, archival)
-    after = _validate_page_cursor(cursor)
+    _validate_page_order(order, archival)
+    after = _validate_page_cursor_for_order(cursor, order)
     with application_span(_READS_TRACER_SCOPE, _LIST_SPAN_NAME) as span:
         annotate_span(span, operation=_LIST_SPAN_NAME)
         require_workspace_repository(
@@ -1127,9 +1227,11 @@ def list_issue_tasks_for_owner(
                 github_issue_id=github_issue_id,
                 statuses=statuses,
                 archival=archival,
-                after_created_at=None if after is None else after[0],
+                after_created_at=None if (after is None or order is not None) else after[0],
                 after_task_id=None if after is None else after[1],
                 limit=ISSUE_ATTEMPTS_PAGE_LIMIT + 1,
+                order=order,
+                after_archived_at=None if (after is None or order is None) else after[0],
             )
             has_more = len(tasks) > ISSUE_ATTEMPTS_PAGE_LIMIT
             tasks = tasks[:ISSUE_ATTEMPTS_PAGE_LIMIT]
@@ -1137,9 +1239,7 @@ def list_issue_tasks_for_owner(
                 _compose_list_item(tx_view, task=task, profile_id=profile_id) for task in tasks
             ]
             next_cursor = (
-                encode_task_page_cursor(tasks[-1].created_at, tasks[-1].id)
-                if has_more and tasks
-                else None
+                _encode_page_cursor_for_order(tasks[-1], order) if has_more and tasks else None
             )
         return items, next_cursor
 

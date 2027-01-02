@@ -370,6 +370,28 @@ def test_public_operations_carry_stable_operation_ids_and_public_tags(settings_f
     assert "github-user-authorization-callback" not in tag_names
 
 
+def test_the_task_list_publishes_the_optional_archived_at_desc_order(
+    settings_factory,
+) -> None:
+    """Issue #627: the opt-in order selector is published as an optional
+    query parameter with its closed single-value vocabulary and its
+    archival=archived-only description on the Task-list operations."""
+    schema = _openapi(settings_factory())
+    operation = schema["paths"][_TASKS_PATH]["get"]
+    parameters = {parameter["name"]: parameter for parameter in operation["parameters"]}
+
+    assert parameters["order"]["in"] == "query"
+    assert parameters["order"]["required"] is False
+    # The optional selector's schema is the anyOf string-or-null shape with
+    # the closed single-value pattern.
+    assert parameters["order"]["schema"]["anyOf"][0]["pattern"] == "^(archived_at_desc)$"
+    assert "archival=archived" in parameters["order"]["description"]
+    assert "newest-archived-first" in parameters["order"]["description"]
+    # The established query contract stays published beside it.
+    assert set(parameters) >= {"status", "archival", "cursor", "order"}
+    assert parameters["archival"]["schema"]["pattern"] == "^(current|archived|all)$"
+
+
 def test_representative_error_responses_are_documented(settings_factory) -> None:
     schema = _openapi(settings_factory())
     paths = schema["paths"]
