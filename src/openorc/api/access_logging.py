@@ -14,7 +14,7 @@ Application telemetry is already safe by construction (the correlation
 middleware logs request IDs only; the observability rules forbid request
 targets), so this boundary owns the framework's own access log. Reverse
 proxies and hosting layers are deployment responsibilities documented in
-``docs/development.md``: they must not persist (or must redact) the callback
+``docs/self-hosting.md``: they must not persist (or must redact) the callback
 URL's query string.
 
 The formatter is deliberately defensive about the access record's argument

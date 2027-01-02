@@ -313,7 +313,7 @@ class NativeSupabaseManager:
         if normalized != pinned:
             raise DevserverError(
                 f"Supabase CLI version mismatch: installed {normalized}, repository pin {pinned}. "
-                "Align your Supabase CLI with the repository pin (see docs/supabase-migrations.md)."
+                "Install the version in supabase/cli-version and verify with supabase --version."
             )
         self._log.log(f"Supabase CLI version OK: {normalized}")
 

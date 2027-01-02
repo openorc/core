@@ -35,7 +35,7 @@ Services own deterministic use-case orchestration: authorization, currentness, d
 - Use one `task_completion_handoff.DetachedTurnCompletionHandoff` after commit, including early completion consumed at ack. Derive continuation from committed state. Only PR_COMPOSE carries validated title/body in memory to bounded publication; do not persist or replay it.
 - Presentation interest re-proves authorization and unchanged binding before access/delivery; bounded neutral handles, idempotent release. Yields to mandatory observation; no epoch renewal, cost policy or workflow authority.
 - Cost eligibility requires exact outstanding autonomous receipt, positively attributed start and epoch re-proved under lock. Ineligible usage only checkpoints. Use existing cost driver/accounting; terminal checkpoints best-effort after settlement before release, never enforcement or prerequisite.
-- Status reconciliation preserves uncertainty and attributable durable results; no second observer, watchdog or generic ledger. Offline stranded-initialization repair is operator-only under exclusive conditions (see `docs/maintenance-stranded-initialization-recovery.md`); no invented readiness or special Cancel authorization.
+- Status reconciliation preserves uncertainty and attributable durable results; no second observer, watchdog or generic ledger. Offline stranded-initialization repair is operator-only under exclusive conditions (see `docs/self-hosting.md#offline-stranded-initialization-recovery`); no invented readiness or special Cancel authorization.
 
 ## Review and GitHub authority
 

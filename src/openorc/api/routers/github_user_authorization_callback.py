@@ -26,7 +26,7 @@ telemetry attribute, and answers the browser with one of two static,
 credential-free outcome bodies. The serving boundary's access logging
 redacts this route's request target (``openorc.api.access_logging``), and
 the deployment's reverse proxy must not persist the query string either
-(``docs/development.md``). No credential value, verifier, reference, or
+(``docs/self-hosting.md``). No credential value, verifier, reference, or
 correlation state ever appears in any response.
 
 Blocking work (consume, token exchange, identity proof) runs off the event
@@ -49,7 +49,7 @@ router = APIRouter(tags=["github-user-authorization-callback"])
 # --- route identity and safe landing bodies ----------------------------------
 
 # The deployment points the GitHub App's Callback URL at this route (see
-# docs/development.md). The access-log boundary redacts this path's request
+# docs/self-hosting.md). The access-log boundary redacts this path's request
 # target so the credential-bearing query never reaches logs.
 GITHUB_USER_AUTHORIZATION_CALLBACK_PATH = "/api/github/user-authorization/callback"
 

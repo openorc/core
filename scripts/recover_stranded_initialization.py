@@ -4,7 +4,7 @@
 All orchestration lives in openorc.devtools.maintenance_stranded_initialization
 so it stays importable and deterministically testable; this file only delegates.
 Run only under the documented exclusive maintenance window (see
-docs/maintenance-stranded-initialization-recovery.md) with the deployment's
+docs/self-hosting.md#offline-stranded-initialization-recovery) with the deployment's
 locked environment: `.venv/bin/python scripts/recover_stranded_initialization.py`.
 """
 
