@@ -56,5 +56,5 @@ Read the nearest AGENTS.md and applicable cross-boundary guides before editing. 
 
 - Keep global rules here and local invariants near the code they constrain. Avoid repeating inherited guidance.
 - Replace obsolete rules when contracts change; do not append issue histories, implementation-stage summaries, interface/schema inventories or test matrices.
-- Use GitHub issues for task requirements, code/schemas/tests for exact implemented contracts, configuration/locks for versions, qualification records for compatibility evidence and README/runbooks for procedures.
+- Use GitHub issues and PRs for task requirements and implementation history, code/schemas/tests for exact implemented contracts, configuration/locks for versions, and qualification records for compatibility evidence. Keep repository setup in README and durable agent rules in the AGENTS.md hierarchy. `docs/` is user-facing documentation only, not a developer handbook, implementation journal, or second copy of API, protocol, or architecture contracts.
 - Preserve material security, isolation, authority, correctness and recovery rules. Conciseness must not weaken the required contract.

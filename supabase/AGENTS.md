@@ -5,7 +5,7 @@
 Core owns product schema, migrations and supported Auth/Vault integration, not concrete production project operations. Deployment operator applies the reviewed release chain; development tooling is non-production only.
 
 - Author append-only forward migrations in supabase/migrations/ before deployment. Never edit merged migrations, assume an empty deployed database, or make ad hoc production DDL via MCP/SQL consoles. Explicitly authorized emergency repair must be reconciled to tracked history.
-- Use repository migration tooling documented in docs/supabase-migrations.md and pinned supabase/cli-version. Developer/persistence provisioning is isolated ephemeral local infrastructure; agents do not manually run devserver.sh or --testdb. Production procedures: docs/self-hosting.md.
+- Use the repository migration helper (`scripts/supabase-apply-migrations.sh --help`) with the exact CLI pin in `supabase/cli-version`. Developer/persistence provisioning is isolated ephemeral local infrastructure; agents do not manually run devserver.sh or --testdb. Production procedures: docs/self-hosting.md.
 - Preserve existing data and history; no blind replay, destructive rollback or undocumented schema changes. No hardcoded generated environment/project IDs. Explicit least-privilege grants; align migrations with persistence/domain and affected tests.
 - Product data in openorc; no browser application-data access through Supabase Data API. Workspace scoping and constraints do not replace service authorization.
 

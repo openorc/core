@@ -16,7 +16,7 @@ Two independent AI agents autonomously plan, challenge, implement, review, and r
 
 The target operating model has five distinct roles. A human **Owner** sets priorities and retains accountability. A **Planner** translates intent into GitHub issues; an **Operator** supervises tasks on the Owner's behalf; a **Producer** implements work and a **Reviewer** independently verifies it.
 
-![OpenOrc software factory — target architecture](docs/assets/openorc-factory.svg)
+![OpenOrc software factory — target architecture](assets/openorc-factory.svg)
 
 *Target architecture.* Planner and Operator are external client roles, not agents that Core supplies. Their choice depends on client compatibility and Owner authorization. GitHub is the work and artifact system of record; Core governs the engineering workflow. GoblinVM is the planned first-party reference execution environment, not a required component of Core today. The supported execution integration currently remains Cline.
 
@@ -57,7 +57,7 @@ This happens twice during the engineering lifecycle: **before implementation and
 
 ### From GitHub issue to merge
 
-![OpenOrc autonomous Producer–Reviewer workflow](docs/assets/openorc-workflow.svg)
+![OpenOrc autonomous Producer–Reviewer workflow](assets/openorc-workflow.svg)
 
 **Agents iterate. Humans decide.**
 
@@ -172,7 +172,7 @@ Postgres remains the durable workflow authority across both supported backend ex
 
 Both modes use the same workflow implementation.
 
-See the [developer guide](docs/development.md) for API contracts, execution modes, configuration, transport safeguards, and operational details.
+The running API exposes its HTTP contract through `/docs`, `/redoc` and `/openapi.json`. Deployment configuration and execution modes are covered in the [self-hosting guide](docs/self-hosting.md).
 
 ## Project status
 
@@ -209,28 +209,18 @@ The [self-hosting guide](docs/self-hosting.md) covers release builds, runtime co
 
 ## Development
 
-Python 3.13 powers the control plane; Node 24 is required for the Cline SDK bridge. Core does not own the product frontend; see the [developer guide](docs/development.md) for local commands and the headless architecture.
-
-A typical backend development setup starts with:
+Use Python and uv as specified in [pyproject.toml](pyproject.toml), Node and npm as specified in [the bridge package](packages/cline-sdk-bridge/package.json), and the exact Supabase CLI version in [supabase/cli-version](supabase/cli-version).
 
 ```bash
-uv sync
+uv sync --locked
+(cd packages/cline-sdk-bridge && npm ci && npm run build)
 cp .env.example .env
-# Configure the development environment values.
-./scripts/devserver.sh
+# Configure development values only.
 ```
 
-The devserver provisions a disposable, Docker-free native local Supabase environment for development verification. No hosted Supabase configuration is required by the devserver.
+For local validation, run the deterministic checks in [AGENTS.md](AGENTS.md) and [tests/README.md](tests/README.md). The Owner can start a disposable, Docker-free local Supabase and API stack with `./scripts/devserver.sh`; see `--help` for options. No hosted Supabase credentials are required for automatic local provisioning. Never use this tooling against production.
 
-This is a local development and smoke-testing path, not a production installation method.
-
-See the [developer guide](docs/development.md) for prerequisites, environment configuration, testing, supported execution modes, and local service lifecycle.
-
-Additional references:
-
-- [Supabase migrations](docs/supabase-migrations.md)
-- [Testing](tests/README.md)
-- [Repository contributor guidance](AGENTS.md)
+Author migrations with `supabase migration new <name>`. The non-production migration helper (`scripts/supabase-apply-migrations.sh --help`) requires the exact CLI pin and refuses targets it cannot prove non-production. Follow [Supabase migration rules](supabase/AGENTS.md); production migrations are covered by [self-hosting](docs/self-hosting.md#apply-the-release-migrations).
 
 ## Engineering Notes
 

@@ -206,7 +206,7 @@ require_pinned_cli_version() {
 
     if [ "$normalized" != "$pinned" ]; then
         die "Supabase CLI version mismatch: installed $normalized, repository pin $pinned.
-Align your Supabase CLI with the repository pin (see docs/supabase-migrations.md)."
+Install the exact version in supabase/cli-version and verify with supabase --version."
     fi
 
     log "Supabase CLI version OK: $normalized"
@@ -685,7 +685,7 @@ Environment:
                                            --db-url targets
 
 The exact Supabase CLI version pinned in supabase/cli-version is enforced.
-See docs/supabase-migrations.md for the full workflow.
+Use only non-production targets. See supabase/AGENTS.md for migration rules.
 USAGE
 }
 

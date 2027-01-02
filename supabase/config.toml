@@ -10,8 +10,7 @@
 # supabase/migrations/ is the authoritative schema-evolution source
 # (see supabase/AGENTS.md). The Supabase CLI version used with this
 # directory is pinned exactly in supabase/cli-version; the supported
-# repository-native developer workflow is documented in
-# docs/supabase-migrations.md.
+# repository migration helper is scripts/supabase-apply-migrations.sh (--help).
 #
 # Only configuration that departs from CLI defaults is listed here. The
 # CLI fills in documented defaults for everything else.

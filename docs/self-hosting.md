@@ -8,7 +8,7 @@ This guide deploys the standalone **headless Core** from a selected release. The
 - A dedicated Supabase deployment with Postgres, Auth, and the Supabase Vault extension available. Use a separate production project, not a development preview branch.
 - The exact Supabase CLI version in the release's `supabase/cli-version`, installed on the operator's migration machine.
 - A public HTTPS API origin for GitHub webhook deliveries and user authorization callbacks, and outbound connectivity to GitHub, Supabase, and your Cline Hub.
-- An externally operated Cline Hub with a compatible native Cline SDK/runtime version, configured model providers, tools, Git credentials, and repository access. See the runtime integration notes in the [developer guide](development.md).
+- An externally operated Cline Hub with a compatible native Cline SDK/runtime version, configured model providers, tools, Git credentials, and repository access. The supported runtime pairing is documented in the [Cline SDK bridge](../packages/cline-sdk-bridge/README.md); use the pairing qualified for the selected release.
 
 Regular execution mode is the default and recommended starting point. It runs the API and bounded local executor in one serving process without Valkey or RQ workers.
 
@@ -44,7 +44,7 @@ The Supabase publishable key is for clients performing Auth operations; it is no
 
 ### Apply the release migrations
 
-Production migrations are an explicit deployment-operator responsibility. The repository's [developer migration tooling](supabase-migrations.md) and devserver deliberately refuse production targets; do not bypass their guards.
+Production migrations are an explicit deployment-operator responsibility. The repository's developer migration helper (`scripts/supabase-apply-migrations.sh`) and devserver are non-production tooling; do not bypass their guards.
 
 Use the exact CLI pin and the complete committed `supabase/migrations/` chain from the same release you intend to run. Preserve the no-op baseline and all subsequent migrations. For upgrades, take a restorable backup first and drain/stop the serving processes before applying schema changes.
 
@@ -68,6 +68,8 @@ Use the exact CLI pin and the complete committed `supabase/migrations/` chain fr
 5. Recheck migration history and dry-run output against the release; expect no pending changes. Verify database access and Vault isolation before starting the API. On failure, stop the deployment and investigate the actual applied history before proceeding. Reconcile schema changes through reviewed migrations, not ad hoc live DDL.
 
 `MIGRATION_DB_URL` is a local variable for the operator commands above, not a Core configuration setting. It must not be supplied to the API or worker.
+
+**Upgrading from before v0.8.0:** The v0.8.0 Task-owned issue evidence migration backfills legacy issue facts. Stop all old API processes, workers and notification listeners and confirm no queued Starts, webhook retries or reconciliation work can mutate those facts before backfill. Complete and qualify the v0.8.0 cutover before applying `20270101000000_drop_obsolete_issue_mirror_storage.sql`, which physically removes the obsolete mirror tables. Do not run an old serving build against the migrated database. After the new evidence path accepts writes, or after the legacy tables are dropped, application-only rollback to the old mirror-based release is unsafe; use a forward fix or a verified backup/restore procedure.
 
 ## Configure the GitHub App
 
@@ -118,9 +120,9 @@ Optional settings:
 - `OPENORC_CLINE_BRIDGE_NODE` and `OPENORC_CLINE_BRIDGE_ENTRYPOINT`: override the Node executable and built bridge path only if the deployment layout requires it.
 - `OPENORC_DB_LISTENER_URL`: a dedicated session-capable Postgres DSN when `DATABASE_URL` is not suitable for LISTEN. Both must target the exact same database deployment and database; a matching database name alone does not prove identity. The Supabase transaction pooler port 6543 cannot serve the notification listener. Size connections for each process's pool plus one additional listener connection per serving API process.
 - `OPENORC_RESTRICT_OWNER_CONNECTION_CREATION` and `OPENORC_RESTRICT_OWNER_ROLE_REROUTING` (both default off): configuration-authority restrictions for wholly operator-configured deployments. Connection creation restricts ordinary Workspace-owner Connection creation to trusted provisioning; role routing locks each role's routed Connection to its current trusted-provisioned binding while the binding's runtime configuration and role-prompt override stay owner-editable. On such a deployment, Connections can be provisioned operator-side only; aggregate deletion (Workspace/account) fails closed while operator-protected Connections remain, so withdraw them through the deployment's trusted cleanup path first.
-- `OPENORC_LOG_LEVEL` (default `INFO`): verbosity of the `openorc` application logger hierarchy for troubleshooting a deployment (`DEBUG` available; the process root baseline stays `INFO`, so dependency and framework loggers never become verbose). See the developer guide for severity conventions.
+- `OPENORC_LOG_LEVEL` (default `INFO`): verbosity of the `openorc` application logger hierarchy for troubleshooting a deployment (`DEBUG` available; the process root baseline stays `INFO`, so dependency and framework loggers never become verbose).
 - `OPENORC_MCP_RESOURCE_URL` and `OPENORC_MCP_SUPABASE_COMPAT_PROFILE_ID`: enable the optional MCP transport and its OAuth resource-server foundation; MCP is disabled when the resource URL is unset. See [Optional MCP transport](#optional-mcp-transport).
-- CORS, executor/pool sizing, per-process request and SSE bounds, and optional OTLP export are documented in [.env.example](../.env.example) and the [developer guide](development.md).
+- CORS, executor/pool sizing, per-process request and SSE bounds, and optional OTLP export are documented in [.env.example](../.env.example).
 
 Run the existing launcher from the prepared release directory:
 
@@ -140,7 +142,7 @@ Run the same API launcher and separately supervise:
 .venv/bin/python apps/worker/main.py
 ```
 
-Restrict the observer registration endpoint (`/internal/observer/registrations`) to the deployment's private network; do not expose it through public ingress. Keep one API instance hosting the long-lived observer. Workers dispatch operations and do not host observers. See the [developer guide](development.md#execution-modes) for the supported topology, startup reconciliation and mode cutover limitations. Do not use the devserver's queue flushing or provisioning behavior on a deployment.
+Restrict the observer registration endpoint (`/internal/observer/registrations`) to the deployment's private network; do not expose it through public ingress. Keep one API instance hosting the long-lived observer. Workers dispatch operations and do not host observers. Drain or stop all old execution surfaces before changing modes. The queue-mode API performs bounded startup reconciliation of outstanding durable receipts; regular mode does not provide equivalent automatic restart reconciliation. Uncertain admissions remain durable and must never be blindly replayed. Do not flush the queue or use the devserver's provisioning behavior on a deployment.
 
 ### Optional MCP transport
 
@@ -167,6 +169,24 @@ Terminate public HTTPS at the deployment edge and restrict direct access to the 
 **Never log the user-authorization callback query string**, including at proxies, hosting layers and telemetry collectors. The callback contains OAuth code and correlation state. Also keep authorization headers, webhook signatures and secret configuration out of logs. GitHub delivery acknowledgement requires authenticated durable intake within its normal delivery deadline.
 
 Use protected secret storage, monitor service logs/health and optional telemetry, and maintain restorable database backups including the supported Vault and Auth data. Keep runtime and deployment credentials separate. During upgrade or shutdown, drain active work where possible and retain the database and external runtime state. Do not blindly replay uncertain external operations following restart; observe the documented recovery limitations. Roll back the application only when the applied schema remains compatible; do not reset a production database to roll back a release.
+
+### Offline stranded-initialization recovery
+
+For a stranded Task that never completed session initialization, the supported maintenance command may account for admitted initialization receipts so ordinary Owner Cancel can proceed. This is not online recovery and does not cancel, replace sessions, fabricate readiness or release capacity.
+
+1. Establish exclusive maintenance: stop and drain every API, local executor, RQ worker and observer that can act on the deployment. Prevent automatic restart and keep the database and runtime/Hub reachable and otherwise untouched.
+2. From the deployed release and its locked environment, use the exact internal Workspace and Task UUIDs:
+
+   ```sh
+   .venv/bin/python scripts/recover_stranded_initialization.py \
+     --workspace-id <workspace-uuid> \
+     --task-id <task-uuid>
+   ```
+
+   The command refuses anything outside its narrow stranded-bootstrap shape (pristine current Task with both role bindings CONNECTING and outstanding admitted initialization receipts). Exit 0 means the receipts have been positively accounted and the durable Cancel eligibility predicate holds. A nonzero exit means the evidence or eligibility remains unresolved; investigate the reported condition rather than bypassing the refusal.
+3. Restart Core normally and invoke ordinary Owner Cancel for the Task. If Cancel is not offered or is refused, investigate rather than forcing it. Verify the archived Task and released session mapping/capacity before resuming normal operation.
+
+Never edit workflow rows directly or replay uncertain operations to make recovery succeed.
 
 ## Qualify the deployment
 
